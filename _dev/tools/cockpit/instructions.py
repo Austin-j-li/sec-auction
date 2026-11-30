@@ -227,6 +227,7 @@ class Instructions:
             return self.detail(body["id"])
 
         if action == "publish":
+            base = body.get("base_sha256")
             name, note = body.get("name"), body.get("note")
             name = name.strip() if isinstance(name, str) else ""
             note = note.strip() if isinstance(note, str) else ""
@@ -239,6 +240,8 @@ class Instructions:
                 row = self._row(conn, body.get("id"))
                 if row["status"] != "draft":
                     raise Conflict("already published")
+                if base != row["sha256"]:
+                    raise Conflict("someone saved this draft since you opened it; reload before publishing")
                 if conn.execute("SELECT 1 FROM instructions WHERE lower(name)=lower(?)", (name,)).fetchone():
                     raise Conflict(f"the name {name} is already used")
                 now = _now()

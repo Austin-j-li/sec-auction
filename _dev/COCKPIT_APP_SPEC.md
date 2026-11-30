@@ -7,7 +7,7 @@ Approved by Austin on 23 September 2026. Product specification for the shared ex
 Austin and Alex each log in with their own identity and, without a terminal or an agent conversation, can:
 
 1. add a deal by searching the seed list or pasting an EDGAR link;
-2. start an extraction on their own Claude, ChatGPT, or Google AI (Antigravity) subscription, choosing the engine, effort and instruction version (default: Claude Opus 5.5, medium, the default instruction);
+2. start an extraction on their own Claude, ChatGPT, or Google AI (Antigravity) subscription, choosing the engine, effort and instruction version (default: Claude Opus 5.5, high, the default instruction);
 3. edit instructions as new versions, never altering a frozen one;
 4. review and edit the shared working copy, and see what the other person changed or said, without being flooded.
 
@@ -20,7 +20,7 @@ The research guarantees stay as they are: blind, isolated extraction; immutable 
 | Who may extract | Austin and Alex, each on their own initiative. |
 | Deal sources | Search `ref/seed.csv` by name, or paste any EDGAR filing or index link. |
 | Re-extraction of an edited deal | Adds a new read-only version. The working copy keeps its edits and base; changing its base is a separate, deliberate action. |
-| Engines | Managed in `_dev/tools/cockpit/runs.py` (`ENGINES`) across Claude (Opus 5.5 default, Fable 5.2), ChatGPT/Codex (GPT-6.2-Sol, GPT-6.2-Astra; earlier GPT-6.1-Sol and GPT-6-Astra under toggle), and Google AI / Antigravity (Gemini 4 Neon, Carbon, Hydrogen). Each engine runs on the starting user's connected plan. |
+| Engines | Managed in `_dev/tools/models.py` (`ENGINES`) across Claude (Opus 5.5 default, Fable 5.2), ChatGPT/Codex (GPT-6.2-Sol, GPT-6.2-Astra; earlier GPT-6.1-Sol and GPT-6-Astra under toggle), and Google AI / Antigravity (Gemini 4 Neon, Carbon, Hydrogen). Each engine runs on the starting user's connected plan. |
 | Instructions | Editable in the app as new versions. Either user may publish a version and make it the default. Drafts may be run: the exact text is frozen under its hash and the version is labelled "draft instruction". |
 | Version labels | Every extraction version states its engine, effort, instruction, who ran it and when (§6.3). |
 | Trace | Recommended design in §8: threaded comments, a per-deal "since your last visit" digest, and last-changed-by on hover. No email, no live notifications. |
@@ -49,9 +49,10 @@ browser ──Cloudflare Access──▶ server.py (HTTP, SQLite, Access key che
 - **Server** makes no model or EDGAR call in a request. Its only remote call is the Cloudflare Access key-set fetch (5-second timeout, at most once a minute). Anything slow or external is a job.
 - **Worker** (`ledger-worker.service`) claims jobs from SQLite, one transaction per state change, and survives restarts. On start it fails a job cut off while preparing (`worker_restart`) and finishes jobs cut off while checking or importing. A run whose process is gone is imported from its recorded outcome; with no outcome, it fails as `worker_restart`.
 - **Store**: the ignored `_dev/cockpit/state/` directory, alongside `workspace.sqlite3`:
-  - `filings/<deal>/<file>` plus a manifest row per filing (source URL, document, fetched time, bytes, SHA-256), as in `raw_filing/MANIFEST.csv`;
+  - `filings/<deal>/<file>` (when `SEC_FILINGS_DIR` is set, new filings write bytes to `SEC_FILINGS_DIR/<deal>/<file>` and symlink from `state/filings/<deal>/<file>` so nightly backups include them, and lookup caches live in `SEC_FILINGS_DIR/.lookups/`) plus a manifest row per filing (source URL, document, fetched time, bytes, SHA-256), as in `raw_filing/MANIFEST.csv`;
   - `instructions/<sha256>.md` (content-addressed);
   - `versions/<deal>/<version-id>/` with `<deal>.xlsx`, `check.json` and the run receipts (`metadata.json`, `command.json`, `status.json`, `provider-results.json`);
+  - `jobs/<job-id>/` with failed-run receipts (including any produced `<deal>.xlsx` if checking or importing fails);
   - no credentials; they are kept apart from the store (§5).
 - **Backups**: a nightly job copies the SQLite database (online backup API) and the store to `~/backups/ledger-live/`, keeping 14 days. The database is the only copy of working revisions and comments.
 - **Capacity**: the VM has 64 CPUs and 125 GB RAM. A run is mostly waiting on the model, so the cap is set by subscription limits, not the machine: at most 4 concurrent runs overall and 2 per user, with the rest queued.
@@ -69,7 +70,7 @@ A **Settings → Accounts** page lists, per user: Claude (not connected / connec
 ### 5.2 ChatGPT (GPT-6.2-Sol, GPT-6.2-Astra, GPT-6.1-Sol, GPT-6-Astra)
 
 - The worker runs `codex login --device-auth` with a per-user `CODEX_HOME`. The page shows the verification link and code; the user approves in their own ChatGPT account; the worker waits for completion.
-- Refresh tokens rotate. The runner mounts the user's Codex login read-only and refuses a run with under seven hours of access-token life, because a refresh inside the sandbox cannot be written back. Per-user credentials keep that rule. The worker refreshes a user's credential outside the sandbox, under a per-user lock and never during that user's GPT run, when less than 24 hours remain.
+- Refresh tokens rotate. The runner mounts the user's Codex login read-only and refuses a run with under seven hours of access-token life, because a refresh inside the sandbox cannot be written back. Per-user credentials keep that rule. When a queued GPT run needs a renewal, the worker refreshes that user's credential once outside the sandbox before starting it (never during another GPT run and never while the queue is idle).
 
 ### 5.3 Antigravity (Gemini 4 Neon, Carbon, Hydrogen)
 
@@ -89,11 +90,11 @@ A **Settings → Accounts** page lists, per user: Claude (not connected / connec
 
 Opened from a deal's toolbar (**Extract**) or right after adding a deal.
 
-- **Engine**: grouped by provider — Claude (`Opus 5.5` default, `Fable 5.2`), ChatGPT (`GPT-6.2-Sol`, `GPT-6.2-Astra`), and Antigravity (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`). A toggle reveals earlier GPT models (`GPT-6.1-Sol`, `GPT-6-Astra`). Selecting a `-Sol` model runs on the Fast (priority) tier; `-Astra` models show a **Fast service** checkbox.
-- **Effort**: restricted to what the engine supports (`low`–`max` for Claude and Codex; `low`–`xhigh` for Gemini 4 Neon and Hydrogen; `low`–`high` for Gemini 4 Carbon). Default `medium` for Claude and Sol, `high` for Astra and Gemini 4. `ultra` is not offered because it delegates to subagents, which breaks isolation.
+- **Engine**: grouped by provider — Claude (`Opus 5.5` default, `Fable 5.2`), ChatGPT (`GPT-6.2-Sol`, `GPT-6.2-Astra`), and Antigravity (`Gemini 4 Neon`, `Gemini 4 Carbon`, `Gemini 4 Hydrogen`). A toggle reveals earlier GPT models (`GPT-6.1-Sol`, `GPT-6-Astra`). All Codex models default to standard speed and show an optional **Fast service** checkbox (`priority`).
+- **Effort**: restricted to what the engine supports (`low`–`max` for Claude and Codex; `low`–`xhigh` for Gemini 4 Neon and Hydrogen; `low`–`high` for Gemini 4 Carbon). Default `high` across all engines. `ultra` is not offered because it delegates to subagents, which breaks isolation.
 - **Instruction**: the default published version, preselected. The list shows published versions, then drafts, each marked.
 - **Time limit**: default 90 minutes (runner range 10–360).
-- A one-line summary before the button, for example: "Opus 5.5 · medium · v0 · on Alex's Claude plan · usually 10–15 minutes."
+- A one-line summary before the button, for example: "Opus 5.5 · high · v1.2 · on Alex's Claude plan."
 
 ### 6.2 Job lifecycle
 
@@ -101,8 +102,8 @@ Opened from a deal's toolbar (**Extract**) or right after adding a deal.
 
 - *preparing*: `run_model.py prepare` with the chosen provider, model, effort, instruction file (a snapshot of the pinned text) and filing.
 - *running*: `run_model.py worker`. The runner's continuation logic (at most two resumes) is unchanged.
-- *checking*: `check_lean.py` against the workbook and filing, outside the sandbox.
-- *importing*: copy the workbook and receipts into the store, create the version and emit an activity event. A failed run creates no version, but its job record, failure reason and receipts are kept.
+- *checking*: `check_lean.py` against the workbook and the run's frozen input filing copy (verified against `metadata.json`'s `filing_sha256`), outside the sandbox.
+- *importing*: copy the workbook and receipts into the store, create the immutable version (never overwriting an existing version ID) and emit an activity event. A failed run creates no version, but its job record, failure reason, receipts, and any produced `<deal>.xlsx` are kept under `_dev/cockpit/state/jobs/<job-id>/`.
 - New failure reason `usage_limit`, when the provider reports a plan limit, so the page says "Alex's Claude plan hit its usage limit; try again after *time*" instead of a generic error.
 - **Cancel** stops a queued or running job, killing its process group.
 - The run folder under `_dev/runs/` is deleted after import, as the tools README already requires.
@@ -112,8 +113,8 @@ Opened from a deal's toolbar (**Extract**) or right after adding a deal.
 Each completed run adds an immutable version:
 
 ```
-id:         <engine>-<effort>-<yyyymmdd-hhmm>-<short hash>
-label:      Opus 5.5 · medium · v0 — Alex, 23 Sep 14:05
+id:         <engine>-<effort>-<yyyymmdd-hhmm>-<job-id-8>
+label:      Opus 5.5 · high · v1.2 — Alex, 23 Sep 14:05
 kind:       raw
 engine, model, effort, instruction {id, name or "draft", sha256},
 filing sha256, runner sha256, CLI version, account, started_by,
@@ -191,7 +192,7 @@ An **Instructions** page lists every version: name (for example v0), status (pub
 - **Published versions** are frozen. Their text can never change.
 - **New draft from…** copies any version into an editor (Markdown, with a side-by-side diff against the parent). Saving a draft records the author and time; drafts keep a history of their own edits.
 - **Run a draft**: a run freezes the draft's current text under its SHA-256. Later edits to the draft do not affect versions already made.
-- **Publish**: freezes the draft under a name and a required change note. Names must be unique and cannot be reused.
+- **Publish**: freezes the draft under a name and a required change note, verifying `base_sha256` against the displayed draft so concurrent edits cannot be published unseen. Names must be unique ASCII (`[A-Za-z0-9._ -]{1,40}`) and cannot be reused.
 - **Make default**: either user, logged in the activity feed and the Instructions page.
 - The editor shows a short reminder of AGENTS.md's rule for instruction changes: a change should be general (objective, work process, honesty about uncertainty, a repaired contradiction, a deletion), never a rule justified by one reviewed deal. It is advisory, not enforced.
 - Version 1 (approved 28 September 2026) is the base version seeded at the switch-over. The in-app store is authoritative for runs made in the app; the app never writes to the repository (§11).
@@ -202,7 +203,7 @@ An **Instructions** page lists every version: name (for example v0), status (pub
 - The checker runs only after the provider exits, outside the sandbox.
 - Every version records the full provenance in §6.3. Two versions are comparable only if their instruction hashes are the same, and the Compare view says when they are not.
 - Revision mode (an agent seeing a workbook and findings) is **not** offered in the app. It stays a separate, explicitly requested step.
-- The active engine list and defaults are defined in `_dev/tools/cockpit/runs.py` (`ENGINES`). Refusal fallback is disabled for Claude; Codex disables connectors, web, image generation, and subagents; Antigravity blocks web, browser, subagent, workflow, scheduling, and MCP tools via a read-only `PreToolUse` hook and post-run stream audit. Served-model match is enforced on Claude results and on Antigravity results when the CLI reports a served model; Codex records the requested model from preparation metadata.
+- The active engine list and defaults are defined in `_dev/tools/models.py` (`ENGINES`). Refusal fallback is disabled for Claude; Codex disables connectors, web, image generation, and subagents; Antigravity blocks web, browser, subagent, workflow, scheduling, and MCP tools via a read-only `PreToolUse` hook and post-run stream audit. Served-model match is enforced on Claude results and on Antigravity results when the CLI reports a served model; Codex records the requested model from preparation metadata.
 
 ## 11. Repository export
 

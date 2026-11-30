@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fetch_filing  # noqa: E402
 from cockpit import data  # noqa: E402
 from cockpit.instructions import ID_RE, REPOSITORY_INSTRUCTION  # noqa: E402
-from cockpit.workspace import WorkspaceError  # noqa: E402
+from cockpit.workspace import REV_ID, WorkspaceError  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
 
@@ -136,17 +136,48 @@ def deal_plan(cockpit: data.Cockpit, slug: str, version: str, out_root: Path | N
     if not data.SLUG_RE.fullmatch(slug or ""):
         raise Refused(f"invalid deal {slug!r}")
     try:
-        content = ws.export(slug, version)
+        item = ws.item(slug)
+        if REV_ID.fullmatch(version or ""):
+            conn = ws._connect()
+            try:
+                if conn:
+                    conn.execute("BEGIN")
+                state, base, _ = ws._past(slug, item, conn, version)
+            finally:
+                if conn:
+                    conn.close()
+            content = ws._path(base["path"]).read_bytes() if version == "rev:0" else ws._render_xlsx(base, state)
+        elif version != "working":
+            base = ws.version(item, version)
+            content = ws._path(base["path"]).read_bytes()
+        else:
+            conn = ws._connect()
+            try:
+                if conn:
+                    conn.execute("BEGIN")
+                state, row, base = ws._state(slug, item, conn)
+                content = ws._render_xlsx(base, state) if row else ws._path(base["path"]).read_bytes()
+            finally:
+                if conn:
+                    conn.close()
     except (data.DealNotFound, WorkspaceError) as exc:
         raise Refused(f"{slug} {version}: {exc}") from exc
     plan = [(f"extraction/{slug}.xlsx", content)]
+    expected_filing_sha = base.get("filing_sha256")
     added = cockpit.deals.added(slug)
     if added and slug not in ws.catalog()["deals"]:
         row = added[0]
         filing = cockpit.deals.filing_path(row).read_bytes()
-        if _sha(filing) != row["sha256"]:
+        actual_sha = _sha(filing)
+        if actual_sha != row["sha256"]:
             raise Refused(f"the saved filing of {slug} does not match its recorded SHA-256; nothing exported")
+        if expected_filing_sha and actual_sha != expected_filing_sha:
+            raise Refused(f"the saved filing of {slug} does not match version {base['id']}'s filing SHA-256; nothing exported")
         plan += [(f"raw_filing/{row['file']}", filing), (MANIFEST, manifest_content(out_root or ws.root, row))]
+    elif expected_filing_sha:
+        _, filing_path, _ = cockpit.resolve(slug)
+        if _sha(filing_path.read_bytes()) != expected_filing_sha:
+            raise Refused(f"the filing of {slug} does not match version {base['id']}'s filing SHA-256; nothing exported")
     return plan
 
 

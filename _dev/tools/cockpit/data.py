@@ -19,14 +19,18 @@ differently. None of the real filings hits this.
 from __future__ import annotations
 
 import bisect
-import zipfile
-from array import array
+from collections import OrderedDict
 import csv
 import datetime as dt
+import hashlib
 import io
+import json
 import re
+import sqlite3
 import sys
 import threading
+import zipfile
+from array import array
 from pathlib import Path
 from typing import Any
 
@@ -634,8 +638,79 @@ def _reason(exc: BaseException) -> str:
 READ_ERRORS = (OSError, zipfile.BadZipFile, InvalidFileException, KeyError, ValueError, EOFError)
 
 
+MAX_CACHED_FILINGS = 24
+MAX_CACHED_WORKBOOKS = 64
+MAX_CACHED_CHECKS = 512
+MAX_CACHED_PAYLOADS = 32
+MAX_CACHED_OVERVIEW = 1024
+
+
+def _lru_get(cache: OrderedDict, key: Any) -> Any:
+    value = cache.get(key)
+    if value is not None:
+        cache.move_to_end(key)
+    return value
+
+
+def _lru_put(cache: OrderedDict, key: Any, value: Any, limit: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > limit:
+        cache.popitem(last=False)
+
+
+def _check_status(errors: int, warnings: int) -> str:
+    if errors > 0:
+        return "fail"
+    if warnings > 0:
+        return "pass_with_warnings"
+    return "pass"
+
+
+def _stats_from_tables(tables: dict[str, tuple[list[str], list[tuple[int, list[Any]]]]]) -> dict[str, Any]:
+    ledger_cols, ledger_body = tables.get(LEDGER_SHEET, ([], []))
+    quote_idx = ledger_cols.index(QUOTE_COLUMN) if QUOTE_COLUMN in ledger_cols else -1
+    quotes_total = sum(1 for _, vals in ledger_body if quote_idx >= 0 and quote_idx < len(vals) and not check_lean.is_blank(vals[quote_idx]))
+    fact_cols, fact_body = tables.get(FACTS_SHEET, ([], []))
+    field_idx = fact_cols.index("Field") if "Field" in fact_cols else 0
+    val_idx = fact_cols.index("Value") if "Value" in fact_cols else 1
+    target = ""
+    for _, vals in fact_body:
+        if field_idx < len(vals) and display_value(vals[field_idx]) == "Target":
+            target = display_value(vals[val_idx]) if val_idx < len(vals) else ""
+            break
+    return {
+        "target": target,
+        "rows": len(ledger_body),
+        "rounds": len(tables.get(ROUNDS_SHEET, ([], []))[1]),
+        "questions": len(tables.get(QUESTIONS_SHEET, ([], []))[1]),
+        "quotes_total": quotes_total,
+    }
+
+
+def _stats_from_snapshot(snapshot_text: str) -> dict[str, Any]:
+    state = json.loads(snapshot_text)
+    sheets = state.get("sheets") or {}
+    ledger_rows = (sheets.get(LEDGER_SHEET) or {}).get("rows") or []
+    quotes_total = sum(1 for row in ledger_rows if not check_lean.is_blank((row.get("values") or {}).get(QUOTE_COLUMN)))
+    target = ""
+    for row in (sheets.get(FACTS_SHEET) or {}).get("rows") or []:
+        vals = row.get("values") or {}
+        if display_value(vals.get("Field")) == "Target":
+            val = vals.get("Value")
+            target = display_value(val.get("value") if isinstance(val, dict) and "value" in val else val)
+            break
+    return {
+        "target": target,
+        "rows": len(ledger_rows),
+        "rounds": len((sheets.get(ROUNDS_SHEET) or {}).get("rows") or []),
+        "questions": len((sheets.get(QUESTIONS_SHEET) or {}).get("rows") or []),
+        "quotes_total": quotes_total,
+    }
+
+
 class Cockpit:
-    """Deals under one repository root, with caches keyed on file mtime and size."""
+    """Deals under one repository root, with bounded LRU caches keyed on file mtime and size."""
 
     def __init__(self, repo_root: Path = REPO_ROOT) -> None:
         self.repo_root = Path(repo_root)
@@ -643,10 +718,13 @@ class Cockpit:
         self.filing_dir = self.repo_root / "raw_filing"
         self._lock = threading.Lock()
         self._path_locks: dict[str, threading.Lock] = {}
-        self._filings: dict[Path, tuple[tuple[int, int], Filing]] = {}
-        self._workbooks: dict[Path, tuple[tuple[int, int], Any]] = {}
-        self._checks: dict[tuple[Any, ...], dict[str, Any]] = {}
-        self._payloads: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+        self._filings: OrderedDict[Path, tuple[tuple[int, int], Filing]] = OrderedDict()
+        self._workbooks: OrderedDict[Path, tuple[tuple[int, int], Any]] = OrderedDict()
+        self._checks: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._payloads: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
+        self._overview_stats: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._quote_counts: OrderedDict[tuple[Any, ...], tuple[int, int]] = OrderedDict()
+        self._file_hashes: OrderedDict[Path, tuple[tuple[int, int], str]] = OrderedDict()
         from cockpit.workspace import Workspace
         self.workspace = Workspace(self)
         from cockpit.trace import Trace  # imported here: trace builds on the workspace module
@@ -745,43 +823,72 @@ class Cockpit:
     def filing(self, path: Path) -> Filing:
         with self._path_lock(str(path)):
             key = _stat_key(path)
-            cached = self._filings.get(path)
+            with self._lock:
+                cached = _lru_get(self._filings, path)
             if cached and cached[0] == key:
                 return cached[1]
             filing = Filing(path.read_bytes())
-            self._filings[path] = (key, filing)
+            with self._lock:
+                _lru_put(self._filings, path, (key, filing), MAX_CACHED_FILINGS)
             return filing
 
     def workbook(self, path: Path) -> Any:
         with self._path_lock(str(path)):
             key = _stat_key(path)
-            cached = self._workbooks.get(path)
+            with self._lock:
+                cached = _lru_get(self._workbooks, path)
             if cached and cached[0] == key:
                 return cached[1]
             tables = read_workbook(path)
-            self._workbooks[path] = (key, tables)
+            with self._lock:
+                _lru_put(self._workbooks, path, (key, tables), MAX_CACHED_WORKBOOKS)
             return tables
 
     def check(self, workbook_path: Path, filing_path: Path) -> dict[str, Any]:
         """The current checker's report, cached per file state."""
         with self._path_lock("check:" + str(workbook_path)):
             key = (str(workbook_path), _stat_key(workbook_path), str(filing_path), _stat_key(filing_path), check_lean.CHECKER_VERSION)
-            cached = self._checks.get(key)
+            with self._lock:
+                cached = _lru_get(self._checks, key)
             if cached is None:
                 cached = check_lean.LeanChecker(workbook_path, filing_path).run()
                 with self._lock:
                     for old in [k for k in self._checks if k[0] == key[0]]:
                         del self._checks[old]
-                    self._checks[key] = cached
+                    _lru_put(self._checks, key, cached, MAX_CACHED_CHECKS)
             return cached
 
     # -- payloads ---------------------------------------------------------
+
+    def _file_sha256(self, path: Path) -> str:
+        key = _stat_key(path)
+        with self._lock:
+            cached = _lru_get(self._file_hashes, path)
+        if cached and cached[0] == key:
+            return cached[1]
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        with self._lock:
+            _lru_put(self._file_hashes, path, (key, digest), MAX_CACHED_OVERVIEW)
+        return digest
 
     def deal(self, slug: str, manifest: dict[str, dict[str, str]] | None = None, version: str = "working") -> dict[str, Any]:
         """The /api/deal payload (without the reader). DealUnavailable if an input cannot be read."""
 
         if self.workspace.available:
-            return self.workspace.deal(slug, version)
+            payload = self.workspace.deal(slug, version)
+            if version == "working" and not payload.get("pending"):
+                quotes = [row["quote"] for row in payload.get("ledger", {}).get("rows", []) if row.get("quote") is not None]
+                ws = payload.get("workspace") or {}
+                try:
+                    _, filing_path, _ = self.resolve(slug)
+                    filing_stat = _stat_key(filing_path)
+                except (DealNotFound, OSError):
+                    filing_stat = None
+                if filing_stat is not None:
+                    qkey = (slug, ws.get("revision", 0), ws.get("base_sha256"), filing_stat)
+                    with self._lock:
+                        _lru_put(self._quote_counts, qkey, (sum(1 for q in quotes if q.get("located")), len(quotes)), MAX_CACHED_OVERVIEW)
+            return payload
 
         workbook_path, filing_path, entry = self.resolve(slug, manifest)
         try:
@@ -795,12 +902,12 @@ class Cockpit:
         except READ_ERRORS as exc:
             raise DealUnavailable(f"{slug}: the workbook could not be read ({_reason(exc)})") from exc
         with self._lock:
-            cached = self._payloads.get(slug)
+            cached = _lru_get(self._payloads, slug)
         if cached and cached[0] == key:
             return cached[1]
         payload = build_deal_payload(slug, entry, tables, filing, report)
         with self._lock:
-            self._payloads[slug] = (key, payload)
+            _lru_put(self._payloads, slug, (key, payload), MAX_CACHED_PAYLOADS)
         return payload
 
     def filing_payload(self, slug: str) -> dict[str, Any]:
@@ -813,31 +920,174 @@ class Cockpit:
             raise DealUnavailable(f"{slug}: the filing could not be read ({_reason(exc)})") from exc
         return {"blocks": filing.blocks_payload(), "pages": filing.pages}
 
+    def _overview_check(self, slug: str, base: dict[str, Any], row: sqlite3.Row | None, is_edited: bool, filing_path: Path) -> dict[str, Any] | None:
+        """Fast overview check summary without parsing HTML filings.
+
+        Uses the in-memory live check when this deal has already been opened/checked under the
+        current checker; otherwise uses the version's recorded import check for unedited working
+        copies (including automated rebases) and defers checking edited copies until opened.
+        """
+        if row is not None:
+            cached = self.workspace._checks.get(slug)
+            try:
+                expected_key = (row["revision"], row["at"], base["sha256"], _stat_key(filing_path), check_lean.CHECKER_VERSION)
+            except OSError:
+                expected_key = None
+            if cached and expected_key is not None and cached[0] == expected_key:
+                report = cached[1]
+                summary = report.get("summary") or {}
+                return {"status": report.get("status"), "errors": summary.get("errors", 0), "warnings": summary.get("warnings", 0),
+                        "checker_version": report.get("checker_version"), "ledger_schema": report_schema(report), "source": "live"}
+            if is_edited:
+                return None
+        try:
+            base_path = self.workspace._path(base["path"])
+            live_key = (str(base_path), _stat_key(base_path), str(filing_path), _stat_key(filing_path), check_lean.CHECKER_VERSION)
+        except (OSError, Exception):
+            live_key = None
+        if live_key is not None:
+            with self._lock:
+                live = self._checks.get(live_key)
+            if live is not None:
+                summary = live.get("summary") or {}
+                return {"status": live.get("status"), "errors": summary.get("errors", 0), "warnings": summary.get("warnings", 0),
+                        "checker_version": live.get("checker_version"), "ledger_schema": report_schema(live), "source": "live"}
+        recorded = self.workspace.import_check(slug, base)
+        if not recorded:
+            return None
+        errors = recorded.get("errors", 0)
+        warnings = recorded.get("warnings", 0)
+        return {"status": _check_status(errors, warnings), "errors": errors, "warnings": warnings,
+                "checker_version": recorded.get("checker_version"), "ledger_schema": recorded.get("ledger_schema") or check_lean.CHECKER_VERSION, "source": "import"}
+
+    def _list_workspace_deals(self) -> list[dict[str, Any]]:
+        """Fast batched /api/deals summary for workspace mode: one SQLite connection, zero HTML parses."""
+        from cockpit import runs
+        catalog = self.catalog_deals()
+        manifest = self.manifest()
+        added_rows = self.deals.added()
+        added_by_slug = {row["slug"]: row for row in added_rows}
+        hidden = self.deals.hidden()
+
+        versions_by_slug: dict[str, list[dict[str, Any]]] = {}
+        first_imports: dict[str, str] = {}
+        latest_revs: dict[str, sqlite3.Row] = {}
+        last_rebase_rev: dict[str, int] = {}
+
+        conn = self.workspace._connect()
+        try:
+            if conn is not None:
+                for row in runs._rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
+                    versions_by_slug.setdefault(row["slug"], []).append(runs.version_json(row))
+                for row in runs._rows(conn, "SELECT slug, version_id FROM deal_bases"):
+                    first_imports[row["slug"]] = row["version_id"]
+                for row in runs._rows(
+                    conn,
+                    "SELECT r.slug, r.revision, r.base_id, r.base_sha256, r.at, r.snapshot FROM revisions r "
+                    "JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) m "
+                    "ON r.slug=m.slug AND r.revision=m.revision",
+                ):
+                    latest_revs[row["slug"]] = row
+                for row in runs._rows(conn, "SELECT slug, MAX(revision) AS r FROM activity WHERE kind='rebase' GROUP BY slug"):
+                    if row["r"] is not None:
+                        last_rebase_rev[row["slug"]] = row["r"]
+        finally:
+            if conn:
+                conn.close()
+
+        slugs = sorted(slug for slug in catalog if slug in manifest)
+        slugs += [row["slug"] for row in added_rows if row["slug"] not in catalog and row["slug"] in manifest]
+
+        deals: list[dict[str, Any]] = []
+        for slug in slugs:
+            cat_item = catalog.get(slug)
+            added = added_by_slug.get(slug)
+            entry = manifest[slug]
+            name = (cat_item.get("name") if cat_item else added["name"]) or slug
+            versions = [*(cat_item.get("versions", []) if cat_item else []), *versions_by_slug.get(slug, [])]
+            if not versions:
+                filing_entry = added or (cat_item.get("filing") if cat_item else None) or entry
+                deals.append({
+                    "slug": slug, "target": name, "name": name, "pending": True,
+                    "filing": filing_entry.get("file", ""), "form_type": filing_entry.get("form_type", ""),
+                    "date_filed": filing_entry.get("date_filed", ""), "rows": None, "rounds": None, "questions": None,
+                    "check": None, "quotes_located": None, "quotes_total": None,
+                    "added_by": added.get("added_by") if added else None, "review_status": "no extraction yet",
+                    **self.deals.visibility_of(slug, hidden),
+                })
+                continue
+            try:
+                rev_row = latest_revs.get(slug)
+                if rev_row is not None:
+                    base_id = rev_row["base_id"]
+                else:
+                    base_id = (cat_item.get("default_base") if cat_item else None) or first_imports.get(slug) or versions[0]["id"]
+                base = next((v for v in versions if v.get("id") == base_id), None)
+                if base is None:
+                    raise DealUnavailable(f"{slug}: unknown base version {base_id}")
+                if rev_row is not None and base.get("sha256") != rev_row["base_sha256"]:
+                    raise DealUnavailable(f"{slug}: working base hash does not match its version")
+                base_path = self.workspace._path(base["path"])
+                if not base_path.is_file():
+                    raise DealUnavailable(f"{slug}: workbook file is missing")
+                if base.get("sha256") and self._file_sha256(base_path) != base["sha256"]:
+                    raise DealUnavailable(f"{slug}: original workbook hash mismatch")
+                filing_path = Path(entry["path"]) if entry.get("path") else self.filing_dir / entry["file"]
+                filing_stat = _stat_key(filing_path)
+                revision_num = rev_row["revision"] if rev_row is not None else 0
+                is_edited = revision_num > last_rebase_rev.get(slug, 0)
+                stat_key = (slug, revision_num, rev_row["at"] if rev_row is not None else None, base["sha256"], _stat_key(base_path))
+                with self._lock:
+                    stats = _lru_get(self._overview_stats, stat_key)
+                if stats is None:
+                    stats = _stats_from_snapshot(rev_row["snapshot"]) if rev_row is not None else _stats_from_tables(self.workbook(base_path))
+                    with self._lock:
+                        _lru_put(self._overview_stats, stat_key, stats, MAX_CACHED_OVERVIEW)
+                with self._lock:
+                    qcounts = _lru_get(self._quote_counts, (slug, revision_num, base["sha256"], filing_stat))
+                quotes_located = qcounts[0] if qcounts is not None else None
+                quotes_total = qcounts[1] if qcounts is not None else stats["quotes_total"]
+                check_summary = self._overview_check(slug, base, rev_row, is_edited, filing_path)
+                deals.append({
+                    "slug": slug,
+                    "target": stats["target"] or slug,
+                    "name": name,
+                    "filing": entry.get("file", ""),
+                    "form_type": entry.get("form_type", ""),
+                    "date_filed": entry.get("date_filed", ""),
+                    "rows": stats["rows"],
+                    "rounds": stats["rounds"],
+                    "questions": stats["questions"],
+                    "check": check_summary,
+                    "quotes_located": quotes_located,
+                    "quotes_total": quotes_total,
+                    "instruction_version": base.get("instruction_version"),
+                    "review_status": "in_review" if is_edited else base.get("review_status", "unreviewed"),
+                    "working_revision": revision_num,
+                    "base_label": base.get("label"),
+                    **self.deals.visibility_of(slug, hidden),
+                })
+            except Exception as exc:  # one bad workbook must not hide the others
+                deals.append({
+                    "slug": slug, "target": slug, "name": name,
+                    "filing": entry.get("file", ""), "form_type": entry.get("form_type", ""), "date_filed": entry.get("date_filed", ""),
+                    "rows": 0, "rounds": 0, "questions": 0,
+                    "check": {"status": "unreadable", "errors": 0, "warnings": 0},
+                    "quotes_located": 0, "quotes_total": 0,
+                    "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
+                    **self.deals.visibility_of(slug, hidden),
+                })
+        return deals
+
     def list_deals(self) -> list[dict[str, Any]]:
         """The /api/deals summary. A deal that cannot be read is listed as unreadable."""
 
+        if self.workspace.available:
+            return self._list_workspace_deals()
+
         deals = []
         manifest = self.manifest()
-        added = self.deals.added() if self.workspace.available else []
-        slugs = self.slugs()
-        slugs += [row["slug"] for row in added if row["slug"] not in slugs and row["slug"] in manifest]
-        pending = {}
-        if self.workspace.available:
-            for slug in slugs:
-                if slug in self.catalog_deals() or any(row["slug"] == slug for row in added):
-                    item = self.workspace.item(slug)
-                    if item.get("pending"):
-                        pending[slug] = item
-        for slug in slugs:
-            if slug in pending:
-                item = pending[slug]
-                filing_entry = item.get("added") or item.get("filing") or manifest.get(slug, {})
-                deals.append({"slug": slug, "target": item["name"], "name": item["name"], "pending": True, "filing": filing_entry.get("file", ""),
-                              "form_type": filing_entry.get("form_type", ""), "date_filed": filing_entry.get("date_filed", ""), "rows": None, "rounds": None, "questions": None,
-                              "check": None, "quotes_located": None, "quotes_total": None,
-                              "added_by": item.get("added", {}).get("added_by") if item.get("added") else None,
-                              "review_status": "no extraction yet"})
-                continue
+        for slug in self.slugs():
             try:
                 payload = self.deal(slug, manifest)
             except DealNotFound:
@@ -884,16 +1134,13 @@ class Cockpit:
                     },
                     "quotes_located": sum(1 for quote in quotes if quote["located"]),
                     "quotes_total": len(quotes),
-                    "name": self.workspace.item(slug).get("name", slug) if self.workspace.available else slug,
-                    "instruction_version": next((v.get("instruction_version") for v in payload.get("versions", []) if v.get("id") == payload.get("workspace", {}).get("base_version")), None),
-                    "review_status": next((v.get("review_status") for v in payload.get("versions", []) if v.get("id") == payload.get("workspace", {}).get("base_version")), None),
-                    "working_revision": payload.get("workspace", {}).get("revision", 0),
-                    "base_label": next((v.get("label") for v in payload.get("versions", []) if v.get("id") == payload.get("workspace", {}).get("base_version")), None),
+                    "name": slug,
+                    "instruction_version": None,
+                    "review_status": None,
+                    "working_revision": 0,
+                    "base_label": None,
                 }
             )
-        hidden = self.deals.hidden() if self.workspace.available else {}
-        for entry in deals:
-            entry.update(self.deals.visibility_of(entry["slug"], hidden))
         return deals
 
 

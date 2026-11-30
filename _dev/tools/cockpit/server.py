@@ -28,7 +28,6 @@ DEFAULT_PORT = 8778
 READER_EMAILS = {"junyu.li.24@ucl.ac.uk": "austin", "a.gorbenko@ucl.ac.uk": "alex"}
 SLUG_PATH_RE = re.compile(r"/api/(deal|filing)/([^/]*)")
 DEAL_ACTION_RE = re.compile(r"/api/deal/([^/]*)/(history|changes|export|edit|comments|activity|seen|jobs|versions|compare|review|rebase)")
-DOCUMENT_RE = re.compile(r"/api/document/([^/]*)/([^/]*)")
 LOOKUP_RE = re.compile(r"/api/lookup/([0-9a-f]{32})")
 DEAL_VISIBILITY_RE = re.compile(r"/api/deals/([^/]*)/visibility")
 INSTRUCTION_RE = re.compile(r"/api/instructions/([0-9a-f]{12})")
@@ -55,11 +54,11 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps({"error": message or self.responses.get(code, ("error",))[0]}).encode()
         self._send(body, "application/json; charset=utf-8", code, Connection="close")
 
-    def _send(self, body: bytes, content_type: str, status: int = 200, **headers: str) -> None:
+    def _send(self, body: bytes, content_type: str, status: int = 200, *, cache_control: str = "no-store", **headers: str) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
         for name, value in headers.items(): self.send_header(name.replace("_", "-"), value)
@@ -114,12 +113,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/deals":
                 actor, _ = self._identity()
                 deals = self.cockpit.list_deals()
-                if self.cockpit.workspace.available and actor != "unknown":
-                    for deal in deals: deal["unseen"] = self.cockpit.trace.unseen(deal["slug"], actor)
                 if self.cockpit.workspace.available:
-                    for deal in deals: deal["active_jobs"] = self.cockpit.runs.active_jobs(deal["slug"])
+                    unseen_map = self.cockpit.trace.unseen_all(actor) if actor != "unknown" else {}
+                    active_map = self.cockpit.runs.active_jobs_all()
+                    review_map = self.cockpit.trace.deal_reviews_all()
+                    default_review = {"status": "unreviewed", "revision": None, "actor": None, "at": None, "current_revision": 0, "edited_since": False}
                     for deal in deals:
-                        if not deal.get("pending"): deal["deal_review"] = self.cockpit.trace.deal_review(deal["slug"])
+                        slug = deal["slug"]
+                        if actor != "unknown":
+                            deal["unseen"] = unseen_map.get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
+                        deal["active_jobs"] = active_map.get(slug, 0)
+                        if not deal.get("pending"):
+                            deal["deal_review"] = review_map.get(slug, default_review)
                 return self._json(deals)
             if path == "/api/account":
                 actor, _ = self._identity()
@@ -193,17 +198,14 @@ class Handler(BaseHTTPRequestHandler):
                 content, name = provenance.download(self.cockpit, slug, version, source == "1" if source else None)
                 return self._send(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Content_Disposition=f'attachment; filename="{name}"')
             if DEAL_VISIBILITY_RE.fullmatch(path): return self._not_allowed()
-            match = DOCUMENT_RE.fullmatch(path)
-            if match:
-                if not self.cockpit.workspace.available: return self._json({"error": "workspace unavailable"}, 404)
-                return self._json(self.cockpit.workspace.document(unquote(match.group(1)), unquote(match.group(2))))
             if path.startswith("/api/"): return self._json({"error": "not found"}, 404)
             if path.startswith("/assets/"):
                 relative = unquote(path.removeprefix("/assets/"))
                 dist = HERE / "dist" / "assets"
                 file = (dist / relative).resolve()
                 if dist.resolve() not in file.parents or not file.is_file(): return self._json({"error": "not found"}, 404)
-                return self._send(file.read_bytes(), mimetypes.guess_type(file.name)[0] or "application/octet-stream")
+                return self._send(file.read_bytes(), mimetypes.guess_type(file.name)[0] or "application/octet-stream",
+                                  cache_control="public, max-age=31536000, immutable")
             if path in ("/", "/index.html") or PAGE_PATH_RE.fullmatch(path):
                 index = HERE / "dist/index.html"
                 if not index.is_file(): return self._json({"error": "frontend not built: _dev/tools/cockpit/dist/index.html is missing"}, 503)

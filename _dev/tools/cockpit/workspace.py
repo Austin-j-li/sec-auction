@@ -26,7 +26,9 @@ NUMBER_FIELDS = {"#", "Process", "Round", "Price low", "Price high", "Count", "C
 # The only ledger columns one bulk_update sets across many rows, as when a deal's rounds are renumbered.
 BULK_FIELDS = ("Process", "Round")
 QID = re.compile(r"[QR][1-9][0-9]*\Z")
-REF_EXPR = re.compile(r"(?<![\w])#\s*(\d+)(?:\s*[-–—]\s*#?\s*(\d+))?\b")
+REF_EXPR = re.compile(r"(?<![\w])#\s*(\d+)(?:\s*[-–—−]\s*#?\s*(\d+))?\b")
+ROW_RANGE = re.compile(r"(\d+)(?:\s*[-–—−]\s*(\d+))?")
+ROW_LIST = re.compile(r"(\s*(?:rows?\s*:?\s*)?)(\d+(?:\s*[-–—−]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–—−]\s*\d+)?)*)(\s*)", re.I)
 QREF = re.compile(r"(?<![\w])[QR][1-9][0-9]*\b")
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 # A past working revision, read only: "rev:0" is the catalog's starting base, "rev:N" the snapshot saved as revision N.
@@ -62,7 +64,7 @@ def _decode(value: Any) -> Any:
 def _affected(value: Any) -> tuple[set[int], bool]:
     """Call the checker parser only for bounded ranges."""
     if isinstance(value, str):
-        for start, end in re.findall(r"(?:#\s*)?(\d+)\s*-\s*(?:#\s*)?(\d+)", value):
+        for start, end in re.findall(r"(?:#\s*)?(\d+)\s*[-–—−]\s*(?:#\s*)?(\d+)", value):
             if abs(int(end) - int(start)) > 10000:
                 raise WorkspaceError("Rows affected range is too large")
     return check_lean.parse_affected_rows(value)
@@ -114,11 +116,6 @@ def _engine(version: dict[str, Any]) -> dict[str, Any]:
     return {"engine": found.group(1), "effort": found.group(2)} if found else {}
 
 
-def _carries(decision: dict[str, Any] | None) -> bool:
-    """A finding decision that a rebase carries over: one with a judgment or a note."""
-    return bool(decision) and (decision.get("judgment", "unreviewed") != "unreviewed" or bool((decision.get("note") or "").strip()))
-
-
 COMPARE_KEYS = {data.LEDGER_SHEET: ("#",), data.ROUNDS_SHEET: ("Process", "Round"), data.QUESTIONS_SHEET: ("Q",), data.FACTS_SHEET: ("Field",)}
 
 
@@ -157,9 +154,11 @@ class Workspace:
             if not added:
                 raise data.DealNotFound("unknown deal")
             return {"name": added[0]["name"], "added": added[0], "versions": imported, "pending": not imported,
-                    "default_base": first_import or (imported[0]["id"] if imported else None), "findings": [], "documents": []}
+                    "default_base": first_import or (imported[0]["id"] if imported else None)}
         if not isinstance(item, dict):
             raise data.DealNotFound("unknown deal")
+        item.pop("findings", None)
+        item.pop("documents", None)
         versions = [*item.get("versions", []), *imported]
         return {**item, "versions": versions,
                 "default_base": item.get("default_base") or first_import or (versions[0]["id"] if versions else None),
@@ -271,7 +270,7 @@ class Workspace:
                  "values": {col: value for col, value in zip(columns, values) if col}}
                 for excel_row, values in body]}
         wb.close()
-        return {"sheets": sheets, "findings": {}, "row_review": {}, "reference_warnings": []}
+        return {"sheets": sheets, "row_review": {}, "reference_warnings": []}
 
     def _state(self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None, revision: int | None = None) -> tuple[dict[str, Any], sqlite3.Row | None, dict[str, Any]]:
         row = self._latest(conn, slug, revision)
@@ -329,8 +328,8 @@ class Workspace:
                         cell.comment = copy.copy(source.comment)
                         cell.hyperlink = copy.copy(source.hyperlink)
                         cell.number_format = source.number_format
-                    elif field in DATE_FIELDS:
-                        cell.number_format = "yyyy-mm-dd"
+                    if field in DATE_FIELDS and isinstance(cell.value, (dt.date, dt.datetime)):
+                        cell.number_format = "mm/dd/yyyy"
                     if not check_lean.is_blank(cell.value) and cell.alignment.wrap_text is not True:
                         alignment = copy.copy(cell.alignment)
                         alignment.wrap_text = True
@@ -344,7 +343,7 @@ class Workspace:
         wb.close()
         return out.getvalue()
 
-    def _payload(self, slug: str, item: dict[str, Any], state: dict[str, Any], row: sqlite3.Row | None, base: dict[str, Any], selected: str, working_row: sqlite3.Row | None = None) -> dict[str, Any]:
+    def _payload(self, slug: str, item: dict[str, Any], state: dict[str, Any], row: sqlite3.Row | None, base: dict[str, Any], selected: str, conn: sqlite3.Connection | None, working_row: sqlite3.Row | None = None) -> dict[str, Any]:
         _, filing_path, entry = self.cockpit.resolve(slug)
         filing = self.cockpit.filing(filing_path)
         if row is None:
@@ -372,10 +371,11 @@ class Workspace:
         for shown in payload["ledger"]["rows"]:
             number = shown["id"]
             shown["has_references"] = self._references(state, number, shown["uid"])
-        working_base = base if selected == "working" else self.working_base(slug, item)
+        from cockpit import trace
+        working_base = base if selected == "working" else self._revision_base(item, working_row)
         # The working copy's latest revision, also while an original is shown: a rebase from that view saves against it.
         latest = row if selected == "working" else working_row
-        payload["versions"] = [{"id": "working", "label": "Working copy", "instruction_version": working_base.get("instruction_version"), "kind": "working", "sha256": working_base["sha256"], "review_status": "in_review" if latest else working_base.get("review_status", "unreviewed")}] + [
+        payload["versions"] = [{"id": "working", "label": "Working copy", "instruction_version": working_base.get("instruction_version"), "kind": "working", "sha256": working_base["sha256"], "review_status": trace._deal_review(conn, slug)["status"]}] + [
             {**{key: version.get(key) for key in VERSION_FIELDS}, **_engine(version), "is_base": version.get("id") == working_base["id"], "checker": self.import_check(slug, version)}
             for version in item.get("versions", [])]
         payload["workspace"] = {"revision": latest["revision"] if latest else 0, "base_version": working_base["id"], "base_sha256": working_base["sha256"], "updated_at": latest["at"] if latest else None, "updated_by": latest["actor"] if latest else None, "editable": selected == "working", "selected_version": selected}
@@ -384,8 +384,6 @@ class Workspace:
         payload["workspace"].update({
             "base_ledger_schema": check_lean.CHECKER_VERSION,
             "base_instruction_version": working_base.get("instruction_version"), "base_instruction_sha256": self._instruction_hash(working_base)})
-        payload["findings"] = [dict(finding, **state["findings"].get(finding["id"], {})) for finding in item.get("findings", [])]
-        payload["documents"] = [{key: doc.get(key) for key in ("id", "label", "source_version", "kind")} for doc in item.get("documents", [])]
         payload["row_review"] = state["row_review"]
         payload["choices"] = check_lean.choice_lists()
         return payload
@@ -433,7 +431,7 @@ class Workspace:
                 "added": {key: added.get(key) for key in ("added_by", "added_at", "source_kind", "seed_deal", "index_url", "document")} if added else None,
                 "facts": [], "ledger": empty, "rounds": empty, "questions": empty,
                 "check": {"status": "pending", "summary": {}, "scope_note": "", "checker_version": None, "other_issues": []},
-                "background_block": filing.background_block, "pages_reliable": filing.pages_reliable, "versions": [], "findings": [], "documents": [], "row_review": {}, "choices": {},
+                "background_block": filing.background_block, "pages_reliable": filing.pages_reliable, "versions": [], "row_review": {}, "choices": {},
                 "workspace": {"revision": 0, "base_version": None, "base_sha256": None, "updated_at": None, "updated_by": None,
                               "editable": False, "selected_version": "working", "reference_warnings": []}}
 
@@ -451,26 +449,13 @@ class Workspace:
             elif SAFE_ID.fullmatch(version or ""):
                 base = self.version(item, version)
                 state = self._base_state(slug, item, base)
-                working_state, working_row, _ = self._state(slug, item, conn)
-                state["findings"] = copy.deepcopy(working_state["findings"])
+                working_row = self._latest(conn, slug)
                 row = None
             else:
                 raise Missing("unknown version")
-            return self._payload(slug, item, state, row, base, version, working_row)
+            return self._payload(slug, item, state, row, base, version, conn, working_row)
         finally:
             if conn: conn.close()
-
-    def document(self, slug: str, ident: str) -> dict[str, str]:
-        item = self.item(slug)
-        if not SAFE_ID.fullmatch(ident or ""):
-            raise Missing("unknown document")
-        doc = next((d for d in item.get("documents", []) if d.get("id") == ident), None)
-        if not doc:
-            raise Missing("unknown document")
-        path = self._path(doc.get("path"))
-        if not path.is_file() or path.suffix.lower() not in (".md", ".txt"):
-            raise Missing("document unavailable")
-        return {"title": doc.get("label", ident), "text": path.read_text(encoding="utf-8")}
 
     def export(self, slug: str, version: str = "working") -> bytes:
         item = self.item(slug)
@@ -540,7 +525,7 @@ class Workspace:
                 match = available.pop(key(record), None)
                 record["uid"] = match or f"right-{record['uid']}"
         for part in (before, after):
-            part["findings"], part["row_review"] = {}, {}
+            part["row_review"] = {}
         hashes = (self._instruction_hash(before_base), self._instruction_hash(after_base))
         same = hashes[0] == hashes[1] if all(hashes) else None
         return {"from_label": before_label, "to_label": after_label, "same_instruction": same, "changes": self._diff(before, after)}
@@ -560,7 +545,7 @@ class Workspace:
         """What stops applying if the working copy is rebased onto a version, with counts. Nothing is saved.
 
         A rebase replaces the rows, so every row mark and row thread stays with the old base (both come back with
-        a restore of the pre-rebase revision). Finding judgments carry over; implementation and verification reset."""
+        a restore of the pre-rebase revision)."""
         item = self.item(slug)
         if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident): raise WorkspaceError("invalid target_version")
         target = self.version(item, ident)
@@ -589,15 +574,12 @@ class Workspace:
             marks["total"] += 1
             status = (mark or {}).get("status")
             if status in marks: marks[status] += 1
-        kept = {key: decision for key, decision in state["findings"].items() if _carries(decision)}
-        reset = sum(1 for decision in kept.values() if decision.get("implementation") != "unassessed" or decision.get("verification") != "unchecked")
 
         def describe(version: dict[str, Any]) -> dict[str, Any]:
             return {"id": version["id"], "label": version.get("label", version["id"]), "instruction_version": version.get("instruction_version"),
                     "ledger_schema": check_lean.CHECKER_VERSION}
         return {"current": {**describe(base), "revision": row["revision"] if row else 0}, "target": describe(target), "deal_review": review,
-                "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads,
-                                   "finding_decisions": {"total": len(state["findings"]), "judgments_kept": len(kept), "reset": reset}}}
+                "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads}}
 
     def earlier_bases(self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None, uids: set[str]) -> dict[str, int]:
         """For rows gone from the working copy: the last revision that held each one, where the revision after it
@@ -660,14 +642,17 @@ class Workspace:
             new_order = [r["uid"] for r in after["sheets"][sheet]["rows"] if r["uid"] in old]
             if old_order != new_order:
                 changes.append({"sheet": sheet, "uid": None, "record_label": f"{sheet} order", "field": "order", "before": [{"uid": uid, "label": record_label(sheet, old[uid], None)} for uid in old_order], "after": [{"uid": uid, "label": record_label(sheet, None, new[uid])} for uid in new_order], "type": "move"})
-        for key in ("findings", "row_review"):
-            for uid in before[key].keys() | after[key].keys():
-                if before[key].get(uid) != after[key].get(uid):
-                    if key == "findings":
-                        row_label = f"Finding {uid}"
-                    else:
-                        row_label = next((record_label(sheet, next((r for r in before["sheets"][sheet]["rows"] if r["uid"] == uid), None), next((r for r in after["sheets"][sheet]["rows"] if r["uid"] == uid), None)) for sheet in SHEETS if any(r["uid"] == uid for r in before["sheets"][sheet]["rows"] + after["sheets"][sheet]["rows"])), f"Row {uid}")
-                    changes.append({"sheet": key, "uid": uid, "record_label": row_label, "field": None, "before": before[key].get(uid), "after": after[key].get(uid), "type": "decision"})
+        old_marks, new_marks = before["row_review"], after["row_review"]
+        for uid in old_marks.keys() | new_marks.keys():
+            if old_marks.get(uid) != new_marks.get(uid):
+                row_label = f"Row {uid}"
+                for sheet in SHEETS:
+                    previous = next((r for r in before["sheets"][sheet]["rows"] if r["uid"] == uid), None)
+                    current = next((r for r in after["sheets"][sheet]["rows"] if r["uid"] == uid), None)
+                    if previous or current:
+                        row_label = record_label(sheet, previous, current)
+                        break
+                changes.append({"sheet": "row_review", "uid": uid, "record_label": row_label, "field": None, "before": old_marks.get(uid), "after": new_marks.get(uid), "type": "decision"})
         return changes
 
     def _coerce(self, sheet: str, field: str, value: Any) -> Any:
@@ -731,7 +716,7 @@ class Workspace:
                 uid = deleted[uid]
                 if uid is None: return None
             return uid
-        def mapref(match: re.Match) -> str:
+        def mapref(match: re.Match, prefix: str = "#", context: str = "remaining text") -> str:
             first, last = int(match.group(1)), int(match.group(2) or match.group(1))
             if abs(last - first) > 10000: raise WorkspaceError("ledger reference range is too large")
             numbers = range(first, last + (1 if last >= first else -1), 1 if last >= first else -1)
@@ -742,34 +727,41 @@ class Workspace:
                     mapped.append(number)
                     continue
                 dest = destination(uid)
-                if dest is None: raise WorkspaceError("remaining text references a deleted event without replacement")
+                if dest is None: raise WorkspaceError(f"{context} references a deleted event without replacement")
                 if new[dest] not in mapped: mapped.append(new[dest])
-            return ", ".join(f"#{n}" for n in mapped) if mapped else match.group(0)
+            return ", ".join(f"{prefix}{n}" for n in mapped)
         for sheet in SHEETS:
             for row in state["sheets"][sheet]["rows"]:
                 for field, val in list(row["values"].items()):
                     if field in ("#", data.QUOTE_COLUMN) or not isinstance(val, str): continue
                     if sheet == data.QUESTIONS_SHEET and field == "Rows affected":
-                        refs, parseable = _affected(val)
-                        if parseable and refs:
-                            mapped = []
-                            for number in sorted(refs):
-                                uid = old.get(number)
-                                if uid is None:
-                                    mapped.append(number)
-                                    continue
-                                dest = destination(uid)
-                                if dest is None: raise WorkspaceError("Rows affected references a deleted event without replacement")
-                                if new[dest] not in mapped: mapped.append(new[dest])
-                            row["values"][field] = ", ".join(f"#{n}" for n in sorted(mapped)) or None
-                        elif val.strip():
+                        if "#" in val:
+                            rewritten, count = REF_EXPR.subn(lambda m: mapref(m, "#", field), val)
+                        else:
+                            segments = val.split(";")
+                            count = 0
+                            for index, segment in enumerate(segments):
+                                match = ROW_LIST.fullmatch(segment)
+                                if match:
+                                    prefix, numbers, suffix = match.groups()
+                                    segments[index] = prefix + ROW_RANGE.sub(lambda m: mapref(m, "", field), numbers) + suffix
+                                    count += 1
+                            rewritten = ";".join(segments)
+                        row["values"][field] = rewritten
+                        if not count and val.strip():
                             warnings.append({"uid": row["uid"], "question": row["values"].get("Q"), "message": "Narrative Rows affected needs manual review after ledger reorder"})
                         continue
                     row["values"][field] = REF_EXPR.sub(mapref, val)
         for i, row in enumerate(ledger, 1): row["values"]["#"] = i
         state["reference_warnings"] = warnings
 
-    def _apply(self, state: dict[str, Any], item: dict[str, Any], op: dict[str, Any], actor: str, deleted: dict[str, str | None]) -> str | None:
+    def _apply(self, state: dict[str, Any], op: dict[str, Any], actor: str, deleted: dict[str, str | None]) -> str | None:
+        def update(row: dict[str, Any], values: dict[str, Any]) -> None:
+            if any(row["values"].get(field) != value for field, value in values.items()):
+                if state["row_review"].get(row["uid"], {}).get("status") == "reviewed":
+                    del state["row_review"][row["uid"]]
+                row["values"].update(values)
+
         typ = op.get("type")
         if typ == "restore": raise WorkspaceError("restore must be the only operation")
         if typ in ("update", "insert", "delete", "move"):
@@ -784,7 +776,7 @@ class Workspace:
                 if typ == "update":
                     row = self._row(state, sheet, op.get("uid"))
                     previous_q = row["values"].get("Q") if sheet == data.QUESTIONS_SHEET else None
-                    row["values"].update({k: self._coerce(sheet,k,v) for k,v in values.items()})
+                    update(row, {k: self._coerce(sheet, k, v) for k, v in values.items()})
                     if previous_q != row["values"].get("Q"):
                         self._rename_question(state, previous_q, row["values"].get("Q"))
                 else:
@@ -821,16 +813,6 @@ class Workspace:
                     rows.remove(row)
                 state["row_review"].pop(uid, None)
             return
-        if typ == "finding":
-            ident = op.get("id")
-            if ident not in {f.get("id") for f in item.get("findings", [])}: raise WorkspaceError("unknown finding")
-            judgment, implementation, verification = op.get("judgment"), op.get("implementation"), op.get("verification")
-            if judgment not in ("unreviewed", "supported", "rejected", "deferred") or implementation not in ("unassessed", "not_applied", "applied") or verification not in ("unchecked", "verified"):
-                raise WorkspaceError("invalid finding decision")
-            note = op.get("note", "")
-            if not isinstance(note, str) or len(note) > 100000: raise WorkspaceError("invalid note")
-            state["findings"][ident] = {"judgment": judgment, "implementation": implementation, "verification": verification, "note": note, "actor": actor, "at": _now()}
-            return
         if typ == "review":
             uid = op.get("uid")
             if not any(uid == r["uid"] for part in state["sheets"].values() for r in part["rows"]): raise WorkspaceError("unknown row uid")
@@ -851,7 +833,8 @@ class Workspace:
             if "Round" in coerced and coerced["Round"] is None: raise WorkspaceError("Round must be a whole number or post")
             rows = {r["uid"]: r for r in state["sheets"][data.LEDGER_SHEET]["rows"]}
             if any(uid not in rows for uid in uids): self._missing_row()
-            for uid in uids: rows[uid]["values"].update(coerced)
+            for uid in uids:
+                update(rows[uid], coerced)
             return
         raise WorkspaceError("unknown operation")
 
@@ -945,14 +928,8 @@ class Workspace:
                 target_version = self.version(item, ident)
                 if target_version.get("hidden"): raise WorkspaceError("a hidden version cannot become the base")
                 if target_version["id"] == base["id"]: raise WorkspaceError("that version is already the base")
-                previous, findings = base, current["findings"]
                 base = target_version
                 current = self._base_state(slug, item, base)
-                # A finding is a case-level judgment, so it holds on the new base; whether its correction is applied
-                # and verified was a fact about the old base's rows, so those two reset.
-                current["findings"] = {key: {**decision, "implementation": "unassessed", "verification": "unchecked",
-                                             "carried_over": {"revision": revision + 1, "from_base": previous["id"], "actor": actor}}
-                                       for key, decision in findings.items() if _carries(decision)}
             else:
                 client_uids: dict[str, str] = {}
                 old_ledger = {int(r["values"].get("#")): r["uid"] for r in current["sheets"][data.LEDGER_SHEET]["rows"] if str(r["values"].get("#", "")).isdigit()}
@@ -969,7 +946,7 @@ class Workspace:
                             raise WorkspaceError("invalid or duplicate client_uid")
                     if op.get("sheet") == data.LEDGER_SHEET and op.get("type") in ("insert", "delete", "move"):
                         structural = True
-                    created = self._apply(current, item, op, actor, deleted)
+                    created = self._apply(current, op, actor, deleted)
                     if created is not None and "client_uid" in op:
                         client_uids[op["client_uid"]] = created
                 if structural:
@@ -981,6 +958,7 @@ class Workspace:
                 new_rows = current["sheets"][sheet]["rows"]
                 if [(r["uid"], r["values"]) for r in old_rows] != [(r["uid"], r["values"]) for r in new_rows]:
                     for index, record in enumerate(new_rows, 2): record["excel_row"] = index
+            current.pop("findings", None)  # Earlier snapshots included this retired field.
             changes = self._diff(before, current)
             if not changes: raise WorkspaceError("no changes to save")
             at = _now()
@@ -989,7 +967,7 @@ class Workspace:
             from cockpit import trace
             trace.record_revision(conn, slug, actor, revision + 1, reason.strip(), kind=whole or "revision", at=at)
             saved = self._latest(conn, slug)
-            payload = self._payload(slug, item, current, saved, base, "working")
+            payload = self._payload(slug, item, current, saved, base, "working", conn)
             conn.commit()
             return payload
         except Exception:

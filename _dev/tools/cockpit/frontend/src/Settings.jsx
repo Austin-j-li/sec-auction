@@ -11,6 +11,13 @@ import { Dot, Loading } from './ui';
 const POLL_MS = 2000;
 const CONNECT_STEPS = { queued: 'Starting the sign-in…', completing: 'Checking the code…' };
 
+function engineListText(account, providerAccount, fallback) {
+  const labels = (account?.engines || []).filter(item => item.account === providerAccount && !item.legacy).map(item => item.label);
+  if (!labels.length) return fallback;
+  if (labels.length === 1) return labels[0];
+  return `${labels.slice(0, -1).join(', ')} and ${labels.at(-1)}`;
+}
+
 export default function SettingsPage({ session }) {
   const [account, setAccount] = useState(null);
   const [loadError, setLoadError] = useState('');
@@ -129,7 +136,7 @@ function ChatGPTSection({ session, account, canWrite, onAccount, alive }) {
   }
   return <section className="settings-section" aria-labelledby="chatgpt-account-head">
     <div className="section-head"><h2 id="chatgpt-account-head">ChatGPT account</h2></div>
-    <p className="section-note">GPT-6.2-Sol, GPT-6.2-Astra, GPT-6.1-Sol, and GPT-6-Astra runs you start use your own ChatGPT plan, through a login saved on the cockpit server. It is never used for anyone else’s runs.</p>
+    <p className="section-note">{engineListText(account, 'chatgpt', 'ChatGPT')} runs you start use your own ChatGPT plan, through a login saved on the cockpit server. It is never used for anyone else’s runs.</p>
     {!canWrite && <p className="settings-line">Sign in with edit access to connect a ChatGPT account.</p>}
     <dl className="settings-status">
       <div><dt>Status</dt><dd>{chatgpt.connected
@@ -138,7 +145,7 @@ function ChatGPTSection({ session, account, canWrite, onAccount, alive }) {
       {chatgpt.connected && chatgpt.expires_at && <div><dt>Login expires</dt><dd className="mono">{shortTime(chatgpt.expires_at)}</dd></div>}
       {chatgpt.connected && <div><dt>Last refreshed</dt><dd className="mono">{chatgpt.last_refresh ? shortTime(chatgpt.last_refresh) : 'Not yet'}</dd></div>}
     </dl>
-    {chatgpt.connected && <p className="settings-line">The server renews the login before it expires. If a renewal fails, GPT runs stop with “login has expired” until you reconnect.</p>}
+    {chatgpt.connected && <p className="settings-line">When you start a GPT run near expiry, the server renews the login automatically. If renewal fails, reconnect here.</p>}
     {canWrite && !connecting && <div className="settings-actions">
       <Button appearance={chatgpt.connected ? 'secondary' : 'primary'} disabled={busy} onClick={() => act({ action: 'connect' }, () => setDisconnected(false))}>{chatgpt.connected ? 'Reconnect ChatGPT account' : 'Connect ChatGPT account'}</Button>
       {chatgpt.connected && <Button appearance="secondary" className="danger-outline" disabled={busy} onClick={disconnect}>Disconnect</Button>}
@@ -223,7 +230,7 @@ function AntigravitySection({ session, account, canWrite, onAccount, alive }) {
   }
   return <section className="settings-section" aria-labelledby="antigravity-account-head">
     <div className="section-head"><h2 id="antigravity-account-head">Antigravity account</h2></div>
-    <p className="section-note">Gemini 4 Neon, Gemini 4 Carbon, and Gemini 4 Hydrogen runs you start use your own Google AI plan through an Antigravity CLI login saved on the cockpit server. It is never used for anyone else’s runs.</p>
+    <p className="section-note">{engineListText(account, 'antigravity', 'Gemini 4')} runs you start use your own Google AI plan through an Antigravity CLI login saved on the cockpit server. It is never used for anyone else’s runs.</p>
     {!canWrite && <p className="settings-line">Sign in with edit access to connect an Antigravity account.</p>}
     <dl className="settings-status">
       <div><dt>Status</dt><dd>{agy.connected

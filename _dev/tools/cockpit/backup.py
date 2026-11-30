@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -69,13 +70,10 @@ def _digest(value: Any) -> str:
 
 
 def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[dict[str, Any]]:
-    """Rows as dicts; a missing database or table reads as empty."""
+    """Read backup state without masking database errors."""
     if conn is None:
         return []
-    try:
-        return [dict(row) for row in conn.execute(query, params)]
-    except sqlite3.OperationalError:
-        return []
+    return [dict(row) for row in conn.execute(query, params)]
 
 
 def _error(exc: BaseException) -> dict[str, str]:
@@ -121,14 +119,7 @@ def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
     return summary
 
 
-def _part(read) -> Any:
-    try:
-        return read()
-    except Exception as exc:  # noqa: BLE001 - an error is compared like any other value
-        return _error(exc)
-
-
-WORKING_KEYS = ("pending", "ledger", "rounds", "questions", "facts", "findings", "row_review", "versions")
+WORKING_KEYS = ("pending", "ledger", "rounds", "questions", "facts", "row_review", "versions")
 WORKSPACE_KEYS = ("revision", "base_version", "base_sha256", "updated_at", "updated_by")
 
 
@@ -143,21 +134,22 @@ def snapshot(cockpit: data.Cockpit) -> dict[str, Any]:
     conn = ws._connect()
     try:
         deals = {}
-        for slug in slugs(cockpit):
+        added = _rows(conn, "SELECT * FROM added_deals ORDER BY added_at, slug")
+        for slug in sorted(set(ws.catalog()["deals"]) | {row["slug"] for row in added}):
             deals[slug] = {
-                "working copy": _part(lambda: _working(cockpit, slug)),
-                "history": _part(lambda: ws.history(slug)),
-                "comments": _part(lambda: {"threads": cockpit.trace.comments(slug), "edits": comment_rows(conn, slug)["edits"]}),
-                "versions": _part(lambda: runs.imported_versions(ws, slug)),
+                "working copy": _working(cockpit, slug),
+                "history": ws.history(slug),
+                "comments": {"threads": cockpit.trace.comments(slug), "edits": comment_rows(conn, slug)["edits"]},
+                "versions": [runs.version_json(row) for row in _rows(conn, "SELECT * FROM versions WHERE slug=? ORDER BY started_at, id", (slug,))],
             }
         texts = {}
         instructions = {"rows": _rows(conn, "SELECT * FROM instructions ORDER BY id"),
                         "edits": _rows(conn, "SELECT * FROM instruction_edits ORDER BY instruction_id, seq"),
                         "default": _rows(conn, "SELECT * FROM settings WHERE key='default_instruction'")}
         for row in instructions["rows"] + instructions["edits"]:
-            texts[row["sha256"]] = _part(lambda: cockpit.instructions.text(row["sha256"]))
+            texts[row["sha256"]] = cockpit.instructions.text(row["sha256"])
         instructions["texts"] = texts
-        return {"deals": deals, "added deals": _part(cockpit.deals.added),
+        return {"deals": deals, "added deals": added,
                 "hidden deals": _rows(conn, "SELECT * FROM hidden_deals ORDER BY slug"),
                 "deal review": _rows(conn, "SELECT * FROM deal_review ORDER BY slug"),
                 "instructions": instructions, "summary": summarize(cockpit)}
@@ -185,7 +177,9 @@ def compare_summaries(source: dict[str, Any], restored: dict[str, Any], label: s
     differences = []
     for slug in sorted(source.keys() | restored.keys()):
         left, right = source.get(slug, {}), restored.get(slug, {})
-        for part, keys in (("working copy", ("revision", "base", "content_sha256", "error")), ("comments", ("threads", "comments", "comments_sha256"))):
+        if "error" in left or "error" in right:
+            differences.append({"deal": slug, "part": "working copy", "detail": f"{label} unreadable: source={left.get('error')!r}, restore={right.get('error')!r}"})
+        for part, keys in (("working copy", ("revision", "base", "content_sha256")), ("comments", ("threads", "comments", "comments_sha256"))):
             if any(left.get(key) != right.get(key) for key in keys):
                 differences.append({"deal": slug, "part": part, "detail": f"{label} " + _differ({k: left.get(k) for k in keys}, {k: right.get(k) for k in keys})})
     return differences
@@ -249,10 +243,16 @@ def _store_files(state: Path) -> list[Path]:
         if not top.is_dir() or top.is_symlink():
             continue
         for folder, dirs, names in os.walk(top):
-            dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink())
+            dirs[:] = sorted(d for d in dirs if not (Path(folder) / d).is_symlink()
+                             and not (name == "versions" and d.startswith(".import-")))
             for entry in sorted(names):
                 path = Path(folder) / entry
-                if path.is_file() and not path.is_symlink() and not entry.endswith(("-wal", "-shm")):
+                if path.is_symlink():
+                    if name != "filings":
+                        continue
+                    if not path.is_file():
+                        raise BackupError(f"filing symlink does not resolve to a regular file: {path}")
+                if path.is_file() and not entry.endswith(("-wal", "-shm")):
                     files.append(path.relative_to(state))
     return files
 
@@ -315,7 +315,15 @@ def prune(dest: Path, keep_days: int, now: dt.datetime | None = None) -> list[Pa
     cutoff = now - dt.timedelta(days=keep_days)
     found = backups(dest)
     removed = [p for p in found[:-1] if dt.datetime.strptime(p.name, STAMP).replace(tzinfo=dt.timezone.utc) < cutoff]
-    removed += [p for p in dest.iterdir() if p.name.startswith(".partial-") and p.is_dir() and not p.is_symlink()] if dest.is_dir() else []
+    if dest.is_dir():
+        stale = (now - dt.timedelta(hours=24)).timestamp()
+        for partial in dest.glob(".partial-*"):
+            try:
+                info = partial.lstat()
+            except FileNotFoundError:  # the creating process finished and renamed it
+                continue
+            if stat.S_ISDIR(info.st_mode) and info.st_mtime < stale:
+                removed.append(partial)
     for path in removed:
         shutil.rmtree(path)
     return removed

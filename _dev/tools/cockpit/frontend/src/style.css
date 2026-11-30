@@ -373,7 +373,7 @@ svg.tone-success, svg.tone-warning, svg.tone-error, svg.tone-muted, svg.tone-quo
 /* Export Excel and its options caret wrap as one, so the caret never lands beside Save changes. */
 .export-group { display: flex; flex: none; align-items: center; gap: var(--sp-2); }
 .work-state { display: inline-flex; align-items: center; color: var(--ink-2); }
-.save-feedback { color: var(--success); }
+.save-feedback { color: var(--success); animation: appear 0.24s ease-out; }
 .save-feedback:empty { display: none; }
 
 /* Banners: semantic fill only here; human sentence first, server string in mono second. */
@@ -1208,7 +1208,7 @@ details[open] > summary .caret,
 .run-badge:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .run-badge .dot { animation: run-pulse 1.6s ease-in-out infinite; }
 @keyframes run-pulse { 50% { opacity: .35; } }
-@media (prefers-reduced-motion: reduce) { .run-badge .dot { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .run-badge .dot, .save-feedback { animation: none; } }
 .deal-table small.running-line { margin-top: var(--sp-2); color: var(--ink-2); }
 .cockpit .hidden-toggle { margin: calc(-1 * var(--sp-2)) 0 var(--sp-3) calc(-1 * var(--sp-3)); font-size: var(--fs-12); color: var(--ink-3); }
 .cockpit .hidden-toggle .fui-Checkbox__label { padding-left: var(--sp-2); }

@@ -198,21 +198,22 @@ def atomic_write(path, data):
             temporary.unlink(missing_ok=True)
 
 
-def write_manifest(rows):
+def write_manifest(rows, manifest_path=MANIFEST):
     rows.sort(key=lambda r: r["file"])
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=MANIFEST_FIELDS)
     writer.writeheader()
     writer.writerows(rows)
-    atomic_write(MANIFEST, buffer.getvalue().encode("utf-8"))
+    atomic_write(manifest_path, buffer.getvalue().encode("utf-8"))
 
 
-def fetch(seed_row, manifest, force):
+def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST):
     deal = seed_row["deal"]
     if seed_row["status"] != "ok":
         raise FetchError("%s: seed row needs review first (%s)" % (deal, seed_row["status"]))
+    raw_dir.mkdir(parents=True, exist_ok=True)
     name = "%s_%s_%s.htm" % (deal, seed_row["date_filed"], seed_row["form_type"].replace(" ", ""))
-    path = RAW / name
+    path = raw_dir / name
     recorded = next((r for r in manifest if r["file"] == name), None)
     if path.exists() and recorded and not force:
         data = path.read_bytes()
@@ -234,14 +235,14 @@ def fetch(seed_row, manifest, force):
         "source_url": url, "document": document, "fetched_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
     })
-    write_manifest(manifest)
+    write_manifest(manifest, manifest_path)
     return note
 
 
-def verify(manifest):
+def verify(manifest, raw_dir=RAW):
     bad = 0
     for r in manifest:
-        path = RAW / r["file"]
+        path = raw_dir / r["file"]
         local = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
         index_url = r["source_url"][:-len(".txt")] + "-index.htm"
         remote = hashlib.sha256(main_document(index_url, r["form_type"], r.get("document"))[2]).hexdigest()
@@ -259,12 +260,15 @@ def main():
     ap.add_argument("--list", metavar="TEXT", help="show seed rows whose short or target name contains TEXT")
     ap.add_argument("--verify", action="store_true", help="re-download every manifest entry and compare hashes")
     ap.add_argument("--force", action="store_true", help="replace files that are already present")
+    ap.add_argument("--dir", type=Path, default=RAW, help="target filing directory (default: raw_filing/; pass an RDSS folder for bulk downloads)")
     args = ap.parse_args()
 
+    raw_dir = args.dir.resolve()
+    manifest_path = raw_dir / "MANIFEST.csv"
     seed = read_csv(SEED)
     if not seed:
         sys.exit("ref/seed.csv is missing; run _dev/tools/make_seed.py")
-    manifest = read_csv(MANIFEST)
+    manifest = read_csv(manifest_path)
 
     if args.list is not None:
         text = args.list.lower()
@@ -273,7 +277,7 @@ def main():
                 print("%-34s %-8s %s  %s" % (r["deal"], r["form_type"], r["date_filed"], r["status"]))
         return
     if args.verify:
-        sys.exit(1 if verify(manifest) else 0)
+        sys.exit(1 if verify(manifest, raw_dir) else 0)
     if not args.deals:
         ap.error("name at least one deal, or use --list or --verify")
 
@@ -283,7 +287,7 @@ def main():
         try:
             if deal not in by_name:
                 raise FetchError("%s: not in ref/seed.csv (try --list)" % deal)
-            print(fetch(by_name[deal], manifest, args.force))
+            print(fetch(by_name[deal], manifest, args.force, raw_dir, manifest_path))
         except FetchError as e:
             failed += 1
             print("FAILED " + str(e), file=sys.stderr)
