@@ -20,7 +20,7 @@ The research guarantees stay as they are: blind, isolated extraction; immutable 
 | Who may extract | Austin and Alex, each on their own initiative. |
 | Deal sources | Search `ref/seed.csv` by name, or paste any EDGAR filing or index link. |
 | Re-extraction of an edited deal | Adds a new read-only version. The working copy keeps its edits and base; changing its base is a separate, deliberate action. |
-| Engines | Claude Opus 5.5 (default, medium), Claude Fable 5.2 (retiring Fable 5.1), GPT-6.2-Sol and GPT-6.1-Sol (always on the Codex Fast, priority, tier), GPT-6.2-Astra and GPT-6-Astra (high by default, Fast optional), Gemini 4 Neon (high by default), Gemini 4 Carbon (high by default, up to high), and Gemini 4 Hydrogen (high by default). GPT-6.1-Sol and GPT-6-Astra stay under an "Earlier models" toggle. Claude engines use the starting user's Claude plan; GPT engines use the starting user's ChatGPT plan; Gemini engines use the starting user's Google AI plan via Antigravity CLI (`agy`). |
+| Engines | Managed in `_dev/tools/cockpit/runs.py` (`ENGINES`) across Claude (Opus 5.5 default, Fable 5.2), ChatGPT/Codex (GPT-6.2-Sol, GPT-6.2-Astra; earlier GPT-6.1-Sol and GPT-6-Astra under toggle), and Google AI / Antigravity (Gemini 4 Neon, Carbon, Hydrogen). Each engine runs on the starting user's connected plan. |
 | Instructions | Editable in the app as new versions. Either user may publish a version and make it the default. Drafts may be run: the exact text is frozen under its hash and the version is labelled "draft instruction". |
 | Version labels | Every extraction version states its engine, effort, instruction, who ran it and when (§6.3). |
 | Trace | Recommended design in §8: threaded comments, a per-deal "since your last visit" digest, and last-changed-by on hover. No email, no live notifications. |
@@ -41,7 +41,7 @@ browser ──Cloudflare Access──▶ server.py (HTTP, SQLite, Access key che
                                    ▼
                            worker.py  (new systemd user service)
                              ├─ EDGAR fetch (SEC user agent, ≤4 req/s)
-                             ├─ run_model.py prepare / launch  (bubblewrap sandbox)
+                             ├─ run_model.py prepare / worker  (bubblewrap sandbox)
                              ├─ check_lean.py  (outside the sandbox)
                              └─ import result as immutable version
 ```
@@ -100,7 +100,7 @@ Opened from a deal's toolbar (**Extract**) or right after adding a deal.
 `queued → preparing → running → checking → importing → completed`, or `failed`, `timed_out` or `cancelled`.
 
 - *preparing*: `run_model.py prepare` with the chosen provider, model, effort, instruction file (a snapshot of the pinned text) and filing.
-- *running*: `launch`. The runner's continuation logic (at most two resumes) is unchanged.
+- *running*: `run_model.py worker`. The runner's continuation logic (at most two resumes) is unchanged.
 - *checking*: `check_lean.py` against the workbook and filing, outside the sandbox.
 - *importing*: copy the workbook and receipts into the store, create the version and emit an activity event. A failed run creates no version, but its job record, failure reason and receipts are kept.
 - New failure reason `usage_limit`, when the provider reports a plan limit, so the page says "Alex's Claude plan hit its usage limit; try again after *time*" instead of a generic error.
@@ -137,8 +137,8 @@ checker errors and warnings
 
 ### 7.1 Search the seed
 
-- Type-ahead over `target_name` and `deal` in `ref/seed.csv` (391 rows), showing form type, filing date and status. Rows already in the cockpit show "Open".
-- Rows marked `review` (17 of them) show the reason, and the user picks the correct filing from the EDGAR index (§7.2) instead of an automatic choice.
+- Type-ahead over `target_name` and `deal` in `ref/seed.csv` (389 distinct deals), showing form type, filing date and status. Rows already in the cockpit show "Open".
+- Rows marked `review` (21 of them) show the reason, and the user picks the correct filing from the EDGAR index (§7.2) instead of an automatic choice.
 - Behind the scenes the server reads only the seed's identifying columns (deal, name, form, date, index URL), never any other `ref/` file.
 
 ### 7.2 Paste a link
@@ -202,7 +202,7 @@ An **Instructions** page lists every version: name (for example v0), status (pub
 - The checker runs only after the provider exits, outside the sandbox.
 - Every version records the full provenance in §6.3. Two versions are comparable only if their instruction hashes are the same, and the Compare view says when they are not.
 - Revision mode (an agent seeing a workbook and findings) is **not** offered in the app. It stays a separate, explicitly requested step.
-- The cockpit's engine list is Opus 5.5, Fable 5.2, GPT-6.2-Sol, GPT-6.2-Astra, Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, and (under Earlier models) GPT-6.1-Sol and GPT-6-Astra. Each addition gets the same checks (the served model must match the requested one; refusal fallback is disabled for Claude; Antigravity blocks web, browser, subagent, workflow, scheduling, and MCP tools via a read-only `PreToolUse` hook and post-run stream audit).
+- The active engine list and defaults are defined in `_dev/tools/cockpit/runs.py` (`ENGINES`). Refusal fallback is disabled for Claude; Codex disables connectors, web, image generation, and subagents; Antigravity blocks web, browser, subagent, workflow, scheduling, and MCP tools via a read-only `PreToolUse` hook and post-run stream audit. Served-model match is enforced on Claude results and on Antigravity results when the CLI reports a served model; Codex records the requested model from preparation metadata.
 
 ## 11. Repository export
 

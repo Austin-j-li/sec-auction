@@ -1,43 +1,30 @@
-# SEC deal-ledger project
+# SEC Deal-Ledger Project
 
-This repository supports research by Austin Li and Alex Gorbenko on informal and formal bidding in takeover auctions. Each deal's "Background of the Merger" section, taken from its SEC merger filing, is turned into an Excel deal ledger: an event-by-event record of the sale process, from which one can read how many bidders were live at each stage, which round each bid belonged to, whether it was formal or informal, and at what price.
+Research repository for Austin Li and Alex Gorbenko on informal and formal bidding in takeover auctions. Each deal's "Background of the Merger" (or "Background of the Offer") section from its SEC merger filing is converted into a four-sheet Excel deal ledger recording live bidder counts, bidding rounds, formality, conditions, and bid prices.
 
-A ledger workbook has four sheets, defined in the instruction:
+## Workbook sheets
 
-- **Deal ledger**: one row per substantive event in event order, plus process and round markers, each supported by a quotation from the filing;
-- **Rounds**: one line per bidding round, with who was admitted, due dates, bids received and how the round ended;
-- **Questions**: up to five open coding questions, each with a recommended answer, the supporting page and the rows affected, followed by Review items for human checking;
-- **Deal facts**: deal-level fields such as the parties, price, initiation, advisers and a short account of the process.
-
-## Current status
-
-Version 1, approved 28 September 2026: the instruction is Version 1 (amended 8, 9 and 12 October 2026; v1.1 in the cockpit), the cockpit holds 13 Version 1 runs, one for each deal, and lists 12 deals (Meredith left the list on 10 October 2026), and `extraction/` is empty. See [status](_dev/STATUS.md) for pending work.
+Defined in [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md):
+- **Deal ledger** — chronological substantive events, process/round markers, prices, formality, conditions, and verbatim filing quotes.
+- **Rounds** — one row per bidding round (opening, admissions, due dates, bids received, finality, and outcome).
+- **Questions** — up to five open coding questions (plus the required process-count question outside that cap) and uncapped Review (`R`) items for human checking.
+- **Deal facts** — deal-level metadata (parties, price, initiation, advisers, auction screen, and short process account).
 
 ## Repository layout
 
-| Path | Contents |
+| Path | Purpose |
 |---|---|
-| [`SEC_Deal_Ledger_Extraction_Instruction.md`](SEC_Deal_Ledger_Extraction_Instruction.md) | The extraction instruction, Version 1. |
-| [`raw_filing/`](raw_filing/) | The eight filings as fetched from EDGAR; [`MANIFEST.csv`](raw_filing/MANIFEST.csv) records each source link and SHA-256 hash. |
-| `extraction/` | Blind extractions under Version 1, one `<deal>.xlsx` per deal. |
-| `ref/` | Alex's collection instructions, voice notes and hand-coded deals. For evaluation only. |
-| [`_dev/`](_dev/) | Status, the alignment sprint's decision log and reviews, the cockpit app spec and source, and the pipeline tools. |
-
-The eight deals are Datalink, Kraton, Mac-Gray, Penford, PetSmart, Providence & Worcester, sTec and Synacor. Austin dropped Meredith from the project on 9 October 2026.
-
-## Extracting a deal
-
-Extraction follows [AGENTS.md](AGENTS.md). In brief:
-
-- the extracting agent uses only the instruction and the assigned filing in `raw_filing/`, and saves its workbook as `extraction/<deal>.xlsx`;
-- it must not read `ref/`, `_dev/`, other workbooks in `extraction/` or the git history, since these contain earlier analyses and hand-coded answers and would invalidate a blind extraction;
-- it does not use the web or identify anonymous bidders from outside knowledge.
-
-Extractions are run only on Austin's command. Each run is isolated in a sandbox with one instruction and one filing, and the mechanical checker is run afterwards, outside the sandbox. Revising an existing workbook against review findings is a separate, explicitly requested mode. The commands are in the [tools guide](_dev/tools/README.md).
+| [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md) | Active extraction instruction. |
+| [`raw_filing/`](raw_filing/) | EDGAR filings fetched into the repository and [MANIFEST.csv](raw_filing/MANIFEST.csv) (source URLs and SHA-256 hashes). |
+| `extraction/` | Exported blind extraction workbooks (`<deal>.xlsx`). |
+| `ref/` | Alex's collection instructions, voice notes, hand-coded reference workbook (evaluation only), and `seed.csv` (deal metadata). |
+| [`_dev/`](_dev/) | Current status, decision log, deployment/cockpit docs, and pipeline/cockpit source code. |
 
 ## Where to go next
 
-- [Status](_dev/STATUS.md): state, settled rulings and pending work.
-- [Decision log](_dev/alignment_sprint/DECISIONS.md): every ruling behind Version 1, with its source in Alex's notes; [change map](_dev/alignment_sprint/draft/CHANGE_MAP.md) links each clause to its ruling.
-- [Cockpit app spec](_dev/COCKPIT_APP_SPEC.md): the shared extraction app on the VM; its source is in `_dev/tools/cockpit`.
-- [Tools guide](_dev/tools/README.md): environment, mechanical checking, isolated runs, review helpers and analysis tables.
+- **Rules & blind-extraction boundary:** [AGENTS.md](AGENTS.md)
+- **Current baseline, live state & open work:** [_dev/STATUS.md](_dev/STATUS.md)
+- **Pipeline CLI, sandbox runner & checker:** [_dev/tools/README.md](_dev/tools/README.md)
+- **Shared review cockpit:** [_dev/cockpit/README.md](_dev/cockpit/README.md) · [_dev/COCKPIT_APP_SPEC.md](_dev/COCKPIT_APP_SPEC.md)
+- **VM & cloud deployment:** [_dev/CLOUD_DEPLOYMENT.md](_dev/CLOUD_DEPLOYMENT.md)
+- **Coding rulings & rationale:** [_dev/alignment_sprint/DECISIONS.md](_dev/alignment_sprint/DECISIONS.md)

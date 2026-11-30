@@ -1,33 +1,33 @@
 # AGENTS.md
 
-This project turns the "Background of the Merger" section of an SEC merger filing into an Excel deal ledger, for research on informal and formal bidding in takeover auctions (Austin Li and Alex Gorbenko).
+Canonical project rules for all agents working on `sec-auction` (takeover-auction deal-ledger extraction for Austin Li and Alex Gorbenko).
 
-## If you are asked to extract a deal
-- Follow `SEC_Deal_Ledger_Extraction_Instruction.md` exactly. Use only that instruction and the filing you are given in `raw_filing/`.
-- Save the workbook in `extraction/` as `<deal>.xlsx`.
-- Do not read `_dev/`, `ref/`, other workbooks in `extraction/`, or git history. They contain analyses and the researcher's hand-coded answers, and reading them invalidates the extraction.
-- Do not use the web. Do not identify anonymous bidders from outside knowledge.
+## Blind extraction rules (non-negotiable)
+If you are asked to extract a deal:
+- Use only [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md) (or the pinned instruction file supplied to the run) and the assigned filing.
+- Save the four-sheet workbook to `extraction/<deal>.xlsx` (or the run's assigned output path).
+- Never read `_dev/`, `ref/`, other workbooks in `extraction/`, or git history. They contain analyses and hand-coded answers that invalidate a blind extraction.
+- Never use the web or identify anonymous bidders from outside knowledge.
+
+## Authority & guardrails
+- **Inside the cockpit** (`https://lines.dealextract.org`): Austin and Alex may each add deals, publish instruction versions, and launch extractions on their own connected accounts.
+- **Outside the cockpit (CLI / agent sessions):**
+  - Paid extraction runs (`run_model.py launch`, `effort_sweep.py run`, or direct model extractions) require Austin's explicit command naming the runs. Before relaunching an interrupted or rejected command, check `run_model.py status`.
+  - Edits to [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md) require Austin's approval and must be general (never a single-deal patch).
+  - Deploying to the live VM cockpit (`~/work/Projects/ledger-live`) requires a deployment request from Austin; follow [_dev/CLOUD_DEPLOYMENT.md](_dev/CLOUD_DEPLOYMENT.md).
+- **Isolation & checking:** Run `_dev/tools/check_lean.py` offline after extraction, never inside the extractor's sandbox. Revision passes (showing a workbook and findings) are separate, explicitly requested runs that preserve the blind original.
 
 ## Layout
-- `SEC_Deal_Ledger_Extraction_Instruction.md`: the instruction, Version 1 (approved 28 September 2026; amended 8, 9 and 12 October 2026; published in the cockpit as v1.1). Agents edit it only with Austin's approval.
-- `raw_filing/`: filings to extract, fetched from EDGAR by `_dev/tools/fetch_filing.py`. `MANIFEST.csv` records each file's source link and SHA-256.
-- `extraction/`: blind extractions under Version 1, one `<deal>.xlsx` per deal. Empty until Austin orders the re-extraction. Preserve raw outputs; a revision is a separate, authorized pass.
-- `ref/`: Alex's collection instructions, voice notes and hand-coded deals. For evaluation only. `seed.csv` (built by `_dev/tools/make_seed.py`) lists each deal's filing link and holds no answers.
-- `_dev/`: tools and development guidance, not for extraction runs. Start with `_dev/STATUS.md`.
+- `SEC_Deal_Ledger_Extraction_Instruction.md` — active extraction instruction (current version and hash in [_dev/STATUS.md](_dev/STATUS.md)).
+- `raw_filing/` — repository EDGAR filings and `MANIFEST.csv` (source URLs and SHA-256 hashes).
+- `extraction/` — exported blind deal workbooks (`<deal>.xlsx`), populated only via export on Austin's request.
+- `ref/` — Alex's collection instructions, voice notes, hand-coded workbook (evaluation only, never for extraction), and `seed.csv` (identifying metadata only).
+- `_dev/` — current status ([_dev/STATUS.md](_dev/STATUS.md)), operational guides ([_dev/CLOUD_DEPLOYMENT.md](_dev/CLOUD_DEPLOYMENT.md), [_dev/COCKPIT_APP_SPEC.md](_dev/COCKPIT_APP_SPEC.md)), decision log ([_dev/alignment_sprint/DECISIONS.md](_dev/alignment_sprint/DECISIONS.md)), and pipeline/cockpit code ([_dev/tools/README.md](_dev/tools/README.md)).
 
-## Version 1
-On 27 September 2026 Austin reset the project to Version 0 and deleted everything from earlier instruction versions: workbooks, review packets, snapshots, decision records and compatibility code. On 28 September he approved Version 1, built from the alignment sprint's decisions (`_dev/alignment_sprint/DECISIONS.md`). Git history keeps earlier versions. Do not restore them, cite them as current, or add fallbacks for older schemas. Work only with Version 1.
-
-## If you are asked to work on the pipeline itself
-- Read `_dev/STATUS.md` first.
-- For engineering, pick models by task: Astra for hard design and review (strong but expensive, sometimes erratic), Sol for well-specified implementation, Opus 5.5 or Fable 5.2 for design, implementation and integration. Opus 5.5 at medium effort is the default extraction model; Sol, Astra, Fable, and Gemini are used only when named.
-- The cockpit is the shared extraction app on the VM (spec `_dev/COCKPIT_APP_SPEC.md`). Its source is in `_dev/tools/cockpit`; the running deployment is a separate folder on the VM, updated from the same cloud task through ARC on Austin's deployment order. Follow `_dev/CLOUD_DEPLOYMENT.md` for releases. `_dev/alignment_sprint/SWITCHOVER.md` records the original fresh-state cutover. In it, Austin and Alex may each add deals, start extractions on their own subscription and publish instruction versions. The app records the browser account for each action; that attribution alone does not prove who clicked. An app version reaches the repository only through the VM's export script on Austin's request.
-- Outside the app, an agent changes the instruction only with Austin's approval and runs extractions only on his command. Building or testing tools does not authorize a real model run. Change the instruction only where the change is general (objective, work process, honesty about uncertainty, a repaired contradiction, a deletion); never add a rule justified by one reviewed deal.
-- Comparison runs must be isolated: one instruction and one filing per sandboxed session (`_dev/tools/sandbox/run_model.py`; usage in `_dev/tools/README.md`). Run the checker after the run, never where the extracting agent can see it. Revision mode is a separate, explicitly requested pass that may see the selected workbook and findings.
-- Checking is mechanical and offline. Delete run folders and other scaffolding once their results are recorded.
-- Commit and push finished work to GitHub (`origin`, github.com/Austin-j-li/sec-auction, public) before a session or thread ends. Work on your own branch and open a pull request into `extraction-v2`; Austin merges it. Do not push to `extraction-v2` directly. Never force-push, rewrite pushed history, or commit secrets, caches or credentials.
-
-## Where work happens
-- **Development:** the Claude Code project "sec-auction" at claude.ai/code. Each cloud thread starts from a clean clone of `extraction-v2` and keeps only what it pushes. Version 1 was built on `version-1`.
-- **The VM** (`condenser-vm`, checkout `~/work/Projects/sec-auction`): the live cockpit, paid extraction runs through the sandbox runner, Codex (Astra and Sol), and the cockpit backups. Cloud threads reach the VM through the installed `arc` client and the protected credential for `arc.dealextract.org`. Use `arc exec condenser` for deployment commands. Follow `_dev/CLOUD_DEPLOYMENT.md`. Remote Control ("Work locally") remains optional.
-- **The Mac checkout** (`~/Projects/sec-auction`) is retired.
+## Pipeline development
+- Read [_dev/STATUS.md](_dev/STATUS.md) first before changing pipeline or cockpit code.
+- Work only with the current Version 1 schema; do not restore pre-reset artifacts from Git history or add legacy schema fallbacks.
+- **Keep it lean:** avoid speculative abstractions, redundant documentation, and bureaucratic ceremony. Prefer one canonical source of truth over duplicated rules or registries.
+- **Verification:** Verify code changes by running the changed CLI, checker, analyzer, or cockpit UI on real filings and workbooks and reporting what you ran and observed. Keep any invariant or schema-contract checks small and grounded in real inputs; do not add test frameworks or mock-heavy test suites.
+- **Git & hygiene:** Branch from `extraction-v2`, commit and push to `origin` (`Austin-j-li/sec-auction`, public), and open a pull request into `extraction-v2` (Austin merges). Never push directly to `extraction-v2`, force-push, or commit secrets, credentials, caches, or temporary run folders. Delete temporary `_dev/runs/` scaffolding once results are recorded.
+- **Writing:** Write concisely in plain English for an economics researcher; lead with what changed for the deal ledger.

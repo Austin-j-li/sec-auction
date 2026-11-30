@@ -1,25 +1,19 @@
-# Ledger cockpit on the Version 1 build
+# Ledger Cockpit Operator Guide
 
-This is the cockpit of the Version 1 build. Austin approved the switch-over on 28 September 2026 (`_dev/alignment_sprint/SWITCHOVER.md`). The live service runs from its own deployment worktree and state.
+Shared web app (`https://lines.dealextract.org`) for running blind extractions, inspecting filings, reviewing/editing working copies, and managing instruction versions. Product contract: [COCKPIT_APP_SPEC.md](../COCKPIT_APP_SPEC.md). Releases: [CLOUD_DEPLOYMENT.md](../CLOUD_DEPLOYMENT.md).
 
-The catalog contains eight deals with verified filing metadata and no workbook version. A fresh state keeps the four deals added in the earlier app, their filings and Austin's and Alex's account records. All twelve deals initially show **No extraction yet**. A deal's first successful run becomes its immutable base version and opens an editable working copy. Runs made later become selectable versions without replacing the working copy. Earlier runs, revisions, comments and instruction versions stay in the archived state.
+## Workflow
 
-The app seeds its instruction table from the repository instruction when a fresh state first starts. That file is Version 1. The checker and editor choices use the Version 1 ledger format only. The **Questions** sheet accepts Q ids for extraction questions and R ids for review items. A linked R item can be renamed; its references update with it. Remove its references before deleting it.
+1. **Connect accounts (`Settings`)**: Austin and Alex connect their own Claude, ChatGPT (Codex), or Google AI (Antigravity) accounts. Credentials are stored outside the repo and state folder (`~/.config/sec-extraction/users/<user>/`, mode 600) and are never shared across users.
+2. **Add deals (`Add deal`)**: Search `ref/seed.csv` or paste an EDGAR index/filing URL. The worker fetches the filing, lets you confirm the main document, and saves it with its source metadata. Deals stay pending until their first extraction completes.
+3. **Run extractions (`Extract`)**: Select an engine, effort, and published or draft instruction. The worker runs the isolated bubblewrap sandbox (`run_model.py`), then runs `check_lean.py` offline. The first completed run becomes the deal's immutable base version and initializes its working copy; later runs add read-only originals without overwriting the working copy (changing the base requires an explicit **Rebase**).
+4. **Review & edit**: Inspect the filing side-by-side with `Deal ledger`, `Rounds`, `Questions` (`Q` questions and `R` review items), and `Deal facts`. Stage edits and save with a reason; comments, attribution, history, and comparisons live in SQLite. The **Review** tab shows mechanical checker findings and the `review_list.py` must-flag queue. A clean check is mechanical verification, not research acceptance.
+5. **Instructions (`Instructions`)**: Edit drafts, compare diffs, and publish immutable versions or switch the default for future runs. App changes never touch `SEC_Deal_Ledger_Extraction_Instruction.md` automatically; repository export uses `_dev/tools/cockpit/export_repo.py` on Austin's request.
+6. **Export Excel**: Default export adds a 5th `Source` provenance sheet; choose **Four sheets only (checker format)** when exporting a file to pass to `check_lean.py`.
 
-## Reviewing a deal
+## Operations
 
-Open a deal and use the filing pane, search or printed page links to inspect evidence. A located quotation helps navigate; it does not establish that the row is accurate or that the ledger is complete. Stage edits in the Deal ledger, Rounds, Questions and Deal facts tabs, then save them with a reason. Process and Round can be changed across selected events in one save. A referenced event needs a replacement or its references cleared before deletion.
-
-The Review tab shows the current mechanical check, the must-flag list and row review marks. The must-flag list is `review_list.py`'s queue of cells Alex asked a person to look at; each ledger item links to its row. The checker reports format and consistency problems; a clean report is not research acceptance. Comments, history, comparisons and attribution remain in the state database. Export Excel adds a Source sheet with recorded provenance; select **Four sheets only (checker format)** for a file to pass to the checker.
-
-## Runs and instructions
-
-Austin and Alex connect their Claude or ChatGPT accounts in Settings and may run on their own subscriptions. Extract freezes the selected published instruction or draft when the job is submitted. The default engine is Opus 5.5 at medium effort; GPT-6-Sol, GPT-6-Astra and Fable 5.1 are also selectable. The Runs tab shows progress, checker counts and receipts. A run is never started by viewing or saving a deal.
-
-Instructions lists published versions and drafts. Published text is immutable. Publishing or changing the default affects future runs only. The app does not change `SEC_Deal_Ledger_Extraction_Instruction.md`; repository export requires a separate command at Austin's request.
-
-## Adding and operating deals
-
-Add Deal accepts a seed entry or an EDGAR filing link. It fetches the filing, shows its documents and saves the chosen document with source metadata. The new deal remains pending until a run succeeds. A whole deal or individual version can be hidden without deleting its state.
-
-The database and file store are under ignored `_dev/cockpit/state/`. Account tokens live outside that folder and must not be copied into Git. On the public site the server knows a reader only from the signed Cloudflare Access token it verifies (`_dev/tools/cockpit/access.py`); the plain email header is ignored. The deployed services, their Access settings, the nightly backups (in `~/backups/ledger-live/`) and exporting to the repository after the switch are described in the switch-over runbook. The Version 1 catalog is `_dev/cockpit/catalog.json`; `import_results.py` builds a new pending catalog from the filing manifest, and `verify_catalog.py` checks pending filings and any imported bases without historical review packets.
+- Supported engines, efforts, and tiers are defined in `_dev/tools/cockpit/runs.py` and `_dev/tools/sandbox/run_model.py` (see [tools README](../tools/README.md)).
+- Live state lives in ignored `_dev/cockpit/state/` inside the deployment worktree (`~/work/Projects/ledger-live`), backed up nightly to `~/backups/ledger-live/`.
+- Public and loopback API reads (except `/api/session`) require a verified Cloudflare Access JWT (`_dev/tools/cockpit/access.py`, `COCKPIT_REQUIRE_ACCESS=1`).
+- Original fresh-state cutover record: [SWITCHOVER.md](../alignment_sprint/SWITCHOVER.md). For all ongoing releases, use [CLOUD_DEPLOYMENT.md](../CLOUD_DEPLOYMENT.md).
