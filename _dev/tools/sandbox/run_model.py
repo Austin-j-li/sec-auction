@@ -25,6 +25,10 @@ import time
 
 BASE = Path(__file__).resolve().parent
 PROJECT = BASE.parents[2]
+if str(BASE.parent) not in sys.path:
+    sys.path.insert(0, str(BASE.parent))
+
+import schema  # noqa: E402
 HOME_HOST = Path.home()
 SANDBOX_HOME = Path("/home/uctpiaj")
 WORK = SANDBOX_HOME / "work"
@@ -126,7 +130,7 @@ SAFEGUARD_BLOCK = "safeguards flagged"
 CODEX_USAGE_LIMIT = "hit your usage limit"
 AGY_USAGE_LIMIT_MARKERS = ("quota_exhausted", "resource_exhausted", "model_quota_exhausted", "quota exceeded", "usage limit")
 MAX_CONTINUATIONS = 2  # Opus 5.5 or Gemini can end a turn with a progress report before saving the workbook
-SHEETS = ["Deal ledger", "Rounds", "Questions", "Deal facts"]
+SHEETS = schema.SHEETS
 CODEX_SANDBOX = Path("/opt/codex")
 CLAUDE_SANDBOX = Path("/opt/claude")
 AGY_SANDBOX = Path("/opt/agy")
@@ -437,15 +441,6 @@ def claude_summary(events_path: Path) -> dict[str, object] | None:
     }
 
 
-def checker():
-    """Import the checker only when a revision needs its ledger header."""
-    if str(BASE.parent) not in sys.path:
-        sys.path.append(str(BASE.parent))
-    import check_lean
-
-    return check_lean
-
-
 def revision_schema(workbook: Path) -> str:
     """Check that a revision workbook has the four sheets and the Version 1 Deal ledger header."""
     try:
@@ -461,9 +456,9 @@ def revision_schema(workbook: Path) -> str:
         book.close()
     while header and header[-1] in (None, ""):
         header.pop()
-    if header != checker().LEDGER_COLUMNS:
+    if header != schema.LEDGER_COLUMNS:
         raise SystemExit("the revision workbook's Deal ledger header is not the Version 1 ledger's")
-    return checker().LEDGER_SCHEMA
+    return schema.LEDGER_SCHEMA
 
 
 def prepare(args: argparse.Namespace) -> None:

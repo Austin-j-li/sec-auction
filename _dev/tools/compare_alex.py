@@ -8,10 +8,9 @@ of Alex's labelled bids (bid_type Formal or Informal) is aligned to one whole-co
 reaffirmed row by bidder, price (upfront, or upfront + CVR/earnout value) and nearest date. For
 aligned bids the output reports agreement of bid_type with each Formality reading of
 derive_analysis.py (T0, T1, T1u, T2, T3), of all_cash and of the per-share value. The ledger must be
-a Version 1 workbook. Every other coded row
-(bid_note) is checked against the ledger's Event and Exit reason through audit D §3.3's code map.
-Each Alex row is marked as carrying his red-font correction or the earlier Chicago coding; only
-nine deals carry corrections.
+a Version 1 workbook. Every other coded row (bid_note) is checked against the ledger's Event and
+Exit reason through the code map below. Each Alex row is marked as carrying his red-font correction
+or the earlier Chicago coding, detected directly from the workbook's cell fonts.
 
 Nothing here may reach an extraction run or be used to tune the instruction. On a
 held-out deal, run it only at Austin's request. It writes only to the --out folder: alex_bids.csv,
@@ -32,7 +31,9 @@ from typing import Any
 import openpyxl
 
 import derive_analysis as derive
-from derive_analysis import cell, text
+from derive_analysis import cell
+import schema
+from schema import EXIT_EVENTS, WHOLE_BIDS, text, unit_key
 
 ALEX = derive.PROJECT / "ref/deal_details_Alex_2026.xlsx"
 SEED = derive.PROJECT / "ref/seed.csv"
@@ -41,7 +42,6 @@ TOLERANCE = 0.005
 RED = {"FFFF0000", "FF9C0006"}
 WHOLE_ROW_RED = 30
 COMMENTS = {"comments_1", "comments_2", "comments_3"}
-CORRECTED = {"imprivata", "mac-gray", "medivation", "penford", "petsmart", "providence-worcester", "saks", "stec", "zep"}
 BID_COLUMNS = [
     "deal", "alex_row", "bidder_id", "bidder_name", "alex_date", "bid_type", "bid_value_lower",
     "bid_value_upper", "bid_value_pershare", "all_cash_alex", "bid_note", "provenance", "red_cells",
@@ -86,12 +86,12 @@ def na(value: Any) -> Any:
 
 
 def as_date(value: Any) -> dt.date | None:
-    return derive.as_date(na(value))
+    return schema.as_date(na(value), parse_iso=True)
 
 
 def names(value: Any) -> list[str]:
     """The name and its '/'-separated parts; "Party E/F" also gives "party f"."""
-    full = derive.unit_key(value)
+    full = unit_key(value)
     parts = [p.strip() for p in full.split("/") if p.strip()]
     prefix = parts[0].rsplit(" ", 1)[0] + " " if parts and " " in parts[0] else ""
     return [full] + [prefix + p if len(p) <= 2 and prefix else p for p in parts]
@@ -149,34 +149,34 @@ def seed_number(seed: Path, deal: str) -> str:
 
 def alex_rows(path: Path, number: str) -> list[dict[str, Any]]:
     """Alex's rows for one DealNumber, with the columns in red font."""
-    wb = openpyxl.load_workbook(path)
+    wb = openpyxl.load_workbook(path, read_only=True)
     try:
         ws = wb["deal_details"] if "deal_details" in wb.sheetnames else wb.active
-        header = [c.value for c in ws[1]]
+        header = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
         at = header.index("DealNumber")
         out = []
-        for row in ws.iter_rows(min_row=2):
+        for excel_row, row in enumerate(ws.iter_rows(min_row=2), start=2):
             value = row[at].value
             if value is None or str(int(value) if isinstance(value, float) else value).strip() != number:
                 continue
             red = [str(h) if h is not None else "(index)" for h, c in zip(header, row)
                    if c.font is not None and c.font.color is not None and c.font.color.type == "rgb" and c.font.color.rgb in RED]
             record = {str(h): c.value for h, c in zip(header, row) if h is not None}
-            record.update(excel_row=row[0].row, red=red)
+            record.update(excel_row=excel_row, red=red)
             out.append(record)
         return out
     finally:
         wb.close()
 
 
-def provenance(deal: str, red: list[str]) -> str:
+def provenance(has_corrections: bool, red: list[str]) -> str:
     if len(red) >= WHOLE_ROW_RED:
         return "Alex: whole row in red (added or rewritten)"
     if set(red) - COMMENTS:
         return "Alex: red-font correction"
     if red:
         return "Alex: red comments only (coding as Chicago)"
-    return "Chicago coding" if deal in CORRECTED else "Chicago coding (deal has no corrections)"
+    return "Chicago coding" if has_corrections else "Chicago coding (deal has no corrections)"
 
 
 def bid_type(value: Any) -> str | None:
@@ -215,14 +215,6 @@ def align(bids: list[dict[str, Any]], labelled: list[dict[str, Any]]) -> dict[in
         done[i] = (bids[j], labels[strength], basis, days)
         used.add(j)
     return done
-
-
-def final_code(code: str) -> tuple[set[str], bool] | None:
-    """The ledger events and required round finality for an Alex final-round code."""
-    if code.startswith("Final Round") and code in CODES:
-        events, final = CODES[code]
-        return events, bool(final)
-    return None
 
 
 def code_mapping(code: str) -> tuple[set[str], bool | None] | None:
@@ -276,7 +268,7 @@ def match_code(row: dict[str, Any], code: str, ledger: list[dict[str, Any]], fin
             return describe(r, "exit, other label or reason")
         return describe(r, "agree")
     if code.startswith("Drop"):
-        found=candidates(lambda r: r["event"] in {"Withdrew", "Did not submit", "Not selected at signing", "Dropped by target"})
+        found=candidates(lambda r: r["event"] in EXIT_EVENTS)
         if found:
             return describe(found[0], "exit, other label or reason")
     return {"expected": expected, "status": "unaligned"}
@@ -289,6 +281,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
     rows = alex_rows(alex, number)
     if not rows:
         raise derive.DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+    has_corrections = any(r["red"] for r in rows)
     bids = result["bids"]
     finality = {(r["process"], r["round"]): r["finality"] for r in result["rounds"]}
     all_rows = [{**derive.base_cols(deal, r, *derive.row_round(r)), "exit_reason": text(r.get("Exit reason")),
@@ -305,7 +298,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
                   "bid_type": bid_type(row.get("bid_type")), "bid_value_lower": lo, "bid_value_upper": hi,
                   "bid_value_pershare": derive.number(na(row.get("bid_value_pershare"))),
                   "all_cash_alex": derive.number(na(row.get("all_cash"))), "bid_note": text(na(row.get("bid_note"))) or "NA",
-                  "provenance": provenance(deal, row["red"]), "red_cells": "; ".join(row["red"]), "alignment": "unaligned"}
+                  "provenance": provenance(has_corrections, row["red"]), "red_cells": "; ".join(row["red"]), "alignment": "unaligned"}
         if i in aligned:
             bid, how, basis, days = aligned[i]
             record.update(ledger_row=bid["row"], ledger_who=bid["who"], ledger_event=bid["event"], ledger_round=bid["round"],
@@ -327,14 +320,14 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         record = {"deal": deal, "alex_row": row["excel_row"], "bidder_id": cell(na(row.get("BidderID"))),
                   "bidder_name": text(na(row.get("BidderName"))),
                   "alex_date": cell(as_date(row.get("bid_date_precise")) or as_date(row.get("bid_date_rough"))),
-                  "bid_note": code, "provenance": provenance(deal, row["red"]), "red_cells": "; ".join(row["red"])}
+                  "bid_note": code, "provenance": provenance(has_corrections, row["red"]), "red_cells": "; ".join(row["red"])}
         if code == "NA" and not bid_type(row.get("bid_type")):
             record.update(expected="(no event: an unlabelled row)", status="not compared")
         elif bid_type(row.get("bid_type")):
             # A labelled bid is checked on the ledger row it was aligned to.
             i = next(k for k, r in enumerate(labelled) if r is row)
             bid = aligned.get(i, (None,))[0]
-            events = CODES["NA"][0] if code == "NA" else (code_mapping(code) or (set(),))[0]
+            events = WHOLE_BIDS if code == "NA" else (code_mapping(code) or (set(),))[0]
             record.update(expected=" or ".join(sorted(events)) or "(no code in the map)",
                           status="unaligned" if not bid else "agree" if bid["event"] in events else "disagree",
                           **({"ledger_row": bid["row"], "ledger_who": bid["who"], "ledger_event": bid["event"],
@@ -355,7 +348,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         "note": "Review aid only: never a target for the instruction, and never shown to an extraction run.",
         "deal": deal, "deal_number": number, "workbook": str(workbook), "workbook_sha256": derive.sha256(workbook),
         "ledger_schema": ledger["schema"], "alex_file": str(alex), "alex_sha256": derive.sha256(alex),
-        "deal_has_alex_corrections": deal in CORRECTED,
+        "deal_has_alex_corrections": has_corrections,
         "alex_rows": len(rows), "alex_labelled_bids": len(labelled),
         "aligned": sum(1 for r in bid_out if r["alignment"] != "unaligned"),
         "alignment": {k: sum(1 for r in bid_out if r["alignment"] == k) for k in sorted({r["alignment"] for r in bid_out})},
@@ -363,7 +356,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         "all_cash": tally("agree_all_cash"),
         "per_share": {k: sum(1 for r in bid_out if r.get("per_share_match") == k) for k in ("upfront", "package", "differs")},
         "bid_note_codes": statuses,
-        "provenance": {k: sum(1 for r in rows if provenance(deal, r["red"]) == k) for k in sorted({provenance(deal, r["red"]) for r in rows})},
+        "provenance": {k: sum(1 for r in rows if provenance(has_corrections, r["red"]) == k) for k in sorted({provenance(has_corrections, r["red"]) for r in rows})},
         "labelled_bids_with_red_bid_type": sum(1 for r in labelled if "bid_type" in r["red"]),
     }
     return {"bids": bid_out, "events": event_out, "summary": summary}

@@ -12,8 +12,23 @@ import re
 from pathlib import Path
 from typing import Any
 
-import check_lean
 import derive_analysis
+import schema
+from schema import (
+    BID_EVENTS,
+    COUNT_QUALIFIER_RE,
+    COUNT_RANGE_RE,
+    COUNT_UNKNOWN_RE,
+    EXIT_EVENTS,
+    NO_DEADLINE,
+    WHOLE_BIDS,
+    as_integer,
+    as_integer_or_text,
+    check_initiation,
+    is_blank,
+    is_cohort,
+    text,
+)
 
 
 CATEGORIES = (
@@ -46,73 +61,72 @@ def build_review_list(ledger: dict[str, Any], disabled: set[str] | None = None) 
     def add(category: str, sheet: str, row: Any, who: Any, detail: str) -> None:
         if category not in disabled:
             items.append({"category": category, "sheet": sheet, "row": row or "",
-                          "who": derive_analysis.text(who), "detail": detail})
+                          "who": text(who), "detail": detail})
 
-    bid_events = check_lean.BID_EVENTS
-    all_bid_events = {r.get("Event") for r in rows if r.get("Event") in bid_events}
+    all_bid_events = {r.get("Event") for r in rows if r.get("Event") in BID_EVENTS}
     partial_only = "Other-scope bid" in all_bid_events and (
-        derive_analysis.text(facts.get("Whole-company bids")).startswith("No")
+        text(facts.get("Whole-company bids")).startswith("No")
         or all_bid_events == {"Other-scope bid"})
-    round_triggers = {(check_lean.as_integer_or_text(r.get("Process")), check_lean.as_integer_or_text(r.get("Round"))):
-                      derive_analysis.text(r.get("How opened")) for r in ledger["rounds"]}
-    if derive_analysis.text(facts.get("Acquirer type")).startswith("Unknown"):
-        add("unknown_type", "Deal facts", "Acquirer type", facts.get("Acquirer"), "Winner type is Unknown")
+    round_triggers = {(as_integer_or_text(r.get("Process")), as_integer_or_text(r.get("Round"))):
+                      text(r.get("How opened")) for r in ledger["rounds"]}
+    if text(facts.get("Acquirer type")).startswith("Unknown"):
+        add("unknown_type", schema.FACTS_SHEET, "Acquirer type", facts.get("Acquirer"), "Winner type is Unknown")
     if partial_only:
-        add("partial_only", "Deal facts", "Whole-company bids", "", "Deal has only Other-scope bids")
+        add("partial_only", schema.FACTS_SHEET, "Whole-company bids", "", "Deal has only Other-scope bids")
     for r in rows:
-        number, event, who = r.get("#"), derive_analysis.text(r.get("Event")), r.get("Who")
-        note = derive_analysis.text(r.get("Note"))
+        number, event, who = r.get("#"), text(r.get("Event")), r.get("Who")
+        note = text(r.get("Note"))
         if (r.get("Type") == "Unknown" and
-                (event == "Merger agreement signed" and check_lean.as_integer(r.get("Count")) == 1
-                 or event in bid_events and r.get("Formality") == "Formal")):
-            add("unknown_type", "Deal ledger", number, who, "Unknown type for a winner or Formal bidder")
-        if check_lean.is_blank(r.get("Count")) and (check_lean.COUNT_QUALIFIER_RE.search(note)
-                or check_lean.COUNT_RANGE_RE.search(note) or check_lean.COUNT_UNKNOWN_RE.search(note)):
-            add("qualified_count", "Deal ledger", number, who, "Count is qualified or unsized in the Note")
-        if r.get("Type") == "Unknown" and (check_lean.is_cohort(r) or "at least" in note.casefold()):
-            add("type_unsplit_count", "Deal ledger", number, who, "Bidder types are not split in this count")
-        if event in check_lean.EXIT_EVENTS:
+                (event == "Merger agreement signed" and as_integer(r.get("Count")) == 1
+                 or event in BID_EVENTS and r.get("Formality") == "Formal")):
+            add("unknown_type", schema.LEDGER_SHEET, number, who, "Unknown type for a winner or Formal bidder")
+        if is_blank(r.get("Count")) and (COUNT_QUALIFIER_RE.search(note)
+                or COUNT_RANGE_RE.search(note) or COUNT_UNKNOWN_RE.search(note)):
+            add("qualified_count", schema.LEDGER_SHEET, number, who, "Count is qualified or unsized in the Note")
+        if r.get("Type") == "Unknown" and (is_cohort(r) or "at least" in note.casefold()):
+            add("type_unsplit_count", schema.LEDGER_SHEET, number, who, "Bidder types are not split in this count")
+        if event in EXIT_EVENTS:
             if r.get("Inferred") == "Y":
-                add("inferred_exit", "Deal ledger", number, who, "Exit is inferred")
+                add("inferred_exit", schema.LEDGER_SHEET, number, who, "Exit is inferred")
             if r.get("Exit reason") == "Not stated":
-                add("unexplained_exit", "Deal ledger", number, who, "Exit reason is Not stated")
+                add("unexplained_exit", schema.LEDGER_SHEET, number, who, "Exit reason is Not stated")
         if event == "Round opened":
-            key = (check_lean.as_integer_or_text(r.get("Process")), check_lean.as_integer_or_text(r.get("Round")))
-            add("round_opened", "Deal ledger", number, who, f"Round trigger: {round_triggers.get(key, '(missing)')}")
+            key = (as_integer_or_text(r.get("Process")), as_integer_or_text(r.get("Round")))
+            add("round_opened", schema.LEDGER_SHEET, number, who, f"Round trigger: {round_triggers.get(key, '(missing)')}")
         # E12 on Formal whole-company bids, where Conditions decides the T1 and T1u readings.
-        if event in derive_analysis.WHOLE_BIDS and r.get("Formality") == "Formal":
+        if event in WHOLE_BIDS and r.get("Formality") == "Formal":
             if r.get("Conditions") == "Unclear":
-                add("conditions_unclear", "Deal ledger", number, who, "Formal bid with Conditions Unclear")
+                add("conditions_unclear", schema.LEDGER_SHEET, number, who, "Formal bid with Conditions Unclear")
             elif r.get("Conditions") == "None" and all(r.get(c) == "Not stated" for c in CONDITION_COLUMNS):
-                add("none_on_silence", "Deal ledger", number, who,
+                add("none_on_silence", schema.LEDGER_SHEET, number, who,
                     "Formal bid with Conditions None, but Due diligence, Financing and Regulatory are all Not stated")
 
     # Currency and price basis: one deal-level item each, from Deal facts and the bid rows' Notes.
-    units = derive_analysis.text(facts.get("Currency and units of bid prices"))
-    bid_notes = [(derive_analysis.cell(r.get("#")), derive_analysis.text(r.get("Note"))) for r in rows
-                 if derive_analysis.text(r.get("Event")) in bid_events]
+    units = text(facts.get("Currency and units of bid prices"))
+    bid_notes = [(derive_analysis.cell(r.get("#")), text(r.get("Note"))) for r in rows
+                 if text(r.get("Event")) in BID_EVENTS]
     for category, pattern, label in (("non_per_share_price", NON_SHARE_BASIS_RE, "Price basis needs review"),
                                      ("non_dollar_price", NON_DOLLAR_RE, "Currency needs review")):
         in_notes = [f"#{number}" for number, note in bid_notes if pattern.search(note)]
         if bid_notes and (pattern.search(units) or in_notes):
-            add(category, "Deal facts", "Currency and units of bid prices", "",
+            add(category, schema.FACTS_SHEET, "Currency and units of bid prices", "",
                 f"{label}: Deal facts gives {units!r}"
                 + (f"; bid Notes at {', '.join(in_notes)}" if in_notes else ""))
 
     for line in ledger["rounds"]:
-        outcome = derive_analysis.text(line.get("Deadline outcome"))
-        if outcome and outcome != check_lean.NO_DEADLINE:
-            add("deadline_outcome", "Rounds", f"{line.get('Process')}/{line.get('Round')}", "", outcome)
-    processes = {check_lean.as_integer_or_text(r.get("Process")) for r in rows}
+        outcome = text(line.get("Deadline outcome"))
+        if outcome and outcome != NO_DEADLINE:
+            add("deadline_outcome", schema.ROUNDS_SHEET, f"{line.get('Process')}/{line.get('Round')}", "", outcome)
+    processes = {as_integer_or_text(r.get("Process")) for r in rows}
     processes.discard(None)
     if len(processes) > 1:
-        add("multi_process", "Deal facts", "Number of processes", "", f"{len(processes)} processes")
+        add("multi_process", schema.FACTS_SHEET, "Number of processes", "", f"{len(processes)} processes")
     if "initiation_differs" not in disabled:
-        for line in derive_analysis.derive(ledger, "")["deal"]:
-            if line["initiation_check"] == "differs":
-                add("initiation_differs", "Deal facts", "Initiation", "",
-                    f"Initiation is {line['initiation_recorded']!r}, but D5's rule gives {line['initiation_first_event']} "
-                    f"from {line['initiation_first_row']}")
+        init = check_initiation(rows, facts)
+        if init["check"] == "differs" and init["first"] is not None:
+            first_row = f"#{derive_analysis.cell(init['first'].get('#'))} {text(init['first'].get('Event'))}"
+            add("initiation_differs", schema.FACTS_SHEET, "Initiation", "",
+                f"Initiation is {init['recorded']!r}, but D5's rule gives {init['derived']} from {first_row}")
     return items
 
 

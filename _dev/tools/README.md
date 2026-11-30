@@ -10,28 +10,28 @@ Run commands from the repository root after reading [AGENTS.md](../../AGENTS.md)
   - Claude (`opus`): OAuth token file at `~/.config/sec-extraction/claude-oauth-token` (mode 600, override via `SEC_CLAUDE_OAUTH_TOKEN_FILE`), passed into the sandbox via inherited FD pipe.
   - Codex (`sol`): `~/.codex/auth.json` (override via `SEC_CODEX_AUTH_FILE`), mounted read-only; refuses tokens within 7 hours of expiry.
   - Antigravity (`agy`): `~/.gemini/antigravity-cli/antigravity-oauth-token` (mode 600, override via `SEC_AGY_AUTH_FILE`), copied into ephemeral sandbox state outside the run dir.
-- **Network isolation:** Sandboxes run with `bwrap --unshare-all`. Outbound traffic goes only through `netbridge.py` → `AllowlistProxy` on port 443 to provider API hosts (`NETWORK_HOSTS` in `sandbox/run_model.py`: `api.anthropic.com` for Claude; `chatgpt.com` and `api.openai.com` for Codex; `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, and `oauth2.googleapis.com` for Antigravity). Every proxy request is logged to `network.jsonl`.
+- **Network isolation:** Sandboxes run with `bwrap --unshare-all`. Outbound traffic goes only through `netbridge.py` → `AllowlistProxy` on port 443 to provider API hosts (`NETWORK_HOSTS` in `sandbox/run_model.py`: `api.anthropic.com` for Claude; `chatgpt.com` and `api.openai.com` for Codex; `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`, `aicode.googleapis.com`, `oauth2.googleapis.com`, and `www.googleapis.com` for Antigravity). Every proxy request is logged to `network.jsonl`.
 
 ## Mechanical checking
 
 ```bash
-python3 _dev/tools/check_lean.py --workbook extraction/<deal>.xlsx --filing raw_filing/<filing>.htm --output _dev/runs/<deal>/check.json
+python3 _dev/tools/check_lean.py --workbook extraction/<deal>.xlsx --filing raw_filing/<filing>.htm --output _dev/runs/<deal>/check.json [--markdown _dev/runs/<deal>/findings.md]
 ```
 
-Offline validator for workbook schema, dates, labels, cross-sheet links, contiguous filing quotes, and within-row consistency. Exit status: `0` (no errors), `1` (errors), `2` (unreadable input).
+Offline validator for workbook schema (canonical Version 1 definitions live in `schema.py`), dates, labels, cross-sheet links, contiguous filing quotes, and within-row consistency. Accepts both 4-sheet workbooks and 5-sheet cockpit exports (trailing `Source` sheet). Pass `--markdown` to emit numbered plain-text findings for a revision pass. Exit status: `0` (no errors), `1` (errors), `2` (unreadable input).
 
 ## Isolated runs (`sandbox/run_model.py`)
 
 ```bash
 python3 _dev/tools/sandbox/run_model.py prepare --provider opus --run-dir _dev/runs/<run> --deal <deal> --filing <filing>.htm \
-  [--filing-dir <dir>] [--instruction <file>] [--model <model>] [--effort <level>] [--service-tier priority] [--timeout-minutes <n>]
+  [--filing-dir <dir>] [--instruction <file>] [--model <model>] [--effort <level>] [--service-tier priority|standard] [--timeout-minutes <n>]
 python3 _dev/tools/sandbox/run_model.py launch --provider opus --run-dir _dev/runs/<run>
 python3 _dev/tools/sandbox/run_model.py status --runs-dir _dev/runs
 ```
 
 - **Providers, models & defaults** (authoritative table in `sandbox/run_model.py` `MODELS` / `DEFAULT_EFFORT`; cockpit UI subsets live in `cockpit/runs.py`):
   - `--provider opus`: default `claude-opus-5-5` (`medium`); also `claude-fable-5-2` (plus legacy `claude-opus-5`, `claude-sonnet-5-5`).
-  - `--provider sol`: default `gpt-6.2-sol` (`xhigh`, Fast/`priority` tier); also `gpt-6.2-astra` (`high`), `gpt-6.1-sol` (`xhigh`, Fast), `gpt-6-astra` (`high`), plus legacy `gpt-6-sol`, `gpt-5.6-sol`. Pass `--service-tier priority` for Fast tier on Astra.
+  - `--provider sol`: default `gpt-6.2-sol` (`xhigh`, Fast/`priority` tier); also `gpt-6.2-astra` (`high`), `gpt-6.1-sol` (`xhigh`, Fast), `gpt-6-astra` (`high`), plus legacy `gpt-6-sol`, `gpt-5.6-sol`. Pass `--service-tier priority` for Fast tier or `--service-tier standard` to override a Fast-default model to normal speed.
   - `--provider agy`: default `gemini-4-neon` (`high`); also `gemini-4-carbon` (`high`, up to `high`), `gemini-4-hydrogen` (`high`).
 - `prepare` snapshots inputs and hashes; `launch` / `worker` re-verify hashes and run up to `MAX_CONTINUATIONS` (2) resumes if the deliverable is still missing.
 - **Revision mode** (explicit, non-blind): pass `--revise-from <4-sheet.xlsx> --report <findings.md>`.
@@ -41,7 +41,7 @@ python3 _dev/tools/sandbox/run_model.py status --runs-dir _dev/runs
 ## Effort sweeps (`effort_sweep.py`)
 
 ```bash
-python3 _dev/tools/effort_sweep.py plan --packet <dir> --deals <d1,d2> --arms opus:claude-opus-5-5:high sol:gpt-6.2-astra:high [--replicates 2] [--seed <n>] [--service-tier priority]
+python3 _dev/tools/effort_sweep.py plan --packet <dir> --deals <d1,d2> --arms opus:claude-opus-5-5:high sol:gpt-6.2-astra:high [--replicates 2] [--seed <n>] [--service-tier priority|standard]
 SEC_CLAUDE_BIN=<bin> SEC_CODEX_BIN=<bin> python3 _dev/tools/effort_sweep.py run --packet <dir> --concurrency 3
 python3 _dev/tools/effort_sweep.py summarize --packet <dir>
 ```
@@ -51,7 +51,6 @@ Runs interleaved multi-arm comparisons through `run_model.py`, verifies pinned b
 ## Review, diff & analysis helpers
 
 ```bash
-python3 _dev/tools/findings_text.py <check.json> <findings.md>
 python3 _dev/tools/diff_workbooks.py <before.xlsx> <after.xlsx> [--by-quote] [--include-source]
 python3 _dev/tools/derive_analysis.py <ledger.xlsx> --out <new-dir> [--deal <deal>]
 python3 _dev/tools/review_list.py <ledger.xlsx> [--disable CATEGORY] [--output <review.json>]
