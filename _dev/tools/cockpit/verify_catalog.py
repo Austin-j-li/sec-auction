@@ -20,6 +20,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import check_lean
+import schema
 from cockpit import data
 from cockpit import import_results as imp
 
@@ -71,7 +72,7 @@ def rows_in_book(source: Path | io.BytesIO) -> dict[str, int]:
     try:
         return {sheet: sum(1 for row in book[sheet].iter_rows(min_row=2, values_only=True)
                            if any(value is not None and str(value).strip() for value in row))
-                for sheet in check_lean.SHEETS}
+                for sheet in schema.SHEETS}
     finally:
         book.close()
 

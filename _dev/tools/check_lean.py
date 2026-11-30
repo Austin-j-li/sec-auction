@@ -12,8 +12,9 @@ header differs fails with a schema.columns error.
 
 Mechanical readings of rules the instruction states in words:
 
-- A cohort row is a row whose Count is above 1, or whose Who names a group (it starts
-  with a number, or names parties, bidders, signers and the like in the plural).
+- A cohort row is a row whose Count is above 1, or (when Count is blank) whose Who
+  names a group (starts with an integer >= 2, or names parties, bidders, signers and the
+  like in the plural).
 - The process Question (Part F) is the first Question whose Question text begins
   "Process:" or whose Rows affected cites a Process terminated or Process restarted row
   by #. It does not count toward the five-Question cap; one is expected when the ledger
@@ -29,13 +30,14 @@ Mechanical readings of rules the instruction states in words:
 - On Merger agreement signed, Count is blank or 1. Who is live at signing is not
   reconstructed: a blank Count beside a Bid or Bid reaffirmed row of the signer's unit,
   or a Count of 1 where every bid row of that unit is an Other-scope bid, is a warning (D1).
-- Count is required on Process terminated, Process restarted and Bidding group changed
-  rows. A process marker that closes no open participation leaves Count blank, so a
-  blank Count on a process marker is a warning, not an error.
+- Count is required on whole-company Bid, Bid reaffirmed, NDA signed, Re-entered,
+  Bidding group changed, and exit rows (unless qualified in the Note). A blank Count on a
+  Process terminated or Process restarted marker warns only when the marker closes an
+  unclosed process that still has open participations.
 
 Usage:
     python3 check_lean.py --workbook candidate.xlsx --filing filing.htm \
-        --output mechanical_report.json
+        --output mechanical_report.json [--markdown findings.md]
 
 Exit status is 0 when there are no errors, 1 when validation errors are found,
 and 2 when an input cannot be opened or the JSON report cannot be written.
@@ -47,10 +49,8 @@ import argparse
 import datetime as dt
 import json
 import math
-import os
 import re
 import sys
-import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -59,229 +59,101 @@ import openpyxl
 from bs4 import BeautifulSoup
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 
+from schema import (
+    ACCOUNT_FIELDS,
+    BID_EVENTS,
+    COHORT_WHO_RE,
+    CONDITIONS,
+    CONDITION_COLUMNS,
+    COUNT_QUALIFIER_RE,
+    COUNT_RANGE_RE,
+    COUNT_UNKNOWN_RE,
+    DATE_COLUMNS,
+    DEADLINE_OUTCOMES,
+    DUE_DILIGENCE,
+    EARLIER_APPROACHES_FIELDS,
+    EVENTS,
+    EXCLUSIVITY,
+    EXIT_EVENTS,
+    EXIT_REASONS,
+    FACT_COLUMNS,
+    FACT_FIELDS,
+    FACT_FIELD_OPTIONS,
+    FINALITY,
+    FINANCING,
+    FORMALITY,
+    INFERRED_EVENTS,
+    INITIATION,
+    LEDGER_COLUMNS,
+    LEDGER_SCHEMA,
+    MARKER,
+    NO_BIDDER_COUNT_EVENTS,
+    NO_DEADLINE,
+    PROCESS_MARKERS,
+    QUESTION_COLUMNS,
+    REGULATORY,
+    ROUND_COLUMNS,
+    SAME_AS_RE,
+    SHEETS,
+    STOCK_CODES,
+    STOCK_RANGE_RE,
+    TERM_COLUMNS,
+    TYPES,
+    WHOLE_BIDS,
+    WHOLE_COMPANY_FIELDS,
+    as_date,
+    as_integer,
+    as_integer_or_text,
+    choice_lists,
+    first_target_step,
+    is_admit_entry,
+    is_blank,
+    is_cohort,
+    is_integer,
+    normalize_contiguous,
+    row_event,
+    target_opened_round_one,
+    text,
+    unit_key,
+)
+
 
 CHECKER_VERSION = "Version 1"
 CHECKER_REVISION = "Checks the Version 1 ledger rules."
-LEDGER_SCHEMA = "Version 1"
 
-SHEETS = ["Deal ledger", "Rounds", "Questions", "Deal facts"]
-
-LEDGER_COLUMNS = [
-    "#",
-    "When",
-    "Who",
-    "Type",
-    "Event",
-    "Process",
-    "Round",
-    "Price low",
-    "Price high",
-    "Stock %",
-    "CVR/earnout",
-    "CVR/earnout value",
-    "Formality",
-    "Conditions",
-    "Due diligence",
-    "Financing",
-    "Regulatory",
-    "Antitrust",
-    "Exclusivity",
-    "Count",
-    "Exit reason",
-    "Inferred",
-    "Note",
-    "Quote and page",
-    "Flag",
-    "Reviewer note",
-    "Sort date",
-    "Date from",
-    "Date to",
-]
-
-ROUND_COLUMNS = [
-    "Process",
-    "Round",
-    "Opened",
-    "How opened",
-    "Who was in",
-    "Due dates",
-    "Deadline outcome",
-    "Finality",
-    "Bids received",
-    "How it ended",
-]
-
-QUESTION_COLUMNS = [
-    "Q",
-    "Question",
-    "Recommended answer",
-    "Why, with page",
-    "Rows affected",
-    "What changes if answered differently",
-    "Reviewer note",
-]
-
-FACT_COLUMNS = ["Field", "Value"]
-
-FACT_FIELDS = [
-    "Target",
-    "Acquirer",
-    "Acquirer type",
-    "Agreed price and consideration",
-    "Merger agreement signed",
-    "Merger announced",
-    "Filing type and date",
-    "Background pages",
-    "Initiation",
-    "Number of processes",
-    "Earlier approaches",
-    "Auction screen",
-    "Whole-company bids",
-    "Currency and units of bid prices",
-    "Target financial advisers",
-    "Target legal advisers",
-    "Account",
-]
-ACCOUNT_FIELDS = {"Account", "Account (five or six plain sentences)"}
-AUCTION_SCREEN_FIELDS = {"Auction screen", "Auction screen (E1)"}
-EARLIER_APPROACHES_FIELDS = {
-    "Earlier approaches", "Earlier approaches (E5)",
-    "Earlier approaches (E5; “None reported” if none)",  # the field as D5 prints it
-}
-WHOLE_COMPANY_FIELDS = {
-    "Whole-company bids",
-    "Whole-company bids (Yes, or No with what was bid for)",
-}
-FACT_FIELD_OPTIONS = [{field} for field in FACT_FIELDS]
-FACT_FIELD_OPTIONS[10] = EARLIER_APPROACHES_FIELDS
-FACT_FIELD_OPTIONS[11] = AUCTION_SCREEN_FIELDS
-FACT_FIELD_OPTIONS[12] = WHOLE_COMPANY_FIELDS
-FACT_FIELD_OPTIONS[16] = ACCOUNT_FIELDS
-
-EVENTS = {
-    "Target interest",
-    "Bidder interest",
-    "Target sale decision",
-    "Activist",
-    "Adviser",
-    "Adviser ended",
-    "Contact",
-    "NDA signed",
-    "Round opened",
-    "Deadline set",
-    "Deadline revised",
-    "Deadline",
-    "Exclusivity changed",
-    "Other material event",
-    "Bid",
-    "Bid reaffirmed",
-    "Other-scope bid",
-    "Bidding group changed",
-    "Dropped by target",
-    "Withdrew",
-    "Did not submit",
-    "Not selected at signing",
-    "Re-entered",
-    "Sale process announced",
-    "Bid announced",
-    "Merger announced",
-    "Merger agreement signed",
-    "Go-shop changed",
-    "Process terminated",
-    "Process restarted",
-}
-
-TYPES = {"Strategic", "Financial", "Mixed", "Unknown"}
-BID_EVENTS = {"Bid", "Bid reaffirmed", "Other-scope bid"}
-EXIT_EVENTS = {
-    "Dropped by target",
-    "Withdrew",
-    "Did not submit",
-    "Not selected at signing",
-}
-NO_BIDDER_COUNT_EVENTS = {
-    "Target sale decision",
-    "Activist",
-    "Adviser",
-    "Adviser ended",
-    "Round opened",
-    "Deadline set",
-    "Deadline revised",
-    "Deadline",
-    "Sale process announced",
-    "Bid announced",
-    "Merger announced",
-    "Go-shop changed",
-}
-FORMALITY = {"Formal", "Informal", "Unclear"}
-CONDITIONS = {"None", "Light", "Heavy", "Unclear"}
-STOCK_CODES = {"Part stock", "Not stated", "Varies"}
-STOCK_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[-\u2013]\s*(\d+(?:\.\d+)?)")
-MARKER = {"Y"}  # D1 cols 11 and 18: Y or blank; a cohort split goes in the Note.
-DUE_DILIGENCE = {"Complete", "Incomplete", "Not begun", "Not stated", "Varies"}
-FINANCING = {"Not needed", "Committed", "Contingent", "Not stated", "Varies"}
-REGULATORY = {"No concern", "Concern", "Not stated", "Varies"}
-EXCLUSIVITY = {"Required", "Requested", "Not stated", "Varies"}
-CONDITION_COLUMNS = {
-    "Due diligence": DUE_DILIGENCE,
-    "Financing": FINANCING,
-    "Regulatory": REGULATORY,
-    "Exclusivity": EXCLUSIVITY,
-}
-TERM_COLUMNS = (
-    "Stock %",
-    "CVR/earnout",
-    "CVR/earnout value",
-    "Due diligence",
-    "Financing",
-    "Regulatory",
-    "Antitrust",
-    "Exclusivity",
-)
-EXIT_REASONS = {
-    "Value below market price",
-    "Value at or below market price",
-    "Value below earlier offer",
-    "Value at earlier offer",
-    "Would not improve earlier offer",
-    "Lower offer than rivals",
-    "Terms or process",
-    "Other stated reason",
-    "Not stated",
-}
-FINALITY = {"Announced as final", "Inferred final", "Not final"}
-INITIATION = {"target-led", "bidder-led", "activist-influenced", "mixed"}
-# E9: an overdue required response the target still considered is an extension.
-DEADLINE_OUTCOMES = {
-    "Enforced",
-    "Extended",
-    "Extended (late bid accepted)",
-    "Passed without action",
-    "Unclear",
-}
-NO_DEADLINE = "No deadline stated"
-# Inferred = Y marks only these row events (Part B, D1 col 22).
-INFERRED_EVENTS = EXIT_EVENTS | {"Round opened", "Process restarted"}
-PROCESS_MARKERS = {"Process terminated", "Process restarted"}
-COHORT_WHO_RE = re.compile(
-    r"^\s*\d+\b|\b(?:parties|bidders|signers|others|participants|buyers|sponsors|firms|companies|"
-    r"acquirers|investors|recipients|members|cohort|group)\b",
-    re.IGNORECASE,
-)
-SAME_AS_RE = re.compile(r"^\s*Same as #\s*(\d+)\b\.?\s*", re.IGNORECASE)
+COUNT_REQUIRED_EVENTS = WHOLE_BIDS | {"NDA signed", "Re-entered", "Bidding group changed"} | EXIT_EVENTS
 HEAVY_TRIGGER_RE = re.compile(r"^H[123]:")
-# The filing's own words may stand in quotation marks: Count: "several parties".
-COUNT_QUALIFIER_RE = re.compile(
-    r"\bCount:\s*[\"\u201c\u2018']?(?:at least|more than|over|at most|up to|fewer than|less than|approximately|about|"
-    r"around|nearly|some|several)\b",
+SORT_RAISED_RE = re.compile(
+    r"\bsort\s+date\b"
+    r"|\b(?:raised|moved|adjusted|placed|kept)\b.*\b(?:order|follow|after\b|prior|previous|non-?decreasing)\b"
+    r"|\b(?:preserve|keep|filing|event|chronological)\s+order\b",
     re.IGNORECASE,
 )
-COUNT_UNKNOWN_RE = re.compile(r"\bCount:\s*[\"\u201c\u2018']?(?:unknown|not stated)\b", re.IGNORECASE)
-COUNT_RANGE_RE = re.compile(r"\bCount:\s*[\"\u201c\u2018']?\d+\s*(?:[-\u2013\u2014]|to)\s*\d+", re.IGNORECASE)
+ONE_SIDED_PRICE_MARKERS = (
+    "at least",
+    "no more than",
+    "at most",
+    "up to",
+    "minimum",
+    "maximum",
+    "below",
+    "above",
+    "lower than",
+    "greater than",
+    "higher than",
+    "less than",
+    "more than",
+    "floor",
+    "ceiling",
+    "one-sided",
+    "\u2265",
+    "\u2264",
+    ">=",
+    "<=",
+)
 QUESTION_CAP = 5
 QUESTION_WORDS = 60
 
-DATE_COLUMNS = ("Sort date", "Date from", "Date to")
 PAGE_REF_RE = re.compile(
     r"(?:\(\s*pp?\.\s*(?P<paren>[^()]+?)\s*\)|pp?\.\s*(?P<bare>[A-Za-z0-9]+(?:\s*[-\u2013,]\s*[A-Za-z0-9]+)*))\s*$",
     re.IGNORECASE,
@@ -289,36 +161,16 @@ PAGE_REF_RE = re.compile(
 REVIEW_ID_RE = re.compile(r"[QR][1-9]\d*")
 
 
-def choice_lists() -> dict[str, list[str]]:
-    """The editor's controlled values for the current ledger format."""
-    return {
-        "Type": sorted(TYPES), "Event": sorted(EVENTS), "Formality": sorted(FORMALITY),
-        "Conditions": sorted(CONDITIONS), "Exit reason": sorted(EXIT_REASONS),
-        "Finality": sorted(FINALITY),
-        "Deadline outcome": sorted(DEADLINE_OUTCOMES | {NO_DEADLINE}),
-        "Initiation": sorted(INITIATION),
-        "CVR/earnout": sorted(MARKER), "Antitrust": sorted(MARKER),
-        **{field: sorted(values) for field, values in CONDITION_COLUMNS.items()},
-    }
-
-
-def normalize_contiguous(value: Any) -> str:
-    """Normalize Unicode and whitespace without splitting or joining excerpts."""
-
-    text = unicodedata.normalize("NFC", str(value)).replace("\u00a0", " ")
-    return re.sub(r"\s+", " ", text).strip()
-
-
 def word_count(value: Any) -> int:
-    text = normalize_contiguous(value)
-    return len(text.split()) if text else 0
+    cleaned = text(value)
+    return len(cleaned.split()) if cleaned else 0
 
 
 def strip_outer_quotes(value: str) -> str:
-    text = value.strip()
-    if len(text) >= 2 and ((text[0], text[-1]) in {("\u201c", "\u201d"), ('"', '"')}):
-        return text[1:-1].strip()
-    return text
+    cleaned = value.strip()
+    if len(cleaned) >= 2 and (cleaned[0], cleaned[-1]) == ('"', '"'):
+        return cleaned[1:-1].strip()
+    return cleaned
 
 
 def parse_quote_and_page(value: Any) -> tuple[str, str] | None:
@@ -331,8 +183,8 @@ def parse_quote_and_page(value: Any) -> tuple[str, str] | None:
 
     if is_blank(value):
         return None
-    text = normalize_contiguous(value)
-    text_without_outer_quotes = strip_outer_quotes(text)
+    cleaned = normalize_contiguous(value)
+    text_without_outer_quotes = strip_outer_quotes(cleaned)
     match = PAGE_REF_RE.search(text_without_outer_quotes)
     if match is None:
         return None
@@ -341,38 +193,15 @@ def parse_quote_and_page(value: Any) -> tuple[str, str] | None:
     return passage, page
 
 
-def is_blank(value: Any) -> bool:
-    return value is None or (isinstance(value, str) and not value.strip())
-
-
-def is_integer(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) or (
-        isinstance(value, float) and math.isfinite(value) and value.is_integer()
-    )
-
-
-def as_integer(value: Any) -> int | None:
-    return int(value) if is_integer(value) else None
-
-
-def as_integer_or_text(value: Any) -> int | None:
-    integer = as_integer(value)
-    if integer is not None:
-        return integer
-    if isinstance(value, str) and re.fullmatch(r"[+-]?\d+", value.strip()):
-        return int(value.strip())
-    return None
-
-
 def starts_with_canonical(value: Any, allowed: set[str]) -> bool:
-    text = normalize_contiguous(value)
-    folded = text.casefold()
+    cleaned = normalize_contiguous(value)
+    folded = cleaned.casefold()
     return any(
         folded == label.casefold()
         or (
             folded.startswith(label.casefold())
-            and len(text) > len(label)
-            and not text[len(label)].isalnum()
+            and len(cleaned) > len(label)
+            and not cleaned[len(label)].isalnum()
         )
         for label in allowed
     )
@@ -383,21 +212,13 @@ def parse_flag_ids(value: Any) -> set[str] | None:
 
     if is_blank(value):
         return set()
-    text = normalize_contiguous(value)
-    ids = REVIEW_ID_RE.findall(text)
-    remainder = REVIEW_ID_RE.sub("", text)
+    cleaned = normalize_contiguous(value)
+    ids = REVIEW_ID_RE.findall(cleaned)
+    remainder = REVIEW_ID_RE.sub("", cleaned)
     remainder = re.sub(r"\band\b", "", remainder, flags=re.IGNORECASE)
     if not ids or re.fullmatch(r"[\s,;/&]*", remainder) is None:
         return None
     return set(ids)
-
-
-def as_date(value: Any) -> dt.date | None:
-    if isinstance(value, dt.datetime):
-        return value.date()
-    if isinstance(value, dt.date):
-        return value
-    return None
 
 
 def date_has_time(value: Any) -> bool:
@@ -428,17 +249,17 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
 
     if is_blank(value):
         return set(), False
-    text = normalize_contiguous(value).replace("\u2013", "-").replace("\u2014", "-")
-    hash_refs = {int(number) for number in re.findall(r"#\s*(\d+)", text)}
-    for start, end in re.findall(r"#\s*(\d+)\s*-\s*#?\s*(\d+)", text):
+    cleaned = normalize_contiguous(value)
+    hash_refs = {int(number) for number in re.findall(r"#\s*(\d+)", cleaned)}
+    for start, end in re.findall(r"#\s*(\d+)\s*-\s*#?\s*(\d+)", cleaned):
         lo, hi = sorted((int(start), int(end)))
         hash_refs.update(range(lo, hi + 1))
-    if "#" in text:
+    if "#" in cleaned:
         return hash_refs, bool(hash_refs)
 
     refs: set[int] = set()
     parsed = False
-    for segment in text.split(";"):
+    for segment in cleaned.split(";"):
         stripped = re.sub(r"(?i)^\s*rows?\s*:?\s*", "", segment).strip()
         if not re.fullmatch(r"\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*", stripped):
             continue
@@ -453,60 +274,12 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
     return refs, parsed
 
 
-
 def is_process_question(question: Any, rows_affected: Any, marker_rows: set[int]) -> bool:
     """Part F's process Question: its Question begins "Process:" or its Rows affected cites, by #, a
     Process terminated or Process restarted row (marker_rows holds those rows' numbers)."""
-    text = normalize_contiguous(question).lower() if not is_blank(question) else ""
+    cleaned = text(question).lower()
     refs, _ = parse_affected_rows(rows_affected)
-    return text.startswith("process:") or bool(refs & marker_rows)
-
-
-def unit_key(who: Any) -> str:
-    """The name a bidder unit is followed by: Who without parentheticals, case-folded."""
-    name = re.sub(r"\([^()]*\)", " ", "" if is_blank(who) else normalize_contiguous(who))
-    return re.sub(r"\s+", " ", name).strip(" .,;:").casefold()
-
-
-def row_event(record: dict[str, Any]) -> str:
-    return "" if is_blank(record.get("Event")) else normalize_contiguous(record.get("Event"))
-
-
-def target_opened_round_one(records: list[dict[str, Any]]) -> int | None:
-    """Index of the first round-1 Round opened row in one process's rows when D5 reads it as the target's step
-    (a round "opened by the target's outreach"), else None.
-
-    The test: the opening is the target's step unless it falls on the Sort date of an NDA signed or Bid row of a
-    party that approached the target earlier in the process (a Bidder interest or Bid row before the opening). That
-    is E6's bilateral fallback, which opens round 1 at the first NDA or price negotiation with such a party. The
-    opening row's Who does not decide, since D1 gives the target as Who on process-wide rows."""
-    approached: set[str] = set()
-    for index, record in enumerate(records):
-        if row_event(record) == "Round opened" and as_integer_or_text(record.get("Round")) == 1:
-            day = as_date(record.get("Sort date"))
-            bilateral = day is not None and any(
-                unit_key(other.get("Who")) in approached and as_date(other.get("Sort date")) == day
-                and row_event(other) in {"NDA signed", "Bid", "Bid reaffirmed"} for other in records)
-            return None if bilateral else index
-        if row_event(record) in {"Bidder interest", "Bid"} and unit_key(record.get("Who")):
-            approached.add(unit_key(record.get("Who")))
-    return None
-
-
-def first_target_step(records: list[dict[str, Any]]) -> int:
-    """Index of the target's first sale step (D5) in one process's rows, else len(records): its first Target
-    interest or Target sale decision row, or its round 1 if the target opened it (target_opened_round_one)."""
-    opening = target_opened_round_one(records)
-    return next((index for index, record in enumerate(records)
-                 if row_event(record) in {"Target interest", "Target sale decision"} or index == opening),
-                len(records))
-
-
-def is_cohort(record: dict[str, Any]) -> bool:
-    """A row standing for several bidders: Count above 1, or a Who naming a group."""
-    count = as_integer(record.get("Count"))
-    who = normalize_contiguous(record.get("Who")) if not is_blank(record.get("Who")) else ""
-    return (count is not None and count > 1) or bool(COHORT_WHO_RE.search(who))
+    return cleaned.startswith("process:") or bool(refs & marker_rows)
 
 
 class LeanChecker:
@@ -810,17 +583,17 @@ class LeanChecker:
         """Review warnings that compare ledger rows (E10, E14)."""
 
         def who(record: dict[str, Any]) -> str:
-            return normalize_contiguous(record["Who"]) if not is_blank(record["Who"]) else ""
+            return unit_key(record["Who"])
 
-        requests: dict[tuple[str, dt.date], Any] = {}
+        requests: dict[tuple[Any, str, dt.date], Any] = {}
         for _, record in rows:
             sort_date = as_date(record["Sort date"])
             if record["Event"] in BID_EVENTS and record["Exclusivity"] in {"Requested", "Required"} and sort_date and who(record):
-                requests.setdefault((who(record), sort_date), record["#"])
+                requests.setdefault((as_integer(record["Process"]), who(record), sort_date), record["#"])
         for excel_row, record in rows:
             if record["Event"] != "Exclusivity changed":
                 continue
-            bid_number = requests.get((who(record), as_date(record["Sort date"])))
+            bid_number = requests.get((as_integer(record["Process"]), who(record), as_date(record["Sort date"])))
             if bid_number is not None:
                 self.add(
                     "warning",
@@ -909,40 +682,45 @@ class LeanChecker:
         """Checks that compare ledger rows: 'Same as #n' (E10) and Round 0 (E6)."""
 
         def who(record: dict[str, Any]) -> str:
-            return normalize_contiguous(record["Who"]).casefold() if not is_blank(record["Who"]) else ""
+            return unit_key(record["Who"])
 
         by_number = {as_integer(record["#"]): record for _, record in rows if as_integer(record["#"]) is not None}
         for excel_row, record in rows:
-            match = SAME_AS_RE.match(normalize_contiguous(record["Note"])) if not is_blank(record["Note"]) else None
+            match = SAME_AS_RE.match(text(record["Note"]))
             if not match:
                 continue
-            target, number = by_number.get(int(match.group(1))), as_integer(record["#"])
+            target_num = int(match.group(1))
+            target, number = by_number.get(target_num), as_integer(record["#"])
+            record_process = as_integer(record["Process"])
             problem = None
             if record["Event"] not in BID_EVENTS:
                 problem = "only a bid row is a Same-offer row"
-            elif target is None or number is None or int(match.group(1)) >= number:
-                problem = f"#{match.group(1)} is not an earlier row"
+            elif target is None or number is None or target_num >= number:
+                problem = f"#{target_num} is not an earlier row"
             elif target["Event"] not in BID_EVENTS:
-                problem = f"#{match.group(1)} is a {target['Event']!r} row, not a bid row"
+                problem = f"#{target_num} is a {target['Event']!r} row, not a bid row"
+            elif as_integer(target["Process"]) != record_process:
+                problem = f"#{target_num} is in Process {target['Process']!r}, not Process {record['Process']!r}"
             elif who(target) != who(record):
-                problem = f"#{match.group(1)} is {target['Who']!r}'s row, not this bidder's"
+                problem = f"#{target_num} is {target['Who']!r}'s row, not this bidder's"
             if problem:
-                self.add("error", "ledger.same_as", f"'Same as #{match.group(1)}' must point to an earlier bid row with the "
-                         f"same Who (E10); {problem}.", sheet=ws.title, row=excel_row, column="Note")
+                self.add("error", "ledger.same_as", f"'Same as #{target_num}' must point to an earlier bid row with the "
+                         f"same Who and Process (E10); {problem}.", sheet=ws.title, row=excel_row, column="Note")
                 continue
-            # E10 (L253): a return to an older price is a revision. The latest stated price of this bidder before this
-            # row should be the price it copies.
+            # E10: a return to an older price is a revision. The latest stated price of this bidder in the same
+            # process before this row should be the price it copies.
             price = (record["Price low"], record["Price high"])
             later = [(as_integer(r["#"]), (r["Price low"], r["Price high"])) for _, r in rows
-                     if r["Event"] in BID_EVENTS and who(r) == who(record) and as_integer(r["#"]) is not None
-                     and int(match.group(1)) < as_integer(r["#"]) < number
+                     if r["Event"] in BID_EVENTS and as_integer(r["Process"]) == record_process
+                     and who(r) == who(record) and as_integer(r["#"]) is not None
+                     and target_num < as_integer(r["#"]) < number
                      and not (is_blank(r["Price low"]) and is_blank(r["Price high"]))]
             latest = max(later, default=None)
             if latest and latest[1] != price:
                 self.add("warning", "ledger.same_as_after_revision",
-                         f"'Same as #{match.group(1)}' follows #{latest[0]}, a different price from this bidder. "
+                         f"'Same as #{target_num}' follows #{latest[0]}, a different price from this bidder. "
                          "A return to an older price is a revision (E10): make it a Bid row without 'Same as', "
-                         "or check that the offer of #" + match.group(1) + " still stood.",
+                         f"or check that the offer of #{target_num} still stood.",
                          sheet=ws.title, row=excel_row, column="Note")
 
         opened: set[int] = set()
@@ -984,6 +762,9 @@ class LeanChecker:
         deadline_rows: dict[tuple[int, int], list[tuple[str, dt.date | None]]] = defaultdict(list)
         flags: dict[int, set[str]] = {}
         processes: set[int] = set()
+        closed_processes: set[int] = set()
+        open_units: dict[int, dict[str, int | None]] = defaultdict(dict)
+        pool_exits: Counter[int] = Counter()
         previous_sort: tuple[dt.date, int] | None = None
 
         # D1: On Merger agreement signed, Who is the signing acquirer, never the target.
@@ -1123,18 +904,39 @@ class LeanChecker:
                     row=excel_row,
                     column="Count",
                 )
-            if event in PROCESS_MARKERS and is_blank(count):
-                self.add(
-                    "warning",
-                    "ledger.count_marker",
-                    f"Count is blank on a {event} row; it holds the number of open participations the marker "
-                    "closes, and stays blank only when it closes none (E5).",
-                    sheet=ws.title,
-                    row=excel_row,
-                    column="Count",
+            if event in PROCESS_MARKERS:
+                target_proc = process if event == "Process terminated" else (process - 1 if process is not None else None)
+                proc_units = open_units.get(target_proc, {}) if target_proc is not None else {}
+                has_open = bool(proc_units) and (
+                    any(c is None for c in proc_units.values())
+                    or sum(c for c in proc_units.values() if c is not None) > pool_exits[target_proc]
                 )
-            if event in BID_EVENTS | {"Re-entered", "Bidding group changed"} and is_blank(count):
-                count_note = normalize_contiguous(record["Note"])
+                if is_blank(count) and target_proc is not None and target_proc not in closed_processes and has_open:
+                    self.add(
+                        "warning",
+                        "ledger.count_marker",
+                        f"Count is blank on a {event} row; it holds the number of open participations the marker "
+                        "closes, and stays blank only when it closes none (E5).",
+                        sheet=ws.title,
+                        row=excel_row,
+                        column="Count",
+                    )
+                if target_proc is not None:
+                    closed_processes.add(target_proc)
+                    open_units.pop(target_proc, None)
+                    pool_exits.pop(target_proc, None)
+            elif process is not None and unit_key(record["Who"]):
+                who_key = unit_key(record["Who"])
+                c_int = as_integer(count)
+                if event in WHOLE_BIDS | {"NDA signed", "Re-entered"} or is_admit_entry(record):
+                    open_units[process].setdefault(who_key, c_int)
+                elif event in EXIT_EVENTS or (event == "Merger agreement signed" and c_int == 1):
+                    if who_key in open_units[process]:
+                        open_units[process].pop(who_key)
+                    elif c_int is not None and c_int > 0:
+                        pool_exits[process] += c_int
+            if event in COUNT_REQUIRED_EVENTS and is_blank(count):
+                count_note = text(record["Note"])
                 if COUNT_QUALIFIER_RE.search(count_note):
                     pass  # a qualified figure keeps its qualifier, with Count blank (E3)
                 elif COUNT_RANGE_RE.search(count_note) or COUNT_UNKNOWN_RE.search(count_note):
@@ -1199,9 +1001,8 @@ class LeanChecker:
                         )
                 self.check_bid_terms(ws, excel_row, record)
                 if is_blank(low) != is_blank(high):
-                    note = normalize_contiguous(record["Note"]).lower()
-                    markers = ("at least", "no more than", "floor", "ceiling", "\u2265", "\u2264")
-                    if not any(marker in note for marker in markers):
+                    note = text(record["Note"]).lower()
+                    if not any(marker in note for marker in ONE_SIDED_PRICE_MARKERS):
                         self.add(
                             "warning",
                             "bid.one_sided_price",
@@ -1408,6 +1209,13 @@ class LeanChecker:
                     row=excel_row,
                     column="Date from",
                 )
+            note_text = text(record["Note"])
+            e8_raised = (
+                sort_date is not None
+                and previous_sort is not None
+                and sort_date == previous_sort[0]
+                and bool(SORT_RAISED_RE.search(note_text))
+            )
             when = record["When"]
             if isinstance(when, str) and re.fullmatch(r"\d{2}/\d{2}/\d{4}", when.strip()):
                 try:
@@ -1416,6 +1224,8 @@ class LeanChecker:
                     reported_day = None
                 for date_column in DATE_COLUMNS:
                     if reported_day and parsed_dates[date_column] not in (None, reported_day):
+                        if date_column == "Sort date" and sort_date and sort_date > reported_day and e8_raised:
+                            continue
                         self.add(
                             "error",
                             "date.exact_day_mismatch",
@@ -1433,7 +1243,7 @@ class LeanChecker:
                     row=excel_row,
                     column="Sort date",
                 )
-            if sort_date and date_to and sort_date > date_to:
+            if sort_date and date_to and sort_date > date_to and not e8_raised:
                 self.add(
                     "error",
                     "date.sort_outside_window",
@@ -1993,17 +1803,16 @@ class LeanChecker:
                 row=self._fact_row(rows, ws, "Number of processes"),
                 column="Value",
             )
-        auction_field = next((field for field in AUCTION_SCREEN_FIELDS if field in values), None)
-        auction = normalize_contiguous(values.get(auction_field)) if auction_field else ""
-        if auction and (re.match(r"^(Met|Not met)(?:\b|:)", auction) is None or re.search(r"\b\d+\b", auction) is None
-                        or re.search(r"\b(?:Uncertain|count unknown)\b", auction, re.IGNORECASE)):
+        auction = text(values.get("Auction screen"))
+        auction_body = re.sub(r"\(\s*process\s*\d+\s*\)", "", auction, flags=re.IGNORECASE)
+        if auction and (re.match(r"^(Met|Not met)(?:\b|:)", auction) is None or re.search(r"\b\d+\b", auction_body) is None):
             self.add(
                 "error",
                 "facts.auction_screen",
                 "Auction screen entries start with Met or Not met and give the number of parties (E1), "
                 "for example 'Met (process 1): 3 parties'.",
                 sheet=ws.title,
-                row=self._fact_row(rows, ws, auction_field),
+                row=self._fact_row(rows, ws, "Auction screen"),
                 column="Value",
             )
         whole_company_field = next((field for field in WHOLE_COMPANY_FIELDS if field in values), None)
@@ -2037,32 +1846,36 @@ class LeanChecker:
 
     def run(self) -> dict[str, Any]:
         if self.load_inputs():
-            actual_sheets = self.wb.sheetnames
-            if actual_sheets != SHEETS:
-                self.add(
-                    "error",
-                    "schema.sheets",
-                    f"Workbook must contain exactly {SHEETS!r} in that order; found {actual_sheets!r}.",
-                )
-            available = set(actual_sheets)
-            ledger: dict[str, Any] = {
-                "rows": [],
-                "by_number": {},
-                "rounds": defaultdict(list),
-                "round_openings": defaultdict(list),
-                "deadlines": Counter(),
-                "deadline_rows": defaultdict(list),
-                "flags": {},
-                "processes": set(),
-            }
-            if "Deal ledger" in available:
-                ledger = self.check_ledger()
-            if "Rounds" in available:
-                self.check_rounds(ledger)
-            if "Questions" in available:
-                self.check_questions(ledger)
-            if "Deal facts" in available:
-                self.check_facts(ledger)
+            try:
+                actual_sheets = self.wb.sheetnames
+                if actual_sheets not in (SHEETS, [*SHEETS, "Source"]):
+                    self.add(
+                        "error",
+                        "schema.sheets",
+                        f"Workbook must contain {SHEETS!r} in that order (with an optional trailing 'Source' sheet); found {actual_sheets!r}.",
+                    )
+                available = set(actual_sheets)
+                ledger: dict[str, Any] = {
+                    "rows": [],
+                    "by_number": {},
+                    "rounds": defaultdict(list),
+                    "round_openings": defaultdict(list),
+                    "deadlines": Counter(),
+                    "deadline_rows": defaultdict(list),
+                    "flags": {},
+                    "processes": set(),
+                }
+                if "Deal ledger" in available:
+                    ledger = self.check_ledger()
+                if "Rounds" in available:
+                    self.check_rounds(ledger)
+                if "Questions" in available:
+                    self.check_questions(ledger)
+                if "Deal facts" in available:
+                    self.check_facts(ledger)
+            finally:
+                if self.wb is not None:
+                    self.wb.close()
 
         counts = Counter(issue["severity"] for issue in self.issues)
         if self.fatal:
@@ -2088,11 +1901,34 @@ class LeanChecker:
             "summary": {
                 "errors": counts["error"],
                 "warnings": counts["warning"],
-                "information": counts["info"],
                 "total_issues": len(self.issues),
             },
             "issues": [{**issue, "basis": "mechanical"} for issue in self.issues],
         }
+
+
+def format_markdown(report: dict[str, Any]) -> str:
+    """Format a checker report as plain-text numbered findings for a revision pass."""
+    order = {"error": 0, "warning": 1}
+    issues = sorted(report["issues"], key=lambda i: order.get(i.get("severity", ""), 9))
+    checker = f"Checker {report['checker_version']}" if report.get("checker_version") else "Checker version not recorded"
+    rules = f"{report['ledger_schema']} ledger rules" if report.get("ledger_schema") else "ledger rules not recorded"
+    lines = [
+        f"# Checker findings ({checker}; {rules})",
+        "",
+        f"{len(issues)} finding(s). Numbered for reference in revision_notes.md.",
+        "",
+    ]
+    for n, issue in enumerate(issues, 1):
+        where = issue.get("sheet") or ""
+        if issue.get("row"):
+            where += f", row {issue['row']}"
+        if issue.get("column"):
+            where += f", column {issue['column']}"
+        basis = "mechanical error" if issue.get("severity") == "error" else "mechanical review lead"
+        prefix = f"{where}: " if where else ""
+        lines.append(f"{n}. [{issue.get('severity')}; {basis}] {prefix}{issue['message']}")
+    return "\n".join(lines) + "\n"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -2100,6 +1936,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--workbook", required=True, type=Path, help="Workbook to check")
     parser.add_argument("--filing", required=True, type=Path, help="Full SEC filing in HTML")
     parser.add_argument("--output", required=True, type=Path, help="JSON report path")
+    parser.add_argument("--markdown", type=Path, help="Optional plain-text findings path for a revision pass")
     return parser.parse_args(argv)
 
 
@@ -2110,8 +1947,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.markdown:
+            args.markdown.parent.mkdir(parents=True, exist_ok=True)
+            args.markdown.write_text(format_markdown(report), encoding="utf-8")
     except Exception as exc:
-        print(f"Could not write JSON report {args.output}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"Could not write report: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     print(
         f"{report['status']}: {report['summary']['errors']} error(s), "

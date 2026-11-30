@@ -42,17 +42,21 @@ def slug(name):
 
 
 def main():
-    ws = openpyxl.load_workbook(WORKBOOK, read_only=True).worksheets[0]
-    rows = ws.iter_rows(values_only=True)
-    col = {name: i for i, name in enumerate(next(rows))}
-    deals = {}
-    for r in rows:
-        d = deals.setdefault(str(r[col["DealNumber"]]), {"names": [], "forms": [], "dates": [], "urls": []})
-        for key, column in (("names", "TargetName"), ("forms", "FormType"), ("dates", "DateFiled"), ("urls", "URL")):
-            v = r[col[column]]
-            v = v.date().isoformat() if hasattr(v, "date") else str(v).strip() if v is not None else ""
-            if v and v != "NA" and v not in d[key]:
-                d[key].append(v)
+    wb = openpyxl.load_workbook(WORKBOOK, read_only=True)
+    try:
+        ws = wb.worksheets[0]
+        rows = ws.iter_rows(values_only=True)
+        col = {name: i for i, name in enumerate(next(rows))}
+        deals = {}
+        for r in rows:
+            d = deals.setdefault(str(r[col["DealNumber"]]), {"names": [], "forms": [], "dates": [], "urls": []})
+            for key, column in (("names", "TargetName"), ("forms", "FormType"), ("dates", "DateFiled"), ("urls", "URL")):
+                v = r[col[column]]
+                v = v.date().isoformat() if hasattr(v, "date") else str(v).strip() if v is not None else ""
+                if v and v != "NA" and v not in d[key]:
+                    d[key].append(v)
+    finally:
+        wb.close()
 
     out = []
     for number, d in deals.items():

@@ -18,8 +18,9 @@ import openpyxl
 
 from cockpit import data
 import check_lean
+import schema
 
-SHEETS = (data.LEDGER_SHEET, data.ROUNDS_SHEET, data.QUESTIONS_SHEET, data.FACTS_SHEET)
+SHEETS = tuple(schema.SHEETS)
 DATE_FIELDS = {"Sort date", "Date from", "Date to", "Opened"}
 NUMBER_FIELDS = {"#", "Process", "Round", "Price low", "Price high", "Count", "CVR/earnout value"}
 # The only ledger columns one bulk_update sets across many rows, as when a deal's rounds are renumbered.

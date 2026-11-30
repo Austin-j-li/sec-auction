@@ -27,7 +27,6 @@ import io
 import re
 import sys
 import threading
-import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +35,8 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import check_lean  # noqa: E402
-import derive_analysis  # noqa: E402
 import review_list  # noqa: E402
+import schema  # noqa: E402
 import openpyxl  # noqa: E402
 from openpyxl.utils.exceptions import InvalidFileException  # noqa: E402
 from bs4 import BeautifulSoup, CData, NavigableString, Tag  # noqa: E402
@@ -45,10 +44,10 @@ from bs4 import BeautifulSoup, CData, NavigableString, Tag  # noqa: E402
 REPO_ROOT = TOOLS_DIR.parents[1]
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
-LEDGER_SHEET = "Deal ledger"
-ROUNDS_SHEET = "Rounds"
-QUESTIONS_SHEET = "Questions"
-FACTS_SHEET = "Deal facts"
+LEDGER_SHEET = schema.LEDGER_SHEET
+ROUNDS_SHEET = schema.ROUNDS_SHEET
+QUESTIONS_SHEET = schema.QUESTIONS_SHEET
+FACTS_SHEET = schema.FACTS_SHEET
 QUOTE_COLUMN = "Quote and page"
 
 # Elements that start a new display block. Text directly inside any other
@@ -323,7 +322,7 @@ class Filing:
                 continue
             if type(node) not in TEXT_TYPES:
                 continue
-            text = unicodedata.normalize("NFC", str(node)).replace("\u00a0", " ")
+            text = schema.strip_invisible(str(node))
             # get_text(" ") puts a separator between every pair of strings.
             if not first_string:
                 spaced.pending = True
@@ -388,8 +387,9 @@ class Filing:
                     spaced.pending = True
                 word = match.group()
                 offset = current.append(word)
-                spaced.token(word, index, offset)
-                joined.token(word, index, offset)
+                norm_word = schema.fold_punctuation(word)
+                spaced.token(norm_word, index, offset)
+                joined.token(norm_word, index, offset)
                 previous_end = match.end()
             if shown:
                 current.bold = current.bold and bold
@@ -1047,7 +1047,7 @@ def review_queue(tables: dict[str, tuple[list[str], list[tuple[int, list[Any]]]]
         columns, body = tables.get(sheet, ([], []))
         return [{column: value for column, value in zip(columns, values) if column} for _, values in body]
 
-    facts = {derive_analysis.text(record.get("Field")): record.get("Value") for record in records(FACTS_SHEET)}
+    facts = {schema.text(record.get("Field")): record.get("Value") for record in records(FACTS_SHEET)}
     try:
         items = review_list.build_review_list({"ledger": records(LEDGER_SHEET), "rounds": records(ROUNDS_SHEET),
                                               "questions": records(QUESTIONS_SHEET), "facts": facts})
