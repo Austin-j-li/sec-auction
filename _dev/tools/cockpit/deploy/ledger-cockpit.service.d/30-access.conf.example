@@ -1,0 +1,6 @@
+# Copy to ~/.config/systemd/user/ledger-cockpit.service.d/30-access.conf
+# and fill in the Cloudflare Zero Trust values for lines.dealextract.org.
+# Never commit populated values to Git.
+[Service]
+Environment=COCKPIT_ACCESS_TEAM_DOMAIN=
+Environment=COCKPIT_ACCESS_AUD=
