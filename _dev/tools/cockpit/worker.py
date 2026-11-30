@@ -7,8 +7,8 @@ starts `run_model.py` for queued extractions (by default 4 at once, 2 per user) 
 chosen engine, the frozen instruction text and the starting user's own credential, checks
 each finished workbook outside the sandbox and imports it as an immutable version. Claude
 connect jobs drive `claude setup-token` in a pseudo-terminal; ChatGPT connect jobs drive
-`codex login --device-auth`, and the worker keeps each ChatGPT login refreshed outside the
-sandbox. Runner processes live in their own session, so they survive a worker restart; a
+`codex login --device-auth`, and the worker refreshes a login when a queued run needs it.
+Runner processes live in their own session, so they survive a worker restart; a
 restarted worker reattaches to them by pid.
 
     python3 _dev/tools/cockpit/worker.py            # run forever
@@ -62,8 +62,7 @@ AGY_CONNECT_TIMEOUT = 10 * 60
 DEVICE_LINK_RE = re.compile(r"https://auth\.openai\.com/\S+")
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 # A sandboxed run cannot write back a refreshed Codex login, so the runner refuses one within
-# 7 hours of expiry. The worker refreshes a login outside the sandbox once it is within a day.
-REFRESH_BELOW_HOURS = 24
+# 7 hours of expiry. A queued run can request a refresh outside the sandbox.
 RUN_MARGIN_HOURS = 7
 REFRESH_INTERVAL = 3600
 REFRESH_COMMAND = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6.2-sol",
@@ -109,9 +108,9 @@ class Worker:
         self.connects: dict[str, threading.Thread] = {}
         self.lookup_lock = threading.Lock()
         self.pruned = 0.0
-        # ChatGPT login refreshes, per user: the running thread and the last attempt's time and outcome.
+        # ChatGPT login refreshes, per user: the running thread and the last attempt's time.
         self.refreshing: dict[str, threading.Thread] = {}
-        self.refreshed: dict[str, tuple[float, bool]] = {}
+        self.refreshed: dict[str, float] = {}
 
     # ---- database helpers -------------------------------------------------------
 
@@ -215,7 +214,6 @@ class Worker:
                 continue
             self.update(job["id"], started_at=_now())
             threading.Thread(target=self.antigravity_sign_in, args=(job["id"], job["actor"]), daemon=True).start()
-        self.refresh_logins()
         for job in self.jobs("kind='lookup' AND state='queued' AND started_at IS NULL"):
             self.update(job["id"], started_at=_now())
             threading.Thread(target=self.lookup, args=(job["id"],), daemon=True).start()
@@ -264,9 +262,12 @@ class Worker:
             self.fail(job, "not_connected", f"No {account_name} account is connected for this user.")
             return False
         try:
-            _, filing, _ = self.cockpit.resolve(job["slug"])
+            _, filing, entry = self.cockpit.resolve(job["slug"])
         except data.DealNotFound:
             self.fail(job, "unknown_deal", "The deal's filing is not available.")
+            return False
+        if entry.get("sha256") and (not filing.is_file() or hashlib.sha256(filing.read_bytes()).hexdigest() != entry["sha256"]):
+            self.fail(job, "filing_corrupt", "The filing does not match its recorded hash.")
             return False
         frozen = params.get("instruction")
         if frozen:  # the exact text the run was requested with, checked against its hash
@@ -286,13 +287,16 @@ class Worker:
             conn.close()
         if not claimed:
             return False
-        tier_args = ["--service-tier", params["service_tier"]] if params.get("service_tier") else []
+        tier_args = ["--service-tier", params.get("service_tier") or "standard"] if engine["provider"] == "sol" else []
         prepare = subprocess.run([sys.executable, str(RUNNER), "prepare", "--provider", engine["provider"], "--run-dir", str(run_dir),
                                   "--deal", job["slug"], "--filing", filing.name, "--filing-dir", str(filing.parent), "--model", engine["model"],
                                   "--effort", params["effort"], "--timeout-minutes", str(params["timeout_minutes"]), "--instruction", str(instruction), *tier_args],
                                  cwd=self.repo, capture_output=True, text=True)
         if prepare.returncode != 0:
             self.fail(self.job(job["id"]), "prepare_failed", (prepare.stderr or prepare.stdout).strip()[-500:])
+            return False
+        if entry.get("sha256") and json.loads((run_dir / "metadata.json").read_text())["filing_sha256"] != entry["sha256"]:
+            self.fail(self.job(job["id"]), "filing_corrupt", "The prepared filing does not match its recorded hash.")
             return False
         with (run_dir / "cockpit-worker.log").open("ab") as output:
             child = subprocess.Popen([sys.executable, str(RUNNER), "worker", "--provider", engine["provider"], "--run-dir", str(run_dir)],
@@ -326,9 +330,17 @@ class Worker:
             return
         self.update(job["id"], state="checking")
         workbook = run_dir / "extraction" / f"{job['slug']}.xlsx"
-        _, filing, _ = self.cockpit.resolve(job["slug"])
+        if not self._is_regular_inside(run_dir, workbook):
+            self.keep_receipts(job, run_dir)
+            self.update(job["id"], state="failed", failure_reason="invalid_output", error="The workbook output is missing or is a symbolic link.", result=json.dumps(result), ended_at=_now())
+            self.activity(job, "extraction_failed", self.describe(job, "extraction produced an invalid workbook path"))
+            return
+        metadata = json.loads((run_dir / "metadata.json").read_text())
+        frozen_filing = run_dir / "input" / "raw_filing" / metadata["filing_name"]
+        if not frozen_filing.is_file() or hashlib.sha256(frozen_filing.read_bytes()).hexdigest() != metadata.get("filing_sha256"):
+            raise RuntimeError("the frozen filing is missing or does not match the run's filing hash")
         check_path = run_dir / "check.json"
-        check = subprocess.run([sys.executable, str(CHECKER), "--workbook", str(workbook), "--filing", str(filing), "--output", str(check_path)],
+        check = subprocess.run([sys.executable, str(CHECKER), "--workbook", str(workbook), "--filing", str(frozen_filing), "--output", str(check_path)],
                                cwd=self.repo, capture_output=True, text=True)
         if check.returncode not in (0, 1) or not check_path.is_file():
             self.keep_receipts(job, run_dir)
@@ -354,18 +366,15 @@ class Worker:
         return f"{label} · {params.get('effort')} · {instruction} {what}"
 
     def import_version(self, job: sqlite3.Row, run_dir: Path, workbook: Path, status: dict[str, Any], checker: dict[str, Any]) -> str:
+        if not self._is_regular_inside(run_dir, workbook):
+            raise RuntimeError("the workbook output is not a regular file inside the run directory")
         metadata = json.loads((run_dir / "metadata.json").read_text())
         digest = hashlib.sha256(workbook.read_bytes()).hexdigest()
         started = dt.datetime.fromisoformat(status.get("started_at") or job["started_at"])
         params = json.loads(job["params"])
         engine_id, engine = engine_of(params)
-        version_id = f"{engine_id}-{metadata['effort']}-{started:%Y%m%d-%H%M}-{digest[:6]}"
+        version_id = f"{engine_id}-{metadata['effort']}-{started:%Y%m%d-%H%M}-{job['id'][:8]}"
         destination = self.repo / "_dev/cockpit/state/versions" / job["slug"] / version_id
-        destination.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(workbook, destination / f"{job['slug']}.xlsx")
-        for name in ("metadata.json", "command.json", "status.json", "validation.json", "provider-results.json", "network.jsonl", "prompt.txt", "check.json"):
-            if (run_dir / name).is_file():
-                shutil.copy2(run_dir / name, destination / name)
         frozen = params.get("instruction")
         if frozen and frozen["sha256"] != metadata["instruction_sha256"]:
             raise RuntimeError("the run's instruction hash differs from the one it was requested with")
@@ -375,8 +384,30 @@ class Worker:
         speed = " · Fast" if metadata.get("service_tier") == "priority" else ""
         label = f"{engine['label']}{speed} · {metadata['effort']} · {shown} — {name}, {started:%-d %b %H:%M}"
         conn = self.connect()
-        try:  # the version row and the job's completion land together; a retry after a crash replaces the row
-            conn.execute("INSERT OR REPLACE INTO versions (slug, id, label, path, sha256, kind, engine, model, effort, instruction_version, instruction_sha256, filing_sha256, started_by, started_at, finished_at, receipts, checker, instruction_id) VALUES (?,?,?,?,?,'raw',?,?,?,?,?,?,?,?,?,?,?,?)",
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM versions WHERE slug=? AND id=?", (job["slug"], version_id)).fetchone():
+                raise RuntimeError(f"version {version_id} is already recorded for {job['slug']}")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            staging = destination.parent / f".import-{job['id']}"
+            if staging.exists():  # a previous attempt stopped during the copy
+                shutil.rmtree(staging)
+            staging.mkdir()
+            try:
+                shutil.copy2(workbook, staging / f"{job['slug']}.xlsx")
+                for receipt in ("metadata.json", "command.json", "status.json", "validation.json", "provider-results.json", "network.jsonl", "prompt.txt", "check.json"):
+                    if (run_dir / receipt).is_file():
+                        shutil.copy2(run_dir / receipt, staging / receipt)
+                if destination.exists():  # a crash after rename but before the database commit
+                    if conn.execute("SELECT 1 FROM jobs WHERE slug=? AND substr(id,1,8)=? AND id<>?",
+                                    (job["slug"], job["id"][:8], job["id"])).fetchone():
+                        raise RuntimeError(f"cannot identify the job that owns unrecorded version {version_id}")
+                    shutil.rmtree(destination)
+                staging.rename(destination)
+            finally:
+                if staging.exists():
+                    shutil.rmtree(staging)
+            conn.execute("INSERT INTO versions (slug, id, label, path, sha256, kind, engine, model, effort, instruction_version, instruction_sha256, filing_sha256, started_by, started_at, finished_at, receipts, checker, instruction_id) VALUES (?,?,?,?,?,'raw',?,?,?,?,?,?,?,?,?,?,?,?)",
                          (job["slug"], version_id, label, str((destination / f"{job['slug']}.xlsx").relative_to(self.repo)), digest, engine["label"],
                           metadata["model"], metadata["effort"], version, metadata["instruction_sha256"], metadata["filing_sha256"], job["actor"],
                           status.get("started_at") or job["started_at"], status.get("ended_at") or _now(), str(destination.relative_to(self.repo)), json.dumps(checker),
@@ -388,14 +419,28 @@ class Worker:
             conn.close()
         return version_id
 
+    @staticmethod
+    def _is_regular_inside(root: Path, path: Path) -> bool:
+        if path.is_symlink() or not path.is_file():
+            return False
+        root_resolved = root.resolve()
+        current = path.parent
+        while current != root and root in current.parents:
+            if current.is_symlink():
+                return False
+            current = current.parent
+        return root_resolved in path.resolve().parents
+
     def keep_receipts(self, job: sqlite3.Row, run_dir: Path | None) -> None:
         if not run_dir or not run_dir.is_dir():
             return
         destination = self.repo / "_dev/cockpit/state/jobs" / job["id"]
         destination.mkdir(parents=True, exist_ok=True)
-        for name in ("metadata.json", "command.json", "status.json", "validation.json", "provider-results.json", "network.jsonl", "stderr.log", "cockpit-worker.log"):
-            if (run_dir / name).is_file():
-                shutil.copy2(run_dir / name, destination / name)
+        for name in ("metadata.json", "command.json", "status.json", "validation.json", "provider-results.json", "network.jsonl", "stderr.log", "cockpit-worker.log",
+                     "check.json", "prompt.txt", f"extraction/{job['slug']}.xlsx", "extraction/revision_notes.md"):
+            source = run_dir / name
+            if self._is_regular_inside(run_dir, source):
+                shutil.copy2(source, destination / source.name)
         shutil.rmtree(run_dir, ignore_errors=True)
 
     def fail(self, job: sqlite3.Row, reason: str, error: str) -> None:
@@ -714,36 +759,14 @@ class Worker:
                         pass
             shutil.rmtree(staging, ignore_errors=True)
 
-    def chatgpt_users(self) -> list[str]:
-        conn = self.connect()
-        try:
-            return [row["user"] for row in conn.execute("SELECT user FROM accounts WHERE provider='chatgpt'")]
-        finally:
-            conn.close()
-
     def gpt_running(self, user: str) -> bool:
-        return bool(self.jobs("kind='extract' AND actor=? AND state IN ('preparing','running','checking','importing') AND params LIKE '%\"account\": \"chatgpt\"%'", (user,)))
-
-    def refresh_logins(self) -> None:
-        """Refresh any ChatGPT login within a day of expiry, at most hourly, never during that user's GPT run."""
-        for user in self.chatgpt_users():
-            login = runs.codex_login(runs.codex_home(user) / "auth.json")
-            if login is None or login["hours_left"] >= REFRESH_BELOW_HOURS or user in self.refreshing:
-                continue
-            last = self.refreshed.get(user)
-            if last and time.monotonic() - last[0] < REFRESH_INTERVAL:
-                continue
-            if self.gpt_running(user):
-                continue
-            thread = threading.Thread(target=self.refresh_login, args=(user,), daemon=True)
-            self.refreshing[user] = thread
-            thread.start()
+        jobs = self.jobs("kind='extract' AND actor=? AND state IN ('preparing','running','checking','importing')", (user,))
+        return any(engine_of(json.loads(job["params"]))[1]["account"] == "chatgpt" for job in jobs)
 
     def refresh_login(self, user: str) -> None:
         """One short Codex call outside the sandbox with the user's writable login, so Codex renews it."""
         home = runs.codex_home(user)
         before = runs.codex_login(home / "auth.json") or {}
-        renewed = False
         try:
             with tempfile.TemporaryDirectory(prefix="codex-refresh-") as folder:
                 done = subprocess.run([CODEX, *REFRESH_COMMAND], cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300,
@@ -761,7 +784,7 @@ class Worker:
         except Exception as exc:  # noqa: BLE001 - a failed refresh is retried later
             log(f"ChatGPT login refresh for {user} failed: {type(exc).__name__}: {exc}")
         finally:
-            self.refreshed[user] = (time.monotonic(), renewed)
+            self.refreshed[user] = time.monotonic()
             self.refreshing.pop(user, None)
 
     def chatgpt_ready(self, job: sqlite3.Row) -> bool:
@@ -775,7 +798,7 @@ class Worker:
         if self.gpt_running(user):
             return False  # refresh only between this user's GPT runs
         last = self.refreshed.get(user)
-        if last is None or (not last[1] and time.monotonic() - last[0] >= REFRESH_INTERVAL):
+        if last is None or time.monotonic() - last >= REFRESH_INTERVAL:
             thread = threading.Thread(target=self.refresh_login, args=(user,), daemon=True)
             self.refreshing[user] = thread
             thread.start()

@@ -7,7 +7,7 @@ export const REMINDER = 'A change should be general — the objective, the work 
 export const NAME_MAX = 40;
 export const NOTE_MAX = 2000;
 export const TEXT_MAX_BYTES = 400 * 1024;
-const NAME_RE = /^[\p{L}\p{N}._ -]+$/u;
+const NAME_RE = /^[A-Za-z0-9._ -]+$/;
 
 export const sha7 = sha => text(sha).slice(0, 7);
 export const isDraft = item => item?.status === 'draft';

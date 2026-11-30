@@ -4,7 +4,7 @@ Run commands from the repository root after reading [AGENTS.md](../../AGENTS.md)
 
 ## Environment
 
-- Python 3.10+ with dependencies in [requirements.txt](requirements.txt) (`openpyxl`, `beautifulsoup4`, `lxml`). Installed versions are recorded in each run's `metadata.json`.
+- Python 3.10+ with dependencies in [requirements.txt](requirements.txt) (`openpyxl`, `beautifulsoup4`). Installed versions are recorded in each run's `metadata.json`.
 - Isolated runs require Linux `bubblewrap` (`bwrap`), `/usr/bin/python3` (for `netbridge.py`), and the relevant provider CLI (`claude`, standalone `codex`, or `agy`) on `PATH` or pinned via `SEC_CLAUDE_BIN`, `SEC_CODEX_BIN`, `SEC_AGY_BIN`.
 - **Credentials (never stored in the repo or run dir):**
   - Claude (`opus`): OAuth token file at `~/.config/sec-extraction/claude-oauth-token` (mode 600, override via `SEC_CLAUDE_OAUTH_TOKEN_FILE`), passed into the sandbox via inherited FD pipe.
@@ -29,10 +29,10 @@ python3 _dev/tools/sandbox/run_model.py launch --provider opus --run-dir _dev/ru
 python3 _dev/tools/sandbox/run_model.py status --runs-dir _dev/runs
 ```
 
-- **Providers, models & defaults** (authoritative table in `sandbox/run_model.py` `MODELS` / `DEFAULT_EFFORT`; cockpit UI subsets live in `cockpit/runs.py`):
-  - `--provider opus`: default `claude-opus-5-5` (`medium`); also `claude-fable-5-2` (plus legacy `claude-opus-5`, `claude-sonnet-5-5`).
-  - `--provider sol`: default `gpt-6.2-sol` (`xhigh`, Fast/`priority` tier); also `gpt-6.2-astra` (`high`), `gpt-6.1-sol` (`xhigh`, Fast), `gpt-6-astra` (`high`), plus legacy `gpt-6-sol`, `gpt-5.6-sol`. Pass `--service-tier priority` for Fast tier or `--service-tier standard` to override a Fast-default model to normal speed.
-  - `--provider agy`: default `gemini-4-neon` (`high`); also `gemini-4-carbon` (`high`, up to `high`), `gemini-4-hydrogen` (`high`).
+- **Providers, models & defaults** (single canonical registry in [models.py](models.py), imported by `sandbox/run_model.py`, `effort_sweep.py`, and `cockpit/runs.py` and served to the cockpit UI; default effort is `high` for every engine):
+  - `--provider opus`: default `claude-opus-5-5`; also `claude-fable-5-2` (`low`–`max`).
+  - `--provider sol`: default `gpt-6.2-sol`; also `gpt-6.2-astra` (plus earlier `gpt-6.1-sol`, `gpt-6-astra`; `low`–`max`). All Codex engines default to standard speed (`--service-tier standard`); pass `--service-tier priority` for Fast tier.
+  - `--provider agy`: default `gemini-4-neon`; also `gemini-4-carbon` (`low`–`high`) and `gemini-4-hydrogen` (`low`–`xhigh`).
 - `prepare` snapshots inputs and hashes; `launch` / `worker` re-verify hashes and run up to `MAX_CONTINUATIONS` (2) resumes if the deliverable is still missing.
 - **Revision mode** (explicit, non-blind): pass `--revise-from <4-sheet.xlsx> --report <findings.md>`.
 - **Tool restrictions:** Claude runs with `Bash,Read,Write` only (`CLAUDE_ENV` disables refusal fallback and telemetry); Codex disables connectors/web/browser/subagents; Antigravity mounts a read-only `PreToolUse` allowlist hook (`sandbox/agy_hook.py`) and audits the event stream on exit.
@@ -61,15 +61,17 @@ python3 _dev/tools/compare_alex.py <ledger.xlsx> --out <new-dir> [--deal <deal>]
 - `review_list.py` builds the human must-flag review queue (shared with the cockpit Review tab).
 - `compare_alex.py` reads `ref/` for post-hoc evaluation only — never run where an extraction session can see its output.
 
-## Filing inputs
+## Filing inputs & storage contract
 
 ```bash
-python3 _dev/tools/fetch_filing.py <deal> [--force]
-python3 _dev/tools/fetch_filing.py --verify
+python3 _dev/tools/fetch_filing.py <deal> [--dir <folder>] [--force]
+python3 _dev/tools/fetch_filing.py --verify [--dir <folder>]
 python3 _dev/tools/fetch_filing.py --list <name>
 ```
 
-`fetch_filing.py` downloads an EDGAR filing into `raw_filing/` and records it in `MANIFEST.csv` (selecting the offer-to-purchase exhibit for SC TO-T). `--verify` checks **all** manifest entries against EDGAR and exits without fetching a named deal. `make_seed.py` rebuilds `ref/seed.csv` from identifying columns only.
+- **Tracked repository filings (`raw_filing/`):** 8 sample filings + `MANIFEST.csv` kept in Git for standalone checking.
+- **Cockpit-added filings (`_dev/cockpit/state/filings/<slug>/`):** Stored byte-for-byte with SHA-256 metadata in SQLite `added_deals` and backed up nightly by `cockpit/backup.py` (which dereferences regular-file symlinks in `filings/`).
+- **External / RDSS storage (`SEC_FILINGS_DIR` or `/mnt/rdss/austin/data/sec-auction/sec_filings`):** Pass `--dir` to `fetch_filing.py` for bulk downloads, or set `SEC_FILINGS_DIR` so cockpit-added filings write bytes externally (symlinked from `_dev/cockpit/state/filings/<deal>/` so `backup.py` still dereferences and backs them up) and lookup caches write to `SEC_FILINGS_DIR/.lookups/`. `sandbox/run_model.py --filing-dir` accepts `raw_filing/`, `_dev/cockpit/state/filings/<deal>/`, `SEC_FILINGS_DIR`, and RDSS while blocking `ref/`. `make_seed.py` rebuilds `ref/seed.csv` from identifying columns only.
 
 ## Verification
 

@@ -47,20 +47,28 @@ export function pickRows(order, picked, anchor, uid, extend = false) {
 
 // Stage the values on the given events: an unsaved new event takes them in its insert, the rest in one bulk_update.
 export function stageBulk(ops, uids, values) {
-  const next = structuredClone(ops), stable = [];
+  let next = structuredClone(ops);
+  const stable = [];
   for (const uid of uids) {
     const insert = next.find(op => op.type === 'insert' && op.client_uid === uid);
-    if (insert) Object.assign(insert.values, values); else stable.push(uid);
+    if (insert) {
+      Object.assign(insert.values, values);
+      next = next.filter(op => !(op.type === 'review' && op.uid === uid && op.status === 'reviewed'));
+    } else {
+      stable.push(uid);
+    }
   }
   if (stable.length) next.push({ type: 'bulk_update', sheet: 'Deal ledger', uids: stable, values: { ...values } });
   return next;
 }
 
-// The staged update that a field edit extends: the record's last update, unless a bulk_update staged after it covers
-// the record. The server applies operations in order, so the edit must then follow the bulk one as a new update.
+// The staged update that a field edit extends: the record's last update, unless a bulk_update or review
+// operation staged after it covers the record. The server applies operations in order, so a later edit must
+// follow an intervening bulk_update or review mark as a new update.
 export function updateToExtend(ops, sheet, uid) {
   for (let i = ops.length - 1; i >= 0; i--) {
     const op = ops[i];
+    if (op.type === 'review' && op.uid === uid) return null;
     if (op.type === 'bulk_update' && op.sheet === sheet && op.uids.includes(uid)) return null;
     if (op.type === 'update' && op.sheet === sheet && op.uid === uid) return op;
   }

@@ -141,7 +141,7 @@ export default function InstructionsPage({ session, onDirtyChange }) {
     act({ action: 'default', id: item.id }, data => { if (data?.items) setList(data); else loadList(); loadDetail(item.id); });
   }
   async function publish(name, note) {
-    return act({ action: 'publish', id: item.id, name, note }, data => { applyDetail(data); setPublishing(false); loadList(); });
+    return act({ action: 'publish', id: item.id, name, note, base_sha256: item.sha256 }, data => { applyDetail(data); setPublishing(false); loadList(); });
   }
 
   const items = orderInstructions(list?.items);

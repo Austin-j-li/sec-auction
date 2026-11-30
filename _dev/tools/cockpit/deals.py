@@ -3,7 +3,9 @@
 The server reads only the seed's identifying columns and never touches the network:
 a lookup is a job the worker runs (`run_lookup`), which fetches the filing's complete
 submission from EDGAR and caches it. Adding a deal cuts the chosen document from that
-cached submission, byte for byte, into `_dev/cockpit/state/filings/<slug>/`.
+cached submission, byte for byte, into `_dev/cockpit/state/filings/<slug>/` (or into
+`SEC_FILINGS_DIR/<slug>/`, symlinked from `_dev/cockpit/state/filings/<slug>/` so
+backups dereference and preserve the bytes).
 """
 from __future__ import annotations
 
@@ -11,6 +13,7 @@ import csv
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import sqlite3
@@ -71,11 +74,22 @@ class Deals:
 
     # ---- paths and reads -------------------------------------------------------
 
+    def external_filings_dir(self) -> Path | None:
+        override = os.environ.get("SEC_FILINGS_DIR")
+        if not override:
+            return None
+        resolved = Path(override).expanduser().resolve()
+        return None if resolved == (self.state / "filings").resolve() else resolved
+
     def filing_path(self, row: dict[str, Any] | sqlite3.Row) -> Path:
         return self.state / "filings" / row["slug"] / row["file"]
 
+    def lookup_dir(self) -> Path:
+        external = self.external_filings_dir()
+        return external / ".lookups" if external else self.state / "lookups"
+
     def lookup_path(self, job_id: str) -> Path:
-        return self.state / "lookups" / f"{job_id}.txt"
+        return self.lookup_dir() / f"{job_id}.txt"
 
     def added(self, slug: str | None = None) -> list[dict[str, Any]]:
         """Added deals, oldest first (or the one named). Reads never create the database."""
@@ -244,12 +258,12 @@ class Deals:
                 "sha256": hashlib.sha256(submission).hexdigest(), "bytes": len(submission)}
 
     def prune_lookups(self) -> None:
-        folder = self.state / "lookups"
-        if not folder.is_dir():
-            return
-        for path in folder.glob("*.txt"):
-            if _old(dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()):
-                path.unlink(missing_ok=True)
+        for folder in {self.state / "lookups", self.lookup_dir()}:
+            if not folder.is_dir():
+                continue
+            for path in folder.glob("*.txt"):
+                if _old(dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()):
+                    path.unlink(missing_ok=True)
 
     # ---- adding ----------------------------------------------------------------
 
@@ -285,18 +299,25 @@ class Deals:
                "seed_deal": seed["deal"] if seed else None, "index_url": result["index_url"], "source_url": result["source_url"],
                "document": document, "fetched_utc": (found["ended_at"] or _now()), "bytes": len(content),
                "sha256": hashlib.sha256(content).hexdigest(), "added_by": user, "added_at": _now()}
-        path = self.filing_path(row)
+        link_path = self.filing_path(row)
+        external = self.external_filings_dir()
+        target_path = (external / slug / row["file"]) if external else link_path
         conn = self.workspace._connect(write=True)
-        created = False
+        created_target = False
+        created_link = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             if slug in self.workspace.catalog()["deals"] or conn.execute("SELECT 1 FROM added_deals WHERE slug=?", (slug,)).fetchone():
                 raise Conflict(f"a deal named {slug} is already in the cockpit")
-            if path.parent.exists():
+            if link_path.parent.exists() or (external and target_path.parent.exists()):
                 raise Conflict(f"a filing folder for {slug} already exists")
-            path.parent.mkdir(parents=True)
-            created = True
-            fetch_filing.atomic_write(path, content)
+            target_path.parent.mkdir(parents=True)
+            created_target = True
+            fetch_filing.atomic_write(target_path, content)
+            if external:
+                link_path.parent.mkdir(parents=True)
+                created_link = True
+                link_path.symlink_to(target_path)
             conn.execute(f"INSERT INTO added_deals ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
             from cockpit import trace
             source = f"the seed ({seed['deal']})" if seed else "a pasted link"
@@ -304,8 +325,10 @@ class Deals:
             conn.commit()
         except Exception:
             conn.rollback()
-            if created:
-                shutil.rmtree(path.parent, ignore_errors=True)
+            if created_link:
+                shutil.rmtree(link_path.parent, ignore_errors=True)
+            if created_target:
+                shutil.rmtree(target_path.parent, ignore_errors=True)
             raise
         finally:
             conn.close()

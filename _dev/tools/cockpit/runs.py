@@ -17,6 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+import models
 from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now, add_column
 
 SCHEMA = (
@@ -28,29 +29,12 @@ SCHEMA = (
 )
 USERS = ("austin", "alex", "local")
 NAMES = {"austin": "Austin", "alex": "Alex", "local": "Local"}
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
-AGY_EFFORTS = ("low", "medium", "high", "xhigh")
-MODEL = "claude-opus-5-5"
-ENGINE = "Opus 5.5"
-# Extraction engines. "provider" is the runner's transport: "opus" drives Claude Code, "sol" Codex,
-# and "agy" Antigravity CLI. "account" is whose plan pays: Claude, ChatGPT, or Antigravity (Google AI).
-# Austin, 8 Oct 2026: GPT-6-Sol is no longer offered, and Sol runs on the Fast (priority) tier.
-SOL_FAST_NOTE = "Runs on the Fast (priority) tier: about twice as fast, and it uses more of your ChatGPT plan."
-CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."
-ENGINES = {
-    "opus55": {"label": "Opus 5.5", "name": "Claude Opus 5.5", "provider": "opus", "model": "claude-opus-5-5", "account": "claude", "group": "claude", "legacy": False, "fast_mode": None, "efforts": EFFORTS, "default_effort": "medium", "experimental": False, "note": None},
-    "fable52": {"label": "Fable 5.2", "name": "Claude Fable 5.2", "provider": "opus", "model": "claude-fable-5-2", "account": "claude", "group": "claude", "legacy": False, "fast_mode": None, "efforts": EFFORTS, "default_effort": "medium", "experimental": False, "note": None},
-    "sol62": {"label": "GPT-6.2-Sol", "name": "GPT-6.2-Sol", "provider": "sol", "model": "gpt-6.2-sol", "account": "chatgpt", "group": "chatgpt", "legacy": False, "fast_mode": "always", "efforts": EFFORTS, "default_effort": "medium", "experimental": False, "note": SOL_FAST_NOTE},
-    "astra62": {"label": "GPT-6.2-Astra", "name": "GPT-6.2-Astra", "provider": "sol", "model": "gpt-6.2-astra", "account": "chatgpt", "group": "chatgpt", "legacy": False, "fast_mode": "optional", "efforts": EFFORTS, "default_effort": "high", "experimental": False, "note": None},
-    "neon4": {"label": "Gemini 4 Neon", "name": "Gemini 4 Neon", "provider": "agy", "model": "gemini-4-neon", "account": "antigravity", "group": "antigravity", "legacy": False, "fast_mode": None, "efforts": AGY_EFFORTS, "default_effort": "high", "experimental": False, "note": None},
-    "carbon4": {"label": "Gemini 4 Carbon", "name": "Gemini 4 Carbon", "provider": "agy", "model": "gemini-4-carbon", "account": "antigravity", "group": "antigravity", "legacy": False, "fast_mode": None, "efforts": ("low", "medium", "high"), "default_effort": "high", "experimental": False, "note": CARBON_NOTE},
-    "hydrogen4": {"label": "Gemini 4 Hydrogen", "name": "Gemini 4 Hydrogen", "provider": "agy", "model": "gemini-4-hydrogen", "account": "antigravity", "group": "antigravity", "legacy": False, "fast_mode": None, "efforts": AGY_EFFORTS, "default_effort": "high", "experimental": False, "note": None},
-    "sol61": {"label": "GPT-6.1-Sol", "name": "GPT-6.1-Sol", "provider": "sol", "model": "gpt-6.1-sol", "account": "chatgpt", "group": "chatgpt", "legacy": True, "fast_mode": "always", "efforts": EFFORTS, "default_effort": "medium", "experimental": False, "note": SOL_FAST_NOTE},
-    "astra6": {"label": "GPT-6-Astra", "name": "GPT-6-Astra", "provider": "sol", "model": "gpt-6-astra", "account": "chatgpt", "group": "chatgpt", "legacy": True, "fast_mode": "optional", "efforts": EFFORTS, "default_effort": "high", "experimental": False, "note": None},
-}
-DEFAULT_ENGINE = "opus55"  # Austin, 26 Sep 2026: Opus 5.5 medium is the main extractor again.
-LEGACY_ENGINE = "opus55"  # Jobs recorded before engine selection existed remain Claude jobs.
-DEFAULT_EFFORT = {ident: engine["default_effort"] for ident, engine in ENGINES.items()}
+EFFORTS = models.EFFORTS
+AGY_EFFORTS = models.AGY_EFFORTS
+ENGINES = models.ENGINES
+DEFAULT_ENGINE = models.DEFAULT_ENGINE
+LEGACY_ENGINE = models.LEGACY_ENGINE
+DEFAULT_EFFORT = models.DEFAULT_EFFORT
 ACTIVE = ("queued", "preparing", "running", "checking", "importing")
 CONNECT_ACTIVE = ("queued", "waiting_for_code", "completing")
 CHATGPT_CONNECT_ACTIVE = ("queued", "waiting_for_approval")
@@ -268,7 +252,7 @@ class Runs:
             return {"user": user, "claude": {"connected": connected, "connected_at": found[0]["connected_at"] if connected else None,
                                               "expires_at": found[0]["expires_at"] if connected else None, "plan_usage": plan}, "connect": connect,
                     "chatgpt": gpt, "chatgpt_connect": gpt_connect, "antigravity": agy, "antigravity_connect": agy_connect,
-                    "engines": engines, "parallel_limits": dict(CAPS)}
+                    "engines": engines, "default_engine": DEFAULT_ENGINE, "parallel_limits": dict(CAPS)}
         finally:
             if conn: conn.close()
 
@@ -394,6 +378,15 @@ class Runs:
         finally:
             if conn: conn.close()
 
+    def active_jobs_all(self) -> dict[str, int]:
+        """Active extraction count per deal slug in one query, for GET /api/deals."""
+        conn = self.workspace._connect()
+        try:
+            rows = _rows(conn, f"SELECT slug, COUNT(*) AS n FROM jobs WHERE kind='extract' AND slug IS NOT NULL AND state IN ({','.join('?' * len(ACTIVE))}) GROUP BY slug", ACTIVE)
+            return {row["slug"]: row["n"] for row in rows}
+        finally:
+            if conn: conn.close()
+
     def job_action(self, slug: str, user: str, request: dict[str, Any]) -> dict[str, Any]:
         self.workspace.item(slug)
         action = request.get("action") if isinstance(request, dict) else None
@@ -412,9 +405,10 @@ class Runs:
                 effort, minutes = request.get("effort", DEFAULT_EFFORT[engine_id]), request.get("timeout_minutes", 90)
                 if effort not in engine["efforts"]: raise WorkspaceError("invalid effort")
                 if type(minutes) is not int or not 10 <= minutes <= 360: raise WorkspaceError("time limit must be 10 to 360 minutes")
-                service_tier = request.get("service_tier")
-                if service_tier not in (None, "priority") or (service_tier and engine["fast_mode"] not in ("always", "optional")):
-                    raise WorkspaceError("Fast service applies only to supported ChatGPT engines")
+                try:
+                    service_tier = models.normalize_service_tier(engine["provider"], request.get("service_tier"))
+                except ValueError as exc:
+                    raise WorkspaceError("Fast service applies only to supported ChatGPT engines") from exc
                 if engine["fast_mode"] == "always":
                     service_tier = "priority"
                 if engine["account"] == "claude" and (not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='claude'", (user,)).fetchone() or not token_path(user).is_file()):

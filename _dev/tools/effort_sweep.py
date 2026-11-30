@@ -30,6 +30,7 @@ import time
 from openpyxl import load_workbook
 
 import check_lean
+import models
 from sandbox import run_model
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -43,8 +44,9 @@ FINISHED = ("completed", "failed", "timed_out")
 # run of them (a usage limit, an outage, expired credentials) stops the sweep.
 RETRYABLE = ("provider_exit", "provider_error", "worker_error")
 MAX_CONSECUTIVE_RETRYABLE = 3
-# List prices per million tokens, used to reprice every Claude cell by one formula. Codex reports
-# no cost, and a GPT subscription price per token is not published, so Sol cells are not priced.
+# List prices per million tokens, used to reprice Claude cells with published API rates.
+# Retired Claude rows stay here only so older sweep receipts can still be summarized.
+# Codex and Antigravity report no per-token API cost, and models without published rates stay None.
 PRICES = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_1h": 8.0, "cache_write_5m": 5.0},
     "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_write_1h": 10.0, "cache_write_5m": 6.25},
@@ -100,17 +102,12 @@ def plan(args: argparse.Namespace) -> None:
     for spec in args.arms:
         provider, _, rest = spec.partition(":")
         model, _, effort = rest.rpartition(":")
-        if (provider not in BINARY_ENV or model not in run_model.MODELS[provider]
-                or effort not in run_model.allowed_efforts(provider, model)):
+        if (provider not in BINARY_ENV or model not in models.MODELS[provider]
+                or effort not in models.allowed_efforts(provider, model)):
             unknown.append(spec)
             continue
         requested_tier = getattr(args, "service_tier", None)
-        if provider != "sol":
-            service_tier = None
-        elif requested_tier == "standard":
-            service_tier = None
-        else:
-            service_tier = requested_tier or run_model.SERVICE_TIER.get(model)
+        service_tier = models.normalize_service_tier(provider, requested_tier) if provider == "sol" else None
         arms.append({"arm": f"{model.removeprefix('claude-')}-{effort}", "provider": provider,
                      "model": model, "effort": effort, "service_tier": service_tier})
     if unknown or not arms:

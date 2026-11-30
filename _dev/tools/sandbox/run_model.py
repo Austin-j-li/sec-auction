@@ -28,10 +28,15 @@ PROJECT = BASE.parents[2]
 if str(BASE.parent) not in sys.path:
     sys.path.insert(0, str(BASE.parent))
 
+import models  # noqa: E402
 import schema  # noqa: E402
+from sandbox import agy_hook  # noqa: E402
+
 HOME_HOST = Path.home()
-SANDBOX_HOME = Path("/home/uctpiaj")
+SANDBOX_USER = os.environ.get("USER") or HOME_HOST.name or "sandbox"
+SANDBOX_HOME = Path("/home") / SANDBOX_USER
 WORK = SANDBOX_HOME / "work"
+RDSS_FILINGS = Path("/mnt/rdss/austin/data/sec-auction/sec_filings")
 INSTRUCTION_NAME = "SEC_Deal_Ledger_Extraction_Instruction.md"
 CODEX_BIN = Path(os.environ.get("SEC_CODEX_BIN") or shutil.which("codex") or "/missing/codex").resolve()
 CODEX_RELEASE = CODEX_BIN.parent.parent
@@ -49,36 +54,10 @@ CODEX_AUTH_FILE = Path(os.environ["SEC_CODEX_AUTH_FILE"]) if os.environ.get("SEC
 # The Antigravity OAuth token copied into ephemeral sandbox state for an agy run.
 # Unset means the host login, ~/.gemini/antigravity-cli/antigravity-oauth-token.
 AGY_AUTH_FILE = Path(os.environ["SEC_AGY_AUTH_FILE"]) if os.environ.get("SEC_AGY_AUTH_FILE") else None
-# Models and effort levels each provider may be prepared with. The first model is the default.
-# "opus" is the Claude transport (Opus, Fable and Sonnet); "sol" is the Codex transport (Sol and Astra);
-# "agy" is the Antigravity CLI transport (Gemini 4 Neon, Carbon and Hydrogen).
-MODELS = {
-    "sol": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol"),
-    "opus": ("claude-opus-5-5", "claude-fable-5-2", "claude-opus-5", "claude-sonnet-5-5"),
-    "agy": ("gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"),
-}
-# Codex's "ultra" level delegates to subagents automatically, so it is not offered.
-EFFORTS = {
-    "sol": ("low", "medium", "high", "xhigh", "max"),
-    "opus": ("low", "medium", "high", "xhigh", "max"),
-    "agy": ("low", "medium", "high", "xhigh"),
-}
-MODEL_EFFORTS = {
-    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
-    "gemini-4-carbon": ("low", "medium", "high"),
-    "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
-}
-DEFAULT_EFFORT = {"sol": "xhigh", "opus": "medium", "agy": "high"}  # Opus 5.5 at medium is the project's default extraction
-MODEL_DEFAULT_EFFORT = {
-    "gpt-6-astra": "high",
-    "gpt-6.2-astra": "high",
-    "gemini-4-neon": "high",
-    "gemini-4-carbon": "high",
-    "gemini-4-hydrogen": "high",
-}
-# Codex service tier per model. Austin, 8 Oct 2026: Sol always runs on the Fast tier, "priority"
-# in the model list (more plan usage). Astra uses the account default (standard).
-SERVICE_TIER = {model: "priority" for model in MODELS["sol"] if model.endswith("-sol")}
+# Canonical engine/model/effort/tier registry lives in _dev/tools/models.py.
+MODELS = models.MODELS
+EFFORTS = models.PROVIDER_EFFORTS
+allowed_efforts = models.allowed_efforts
 # Claude Code settings for every Opus run. A classifier refusal fails the run instead of switching
 # models; the prompt-cache lifetime stays the subscription default; and the "user hasn't heard
 # from you" reminder never fires, since no one reads a sandboxed run while it works. A response may
@@ -137,12 +116,7 @@ AGY_SANDBOX = Path("/opt/agy")
 AGY_HOOK = BASE / "agy_hook.py"
 AGY_HOOK_SANDBOX = "/opt/sec-agy-hook.py"
 AGY_SETTINGS_SANDBOX = "/opt/sec-agy-settings.json"
-AGY_ALLOWED_TOOLS = frozenset({
-    "view_file", "read_file", "view_file_outline", "view_code_item",
-    "list_dir", "find_by_name", "grep_search", "codebase_search",
-    "write_to_file", "write_file", "replace_file_content", "multi_replace_file_content", "edit_file",
-    "run_command", "command_status", "send_command_input", "manage_task",
-})
+AGY_ALLOWED_TOOLS = agy_hook.ALLOWED_TOOLS
 AGY_SETTINGS = {
     "disableSlashCommands": True,
     "enableTerminalSandbox": False,
@@ -150,7 +124,6 @@ AGY_SETTINGS = {
     "artifactReviewPolicy": "always-proceed",
     "permissions": {"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]},
 }
-MINIFORGE = HOME_HOST / "miniforge3"  # Ubuntu laptop; absent on the VM, where system Python is used
 import openpyxl as _openpyxl
 PYLIB_HOST = Path(_openpyxl.__file__).resolve().parents[1]  # site-packages that holds openpyxl
 PYLIB = Path("/opt/pylib")
@@ -162,9 +135,35 @@ RUNS = PROJECT / "_dev" / "runs"
 _PROVIDER = {"pgid": None, "cancelled": False}
 
 
-def allowed_efforts(provider: str, model: str) -> tuple[str, ...]:
-    """Effort levels supported for this provider and model."""
-    return MODEL_EFFORTS.get(model, EFFORTS[provider])
+def _filing_roots() -> list[Path]:
+    roots = [(PROJECT / "raw_filing").resolve(), (PROJECT / "_dev/cockpit/state/filings").resolve()]
+    env_dir = os.environ.get("SEC_FILINGS_DIR")
+    if env_dir:
+        roots.append(Path(env_dir).resolve())
+    if RDSS_FILINGS.exists():
+        roots.append(RDSS_FILINGS.resolve())
+    return roots
+
+
+def allowed_filing_dir(path: Path) -> bool:
+    """True when `path` resolves to raw_filing/, state/filings/<deal>/, or an RDSS/SEC_FILINGS_DIR folder."""
+    resolved = path.resolve()
+    ref_root = (PROJECT / "ref").resolve()
+    if resolved == ref_root or ref_root in resolved.parents:
+        return False
+    raw_root, cockpit_root, *extra_roots = _filing_roots()
+    if resolved == raw_root or resolved.parent == cockpit_root:
+        return True
+    return any(resolved == root or root in resolved.parents for root in extra_roots)
+
+
+def allowed_filing_file(path: Path) -> bool:
+    """True when the resolved filing target stays inside an allowed filing root and outside ref/."""
+    resolved = path.resolve()
+    ref_root = (PROJECT / "ref").resolve()
+    if resolved == ref_root or ref_root in resolved.parents:
+        return False
+    return any(root in resolved.parents for root in _filing_roots())
 
 
 def now_iso() -> str:
@@ -189,7 +188,7 @@ def write_json(path: Path, value: object) -> None:
 def library_versions() -> dict[str, str | None]:
     """Installed versions of the pinned libraries the extracting agent can import."""
     versions: dict[str, str | None] = {}
-    for name in ("openpyxl", "beautifulsoup4", "lxml"):
+    for name in ("openpyxl", "beautifulsoup4"):
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -469,16 +468,16 @@ def prepare(args: argparse.Namespace) -> None:
     if args.revise_from and (not Path(args.revise_from).is_file() or not Path(args.report).is_file()):
         raise SystemExit("revision workbook or findings report is missing")
     revised_schema = revision_schema(Path(args.revise_from)) if args.revise_from else None
-    model = args.model or MODELS[args.provider][0]
-    effort = args.effort or MODEL_DEFAULT_EFFORT.get(model, DEFAULT_EFFORT[args.provider])
+    model = args.model or models.default_model(args.provider)
+    effort = args.effort or models.default_effort(args.provider, model)
     efforts = allowed_efforts(args.provider, model) if model in MODELS[args.provider] else EFFORTS[args.provider]
     if model not in MODELS[args.provider] or effort not in efforts:
         raise SystemExit(f"{args.provider} runs one of {', '.join(MODELS[args.provider])} "
                          f"(effort {', '.join(efforts)} for {model})")
-    service_tier = getattr(args, "service_tier", None)
-    if service_tier is not None and (args.provider != "sol" or service_tier not in ("priority", "standard")):
-        raise SystemExit("--service-tier priority or standard applies only to Codex runs")
-    service_tier = None if service_tier == "standard" else (service_tier or SERVICE_TIER.get(model))
+    try:
+        service_tier = models.normalize_service_tier(args.provider, getattr(args, "service_tier", None))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     timeout = TIMEOUT_SECONDS if args.timeout_minutes is None else args.timeout_minutes * 60
     if not TIMEOUT_BOUNDS[0] <= timeout <= TIMEOUT_BOUNDS[1]:
         raise SystemExit("--timeout-minutes must be between 10 and 360")
@@ -486,13 +485,14 @@ def prepare(args: argparse.Namespace) -> None:
     if run_dir.exists() and any(run_dir.iterdir()):
         raise SystemExit(f"refusing to overwrite non-empty run directory: {run_dir}")
     instruction_src = Path(args.instruction).resolve() if args.instruction else PROJECT / INSTRUCTION_NAME
-    filing_dir = Path(args.filing_dir).resolve() if args.filing_dir else (PROJECT / "raw_filing").resolve()
-    added = PROJECT / "_dev/cockpit/state/filings"
-    if filing_dir != (PROJECT / "raw_filing").resolve() and filing_dir.parent != added.resolve():
-        raise SystemExit("--filing-dir must be raw_filing/ or a deal folder in _dev/cockpit/state/filings/")
-    filing_src = filing_dir / args.filing
+    filing_dir_input = Path(args.filing_dir) if args.filing_dir else (PROJECT / "raw_filing")
+    if not allowed_filing_dir(filing_dir_input):
+        raise SystemExit("--filing-dir must be raw_filing/, a deal folder in _dev/cockpit/state/filings/, or an RDSS/SEC_FILINGS_DIR folder")
+    filing_src = filing_dir_input.resolve() / args.filing
     if not instruction_src.is_file() or not filing_src.is_file():
         raise SystemExit("instruction or filing source is missing")
+    if not allowed_filing_file(filing_src):
+        raise SystemExit("filing symlink target is outside allowed filing directories")
 
     input_dir = run_dir / "input"
     raw_dir = input_dir / "raw_filing"
@@ -594,7 +594,7 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
         "--ro-bind", str(filing), f"{work}/raw_filing/{filing.name}",
         "--bind", str(output), f"{work}/extraction",
         "--setenv", "HOME", h,
-        "--setenv", "USER", "uctpiaj",
+        "--setenv", "USER", SANDBOX_USER,
         "--setenv", "LANG", "C.UTF-8",
         "--setenv", "TMPDIR", "/tmp",
         "--ro-bind", str(PYLIB_HOST), str(PYLIB),
@@ -610,10 +610,7 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
     for certs in ["/etc/ca-certificates", "/etc/pki", "/etc/crypto-policies"]:  # Debian and Red Hat layouts
         if Path(certs).exists():
             command += ["--ro-bind", certs, certs]
-    if MINIFORGE.is_dir():
-        command += ["--ro-bind", str(MINIFORGE), str(MINIFORGE), "--setenv", "PATH", f"{MINIFORGE}/bin:/usr/bin:/bin"]
-    else:
-        command += ["--setenv", "PATH", "/usr/bin:/bin"]
+    command += ["--setenv", "PATH", "/usr/bin:/bin"]
     report = run_dir / "input" / REPORT_NAME
     if metadata.get("mode") == "revise":
         if not report.is_file():
@@ -763,7 +760,7 @@ def provider_command(run_dir: Path, provider: str, metadata: dict,
     if provider == "sol":
         codex = CODEX_SANDBOX / "bin/codex"
         disabled = [part for feature in CODEX_DISABLED_FEATURES for part in ("--disable", feature)]
-        tier = metadata.get("service_tier", SERVICE_TIER.get(model))
+        tier = metadata.get("service_tier")
         fast = ["-c", f'service_tier="{tier}"', "--enable", "fast_mode"] if tier else []
         return [
             str(codex), "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
@@ -1267,12 +1264,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir", required=True)
     p.add_argument("--deal", required=True)
     p.add_argument("--filing", required=True)
-    p.add_argument("--filing-dir", help="folder holding the filing: raw_filing/ (default) or a cockpit deal folder in _dev/cockpit/state/filings/")
+    p.add_argument("--filing-dir", help="folder holding the filing: raw_filing/ (default), _dev/cockpit/state/filings/<deal>/, or an RDSS/SEC_FILINGS_DIR folder")
     p.add_argument("--instruction", help="candidate instruction file to test (default: the working instruction)")
     p.add_argument("--model", help="model to run (default: claude-opus-5-5 for opus, gpt-6.2-sol for sol, gemini-4-neon for agy)")
-    p.add_argument("--effort", help="effort: low, medium, high, xhigh or max (model-dependent; default: Claude medium, Astra/Antigravity high, Sol xhigh)")
+    p.add_argument("--effort", help="effort: low, medium, high, xhigh or max (model-dependent; default: high)")
     p.add_argument("--service-tier", choices=["priority", "standard"],
-                   help="service tier for this Codex run ('priority' for Fast, 'standard' for normal speed)")
+                   help="service tier for this Codex run ('standard' default, or 'priority' for Fast)")
     p.add_argument("--timeout-minutes", type=int, help="wall-clock limit for the run, 10-360 (default: 90)")
     p.add_argument("--revise-from", help="finished workbook to revise (revision pass)")
     p.add_argument("--report", help="checker findings in plain text, required with --revise-from")

@@ -127,23 +127,32 @@ function RecordForm({ sheet, columns, row, choices, editable, onEdit, dirtyField
   const ordered = columns.includes(EVIDENCE_FIELD) ? [EVIDENCE_FIELD, ...columns.filter(field => field !== EVIDENCE_FIELD)] : columns;
   return <div className="field-grid">
     {ordered.map(field => {
-      const rawChoices = choices?.[field] || choices?.[sheet]?.[field];
+      const rawChoices = sheet === 'Deal facts' && field === 'Value'
+        ? choices?.[row.field]
+        : (choices?.[field] || choices?.[sheet]?.[field]);
       const options = Array.isArray(rawChoices) ? rawChoices : null;
       const value = text(values[field]);
       const isDate = DATE_FIELDS.has(field);
       const isNumber = NUMERIC_FIELDS.has(field) && field !== '#' && field !== 'Round';
       const isEvidence = field === EVIDENCE_FIELD;
-      const isLong = LONG_FIELDS.has(field) || value.length > 140;
+      const isReviewerNote = field === 'Reviewer note';
+      const isLong = !options && (LONG_FIELDS.has(field) || value.length > 140);
       const dirty = Boolean(dirtyFields?.has(field));
       const hint = field === 'Count' ? 'Counts whole-company bidder units. Leave blank when the event has no bidder count or the figure is qualified.'
         : field === 'Sort date' ? 'Excel date used to order events.'
         : isEvidence ? 'Exact source wording and printed page; select filing text to fill.'
+        : isReviewerNote ? 'Reserved empty by the checker; use Comments below for review discussion.'
         : undefined;
       const change = (_, data) => onEdit(sheet, row.uid, field, data.value);
       const control = listControl(field, value, options, modes.get(field));
       const offList = control === 'select' ? offListValue(value, options) : null;
       let input, picker = null;
-      if (control === 'select') {
+      if (isReviewerNote) {
+        input = <Textarea value={value} disabled resize="none" className="resizable-textarea" rows={2}/>;
+        if (editable && value) {
+          picker = <Button appearance="subtle" className="link-button" onClick={() => onEdit(sheet, row.uid, field, '')}>Clear reviewer note</Button>;
+        }
+      } else if (control === 'select') {
         input = <Select value={value} disabled={!editable} onChange={(event, data) => data.value === OTHER ? setMode(field, 'other') : change(event, data)}>
           {offList && <option value={offList}>{offList} (not on the list)</option>}
           <option value="">Blank</option>

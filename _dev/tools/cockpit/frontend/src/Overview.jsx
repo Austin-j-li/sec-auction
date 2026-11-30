@@ -9,6 +9,7 @@ import { liveCheckText } from './runs';
 
 function CheckLine({ check }) {
   if (!check) return null;
+  if (check.status === 'unreadable') return <small className="mono tone-error">Unreadable</small>;
   const errors = check.errors ?? 0, warnings = check.warnings ?? 0;
   return <small className="mono" title={liveCheckText(check)}>
     {errors > 0
@@ -94,8 +95,8 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
             <td className="number mono">{item.rounds ?? '—'}</td>
             <td className="number mono">{item.questions ?? '—'}</td>
             <td>
-              <span className="mono">{item.quotes_total != null ? `${item.quotes_located ?? 0} / ${item.quotes_total} quotes located` : '—'}</span>
-              <CheckLine check={item.check}/>
+              <span className="mono">{item.quotes_total != null ? (item.quotes_located != null ? `${item.quotes_located} / ${item.quotes_total} quotes located` : count(item.quotes_total, 'quote')) : '—'}</span>
+              {item.check ? <CheckLine check={item.check}/> : (!item.pending && item.working_revision > 0 && <small className="mono">Open to check</small>)}
             </td>
             <td>
               <span className={`status-text${item.deal_review?.edited_since && item.deal_review.status === 'reviewed' ? ' tone-warning' : ''}`}>{item.deal_review ? reviewText(item.deal_review) : item.review_status || 'unreviewed'}</span>

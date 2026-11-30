@@ -83,7 +83,7 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
   const currentEngines = engines.filter(item => !item.legacy);
   const earlierEngines = engines.filter(item => item.legacy);
   const visibleEngines = showEarlier ? engines : currentEngines;
-  const engine = pickEngine(visibleEngines, engineId);
+  const engine = pickEngine(visibleEngines, engineId, account?.default_engine);
   const items = orderInstructions(instructions?.items);
   const instruction = items.find(item => item.id === instructionId) || items.find(item => item.id === defaultInstructionId(instructions)) || items[0] || null;
   // Once the account arrives, settle on an engine and its default effort.
@@ -109,7 +109,7 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
   function toggleEarlier(checked) {
     setShowEarlier(checked);
     if (!checked && engine?.legacy) {
-      const fallback = pickEngine(currentEngines);
+      const fallback = pickEngine(currentEngines, null, account?.default_engine);
       if (fallback) {
         setEngineId(fallback.id);
         setEffort(current => effortFor(fallback, current));

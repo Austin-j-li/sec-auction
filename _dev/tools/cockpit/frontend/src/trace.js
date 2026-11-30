@@ -9,8 +9,8 @@ export const SESSION_GAP_MS = 30 * 60 * 1000;
 export const EDIT_KINDS = new Set(['revision', 'restore', 'rebase']);
 export const RUN_KINDS = new Set(['extraction', 'extraction_failed']);
 export const VERSION_KINDS = new Set(['hide', 'unhide']);
-// Hiding or unhiding the deal itself: nothing further to open inside the deal.
-export const DEAL_KINDS = new Set(['hide_deal', 'unhide_deal', 'deal_review']);
+// Deal-level metadata events: nothing further to open inside the deal.
+export const DEAL_KINDS = new Set(['deal_added', 'hide_deal', 'unhide_deal', 'deal_review']);
 // Account-wide instruction events (slug ""): they open the Instructions page, not a deal.
 export const INSTRUCTION_KINDS = new Set(['instruction_draft', 'instruction_published', 'instruction_default']);
 export const COMMENT_KINDS = new Set(['comment', 'reply']);

@@ -119,19 +119,32 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
         return []
     try:
         return conn.execute(query, params).fetchall()
-    except sqlite3.OperationalError:
-        return []
+    except sqlite3.OperationalError as exc:
+        if str(exc).startswith("no such table:"):
+            return []
+        raise
+
+
+def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None) -> dict[str, Any]:
+    if row is None or row["status"] is None:
+        return {"status": "in_review" if current > last_rebase else "unreviewed", "revision": None, "actor": None, "at": None, "current_revision": current, "edited_since": False}
+    return {"status": row["status"], "revision": row["revision"], "actor": row["actor"], "at": row["at"], "current_revision": current, "edited_since": current != row["revision"]}
+
+
+def _deal_reviews(conn: sqlite3.Connection | None, slug: str | None = None) -> dict[str, dict[str, Any]]:
+    # MAX(revision) > the latest rebase means someone edited or restored the current base.
+    slugs = "SELECT slug FROM revisions UNION SELECT slug FROM deal_review" if slug is None else "SELECT ? AS slug"
+    rows = _rows(conn, f"""
+        SELECT s.slug, d.status, d.revision, d.actor, d.at,
+               (SELECT MAX(r.revision) FROM revisions r WHERE r.slug=s.slug) AS current_revision,
+               (SELECT MAX(a.revision) FROM activity a WHERE a.slug=s.slug AND a.kind='rebase') AS last_rebase
+        FROM ({slugs}) s LEFT JOIN deal_review d ON d.slug=s.slug
+    """, () if slug is None else (slug,))
+    return {row["slug"]: _review_status(row["current_revision"] or 0, row["last_rebase"] or 0, row) for row in rows}
 
 
 def _deal_review(conn: sqlite3.Connection | None, slug: str) -> dict[str, Any]:
-    """The working copy's review status. Without a recorded status: in review once edited, else unreviewed."""
-    latest = _rows(conn, "SELECT MAX(revision) AS r FROM revisions WHERE slug=?", (slug,))
-    current = (latest[0]["r"] if latest else None) or 0
-    found = _rows(conn, "SELECT * FROM deal_review WHERE slug=?", (slug,))
-    if not found:
-        return {"status": "in_review" if current else "unreviewed", "revision": None, "actor": None, "at": None, "current_revision": current, "edited_since": False}
-    row = found[0]
-    return {"status": row["status"], "revision": row["revision"], "actor": row["actor"], "at": row["at"], "current_revision": current, "edited_since": current != row["revision"]}
+    return _deal_reviews(conn, slug).get(slug, _review_status(0, 0, None))
 
 
 class Trace:
@@ -175,23 +188,49 @@ class Trace:
         finally:
             if conn: conn.close()
 
-    def unseen(self, slug: str, user: str) -> dict[str, Any] | None:
-        """The per-deal summary for GET /api/deals: other people's activity since the reader last looked."""
+    def _unseen(self, user: str, slug: str | None = None) -> dict[str, dict[str, Any]]:
         if user == "unknown":
-            return None
+            return {}
         conn = self.workspace._connect()
         try:
-            seen = self._seen(conn, user, slug)
-            after = seen["activity_id"] if seen else 0
-            by: dict[str, dict[str, int]] = {}
-            for row in _rows(conn, "SELECT actor, kind, COUNT(*) AS n FROM activity WHERE slug=? AND id>? AND actor<>? GROUP BY actor, kind", (slug, after, user)):
-                entry = by.setdefault(row["actor"], {"edits": 0, "comments": 0, "runs": 0})
-                if row["kind"] in EDIT_KINDS: entry["edits"] += row["n"]
-                elif row["kind"] in COMMENT_KINDS: entry["comments"] += row["n"]
-                elif row["kind"] in RUN_KINDS: entry["runs"] += row["n"]
-            by = {actor: counts for actor, counts in by.items() if any(counts.values())}
-            latest = _rows(conn, "SELECT MAX(id) AS id FROM activity WHERE slug=?", (slug,))
-            return {"since": seen["at"] if seen else None, "by": by, "latest_activity_id": (latest[0]["id"] if latest else None) or 0}
+            slugs = "SELECT slug FROM activity WHERE slug<>'' UNION SELECT slug FROM seen WHERE user=?" if slug is None else "SELECT ? AS slug"
+            rows = _rows(conn, f"""
+                WITH deals AS ({slugs})
+                SELECT d.slug, a.actor, a.kind, COALESCE(MAX(a.id), 0) AS latest, s.at AS since,
+                       SUM(a.actor<>? AND a.id>COALESCE(s.activity_id, 0)) AS n
+                FROM deals d LEFT JOIN seen s ON s.slug=d.slug AND s.user=?
+                             LEFT JOIN activity a ON a.slug=d.slug
+                GROUP BY d.slug, a.actor, a.kind
+            """, (user if slug is None else slug, user, user))
+            result = {}
+            for row in rows:
+                entry = result.setdefault(row["slug"], {"since": row["since"], "by": {}, "latest_activity_id": 0})
+                entry["latest_activity_id"] = max(entry["latest_activity_id"], row["latest"])
+                if not row["n"]:
+                    continue
+                kind = row["kind"]
+                if kind in EDIT_KINDS: category = "edits"
+                elif kind in COMMENT_KINDS: category = "comments"
+                elif kind in RUN_KINDS: category = "runs"
+                else: continue
+                counts = entry["by"].setdefault(row["actor"], {"edits": 0, "comments": 0, "runs": 0})
+                counts[category] += row["n"]
+            return result
+        finally:
+            if conn: conn.close()
+
+    def unseen_all(self, user: str) -> dict[str, dict[str, Any]]:
+        return self._unseen(user)
+
+    def unseen(self, slug: str, user: str) -> dict[str, Any] | None:
+        if user == "unknown":
+            return None
+        return self._unseen(user, slug).get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
+
+    def deal_reviews_all(self) -> dict[str, dict[str, Any]]:
+        conn = self.workspace._connect()
+        try:
+            return _deal_reviews(conn)
         finally:
             if conn: conn.close()
 
@@ -306,11 +345,6 @@ class Trace:
                 sheet = uid = None
                 if kind == "deal":
                     label = "Whole deal"
-                elif kind == "finding":
-                    uid = target.get("uid")
-                    finding = next((f for f in item.get("findings", []) if f.get("id") == uid), None)
-                    if finding is None: raise Missing("unknown finding")
-                    label = f"Finding {uid}" + (f" · {finding['title']}" if finding.get("title") else "")
                 elif kind == "row":
                     sheet, uid = target.get("sheet"), target.get("uid")
                     if sheet not in SHEETS: raise WorkspaceError("unknown sheet")
