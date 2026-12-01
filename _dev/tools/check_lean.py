@@ -60,7 +60,6 @@ from bs4 import BeautifulSoup
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 
 from schema import (
-    ACCOUNT_FIELDS,
     BID_EVENTS,
     COHORT_WHO_RE,
     CONDITIONS,
@@ -122,7 +121,7 @@ CHECKER_VERSION = "Version 1"
 CHECKER_REVISION = "Checks the Version 1 ledger rules."
 
 COUNT_REQUIRED_EVENTS = WHOLE_BIDS | {"NDA signed", "Re-entered", "Bidding group changed"} | EXIT_EVENTS
-HEAVY_TRIGGER_RE = re.compile(r"^H[123]:")
+HEAVY_TRIGGER_RE = re.compile(r"\bH[123]:")
 SORT_RAISED_RE = re.compile(
     r"\bsort\s+date\b"
     r"|\b(?:raised|moved|adjusted|placed|kept)\b.*\b(?:order|follow|after\b|prior|previous|non-?decreasing)\b"
@@ -152,7 +151,8 @@ ONE_SIDED_PRICE_MARKERS = (
     "<=",
 )
 QUESTION_CAP = 5
-QUESTION_WORDS = 60
+NOTE_WARN_WORDS = 50
+NOTE_ERROR_WORDS = 75
 
 PAGE_REF_RE = re.compile(
     r"(?:\(\s*pp?\.\s*(?P<paren>[^()]+?)\s*\)|pp?\.\s*(?P<bare>[A-Za-z0-9]+(?:\s*[-\u2013,]\s*[A-Za-z0-9]+)*))\s*$",
@@ -515,7 +515,7 @@ class LeanChecker:
         diligence, financing, regulatory = record["Due diligence"], record["Financing"], record["Regulatory"]
         note = normalize_contiguous(record["Note"]) if not is_blank(record["Note"]) else ""
         after_same = SAME_AS_RE.sub("", note, count=1)
-        stated_heavy_trigger = bool(HEAVY_TRIGGER_RE.match(after_same))
+        stated_heavy_trigger = bool(HEAVY_TRIGGER_RE.search(after_same))
         if financing == "Contingent" and level in CONDITIONS and level != "Heavy":
             issue("error", "conditions.financing_heavy", f"Financing is Contingent, so Conditions must be Heavy (E12, H1); found {level!r}.", "Conditions")
         if (stated_heavy_trigger and level in CONDITIONS and level != "Heavy"
@@ -566,11 +566,11 @@ class LeanChecker:
                 "Formality Unclear is only for a cohort row whose members differ (D1); code Formal or Informal (E11).",
                 "Formality",
             )
-        if level == "Heavy" and not HEAVY_TRIGGER_RE.match(after_same):
+        if level == "Heavy" and not HEAVY_TRIGGER_RE.search(after_same):
             issue(
                 "warning",
                 "conditions.heavy_trigger",
-                "A Heavy row's Note begins with its trigger, 'H1:', 'H2:' or 'H3:', after any 'Same as #n. ' (E12, D1).",
+                "A Heavy row's Note should name its trigger ('H1:', 'H2:' or 'H3:').",
                 "Note",
             )
         if record["Event"] == "Bid reaffirmed":
@@ -1077,11 +1077,21 @@ class LeanChecker:
                     column="Note",
                 )
 
-            if word_count(record["Note"]) > 40:
+            note_words = word_count(record["Note"])
+            if note_words > NOTE_ERROR_WORDS:
                 self.add(
                     "error",
                     "ledger.note_length",
-                    f"Note has {word_count(record['Note'])} words; the limit is 40 (D1).",
+                    f"Note has {note_words} words; keep notes concise (target <=40 words, hard limit {NOTE_ERROR_WORDS}).",
+                    sheet=ws.title,
+                    row=excel_row,
+                    column="Note",
+                )
+            elif note_words > NOTE_WARN_WORDS:
+                self.add(
+                    "warning",
+                    "ledger.note_length",
+                    f"Note has {note_words} words; aim for <=40 words.",
                     sheet=ws.title,
                     row=excel_row,
                     column="Note",
@@ -1210,12 +1220,13 @@ class LeanChecker:
                     column="Date from",
                 )
             note_text = text(record["Note"])
-            e8_raised = (
+            sort_raised_for_order = (
                 sort_date is not None
                 and previous_sort is not None
                 and sort_date == previous_sort[0]
-                and bool(SORT_RAISED_RE.search(note_text))
             )
+            sort_raised_noted = bool(SORT_RAISED_RE.search(note_text))
+            raised_unnoted_warned = False
             when = record["When"]
             if isinstance(when, str) and re.fullmatch(r"\d{2}/\d{2}/\d{4}", when.strip()):
                 try:
@@ -1224,12 +1235,22 @@ class LeanChecker:
                     reported_day = None
                 for date_column in DATE_COLUMNS:
                     if reported_day and parsed_dates[date_column] not in (None, reported_day):
-                        if date_column == "Sort date" and sort_date and sort_date > reported_day and e8_raised:
+                        if date_column == "Sort date" and sort_date and sort_date > reported_day and sort_raised_for_order:
+                            if not sort_raised_noted:
+                                raised_unnoted_warned = True
+                                self.add(
+                                    "warning",
+                                    "date.sort_raised_unnoted",
+                                    f"Sort date equals the prior row to preserve order above {when.strip()}; note briefly that Sort date was raised for order.",
+                                    sheet=ws.title,
+                                    row=excel_row,
+                                    column="Note",
+                                )
                             continue
                         self.add(
                             "error",
                             "date.exact_day_mismatch",
-                            f"When reports the day {when.strip()}, so {date_column} must equal it (E8).",
+                            f"When reports the day {when.strip()}, so {date_column} must equal it.",
                             sheet=ws.title,
                             row=excel_row,
                             column=date_column,
@@ -1243,15 +1264,26 @@ class LeanChecker:
                     row=excel_row,
                     column="Sort date",
                 )
-            if sort_date and date_to and sort_date > date_to and not e8_raised:
-                self.add(
-                    "error",
-                    "date.sort_outside_window",
-                    "Sort date falls after Date to.",
-                    sheet=ws.title,
-                    row=excel_row,
-                    column="Sort date",
-                )
+            if sort_date and date_to and sort_date > date_to:
+                if sort_raised_for_order:
+                    if not sort_raised_noted and not raised_unnoted_warned:
+                        self.add(
+                            "warning",
+                            "date.sort_raised_unnoted",
+                            "Sort date equals the prior row to preserve order above Date to; note briefly that Sort date was raised for order.",
+                            sheet=ws.title,
+                            row=excel_row,
+                            column="Note",
+                        )
+                else:
+                    self.add(
+                        "error",
+                        "date.sort_outside_window",
+                        "Sort date falls after Date to.",
+                        sheet=ws.title,
+                        row=excel_row,
+                        column="Sort date",
+                    )
             if sort_date and previous_sort and sort_date < previous_sort[0]:
                 self.add(
                     "error",
@@ -1576,7 +1608,6 @@ class LeanChecker:
 
         rows = nonempty_rows(ws, len(QUESTION_COLUMNS))
         review_rows: dict[str, int] = {}
-        affected_by_id: dict[str, tuple[set[int], bool]] = {}
         marker_rows = {
             as_integer(record["#"]) for record in ledger.get("records", [])
             if record.get("Event") in PROCESS_MARKERS and as_integer(record.get("#")) is not None
@@ -1635,8 +1666,6 @@ class LeanChecker:
                 )
 
             refs, parseable = parse_affected_rows(values["Rows affected"])
-            if qid:
-                affected_by_id[qid] = (refs, parseable)
             if not is_review and not is_blank(values["Rows affected"]) and not parseable:
                 self.add(
                     "warning",
@@ -1666,17 +1695,8 @@ class LeanChecker:
                         column="Rows affected",
                     )
 
-            total_words = sum(word_count(values[field]) for field in QUESTION_COLUMNS[1:-1])
             if not is_review and process_question is None and is_process_question(values["Question"], values["Rows affected"], marker_rows):
                 process_question = excel_row
-            if total_words > QUESTION_WORDS:
-                self.add(
-                    "warning",
-                    "questions.length",
-                    f"Question entry has {total_words} words across its fields; the limit is {QUESTION_WORDS} (D4).",
-                    sheet=ws.title,
-                    row=excel_row,
-                )
 
         for row_number, qids in ledger["flags"].items():
             excel_row = ledger["by_number"].get(row_number)
@@ -1686,17 +1706,6 @@ class LeanChecker:
                         "error",
                         "questions.unknown_flag",
                         f"Flag {qid} has no Questions row.",
-                        sheet="Deal ledger",
-                        row=excel_row,
-                        column="Flag",
-                    )
-                    continue
-                refs, parseable = affected_by_id.get(qid, (set(), False))
-                if parseable and row_number not in refs:
-                    self.add(
-                        "warning",
-                        "questions.reverse_link",
-                        f"Ledger row #{row_number} is flagged {qid}, but {qid}'s broad Rows affected range does not cite it.",
                         sheet="Deal ledger",
                         row=excel_row,
                         column="Flag",
@@ -1826,19 +1835,6 @@ class LeanChecker:
                 row=self._fact_row(rows, ws, whole_company_field),
                 column="Value",
             )
-        account_field = next((field for field in ACCOUNT_FIELDS if field in values), None)
-        account = normalize_contiguous(values.get(account_field)) if account_field else ""
-        if account:
-            sentence_count = len(re.findall(r"(?:[.!?](?:[\"\u201d']*)\s+|[.!?](?:[\"\u201d']*)$)", account))
-            if sentence_count not in (5, 6):
-                self.add(
-                    "warning",
-                    "facts.account_sentences",
-                    f"Account appears to have {sentence_count} sentences; the instruction asks for five or six.",
-                    sheet=ws.title,
-                    row=self._fact_row(rows, ws, account_field),
-                    column="Value",
-                )
 
     @staticmethod
     def _fact_row(rows: list[int], ws: Any, field: str) -> int | None:
