@@ -1,6 +1,6 @@
 # Pipeline Tools
 
-Run commands from the repository root after reading [AGENTS.md](../../AGENTS.md). All tools enforce the current Version 1 schema (29-column `Deal ledger`). The active root instruction is **v1.2** (28 Sep 2026 + 8, 9, 12, and 14 Oct 2026 amendments; see [STATUS.md](../STATUS.md)). Examples below do not authorize paid model runs.
+Run commands from the repository root after reading [AGENTS.md](../../AGENTS.md). All tools enforce the current Version 1 schema (29-column `Deal ledger`). The active root instruction is **v1.3** (plain-English simplification of v1.2, 1 Dec 2026; see [STATUS.md](../STATUS.md)). Examples below do not authorize paid model runs.
 
 ## Environment
 

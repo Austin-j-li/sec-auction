@@ -1,17 +1,17 @@
 # Status
 
-Dated snapshot: **30 November 2026**. Keep this file short and current; detailed history lives in Git commits and the off-checkout archive (`~/work/results/sec-auction/`).
+Dated snapshot: **1 December 2026**. Keep this file short and current; detailed history lives in Git commits and the off-checkout archive (`~/work/results/sec-auction/`).
 
 ## Current baseline
 
-- **Instruction:** [SEC_Deal_Ledger_Extraction_Instruction.md](../SEC_Deal_Ledger_Extraction_Instruction.md) — **v1.2** (Version 1 approved 28 Sep 2026; amended 8, 9, 12, and 14 Oct 2026; 397 lines, 9,139 words, SHA-256 `d85324faacec60e9315f84e4a3d79251c6c4af7b00cbb37786be0ac2d0fff834`). Published as the cockpit default (`8cd20cbce6b0`) on 14 Oct 2026.
+- **Instruction:** [SEC_Deal_Ledger_Extraction_Instruction.md](../SEC_Deal_Ledger_Extraction_Instruction.md) — **v1.3** (248 lines, 5,365 words / 5,844 `wc -w`, SHA-256 `c7a4bcb59b5a51685034f85a5d4e3d3b1434d4649cd5645d5e5f9c1315fd8989`; plain-English rewrite of v1.2 keeping 100% Version 1 four-sheet/29-column compatibility and all 5 condition sub-columns). Live cockpit default remains **v1.2** (`8cd20cbce6b0`, SHA-256 `d85324fa…0fff834`) until Austin publishes v1.3.
 - **Live cockpit:** `https://lines.dealextract.org` running from detached worktree `~/work/Projects/ledger-live` at commit `fffa65a` (`extraction-v2`, PR #24). Nightly backups go to `~/backups/ledger-live/`. Access requires verified Cloudflare Access tokens including loopback (`COCKPIT_REQUIRE_ACCESS=1`).
-- **Live cockpit inventory** (30 Nov 2026 03:30 UTC backup): **32 listed deals** (12 initial + 20 added 20 Oct; Meredith delisted 10 Oct), **56 listed originals**, all 32 working copies on Opus 5.5 high / v1.2 (**7 errors, 41 warnings** under the Phase 2A checker; 0 saved human edits, comments, or explicit review decisions — Phase 2B fixes the rebase review-status bug so all 32 show Unreviewed once deployed). Repository `extraction/` is empty; `raw_filing/` holds 8 verified filings; `ref/seed.csv` holds 389 distinct deals (368 `ok`, 21 `review`).
+- **Live cockpit inventory** (30 Nov 2026 03:30 UTC backup): **32 listed deals** (12 initial + 20 added 20 Oct; Meredith delisted 10 Oct), **56 listed originals**, all 32 working copies on Opus 5.5 high / v1.2 (**7 errors, 13 warnings** under the Phase 3 checker, down from 41 warnings; 0 saved human edits, comments, or explicit review decisions — Phase 2B fixes the rebase review-status bug so all 32 show Unreviewed once deployed). Repository `extraction/` is empty; `raw_filing/` holds 8 verified filings; `ref/seed.csv` holds 389 distinct deals (368 `ok`, 21 `review`).
 
 ## Open work (clean-slate roadmap)
 
-- **Deploy Phase 2A + 2B (pending Austin's merge & deploy request):** Deploy merged `extraction-v2` to `~/work/Projects/ledger-live` via `_dev/tools/cockpit/deploy/release.sh` before starting new extractions.
-- **Phase 3 (instruction simplification, pending Austin's sign-off):** Prune redundant and deal-specific clauses in `SEC_Deal_Ledger_Extraction_Instruction.md`, align unused event labels/fields with estimation needs, and decide whether to add a `Bidders` roster sheet.
+- **Deploy Phases 2A + 2B + 3 (pending Austin's merge & deploy request):** Merge Phase 3 into `extraction-v2`, deploy to `~/work/Projects/ledger-live` via `_dev/tools/cockpit/deploy/release.sh`, and publish **v1.3** in the cockpit before starting new extractions.
+- **Next diagnostics & manual check (before scaling to 389 deals):** Run the $0 leverage/impact check across the 32 existing deals, the <$1 backward omission scan on 3 deals, and manually review 4–5 real deals.
 - **Open substantive & estimation items:**
   - Open filing readings (no single rule forced): Datalink A 29 Mar range vs CVR, Synacor H 2 Nov, PetSmart Bidder 3 exit, Kraton post-publicity signer, Datalink A 18 Jul due date.
   - Estimation switches in `derive_analysis.py` (all `default: None`, compare as robustness checks): primary Formality (`T0` recorded, `T1` Formal & not Heavy, `T1u` Formal & None/Light, `T2` Formal unless range/bound, `T3` Formal in final round), inferred exits (dropouts vs censored), inferred counts (included vs sensitivity check).
