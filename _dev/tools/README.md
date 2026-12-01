@@ -53,12 +53,12 @@ Runs interleaved multi-arm comparisons through `run_model.py`, verifies pinned b
 ```bash
 python3 _dev/tools/diff_workbooks.py <before.xlsx> <after.xlsx> [--by-quote] [--include-source]
 python3 _dev/tools/derive_analysis.py <ledger.xlsx> --out <new-dir> [--deal <deal>]
-python3 _dev/tools/review_list.py <ledger.xlsx> [--disable CATEGORY] [--output <review.json>]
+python3 _dev/tools/review_list.py <ledger.xlsx> [--high-only] [--disable CATEGORY] [--output <review.json>]
 python3 _dev/tools/compare_alex.py <ledger.xlsx> --out <new-dir> [--deal <deal>] [--alex <xlsx>] [--seed <csv>]
 ```
 
 - `derive_analysis.py` produces estimation CSVs (`bids`, `other_scope`, `rounds`, `participation`, `deal`, `questions`) plus `manifest.json` with T0–T3 formality variants (`default: None`). Refuses to write inside `extraction/`, `raw_filing/`, or `ref/`.
-- `review_list.py` builds the human must-flag review queue (shared with the cockpit Review tab).
+- `review_list.py` builds the human must-flag review queue (shared with the cockpit Review tab), ordered highest-impact first with `priority` (`high`/`low`) so low-impact items stay hidden behind a toggle by default.
 - `compare_alex.py` reads `ref/` for post-hoc evaluation only — never run where an extraction session can see its output.
 
 ## Filing inputs & storage contract

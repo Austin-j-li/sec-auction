@@ -950,6 +950,8 @@ details[open] > summary .caret,
 }
 .flag-location { color: var(--ink-3); }
 .flag-detail { flex: 1 1 16rem; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
+.flag-low-wrap { margin-top: var(--sp-3); padding-top: var(--sp-2); border-top: var(--hairline); }
+.flag-low-section { margin-top: var(--sp-2); opacity: 0.82; }
 .documents { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1) var(--sp-3); margin-bottom: var(--sp-5); }
 .finding { border-top: var(--hairline); }
 .finding:last-child { border-bottom: var(--hairline); }

@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Button, Field, Select } from '@fluentui/react-components';
 import { ArrowClockwiseIcon, CaretRightIcon, DownloadSimpleIcon, MinusIcon, PlusIcon } from '@phosphor-icons/react';
 import Comments from './Comments';
@@ -66,59 +66,82 @@ function MechanicalPanel({ deal }) {
   </details>;
 }
 
-// Alex's must-flag list (voice notes ¶169–187): what each review_list.py category asks a person to check.
+// Alex's must-flag list (voice notes ¶169–187), ordered highest-impact first to match review_list.CATEGORIES.
 const FLAG_CATEGORIES = {
-  unknown_type: ['Unknown type on a winner or Formal bidder', '175–176'],
-  qualified_count: ['Count qualified or unsized in the Note', '177'],
-  type_unsplit_count: ['Count that does not split bidder types', '177'],
-  inferred_exit: ['Inferred exit', '178'],
-  unexplained_exit: ['Exit with no stated reason', '178'],
-  deadline_outcome: ['Deadline outcome', '174'],
-  partial_only: ['Only partial bids', '184'],
-  non_per_share_price: ['Price not per share', '185'],
-  non_dollar_price: ['Currency not dollars', '185'],
-  round_opened: ['Round start', '173'],
   multi_process: ['More than one process', '186'],
+  initiation_differs: ['Initiation differs from first event', '38–39, 68'],
+  deadline_outcome: ['Deadline outcome', '174'],
+  inferred_exit: ['Inferred exit', '178'],
   conditions_unclear: ['Formal bid with Conditions Unclear', '179'],
   none_on_silence: ['Formal bid with Conditions None on silent columns', '179'],
-  initiation_differs: ['Initiation differs from D5', '38–39, 68'],
+  round_opened: ['Round start', '173'],
+  non_per_share_price: ['Price not per share', '185'],
+  non_dollar_price: ['Currency not dollars', '185'],
+  partial_only: ['Only partial bids', '184'],
+  unknown_type: ['Unknown type on a winner or Formal bidder', '175–176'],
+  qualified_count: ['Count qualified or unsized in the Note', '177'],
+  unexplained_exit: ['Exit with no stated reason', '178'],
+  type_unsplit_count: ['Count that does not split bidder types', '177'],
 };
 
+function FlagGroups({ categories, items, ledgerRows, onJumpRow }) {
+  const groups = categories
+    .map(category => [category, items.filter(item => item.category === category)])
+    .filter(([, list]) => list.length);
+  return groups.map(([category, list]) => {
+    const [label, paragraphs] = FLAG_CATEGORIES[category] || [category, ''];
+    return <section key={category} className="flag-group">
+      <h4 className="block-label">{label}{paragraphs ? ` · ¶${paragraphs}` : ''} <span className="mono">({list.length})</span></h4>
+      <ul className="flag-list">
+        {list.map((item, i) => {
+          const row = item.sheet === 'Deal ledger' ? ledgerRows.get(text(item.row)) : null;
+          return <li key={i}>
+            {row?.uid && onJumpRow
+              ? <Button appearance="subtle" className="link-button" onClick={() => onJumpRow(row.uid)}><span className="mono">#{rowId(row)}</span>&nbsp;{row.cells?.Event}</Button>
+              : <span className="flag-location mono">{[item.sheet, item.row].filter(Boolean).join(' · ')}</span>}
+            <span className="flag-detail">{[item.who, item.detail].filter(Boolean).join(' · ')}</span>
+          </li>;
+        })}
+      </ul>
+    </section>;
+  });
+}
+
 function MustFlagPanel({ deal, onJumpRow }) {
+  const [showLow, setShowLow] = useState(false);
+  useEffect(() => { setShowLow(false); }, [deal?.slug, deal?.workspace?.selected_version]);
   const queue = deal.review_queue;
   if (!queue) return null;
   const items = queue.items || [];
-  const groups = (queue.categories || Object.keys(FLAG_CATEGORIES))
-    .map(category => [category, items.filter(item => item.category === category)])
-    .filter(([, list]) => list.length);
+  const categories = queue.categories || Object.keys(FLAG_CATEGORIES);
+  const highItems = items.filter(item => item.priority !== 'low');
+  const lowItems = items.filter(item => item.priority === 'low');
   const ledgerRows = new Map((deal.ledger?.rows || []).map(row => [rowId(row), row]));
+  const summaryText = queue.error
+    ? 'not available'
+    : lowItems.length
+      ? `${count(highItems.length, 'priority item')} · ${lowItems.length} lower-impact${showLow ? '' : ' hidden'}`
+      : count(items.length, 'item');
   return <details className="mechanical-panel must-flag-panel">
     <summary>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
       <span className="summary-title">Must-flag list</span>
-      <span className="summary-meta mono">{queue.error ? 'not available' : `${count(items.length, 'item')} · ${groups.length} of ${Object.keys(FLAG_CATEGORIES).length} checks`}</span>
+      <span className="summary-meta mono">{summaryText}</span>
     </summary>
     <div className="mechanical-content">
-      <p className="fine-print">Cells Alex asked a person to look at (voice notes ¶169–187). The list is read from the workbook cells; it does not check them against the filing.</p>
+      <p className="fine-print">High-impact items that can move headline numbers appear first. Lower-impact checks (Round 1 start dates, unstated exit reasons, unsplit buyer-type cohorts, and contact counts) are hidden by default. Read from workbook cells; does not check them against the filing.</p>
       {queue.error && <Message type="warning" title="The must-flag list could not be built for this version." detail={queue.error}/>}
-      {!queue.error && !groups.length && <p>No must-flag items in this version.</p>}
-      {groups.map(([category, list]) => {
-        const [label, paragraphs] = FLAG_CATEGORIES[category] || [category, ''];
-        return <section key={category} className="flag-group">
-          <h4 className="block-label">{label}{paragraphs ? ` · ¶${paragraphs}` : ''} <span className="mono">({list.length})</span></h4>
-          <ul className="flag-list">
-            {list.map((item, i) => {
-              const row = item.sheet === 'Deal ledger' ? ledgerRows.get(text(item.row)) : null;
-              return <li key={i}>
-                {row?.uid && onJumpRow
-                  ? <Button appearance="subtle" className="link-button" onClick={() => onJumpRow(row.uid)}><span className="mono">#{rowId(row)}</span>&nbsp;{row.cells?.Event}</Button>
-                  : <span className="flag-location mono">{[item.sheet, item.row].filter(Boolean).join(' · ')}</span>}
-                <span className="flag-detail">{[item.who, item.detail].filter(Boolean).join(' · ')}</span>
-              </li>;
-            })}
-          </ul>
-        </section>;
-      })}
+      {!queue.error && !highItems.length && !lowItems.length && <p>No must-flag items in this version.</p>}
+      {!queue.error && !highItems.length && lowItems.length > 0 && <p>No high-impact flags in this version.</p>}
+      <FlagGroups categories={categories} items={highItems} ledgerRows={ledgerRows} onJumpRow={onJumpRow}/>
+      {!queue.error && lowItems.length > 0 && <div className="flag-low-wrap">
+        <Button appearance="subtle" className="link-button flag-toggle" onClick={() => setShowLow(v => !v)}>
+          {showLow ? `Hide ${count(lowItems.length, 'lower-impact flag')}` : `Show ${count(lowItems.length, 'lower-impact flag')}`}
+        </Button>
+        {showLow && <div className="flag-low-section">
+          <FlagGroups categories={categories} items={lowItems} ledgerRows={ledgerRows} onJumpRow={onJumpRow}/>
+        </div>}
+      </div>}
     </div>
   </details>;
 }
