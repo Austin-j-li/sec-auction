@@ -368,29 +368,38 @@ def is_admit_entry(record: dict[str, Any]) -> bool:
     )
 
 
-def partial_only_parties(rows: list[dict[str, Any]]) -> set[str]:
-    """Bidder units whose every bid row is an Other-scope bid (E1)."""
-    bid_events: dict[str, set[str]] = defaultdict(set)
+def partial_only_parties(rows: list[dict[str, Any]]) -> set[tuple[Any, str]]:
+    """(Process, unit_key) pairs whose every bid row in that process is an Other-scope bid (E1)."""
+    bid_events: dict[tuple[Any, str], set[str]] = defaultdict(set)
     for row in rows:
         event = row_event(row)
         if event in BID_EVENTS:
             key = unit_key(row.get("Who"))
             if key:
-                bid_events[key].add(event)
-    return {key for key, events in bid_events.items() if events == {"Other-scope bid"}}
+                proc = as_integer_or_text(row.get("Process"))
+                bid_events[(proc, key)].add(event)
+    return {pair for pair, events in bid_events.items() if events == {"Other-scope bid"}}
 
 
-def scope_uncertain_parties(rows: list[dict[str, Any]], partial_only: set[str] | None = None) -> set[str]:
-    """Partial-only candidates with no exit or Re-entered row in the ledger (E1)."""
+def scope_uncertain_parties(
+    rows: list[dict[str, Any]],
+    partial_only: set[tuple[Any, str]] | None = None,
+) -> set[tuple[Any, str]]:
+    """Per-process partial-only candidates that have non-partial rows and no exit/re-entry in that process (E1)."""
     candidates = partial_only_parties(rows) if partial_only is None else partial_only
     if not candidates:
         return set()
-    has_exit = {
-        unit_key(row.get("Who"))
+    has_non_partial = {
+        (as_integer_or_text(row.get("Process")), unit_key(row.get("Who")))
         for row in rows
-        if row_event(row) in EXIT_EVENTS | {"Re-entered"}
+        if row_event(row) != "Other-scope bid" and unit_key(row.get("Who"))
     }
-    return candidates - has_exit
+    has_exit = {
+        (as_integer_or_text(row.get("Process")), unit_key(row.get("Who")))
+        for row in rows
+        if row_event(row) in EXIT_EVENTS | {"Re-entered"} and unit_key(row.get("Who"))
+    }
+    return (candidates & has_non_partial) - has_exit
 
 
 def target_opened_round_one(records: list[dict[str, Any]], *, parse_iso: bool = False) -> int | None:
@@ -506,10 +515,11 @@ def check_initiation(rows: list[dict[str, Any]], facts: dict[str, Any]) -> dict[
         for row in rows
         if row_event(row) != "Other-scope bid" and as_integer_or_text(row.get("Process")) == 1
     ]
+    p1_uncertain = {key for proc, key in scope_uncertain_parties(rows) if proc == 1}
     recorded = text(facts.get("Initiation"))
     result = derive_process_initiation(
         whole_p1,
-        scope_uncertain_parties(rows),
+        p1_uncertain,
         recorded,
         check_recorded=True,
     )

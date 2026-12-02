@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { Button, Checkbox } from '@fluentui/react-components';
+import { Button, Checkbox, Input, Select } from '@fluentui/react-components';
 import { EyeIcon, PlusIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { count } from './api';
-import { hiddenLine, listedDeals, reviewByline, reviewText } from './deals';
+import { REVIEW_STATUSES, hiddenLine, listedDeals, reviewByline, reviewText } from './deals';
 import { Empty } from './ui';
 import { displayName, tallyText } from './trace';
 import { liveCheckText } from './runs';
@@ -32,8 +32,25 @@ function UnseenLine({ unseen }) {
 // onUnhide(slug) is given to people who may unhide; it resolves when the list has been reloaded.
 export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   const [showHidden, setShowHidden] = useState(false);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [unhiding, setUnhiding] = useState(null);
   const { rows, hiddenCount, visible } = listedDeals(deals, showHidden);
+  const needle = query.trim().toLowerCase();
+  const filtered = rows.filter(item => {
+    if (needle) {
+      const hay = `${item.name || ''} ${item.target || ''} ${item.slug || ''} ${item.form_type || ''}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    if (statusFilter === 'pending') return Boolean(item.pending);
+    if (statusFilter === 'errors') return (item.check?.errors ?? 0) > 0 || item.check?.status === 'unreadable';
+    if (statusFilter !== 'all') {
+      const st = item.deal_review?.status || item.review_status || 'unreviewed';
+      if (st !== statusFilter) return false;
+    }
+    return true;
+  });
+  const filtering = Boolean(needle) || statusFilter !== 'all';
   // Plain left-click and keyboard go through the in-app navigation (unsaved-edit guard);
   // modified clicks and middle-click keep the link's native behaviour.
   function onLinkClick(event, slug) {
@@ -56,9 +73,19 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   return <>
     <div className="overview-title">
       <h1>Deal ledgers</h1>
-      <p><span className="mono">{count(visible, 'deal')}</span> · open one to inspect the filing and edit its working copy</p>
+      <p><span className="mono">{filtering ? `${filtered.length} of ${count(visible, 'deal')}` : count(visible, 'deal')}</span> · open one to inspect the filing and edit its working copy</p>
       {onAdd && <Button appearance="secondary" className="add-deal-button" icon={<PlusIcon size={16}/>} onClick={onAdd}>Add deal</Button>}
     </div>
+    {rows.length > 0 && <div className="overview-filters" role="search">
+      <Input type="search" aria-label="Search deals" placeholder="Filter by deal, slug, or form…" value={query} onChange={(_, d) => setQuery(d.value)}/>
+      <Select aria-label="Filter by status" value={statusFilter} onChange={(_, d) => setStatusFilter(d.value)}>
+        <option value="all">All statuses</option>
+        {REVIEW_STATUSES.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
+        <option value="pending">No extraction yet</option>
+        <option value="errors">Has checker errors</option>
+      </Select>
+      {filtering && <Button appearance="subtle" className="link-button" onClick={() => { setQuery(''); setStatusFilter('all'); }}>Clear</Button>}
+    </div>}
     <div className="deal-table-wrap">
       <table className="deal-table">
         <thead>
@@ -74,7 +101,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
           </tr>
         </thead>
         <tbody>
-          {rows.map(item => <tr key={item.slug} className={item.hidden ? 'hidden-deal' : undefined} tabIndex={0} onClick={() => onOpen(item.slug)} onKeyDown={event => onRowKey(event, item.slug)}>
+          {filtered.map(item => <tr key={item.slug} className={item.hidden ? 'hidden-deal' : undefined} tabIndex={0} onClick={() => onOpen(item.slug)} onKeyDown={event => onRowKey(event, item.slug)}>
             <td>
               <a className="deal-link" href={`/deal/${item.slug}`} tabIndex={-1} onClick={event => onLinkClick(event, item.slug)}>{item.name || item.target || item.slug}</a>
               <small className="mono">{item.slug}</small>
@@ -108,8 +135,9 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
       </table>
     </div>
     {hiddenCount > 0 && <Checkbox className="hidden-toggle deal-hidden-toggle" label={`Show hidden (${hiddenCount})`} checked={showHidden} onChange={(_, data) => setShowHidden(Boolean(data.checked))}/>}
-    {rows.length > 0 && <p className="table-footnote">Quote location is a location aid, not validation.</p>}
+    {filtered.length > 0 && <p className="table-footnote">Quote location is a location aid, not validation.</p>}
     {!deals.length && <Empty>No deal workbooks are available yet.</Empty>}
     {deals.length > 0 && !rows.length && <Empty>Every deal is hidden.</Empty>}
+    {rows.length > 0 && !filtered.length && <Empty>No deals match the current filter.</Empty>}
   </>;
 }

@@ -24,7 +24,8 @@ fi
 LIVE_DIR="${LIVE_DIR:-$HOME/work/Projects/ledger-live}"
 DB_PATH="$LIVE_DIR/_dev/cockpit/state/workspace.sqlite3"
 LOCK_FILE="${LOCK_FILE:-$HOME/work/sec-auction-deploy.lock}"
-BACKUP_ROOT="${BACKUP_ROOT:-$HOME/backups/ledger-live/releases}"
+BACKUP_ROOT="${BACKUP_ROOT:-$HOME/work/backups/ledger-live/releases}"
+KEEP_RELEASES="${KEEP_RELEASES:-5}"
 RECEIPT_ROOT="${RECEIPT_ROOT:-$HOME/work/sec-auction-deployment/releases}"
 PORT="${COCKPIT_PORT:-8778}"
 
@@ -188,5 +189,17 @@ with open(out, "w", encoding="utf-8") as fh:
     }, fh, indent=2)
     fh.write("\n")
 PY
+
+# Prune older pre-release backups beyond KEEP_RELEASES (keep newest first).
+if [[ "$KEEP_RELEASES" =~ ^[0-9]+$ ]] && (( KEEP_RELEASES > 0 )); then
+  mapfile -t OLD_RELEASES < <(
+    find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+      -regex ".*/[0-9]{8}-[0-9]{6}Z-before-[0-9a-f]+" | sort -r | tail -n +"$(( KEEP_RELEASES + 1 ))"
+  )
+  for old in "${OLD_RELEASES[@]}"; do
+    rm -rf "$old"
+    echo "Pruned old release backup: $old"
+  done
+fi
 
 echo "RELEASE COMPLETE: $SHORT_PREV -> $SHORT_TARGET (receipt: $RECEIPT_DIR/release.json)"

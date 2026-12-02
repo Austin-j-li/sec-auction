@@ -32,13 +32,39 @@ from schema import (
 
 
 CATEGORIES = (
+    "participation_reconciliation", "round_reconciliation",
     "multi_process", "initiation_differs", "deadline_outcome", "inferred_exit",
     "conditions_unclear", "none_on_silence", "round_opened", "non_per_share_price",
     "non_dollar_price", "partial_only", "unknown_type", "qualified_count",
     "unexplained_exit", "type_unsplit_count",
 )
 # Events that change the active whole-company bidder count (unlike Contact / Bidder interest).
-ENTRY_OR_EXIT_EVENTS = {"NDA signed", "Admitted to round", "Re-entered"} | set(WHOLE_BIDS) | set(EXIT_EVENTS)
+COUNT_CHANGING_EVENTS = (
+    {"NDA signed", "Re-entered", "Bidding group changed"}
+    | set(WHOLE_BIDS)
+    | set(EXIT_EVENTS)
+    | set(schema.PROCESS_MARKERS)
+)
+_DERIVE_OVERLAP_MARKERS = (
+    "Initiation is ",
+    "partial-only candidate",
+    "the Note gives a numeric Count range",
+    "Count is blank and the Note gives no parseable",
+    "the Count qualifier bounds a total",
+)
+_DERIVE_LOW_MARKERS = (
+    "(a residual or members of an earlier cohort); subtracted",
+    "first seen bidding after cohort entries",
+)
+
+
+def _changes_live_count(record: dict[str, Any]) -> bool:
+    event = text(record.get("Event"))
+    return (
+        event in COUNT_CHANGING_EVENTS
+        or schema.is_admit_entry(record)
+        or (event == "Merger agreement signed" and as_integer(record.get("Count")) == 1)
+    )
 # Condition columns that a Conditions None reading rests on.
 CONDITION_COLUMNS = ("Due diligence", "Financing", "Regulatory")
 NON_DOLLAR_RE = re.compile(
@@ -92,7 +118,7 @@ def build_review_list(ledger: dict[str, Any], disabled: set[str] | None = None,
             add("unknown_type", schema.LEDGER_SHEET, number, who, "Unknown type for a winner or Formal bidder")
         if is_blank(r.get("Count")) and (COUNT_QUALIFIER_RE.search(note)
                 or COUNT_RANGE_RE.search(note) or COUNT_UNKNOWN_RE.search(note)):
-            prio = "high" if event in ENTRY_OR_EXIT_EVENTS else "low"
+            prio = "high" if _changes_live_count(r) else "low"
             add("qualified_count", schema.LEDGER_SHEET, number, who,
                 "Count is qualified or unsized in the Note", priority=prio)
         if r.get("Type") == "Unknown" and (is_cohort(r) or "at least" in note.casefold()):
@@ -146,6 +172,19 @@ def build_review_list(ledger: dict[str, Any], disabled: set[str] | None = None,
             first_row = f"#{derive_analysis.cell(init['first'].get('#'))} {text(init['first'].get('Event'))}"
             add("initiation_differs", schema.FACTS_SHEET, "Initiation", "",
                 f"Initiation is {init['recorded']!r}, but first-event rule gives {init['derived']} from {first_row}")
+    if "participation_reconciliation" not in disabled or "round_reconciliation" not in disabled:
+        derived = derive_analysis.derive(
+            {"ledger": rows, "rounds": ledger["rounds"], "questions": ledger.get("questions", []), "facts": facts},
+            "",
+        )
+        for item in derived["review"]:
+            issue = text(item.get("issue"))
+            if not issue or any(marker in issue for marker in _DERIVE_OVERLAP_MARKERS):
+                continue
+            sheet = item.get("sheet") or schema.LEDGER_SHEET
+            category = "round_reconciliation" if sheet == schema.ROUNDS_SHEET else "participation_reconciliation"
+            prio = "low" if any(marker in issue for marker in _DERIVE_LOW_MARKERS) else "high"
+            add(category, sheet, item.get("row"), item.get("who"), issue, priority=prio)
     cat_rank = {c: i for i, c in enumerate(CATEGORIES)}
     items.sort(key=lambda item: (0 if item["priority"] == "high" else 1, cat_rank.get(item["category"], 99)))
     return items

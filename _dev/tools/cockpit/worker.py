@@ -68,6 +68,10 @@ REFRESH_INTERVAL = 3600
 REFRESH_COMMAND = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6.2-sol",
                    "-c", 'model_reasoning_effort="low"', "Reply with OK."]
 TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
+USAGE_LIMIT_BACKOFF_SECONDS = 900
+USAGE_LIMIT_MAX_BACKOFF = 14400
+USAGE_LIMIT_PAD_SECONDS = 30
+USAGE_LIMIT_MAX_RETRIES = 6
 
 
 def log(message: str) -> None:
@@ -111,6 +115,34 @@ class Worker:
         # ChatGPT login refreshes, per user: the running thread and the last attempt's time.
         self.refreshing: dict[str, threading.Thread] = {}
         self.refreshed: dict[str, float] = {}
+        # Usage-limit cooldowns, per (actor, account): epoch seconds until next eligible launch, and strike count.
+        self.cooldowns: dict[tuple[str, str], float] = {}
+        self.limit_strikes: dict[tuple[str, str], int] = {}
+
+    def in_cooldown(self, actor: str, account: str, now: float | None = None) -> bool:
+        return (time.time() if now is None else now) < self.cooldowns.get((actor, account), 0.0)
+
+    def note_usage_limit(self, actor: str, account: str, resets_at: str | None, now: float | None = None) -> float:
+        """Record a cooldown for (actor, account): honor explicit resets_at or use exponential fallback backoff."""
+        current = time.time() if now is None else now
+        until = None
+        if isinstance(resets_at, str) and resets_at.strip():
+            try:
+                parsed = dt.datetime.fromisoformat(resets_at.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                candidate = parsed.timestamp() + USAGE_LIMIT_PAD_SECONDS
+                if candidate > current:
+                    until = candidate
+            except ValueError:
+                pass
+        if until is None:
+            strikes = self.limit_strikes.get((actor, account), 0) + 1
+            self.limit_strikes[(actor, account)] = strikes
+            wait = min(USAGE_LIMIT_MAX_BACKOFF, USAGE_LIMIT_BACKOFF_SECONDS * (2 ** (strikes - 1)))
+            until = current + wait
+        self.cooldowns[(actor, account)] = max(self.cooldowns.get((actor, account), 0.0), until)
+        return self.cooldowns[(actor, account)]
 
     # ---- database helpers -------------------------------------------------------
 
@@ -155,6 +187,17 @@ class Worker:
             self.update(job["id"], state="failed", input=None, error="Interrupted by a server restart; connect again.", ended_at=_now())
         for job in self.jobs("kind='lookup' AND (state='running' OR (state='queued' AND started_at IS NOT NULL))"):
             self.update(job["id"], state="failed", error="Interrupted by a server restart; look the filing up again.", ended_at=_now())
+        for job in self.jobs("kind='extract' AND state='queued' AND result IS NOT NULL"):
+            requeued = (json.loads(job["result"]) or {}).get("requeued_until")
+            if isinstance(requeued, str):
+                try:
+                    until = dt.datetime.fromisoformat(requeued.replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    continue
+                if until > time.time():
+                    account = engine_of(json.loads(job["params"]))[1]["account"]
+                    key = (job["actor"], account)
+                    self.cooldowns[key] = max(self.cooldowns.get(key, 0.0), until)
 
     def guarded(self, job: sqlite3.Row, step) -> Any:
         """Run one job's step; an unexpected error fails that job instead of stopping every later job."""
@@ -187,10 +230,17 @@ class Worker:
             self.activity(job, "extraction_failed", "Extraction cancelled before it started")
         running = self.jobs("kind='extract' AND state='running'")
         for job in self.jobs("kind='extract' AND state='queued' AND cancel_requested=0"):
-            mine = sum(1 for other in running if other["actor"] == job["actor"])
+            account = engine_of(json.loads(job["params"]))[1]["account"]
+            if self.in_cooldown(job["actor"], account):
+                continue
+            mine = sum(
+                1 for other in running
+                if other["actor"] == job["actor"]
+                and engine_of(json.loads(other["params"]))[1]["account"] == account
+            )
             if len(running) >= runs.CAPS["total"] or mine >= runs.CAPS["per_user"]:
                 continue
-            if engine_of(json.loads(job["params"]))[1]["account"] == "chatgpt" and not self.chatgpt_ready(job):
+            if account == "chatgpt" and not self.chatgpt_ready(job):
                 continue
             if self.guarded(job, self.start):
                 running = self.jobs("kind='extract' AND state='running'")
@@ -281,7 +331,7 @@ class Worker:
         run_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}"
         conn = self.connect()
         try:  # claim the job, so a second worker cannot start it too
-            claimed = conn.execute("UPDATE jobs SET state='preparing', started_at=?, run_dir=? WHERE id=? AND state='queued' AND cancel_requested=0", (_now(), str(run_dir), job["id"])).rowcount
+            claimed = conn.execute("UPDATE jobs SET state='preparing', started_at=?, run_dir=?, failure_reason=NULL, error=NULL WHERE id=? AND state='queued' AND cancel_requested=0", (_now(), str(run_dir), job["id"])).rowcount
             conn.commit()
         finally:
             conn.close()
@@ -324,6 +374,23 @@ class Worker:
             final = "cancelled" if job["cancel_requested"] else state if state in ("timed_out", "cancelled") else "failed"
             reason = "cancelled" if final == "cancelled" else reason
             self.keep_receipts(job, run_dir)
+            if final == "failed" and reason == "usage_limit":
+                params = json.loads(job["params"])
+                account = engine_of(params)[1]["account"]
+                retries = int(params.get("usage_limit_retries") or 0)
+                if retries < USAGE_LIMIT_MAX_RETRIES:
+                    until = self.note_usage_limit(job["actor"], account, status.get("usage_limit_resets_at"))
+                    until_iso = dt.datetime.fromtimestamp(until, dt.timezone.utc).isoformat(timespec="seconds")
+                    params["usage_limit_retries"] = retries + 1
+                    result["requeued_until"] = until_iso
+                    self.update(
+                        job["id"], state="queued", params=json.dumps(params), pid=None, run_dir=None,
+                        started_at=None, ended_at=None, failure_reason="usage_limit",
+                        error=f"Hit {account} usage limit; requeued ({retries + 1}/{USAGE_LIMIT_MAX_RETRIES}) after {until_iso}",
+                        result=json.dumps(result),
+                    )
+                    log(f"extraction {job['id']} hit {account} usage limit; cooling down ({job['actor']}, {account}) until {until_iso} and requeuing")
+                    return
             self.update(job["id"], state=final, failure_reason=reason, error=error, result=json.dumps(result), ended_at=_now())
             self.activity(job, "extraction_failed", self.describe(job, f"extraction {'cancelled' if final == 'cancelled' else 'failed'} ({reason})"))
             log(f"extraction {job['id']} ended: {final} / {reason}")
@@ -355,6 +422,8 @@ class Worker:
         result["checker"] = checker
         self.update(job["id"], state="importing", result=json.dumps(result))
         version_id = self.import_version(job, run_dir, workbook, status, checker)
+        account = engine_of(json.loads(job["params"]))[1]["account"]
+        self.limit_strikes.pop((job["actor"], account), None)
         self.activity(job, "extraction", self.describe(job, f"extraction finished: {checker['errors']} errors, {checker['warnings']} warnings"), version_id)
         shutil.rmtree(run_dir, ignore_errors=True)
         log(f"extraction {job['id']} imported as {version_id}")

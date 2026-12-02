@@ -59,6 +59,26 @@ def records(ws):
     return headings, result
 
 
+def pair_quotes(quotes_a, quotes_b):
+    """Pair leftover row identifiers by unique exact quote, then unique 20+-char containment."""
+    pairs = {}
+    counts_a, counts_b = Counter(quotes_a.values()), Counter(quotes_b.values())
+    for key, quote in quotes_a.items():
+        if quote and counts_a[quote] == counts_b[quote] == 1:
+            pairs[key] = next(other for other, value in quotes_b.items() if value == quote)
+
+    unused_a = [key for key in quotes_a if key not in pairs]
+    unused_b = [key for key in quotes_b if key not in pairs.values()]
+    candidates = {key: [other for other in unused_b if quotes_a[key] and quotes_b[other]
+                        and len(min(quotes_a[key], quotes_b[other], key=len)) >= 20
+                        and (quotes_a[key] in quotes_b[other] or quotes_b[other] in quotes_a[key])]
+                  for key in unused_a}
+    claimed = Counter(other for found in candidates.values() for other in found)
+    pairs.update((key, found[0]) for key, found in candidates.items()
+                 if len(found) == 1 and claimed[found[0]] == 1)
+    return pairs
+
+
 def quote_matches(a, b, pairs):
     """Pair leftover ledger rows by a unique quoted passage, then unique containment."""
     unused_a = [key for key in a if key not in pairs]
@@ -70,20 +90,7 @@ def quote_matches(a, b, pairs):
 
     quotes_a = {key: passage(a[key][1]) for key in unused_a}
     quotes_b = {key: passage(b[key][1]) for key in unused_b}
-    counts_a, counts_b = Counter(quotes_a.values()), Counter(quotes_b.values())
-    for key, quote in quotes_a.items():
-        if quote and counts_a[quote] == counts_b[quote] == 1:
-            pairs[key] = next(other for other, value in quotes_b.items() if value == quote)
-
-    unused_a = [key for key in unused_a if key not in pairs]
-    unused_b = [key for key in unused_b if key not in pairs.values()]
-    candidates = {key: [other for other in unused_b if quotes_a[key] and quotes_b[other]
-                        and len(min(quotes_a[key], quotes_b[other], key=len)) >= 20
-                        and (quotes_a[key] in quotes_b[other] or quotes_b[other] in quotes_a[key])]
-                  for key in unused_a}
-    claimed = Counter(other for found in candidates.values() for other in found)
-    pairs.update((key, found[0]) for key, found in candidates.items()
-                 if len(found) == 1 and claimed[found[0]] == 1)
+    pairs.update(pair_quotes(quotes_a, quotes_b))
 
 
 def compare_sheet(a_ws, b_ws, by_quote=False):

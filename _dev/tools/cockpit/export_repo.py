@@ -131,7 +131,14 @@ def manifest_content(root: Path, added: dict[str, Any]) -> bytes:
     return buffer.getvalue().encode("utf-8")
 
 
-def deal_plan(cockpit: data.Cockpit, slug: str, version: str, out_root: Path | None = None) -> list[tuple[str, bytes]]:
+def deal_plan(
+    cockpit: data.Cockpit,
+    slug: str,
+    version: str,
+    out_root: Path | None = None,
+    *,
+    manifest_only: bool = False,
+) -> list[tuple[str, bytes]]:
     ws = cockpit.workspace
     if not data.SLUG_RE.fullmatch(slug or ""):
         raise Refused(f"invalid deal {slug!r}")
@@ -173,7 +180,9 @@ def deal_plan(cockpit: data.Cockpit, slug: str, version: str, out_root: Path | N
             raise Refused(f"the saved filing of {slug} does not match its recorded SHA-256; nothing exported")
         if expected_filing_sha and actual_sha != expected_filing_sha:
             raise Refused(f"the saved filing of {slug} does not match version {base['id']}'s filing SHA-256; nothing exported")
-        plan += [(f"raw_filing/{row['file']}", filing), (MANIFEST, manifest_content(out_root or ws.root, row))]
+        if not manifest_only:
+            plan.append((f"raw_filing/{row['file']}", filing))
+        plan.append((MANIFEST, manifest_content(out_root or ws.root, row)))
     elif expected_filing_sha:
         _, filing_path, _ = cockpit.resolve(slug)
         if _sha(filing_path.read_bytes()) != expected_filing_sha:
@@ -223,9 +232,10 @@ def main(argv: list[str] | None = None) -> int:
     one = commands.add_parser("instruction", help="write a published instruction to " + REPOSITORY_INSTRUCTION)
     one.add_argument("name", help="published name (e.g. Version 1) or 12-character id")
     one.add_argument("--write", action="store_true")
-    deal = commands.add_parser("deal", help="write a deal's workbook (and an added deal's filing) to the repository")
+    deal = commands.add_parser("deal", help="write a deal's workbook (and an added deal's filing or manifest row) to the repository")
     deal.add_argument("slug")
     deal.add_argument("--version", required=True, help="a version id, or 'working' for the working copy")
+    deal.add_argument("--manifest-only", action="store_true", help="update raw_filing/MANIFEST.csv without copying raw HTML bytes into Git")
     deal.add_argument("--write", action="store_true")
     args = parser.parse_args(argv)
     if args.write and args.out_root is None:
@@ -235,7 +245,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not out_root.is_dir():
             raise Refused(f"output folder {out_root} does not exist")
-        plan = instruction_plan(cockpit, args.name) if args.command == "instruction" else deal_plan(cockpit, args.slug, args.version, out_root)
+        plan = (
+            instruction_plan(cockpit, args.name)
+            if args.command == "instruction"
+            else deal_plan(cockpit, args.slug, args.version, out_root, manifest_only=args.manifest_only)
+        )
         lines = run(cockpit, plan, args.write, out_root)
     except (Refused, OSError, ValueError, WorkspaceError) as exc:
         print(f"refused: {exc}", file=sys.stderr)
