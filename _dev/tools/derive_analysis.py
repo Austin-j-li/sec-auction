@@ -133,7 +133,7 @@ _BGC_SAME_RE = re.compile(rf"\b({_NUM_TOKEN})\s+{_UNIT_NOUN}\s+before\s+and\s+af
 _BGC_BECOMES_RE = re.compile(
     rf"\b({_NUM_TOKEN})\s+{_UNIT_NOUN}(?:\s*\([^()]*\))?\s+"
     r"(?:becomes?|became|merges?\s+into|merged\s+into|combines?\s+into|combined\s+into|forms?|formed|splits?\s+into|split\s+into)\s+"
-    rf"({_NUM_TOKEN})\b",
+    rf"({_NUM_TOKEN})(?:\s+{_UNIT_NOUN})?(?:\s*\(([^()]+)\))?",
     re.IGNORECASE,
 )
 # (lo, hi, point) for each qualifier COUNT_QUALIFIER_RE accepts, given the figure after it. "Approximately
@@ -264,7 +264,8 @@ def _clause_names(clause: str, key: str, number: int | None) -> bool:
     plural = base[:-1] + "ies" if base.endswith("y") else base + "s"
     item = r"\w{1,3}(?:\s*(?:-|to)\s*\w{1,3})?"
     sep = r"(?:,\s*(?:&|\band\b|\bor\b)|,|&|\band\b|\bor\b)"
-    for found in re.finditer(rf"(?<!\w){re.escape(plural)}\s+({item}(?:\s*{sep}\s*{item})*)", clause):
+    mod = r"(?<!\bunnamed\s)(?<!\bfinancial\s)(?<!\bstrategic\s)(?<!\bother\s)(?<!\badditional\s)(?<!\bpotential\s)(?<!\bjoint\s)(?<!\bcompeting\s)"
+    for found in re.finditer(rf"(?<!\w){mod}{re.escape(plural)}\s+({item}(?:\s*{sep}\s*{item})*)", clause):
         for part in re.split(rf"\s*{sep}\s*", found.group(1)):
             part = part.strip()
             if part == label:
@@ -355,6 +356,26 @@ def leading_figure(value: str) -> int | None:
     return first + second if first and first >= 20 and first % 10 == 0 and second and second < 10 else None
 
 
+def _group_constituents(record: dict[str, Any], open_units_proc: dict[str, Any]) -> list[str]:
+    """Open unit keys named in a Bidding group changed row's Who or opening Note clause."""
+    who_str = text(record.get("Who")).casefold()
+    matched = [k for k in open_units_proc if k and _clause_names(who_str, k, None)]
+    if matched:
+        return matched
+    note = text(record.get("Note"))
+    first_clause = (_FIRST_CLAUSE_RE.match(note).group(0) if _FIRST_CLAUSE_RE.match(note) else note).casefold()
+    return [k for k in open_units_proc if k and _clause_names(first_clause, k, None)]
+
+
+def _group_renamed_target(record: dict[str, Any]) -> str | None:
+    """Resulting single unit key in a Note like '1 joint bidder becomes 1 unit (HGGC)', else None."""
+    m = _BGC_BECOMES_RE.search(text(record.get("Note")))
+    if not m or not m.group(3):
+        return None
+    parts = [unit_key(p) for p in re.split(r"\s*(?:/|,\s*(?:&|\band\b)|,|&|\band\b)\s*", m.group(3)) if unit_key(p)]
+    return parts[0] if len(parts) == 1 else None
+
+
 def group_change_delta(record: dict[str, Any], open_units_proc: dict[str, Any], prior: str | None) -> int | None:
     """Net change in live bidder units for a Bidding group changed row (E4), or None if unreadable."""
     note = text(record.get("Note"))
@@ -370,11 +391,7 @@ def group_change_delta(record: dict[str, Any], open_units_proc: dict[str, Any], 
         return None
     if prior == "live":
         return after - 1
-    who_str = text(record.get("Who")).casefold()
-    matched = [k for k in open_units_proc if k and re.search(rf"(?<!\w){re.escape(k)}(?!\w)", who_str)]
-    if not matched:
-        first_clause = (_FIRST_CLAUSE_RE.match(note).group(0) if _FIRST_CLAUSE_RE.match(note) else note).casefold()
-        matched = [k for k in open_units_proc if k and re.search(rf"(?<!\w){re.escape(k)}(?!\w)", first_clause)]
+    matched = _group_constituents(record, open_units_proc)
     if matched:
         return after - len(matched)
     return None
@@ -399,12 +416,15 @@ def count_bounds(count: Any, note: Any) -> tuple[int | None, int | None, int | N
         if n is None and word not in ("several", "some"):
             return 1, None, None, "unknown (unparsed Count: prefix)"
         # "Count: several parties ... less X and Y": the qualifier bounds the total, and the total may include every
-        # named party, so the residual this row counts is at least the total's minimum less the names, and can be empty.
+        # named party, so subtract excluded_n from lo, hi (when bounded), and point (when present).
         rest_clause = _FIRST_CLAUSE_RE.match(note[m.end():])
         if rest_clause and (excluded := COHORT_EXCLUSION_RE.search(rest_clause.group(0))):
-            total_lo, total_hi, _ = COUNT_QUALIFIER_BOUNDS[word](n)
+            total_lo, total_hi, total_point = COUNT_QUALIFIER_BOUNDS[word](n)
             excluded_n = _excluded_name_count(excluded.group(1))
-            return max(0, total_lo - excluded_n), total_hi, None, f"residual of a qualified total ({word})"
+            res_lo = max(0, total_lo - excluded_n)
+            res_hi = None if total_hi is None else max(0, total_hi - excluded_n)
+            res_point = None if total_point is None else max(0, total_point - excluded_n)
+            return res_lo, res_hi, res_point, f"residual of a qualified total ({word})"
         return COUNT_QUALIFIER_BOUNDS[word](n) + (word,)
     if COUNT_UNKNOWN_RE.search(note):
         return 1, None, None, "unknown"
@@ -557,6 +577,18 @@ def fact(facts: dict[str, Any], options: set[str] | str) -> str:
     return next((text(facts[k]) for k in facts if k in options), "")
 
 
+_SCREEN_ADJ = (
+    r"(?:(?:independent|prospective|potential|whole[- ]company|strategic|financial|separate|named|confirmed|distinct)\s+)*"
+)
+_SCREEN_RANGE_RE = re.compile(r"(?<!\d[/-])(?<![><≥=])\b(\d{1,3})\s*[-–]\s*(\d{1,3})\b(?![/-]\d)")
+_SCREEN_GT_RE = re.compile(r"(?:>|more\s+than\s+|over\s+)\s*(\d+)\b", re.IGNORECASE)
+_SCREEN_GE_RE = re.compile(r"(?:>=|≥|at\s+least\s+)\s*(\d+)\b", re.IGNORECASE)
+_SCREEN_EXACT_RE = re.compile(
+    rf"(?<![><≥=])\b(\d+)\s+{_SCREEN_ADJ}(?:parties|party|acquirers?|bidders?|buyers?|signers?)\b",
+    re.IGNORECASE,
+)
+
+
 def auction_screen(value: str) -> dict[int, dict[str, Any]]:
     """Per process: status (Met or Not met; E1 has no Uncertain) and the supported count as bounds."""
     marks = list(re.finditer(r"\b(Met|Not met)\b\s*(?:\(\s*process\s*(\d+)\s*\))?\s*:?", value, re.IGNORECASE))
@@ -567,13 +599,17 @@ def auction_screen(value: str) -> dict[int, dict[str, Any]]:
         if process is None or process in out:
             continue
         status = {"met": "Met", "not met": "Not met"}[m.group(1).casefold()]
-        lo = hi = None
-        if (r := re.search(r"(\d+)\s*[-–]\s*(\d+)", body)):
-            lo, hi = int(r.group(1)), int(r.group(2))
-        elif (r := re.search(r"at least\s+(\d+)", body, re.IGNORECASE)):
-            lo = int(r.group(1))
-        elif (r := re.search(r"(\d+)\s+(?:independent\s+)?(?:parties|party|acquirers?|bidders?)", body, re.IGNORECASE)):
-            lo = hi = int(r.group(1))
+        candidates: list[tuple[int, int, int | None, int | None]] = []
+        if (r := _SCREEN_RANGE_RE.search(body)):
+            candidates.append((r.start(), 0, int(r.group(1)), int(r.group(2))))
+        if (r := _SCREEN_GT_RE.search(body)):
+            candidates.append((r.start(), 1, int(r.group(1)) + 1, None))
+        if (r := _SCREEN_GE_RE.search(body)):
+            candidates.append((r.start(), 2, int(r.group(1)), None))
+        if (r := _SCREEN_EXACT_RE.search(body)):
+            n = int(r.group(1))
+            candidates.append((r.start(), 3, n, n))
+        lo, hi = min(candidates)[2:] if candidates else (None, None)
         out[process] = {"status": status, "lo": lo, "hi": hi, "text": text(m.group(0) + body).strip("; ")}
     return out
 
@@ -593,37 +629,45 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
     rows = ledger["ledger"]
 
     def note_review(row: dict[str, Any] | None, issue: str, sheet: str = "Deal ledger") -> None:
-        review.append({"sheet": sheet, "row": cell(row.get("#")) if row else "", "who": text(row.get("Who")) if row else "", "issue": issue})
+        row_ref = (
+            f"{cell(row.get('Process'))}/{cell(row.get('Round'))}"
+            if row and sheet == "Rounds"
+            else cell(row.get("#")) if row else ""
+        )
+        review.append({"sheet": sheet, "row": row_ref, "who": text(row.get("Who")) if row else "", "issue": issue})
 
-    # Scope: Other-scope bid rows leave the whole-company contest. A Who whose every bid row is Other-scope is only a
-    # candidate for a partial-only party: a bidder may enter the whole-company contest and switch to a partial offer,
-    # which closes its participation at the switch with an exit row (E1). Its other rows stay in the counts as the
-    # ledger records them; with no exit row its entry counts as a bound (partial from the start, or a missing exit).
+    # Scope: Other-scope bid rows leave the whole-company contest. A (process, Who) whose every bid row in that
+    # process is Other-scope is only a candidate for a partial-only party: a bidder may enter the whole-company
+    # contest and switch to a partial offer, which closes its participation at the switch with an exit row (E1).
+    # Parties whose only rows in that process are Other-scope bids stay cleanly in other_scope.csv with no warning.
     partial_only = partial_only_parties(rows)
     other_scope, whole = [], []
     for r in rows:
+        proc = row_round(r)[0]
         event, key = text(r.get("Event")), unit_key(r.get("Who"))
         if event == "Other-scope bid":
             other_scope.append((r, "Other-scope bid"))
             continue
-        if key in partial_only:
+        if (proc, key) in partial_only:
             other_scope.append((r, "partial-only candidate (also in participation.csv)"))
         whole.append(r)
-    scope_uncertain = set()
-    for key in sorted(partial_only):
-        own = [r for r in rows if unit_key(r.get("Who")) == key]
+    scope_uncertain: set[tuple[Any, str]] = set()
+    for proc, key in sorted(partial_only, key=lambda pair: (str(pair[0]), pair[1])):
+        own = [r for r in rows if row_round(r)[0] == proc and unit_key(r.get("Who")) == key]
+        if not any(text(r.get("Event")) != "Other-scope bid" for r in own):
+            continue
         numbers = ", ".join(f"#{cell(r.get('#'))}" for r in own)
         first_partial = next(r for r in own if text(r.get("Event")) == "Other-scope bid")
         exits = [r for r in own if text(r.get("Event")) in EXIT_EVENTS | {"Re-entered"}]
         if exits:
-            issue = (f"partial-only candidate (every bid row is Other-scope), but the ledger records whole-company participation "
+            issue = (f"partial-only candidate in process {proc} (every bid row is Other-scope), but the ledger records whole-company participation "
                      f"ending at #{cell(exits[0].get('#'))} {text(exits[0].get('Event'))}: read as a switch to a partial offer (E1); "
                      "its entry and exit stay in the whole-company counts")
             if (as_date(exits[0].get("Sort date")) or dt.date.min) > (as_date(first_partial.get("Sort date")) or dt.date.max):
                 issue += f"; the exit follows its first partial offer #{cell(first_partial.get('#'))}, and E1 closes participation at the switch"
         else:
-            scope_uncertain.add(key)
-            issue = ("partial-only candidate (every bid row is Other-scope) with no exit row: partial from the start (no entry, E1, E3) "
+            scope_uncertain.add((proc, key))
+            issue = (f"partial-only candidate in process {proc} (every bid row is Other-scope) with no exit row: partial from the start (no entry, E1, E3) "
                      "or a switch to a partial offer whose exit row is missing; its entry counts as [0, n] with point 0 in participation.csv")
         review.append({"sheet": "Deal ledger", "row": numbers, "who": key, "issue": issue})
 
@@ -633,43 +677,61 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         rounds[key] = line
 
     # Participation: E14's formula, per process, as bounds and a presumed point.
-    participation, live_at, changed = [], {}, set()
+    participation, live_at, status_at, changed = [], {}, {}, set()
     # hi_open and point_open hold what leaves a bound unknown: the key of a unit's own entry, or "" for any other row.
     state = defaultdict(lambda: {"lo": 0, "hi": 0, "point": 0, "hi_open": set(), "point_open": set()})
     status: dict[tuple[Any, str], str] = {}
     cohort_seen: set[Any] = set()
-    cohort_notes: dict[Any, list[tuple[Any, str]]] = defaultdict(list)
+    cohort_notes: dict[Any, list[tuple[str, int, Any, str]]] = defaultdict(list)
     last_cohort_at: dict[Any, int] = {}
     entered: dict[tuple[Any, str], tuple[int, int | None, int | None]] = {}
     closed: set[Any] = set()
     open_units: dict[Any, dict[str, int]] = defaultdict(dict)
     live_single: dict[Any, set[str]] = defaultdict(set)
+    cohort_members: dict[Any, set[str]] = defaultdict(set)
+    group_ancestors: dict[tuple[Any, str], set[str]] = defaultdict(set)
     # A round's opening state: live at its Round opened row, plus same-day exits from the round before and
     # same-day re-entries into it, wherever the ledger places those rows.
     openings: dict[tuple[Any, Any], dict[str, Any]] = {}
     opened_on: dict[Any, tuple[tuple[Any, Any], dt.date | None]] = {}
     opening_reentries: set[tuple[Any, Any, Any]] = set()
 
-    def apply(s: dict[str, Any], d_lo: int | None, d_hi: int | None, d_point: int | None, unit: str = "") -> None:
-        """Add a signed change in live units; None is unbounded (d_lo below, d_hi above) or unknown."""
-        s["lo"] = 0 if d_lo is None else max(0, s["lo"] + d_lo)
+    def apply(s: dict[str, Any], d_lo: int | None, d_hi: int | None, d_point: int | None,
+              unit: str = "", lo_floor: int = 0) -> bool:
+        """Add a signed change in live units; None is unbounded (d_lo below, d_hi above) or unknown.
+        Returns True if lo, hi, or point underflowed below 0 before clamping."""
+        raw_lo = None if d_lo is None else s["lo"] + d_lo
+        raw_hi = None if (d_hi is None or s["hi_open"]) else s["hi"] + d_hi
+        raw_point = None if (d_point is None or s["point_open"]) else s["point"] + d_point
+        underflow = any(v is not None and v < 0 for v in (raw_lo, raw_hi, raw_point))
         if d_hi is None:
             s["hi_open"].add(unit)
         s["hi"] = max(0, s["hi"] + (d_hi or 0))
+        if d_lo is None:
+            s["lo"] = lo_floor if s["hi_open"] else min(lo_floor, s["hi"])
+        else:
+            s["lo"] = max(0, s["lo"] + d_lo)
         if d_point is None:
             s["point_open"].add(unit)
-        s["point"] += d_point or 0
+        s["point"] = max(0, s["point"] + (d_point or 0))
+        return underflow
 
-    def take_back(s: dict[str, Any], unit: str, added: tuple[int, int | None, int | None]) -> None:
-        """Remove exactly what a unit's own entry added; its exit repeats the entry's inexact count."""
+    def take_back(s: dict[str, Any], unit: str, added: tuple[int, int | None, int | None]) -> bool:
+        """Remove exactly what a unit's own entry added; its exit repeats the entry's inexact count.
+        Returns True if lo, hi, or point underflowed below 0 before clamping."""
         a_lo, a_hi, a_point = added
+        raw_lo = s["lo"] - a_lo
+        raw_hi = None if (a_hi is None or bool(s["hi_open"] - {unit})) else s["hi"] - (a_hi or 0)
+        raw_point = None if (a_point is None or bool(s["point_open"] - {unit})) else s["point"] - (a_point or 0)
+        underflow = any(v is not None and v < 0 for v in (raw_lo, raw_hi, raw_point))
         s["lo"] = max(0, s["lo"] - a_lo)
         if a_hi is None:
             s["hi_open"].discard(unit)
         s["hi"] = max(0, s["hi"] - (a_hi or 0))
         if a_point is None:
             s["point_open"].discard(unit)
-        s["point"] -= a_point or 0
+        s["point"] = max(0, s["point"] - (a_point or 0))
+        return underflow
 
     def live_of(s: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
         return s["lo"], None if s["hi_open"] else s["hi"], None if s["point_open"] else max(0, s["point"])
@@ -687,7 +749,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         event, key = text(r.get("Event")), unit_key(r.get("Who"))
         admit = is_admit_entry(r)
         lo, hi, point, kind = count_bounds(r.get("Count"), r.get("Note"))
-        change, delta, extra, own = "", None, {}, None
+        change, delta, extra, own, full_cohort_exit = "", None, {}, None, False
         prior = status.get((process, key))
         if event in ENTRY_EVENTS or admit or event == "Re-entered":
             if event == "Re-entered":
@@ -700,7 +762,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             elif prior == "exited":
                 if event in WHOLE_BIDS:
                     note_review(r, "bid after this unit's exit with no Re-entered row")
-            elif key in scope_uncertain:
+            elif (process, key) in scope_uncertain:
                 change, delta = "entry (scope uncertain)", (0, hi, 0)
                 status[(process, key)] = "live"
             elif event == "NDA signed" or process not in cohort_seen:
@@ -708,23 +770,26 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 status[(process, key)] = "live"
             else:
                 # A party first seen bidding or admitted after cohort entries may belong to an open cohort (E3).
-                # A cohort Note that names it settles membership; a later contact row, an explicit "less ..."
-                # exclusion in a cohort Note, or the absence of any remaining open cohort makes it a new entrant.
+                # If no cohort remains open it is a new entrant; otherwise a cohort Note naming it settles
+                # membership, a later contact row or explicit "less ..." exclusion makes it a new entrant.
                 row_num = as_integer(r.get("#"))
                 bidder_type = text(r.get("Type"))
-                contact = next((c for c in whole[last_cohort_at[process] + 1:position]
+                s = state[process]
+                has_open_cohort = bool(cohort_notes[process]) and (bool(s["hi_open"]) or s["hi"] > len(live_single[process]))
+                cohort_since = min((pos for _, pos, _, _ in cohort_notes[process]), default=last_cohort_at.get(process, position))
+                contact = next((c for c in whole[cohort_since + 1:position]
                                 if text(c.get("Event")) in CONTACT_EVENTS and unit_key(c.get("Who")) == key
                                 and row_round(c)[0] == process), None)
-                s = state[process]
-                has_open_cohort = bool(s["hi_open"]) or s["hi"] > len(live_single[process])
-                compatible = [note for note, ctype in cohort_notes[process] if _types_compatible(bidder_type, ctype)]
-                if any(cohort_includes(note, key, row_num) for note, _ in cohort_notes[process]):
+                compatible = [note for _, _, note, ctype in cohort_notes[process] if _types_compatible(bidder_type, ctype)]
+                if not has_open_cohort:
+                    change, delta = "entry", (lo, hi, point)
+                elif any(cohort_includes(note, key, row_num) for _, _, note, _ in cohort_notes[process]):
                     change, delta = "entry (cohort member)", (0, 0, 0)
                 elif contact is not None:
                     change, delta = "entry (late contact)", (lo, hi, point)
                     note_review(r, f"first seen bidding after cohort entries; its own {text(contact.get('Event'))} row "
                                 f"#{cell(contact.get('#'))} follows them and no cohort Note names it: counted as a new entrant (E3)")
-                elif not has_open_cohort or (compatible and all(cohort_excludes(note, key, row_num) for note in compatible)):
+                elif compatible and all(cohort_excludes(note, key, row_num) for note in compatible):
                     change, delta = "entry", (lo, hi, point)
                 else:
                     # E3: a party that may belong to an earlier total counts inside it, in every bound.
@@ -737,12 +802,16 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             is_cohort_entry = is_cohort(r) or (kind not in ("exact", "unknown (no Count: prefix)") and (lo, hi) != (1, 1))
             if change in OWN_ENTRIES and (lo, hi) != (1, 1) and is_cohort_entry:
                 cohort_seen.add(process)
-                cohort_notes[process].append((r.get("Note"), text(r.get("Type"))))
-                last_cohort_at[process] = position
+                cohort_notes[process].append((key, position, r.get("Note"), text(r.get("Type"))))
+                last_cohort_at.setdefault(process, position)
             if change:
                 open_units[process][key] = r.get("#")
                 if (lo, hi) == (1, 1):
                     live_single[process].add(key)
+                if change in ("entry (cohort member)", "entry (presumed cohort member)"):
+                    cohort_members[process].add(key)
+                else:
+                    cohort_members[process].discard(key)
         elif event in EXIT_EVENTS or (event == "Merger agreement signed"
                                       and as_integer(r.get("Count")) == 1):
             signing = event == "Merger agreement signed"
@@ -765,7 +834,8 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 open_units[process].pop(key, None)
                 live_single[process].discard(key)
                 own = entered.pop((process, key), None)
-                if own is not None and own == (lo, hi, point) and (lo != hi or point is None):
+                full_cohort_exit = own is not None and own == (lo, hi, point)
+                if full_cohort_exit and (lo != hi or point is None):
                     # The same inexact count as its own entry ("several"): the whole unit leaves.
                     change += " (takes back its entry)"
                 else:
@@ -783,18 +853,46 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             else:
                 change, delta = "group change", (-1, 1, None)
                 note_review(r, "group change whose units before and after cannot be read from Count or Note; live counts widened by one each way")
+            constituents = _group_constituents(r, open_units[process])
             if d is not None and d > 0:
-                # Split into separate live units: register resulting member names so their next bids are not new entries.
-                for member in _split_group_members(r):
-                    status[(process, member)] = "live"
-                    open_units[process][member] = r.get("#")
-                    live_single[process].add(member)
-            if prior is None:
-                # E4: this row counts the resulting unit, so its later bids are not new entries.
-                status[(process, key)] = "live"
-                open_units[process][key] = r.get("#")
-                if as_integer(r.get("Count")) == 1:
-                    live_single[process].add(key)
+                # Split into separate live units: pop the prior unit(s) and register each resulting member.
+                split_members = _split_group_members(r)
+                popped = {k for k in ([key] if prior == "live" else []) + constituents if k not in split_members}
+                for m in popped:
+                    status[(process, m)] = "exited"
+                    open_units[process].pop(m, None)
+                    live_single[process].discard(m)
+                    entered.pop((process, m), None)
+                if split_members:
+                    for member in split_members:
+                        status[(process, member)] = "live"
+                        open_units[process][member] = r.get("#")
+                        live_single[process].add(member)
+                        group_ancestors[(process, member)].update(popped)
+                elif prior is None:
+                    status[(process, key)] = "live"
+                    open_units[process][key] = r.get("#")
+                    if as_integer(r.get("Count")) == 1:
+                        live_single[process].add(key)
+            else:
+                renamed = _group_renamed_target(r) if d == 0 and prior == "live" else None
+                target_unit = renamed if renamed and renamed != key else key
+                popped = {k for k in constituents if k != target_unit}
+                if target_unit != key and prior == "live":
+                    popped.add(key)
+                for m in popped:
+                    status[(process, m)] = "exited"
+                    open_units[process].pop(m, None)
+                    live_single[process].discard(m)
+                    entered.pop((process, m), None)
+                if popped:
+                    group_ancestors[(process, target_unit)].update(popped)
+                if status.get((process, target_unit)) != "live":
+                    # E4: this row counts the resulting unit, so its later bids are not new entries.
+                    status[(process, target_unit)] = "live"
+                    open_units[process][target_unit] = r.get("#")
+                    if as_integer(r.get("Count")) == 1:
+                        live_single[process].add(target_unit)
         elif event in ("Process terminated", "Process restarted"):
             target = process if event == "Process terminated" else (process - 1 if isinstance(process, int) else None)
             if target is not None and target not in closed:
@@ -805,6 +903,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                     status[(target, k)] = "exited"
                 open_units[target].clear()
                 live_single[target].clear()
+                cohort_members[target].clear()
+                cohort_notes[target].clear()
+                cohort_seen.discard(target)
+                last_cohort_at.pop(target, None)
                 recorded = as_integer(r.get("Count"))
                 if recorded is None and kind == "unknown (no Count: prefix)":
                     # A marker that closes no participation leaves Count blank (column 20): it records nothing closed.
@@ -825,6 +927,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                                       "live_lo": 0, "live_hi": 0, "live_point": 0, "flag": text(r.get("Flag")),
                                       "note": f"closes process {target}{restart}; live before: {before}"})
             live_at[id(r)] = live(process)
+            status_at[id(r)] = status.get((process, key))
             continue
         elif event == "Round opened":
             change, (lo, hi, point, kind) = "round opening", (None, None, None, "")
@@ -840,11 +943,34 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 targets.append(openings[opening[0]])
                 if event == "Re-entered":
                     opening_reentries.add((process, rnd, cell(r.get("#"))))
+            before_live = live(process)
+            lo_floor = sum(1 for k in live_single[process] if (process, k) not in scope_uncertain)
             for s in targets:
                 if own is not None:
-                    take_back(s, key, own)
+                    underflow = take_back(s, key, own)
                 else:
-                    apply(s, *delta, unit=key if change in OWN_ENTRIES else "")
+                    underflow = apply(s, *delta, unit=key if change in OWN_ENTRIES else "", lo_floor=lo_floor)
+                if underflow and s is state[process]:
+                    note_review(
+                        r,
+                        f"{change} underflows live count below zero in process {process} "
+                        f"(before: {before_live[0]}-{before_live[1] if before_live[1] is not None else 'open'}, "
+                        f"point {before_live[2] if before_live[2] is not None else 'open'}); clamped to 0",
+                    )
+            if full_cohort_exit:
+                cohort_notes[process] = [entry for entry in cohort_notes[process] if entry[0] != key]
+            s = state[process]
+            if not (bool(s["hi_open"]) or s["hi"] > len(live_single[process])):
+                for ck in list(open_units[process]):
+                    if ck not in live_single[process]:
+                        open_units[process].pop(ck, None)
+                cohort_notes[process].clear()
+                last_cohort_at.pop(process, None)
+            if not s["hi_open"] and s["hi"] == 0:
+                for ck in list(cohort_members[process]):
+                    open_units[process].pop(ck, None)
+                    live_single[process].discard(ck)
+                cohort_members[process].clear()
         if change:
             if event != "Round opened":
                 changed.add(id(r))
@@ -856,6 +982,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 "live_lo": live_lo, "live_hi": live_hi, "live_point": live_point, "flag": text(r.get("Flag")),
                 "note": text(r.get("Note"))})
         live_at[id(r)] = live(process)
+        status_at[id(r)] = status.get((process, key))
         if event == "Round opened":
             s = state[process]
             openings[(process, rnd)] = {**s, "hi_open": set(s["hi_open"]), "point_open": set(s["point_open"])}
@@ -867,9 +994,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         if kind.startswith("residual of a qualified total") and (event in ENTRY_EVENTS | EXIT_EVENTS | {"Re-entered"} or admit):
             note_review(r, f"the Count qualifier bounds a total less named parties it may include, so the residual's size is "
                         f"unknown: read as at least {lo}" + (" (it may be empty)" if lo == 0 else ""))
-    for process, units in open_units.items():
+    for process in sorted(set(open_units) | set(state), key=str):
+        units = open_units.get(process, {})
         end_lo, end_hi, end_point = live(process)
-        if process not in closed and end_point != 0:
+        if process not in closed and (end_point != 0 or end_hi != 0 or bool(units)):
             names = ", ".join(sorted(units)) or "none under their own names"
             review.append({"sheet": "Deal ledger", "row": "", "who": "", "issue": f"process {process} ends with {end_point if end_point is not None else 'an unknown number of'} live unit(s) "
                            f"(bounds {end_lo}-{end_hi if end_hi is not None else 'open'}): open at the filing cutoff, or an exit is missing. Open under their own names: {names}"})
@@ -892,8 +1020,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         returns_to_older = False
         if same_offer_of is not None:
             source, number_here = bid_rows.get(same_offer_of), as_integer(r.get("#"))
-            between = last_priced.get((process, key))
-            if (source is None or row_round(source)[0] != process or unit_key(source.get("Who")) != key
+            source_key = unit_key(source.get("Who")) if source is not None else ""
+            same_unit = source_key == key or source_key in group_ancestors.get((process, key), ())
+            between = last_priced.get((process, key)) or (last_priced.get((process, source_key)) if source_key else None)
+            if (source is None or row_round(source)[0] != process or not same_unit
                     or number_here is None or same_offer_of >= number_here):
                 note_review(r, f"'Same as #{same_offer_of}' does not point to an earlier whole-company bid row of this bidder in the same process (E10)")
             elif (number(source.get("Price low")), number(source.get("Price high"))) != (low, high):
@@ -941,6 +1071,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             note_review(r, f"{column} {r.get(column)!r} is not a positive number: T2 reads it as not a single price, and there "
                         "is no package; price_low/price_high show the cell as read")
         live_lo, live_hi, live_point = live_at.get(id(r), (None, None, None))
+        if rnd != "post" and status_at.get(id(r)) != "won" and (live_lo == 0 or live_hi == 0 or live_point == 0):
+            note_review(r, f"pre-signing whole-company bid with zero live units "
+                        f"(live {live_lo}-{live_hi if live_hi is not None else 'open'}, "
+                        f"point {live_point if live_point is not None else 'open'})")
         bids.append({
             **base_cols(deal, r, process, rnd), "count": cell(r.get("Count")), "count_lo": lo, "count_hi": hi,
             "price_low": low, "price_high": high, "upfront_price_kind": price_kind, "cvr_earnout": text(r.get("CVR/earnout")), "cvr_value": cvr,
@@ -986,7 +1120,11 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         key = (record["process"], record["round"])
         if record["change"] == "round opening":
             opened_rounds.add(key)
-        elif key in opened_rounds and (record["change"].startswith("entry") or record["change"] == "re-entry"):
+        elif key in opened_rounds and (
+            record["change"].startswith("entry")
+            or record["change"] == "re-entry"
+            or (record["change"] == "group change" and (record.get("delta_hi") or 0) > 0)
+        ):
             if (*key, record["row"]) in opening_reentries:
                 continue
             added = record.get("delta_hi")
@@ -1004,7 +1142,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             classes.append(found)
             deadline_log.append({"process": process, "round": rnd, "position": i, "value": value, "class": found})
         reached = []
-        for part in re.split(r"\s*(?:→|->)\s*", text(line.get("Due dates"))):
+        for part in re.split(r"\s*(?:→|->|;(?![^()]*\)))\s*", text(line.get("Due dates"))):
             if re.search(r"superseded|future at filing", part, re.IGNORECASE):
                 continue
             reached += re.findall(r"\d{1,2}/\d{1,2}/\d{4}", part)[:1]
@@ -1032,6 +1170,9 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         if admitted is not None and admitted_hi is not None and admitted > admitted_hi:
             note_review(line, f"process {process} round {rnd}: Who was in says {admitted}, more than the bidders the ledger admits to "
                         f"the round or enters in it (at most {admitted_hi}); D3 counts admitted bidders, not contacts", "Rounds")
+        if admitted is not None and open_lo is not None and admitted < open_lo:
+            note_review(line, f"process {process} round {rnd}: Who was in says {admitted}, fewer than the {open_lo} unit(s) "
+                        f"live at round opening (may reflect an uninvited/undo carryover under E14, or a missing exit before opening)", "Rounds")
         round_rows.append({
             "deal": deal, "process": process, "round": rnd, "opened": cell(as_date(line.get("Opened"))),
             "how_opened": text(line.get("How opened")), "finality": text(line.get("Finality")),
@@ -1059,7 +1200,8 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
     for process in processes:
         s = screen.get(process, {})
         process_rows = [r for r in whole if row_round(r)[0] == process]
-        init = derive_process_initiation(process_rows, scope_uncertain, recorded_initiation, check_recorded=(process == 1))
+        proc_uncertain = {k for p, k in scope_uncertain if p == process}
+        init = derive_process_initiation(process_rows, proc_uncertain, recorded_initiation, check_recorded=(process == 1))
         first, derived, check = init["first"], init["derived"], init["check"]
         if init["skipped_partial"] is not None:
             note_review(init["skipped_partial"], f"process {process}: the first initiating row belongs to a partial-only candidate with no exit row; "
@@ -1231,16 +1373,104 @@ def run(workbook: Path, out: Path, deal: str | None = None) -> dict[str, Any]:
     return manifest
 
 
+def compare_derived(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    labels: tuple[str, str] = ("left", "right"),
+) -> dict[str, Any]:
+    """Compare two derive() outputs on derived econometric moments (deal, rounds, bids, participation)."""
+    a_lbl, b_lbl = labels
+    diffs: list[dict[str, Any]] = []
+
+    def rec(section: str, key: Any, field: str, a_val: Any, b_val: Any) -> None:
+        if a_val != b_val:
+            diffs.append({"section": section, "key": key, "field": field, a_lbl: a_val, b_lbl: b_val})
+
+    def deal_map(res: dict[str, Any]) -> dict[Any, dict[str, Any]]:
+        fields = ("auction_status", "auction_count_lo", "auction_count_hi", "estimation_sample", "initiation_recorded", "initiation_first_event")
+        return {row["process"]: {f: row.get(f) for f in fields} for row in res["deal"]}
+
+    def round_map(res: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        fields = ("opened", "finality", "who_was_in_count", "deadline_classes", "bids_received_count", "live_open_lo", "live_open_hi", "admitted_hi")
+        return {f"P{row['process']}R{row['round']}": {f: row.get(f) for f in fields} for row in res["rounds"]}
+
+    def bid_summary(res: dict[str, Any]) -> dict[str, Any]:
+        bids = res["bids"]
+        return {
+            "total": len(bids),
+            "price_obs_new": sum(b.get("price_obs__same_price_as_new", 0) for b in bids),
+            "price_obs_terms": sum(b.get("price_obs__same_price_as_terms", 0) for b in bids),
+            **{f"{r}_formal": sum(1 for b in bids if b.get(r) == "Formal") for r in ("T0", "T1", "T1u", "T2", "T3")},
+        }
+
+    def part_summary(res: dict[str, Any]) -> dict[Any, dict[str, Any]]:
+        by_proc: dict[Any, list[dict[str, Any]]] = defaultdict(list)
+        for row in res["participation"]:
+            by_proc[row["process"]].append(row)
+        out = {}
+        for proc, items in by_proc.items():
+            last = items[-1]
+            out[proc] = {
+                "entries": sum(1 for r in items if r["change"].startswith("entry")),
+                "reentries": sum(1 for r in items if r["change"] == "re-entry"),
+                "exits": sum(1 for r in items if r["change"].startswith("exit")),
+                "inferred_exits": sum(1 for r in items if r.get("exit_inferred")),
+                "end_live": [last.get("live_lo"), last.get("live_hi"), last.get("live_point")],
+            }
+        return out
+
+    for section, fn in (("deal", deal_map), ("rounds", round_map), ("participation", part_summary)):
+        lm, rm = fn(left), fn(right)
+        for key in sorted(lm.keys() | rm.keys(), key=str):
+            la, rb = lm.get(key), rm.get(key)
+            if la is None or rb is None:
+                rec(section, key, "present", la is not None, rb is not None)
+                continue
+            for field in la:
+                rec(section, key, field, la[field], rb[field])
+    lb, rb = bid_summary(left), bid_summary(right)
+    for field in lb:
+        rec("bids", "all", field, lb[field], rb[field])
+    return {
+        "labels": [a_lbl, b_lbl],
+        "summary": {a_lbl: {"bids": lb, "rounds": len(left["rounds"]), "review": len(left["review"])},
+                    b_lbl: {"bids": rb, "rounds": len(right["rounds"]), "review": len(right["review"])}},
+        "diffs": diffs,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("workbook", type=Path, help="a Version 1 ledger workbook (raw version or cockpit download)")
     parser.add_argument("--deal", help="deal slug (default: from the file name)")
-    parser.add_argument("--out", type=Path, required=True, help="new or empty output folder")
+    parser.add_argument("--compare", type=Path, help="second Version 1 workbook to compare derived moments against")
+    parser.add_argument("--out", type=Path, help="new or empty output folder (required unless --compare is given)")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.compare is not None:
+        try:
+            left_wb, right_wb = args.workbook.resolve(), args.compare.resolve()
+            left_led, right_led = load(left_wb), load(right_wb)
+            known = known_deals()
+            slug = args.deal or deal_from_name(left_wb, left_led["source"], known)[0]
+            report = compare_derived(derive(left_led, slug), derive(right_led, slug), (left_wb.name, right_wb.name))
+            text_out = json.dumps(report, indent=2, ensure_ascii=False, default=cell) + "\n"
+            if args.out is not None:
+                check_out(args.out)
+                args.out.mkdir(parents=True, exist_ok=True)
+                (args.out / "compare.json").write_text(text_out, encoding="utf-8")
+            else:
+                print(text_out, end="")
+        except (DeriveError, OSError) as exc:
+            print(f"derive_analysis: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if args.out is None:
+        print("derive_analysis: --out is required unless --compare is given", file=sys.stderr)
+        return 2
     try:
         check_out(args.out)
         args.out.mkdir(parents=True, exist_ok=True)

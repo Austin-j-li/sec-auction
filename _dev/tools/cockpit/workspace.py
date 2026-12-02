@@ -11,6 +11,7 @@ import re
 import sqlite3
 import tempfile
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ import openpyxl
 
 from cockpit import data
 import check_lean
+import diff_workbooks
 import schema
 
 SHEETS = tuple(schema.SHEETS)
@@ -116,7 +118,7 @@ def _engine(version: dict[str, Any]) -> dict[str, Any]:
     return {"engine": found.group(1), "effort": found.group(2)} if found else {}
 
 
-COMPARE_KEYS = {data.LEDGER_SHEET: ("#",), data.ROUNDS_SHEET: ("Process", "Round"), data.QUESTIONS_SHEET: ("Q",), data.FACTS_SHEET: ("Field",)}
+COMPARE_KEYS = diff_workbooks.KEYS
 
 
 class Workspace:
@@ -517,13 +519,31 @@ class Workspace:
         after = copy.deepcopy(after)
         for sheet, keys in COMPARE_KEYS.items():
             def key(record: dict[str, Any]) -> tuple:
-                return tuple(data.display_value(_decode(record["values"].get(field))) for field in keys)
-            available: dict[tuple, str] = {}
+                return tuple(schema.text(data.display_value(_decode(record["values"].get(field)))) for field in keys)
+            before_counts: Counter = Counter()
+            before_map: dict[tuple, dict[str, Any]] = {}
             for record in before["sheets"][sheet]["rows"]:
-                available.setdefault(key(record), record["uid"])
+                k = key(record)
+                before_counts[k] += 1
+                before_map[(k, before_counts[k])] = record
+            after_counts: Counter = Counter()
+            after_map: dict[tuple, dict[str, Any]] = {}
             for record in after["sheets"][sheet]["rows"]:
-                match = available.pop(key(record), None)
-                record["uid"] = match or f"right-{record['uid']}"
+                k = key(record)
+                after_counts[k] += 1
+                after_map[(k, after_counts[k])] = record
+            # Pass 1: align rows by semantic key + occurrence order (matching diff_workbooks.py).
+            pairs = {k: k for k in before_map if k in after_map}
+            # Pass 2: align leftover Deal ledger rows by unique quoted passage / containment.
+            if sheet == data.LEDGER_SHEET:
+                def passage(record: dict[str, Any]) -> str:
+                    return schema.text(data.display_value(_decode(record["values"].get("Quote and page"))))
+                quotes_before = {k: passage(before_map[k]) for k in before_map if k not in pairs}
+                quotes_after = {k: passage(after_map[k]) for k in after_map if k not in pairs.values()}
+                pairs.update(diff_workbooks.pair_quotes(quotes_before, quotes_after))
+            matched_after = {after_k: before_map[before_k]["uid"] for before_k, after_k in pairs.items()}
+            for after_k, record in after_map.items():
+                record["uid"] = matched_after.get(after_k) or f"right-{record['uid']}"
         for part in (before, after):
             part["row_review"] = {}
         hashes = (self._instruction_hash(before_base), self._instruction_hash(after_base))

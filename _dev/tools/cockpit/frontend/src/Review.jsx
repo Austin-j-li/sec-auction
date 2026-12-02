@@ -66,8 +66,11 @@ function MechanicalPanel({ deal }) {
   </details>;
 }
 
-// Alex's must-flag list (voice notes ¶169–187), ordered highest-impact first to match review_list.CATEGORIES.
+// Alex's must-flag list (voice notes ¶169–187) plus non-overlapping derive() reconciliation checks,
+// ordered highest-impact first to match review_list.CATEGORIES.
 const FLAG_CATEGORIES = {
+  participation_reconciliation: ['Participation reconciliation', ''],
+  round_reconciliation: ['Rounds reconciliation', ''],
   multi_process: ['More than one process', '186'],
   initiation_differs: ['Initiation differs from first event', '38–39, 68'],
   deadline_outcome: ['Deadline outcome', '174'],

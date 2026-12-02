@@ -5,11 +5,14 @@
     python3 _dev/tools/cockpit/backup.py restore <backup-dir> --state <dir> [--replace]
     python3 _dev/tools/cockpit/backup.py rehearse [--repo-root R] [--dest D]
 
-A backup is `<dest>/<YYYYMMDD-HHMMSS>Z/`, by default under `~/backups/ledger-live/`: the
+A backup is `<dest>/<YYYYMMDD-HHMMSS>Z/`, by default under `~/work/backups/ledger-live/`: the
 workspace database copied with SQLite's online backup API (so a running server or worker is
 never interrupted), the file store (`filings/`, `instructions/`, `versions/`, `jobs/`) and
 `manifest.json` with every file's hash, the code on disk (git HEAD, checker version, hash of
-the frontend's index) and a summary of the working copies and comments. EDGAR lookup caches, the worker lock and credentials (kept outside the
+the frontend's index) and a summary of the working copies and comments. Immutable filing
+symlinks backed by `SEC_FILINGS_DIR` / RDSS (or SHA-256-tracked via `added_deals` / `MANIFEST.csv`)
+are verified and recorded by target path and hash rather than re-copied into every daily snapshot;
+non-RDSS local filings and all mutable state are copied in full. EDGAR lookup caches, the worker lock and credentials (kept outside the
 state directory) are not backed up; after a restore, users reconnect their accounts. The
 rehearsal restores a fresh backup into a temporary repository root and compares it with the
 backup through the same data layer the server uses.
@@ -17,6 +20,7 @@ backup through the same data layer the server uses.
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import hashlib
 import json
@@ -41,9 +45,9 @@ STATE = Path("_dev/cockpit/state")
 DB = "workspace.sqlite3"
 STORE = ("filings", "instructions", "versions", "jobs")
 SERVICES = ("ledger-cockpit", "ledger-worker")
-# Not the earlier app's ~/backups/ledger-cockpit/: pruning below removes every dated backup older than
-# --keep-days in its destination, and must never reach that app's nightlies (SWITCHOVER.md).
-DEFAULT_DEST = Path.home() / "backups/ledger-live"
+# Keep backups off the small root partition `/` (env COCKPIT_BACKUP_DIR or --dest can override).
+DEFAULT_DEST = Path(os.environ.get("COCKPIT_BACKUP_DIR") or Path.home() / "work/backups/ledger-live")
+RDSS_FILINGS_DIR = Path("/mnt/rdss/austin/data/sec-auction/sec_filings")
 STAMP_RE = re.compile(r"\d{8}-\d{6}Z\Z")
 STAMP = "%Y%m%d-%H%M%SZ"
 INPUTS = ("_dev/cockpit/catalog.json", "raw_filing", "SEC_Deal_Ledger_Extraction_Instruction.md")
@@ -235,9 +239,71 @@ def compare_tables(source: Path, restored: Path) -> list[dict[str, Any]]:
 # ---- create ----------------------------------------------------------------------------
 
 
-def _store_files(state: Path) -> list[Path]:
-    """Regular files of the store, relative to the state directory."""
-    files = []
+def _external_filing_roots() -> list[Path]:
+    """Configured external/RDSS filing roots whose immutable HTMLs are verified rather than re-copied."""
+    roots: list[Path] = []
+    override = os.environ.get("SEC_FILINGS_DIR")
+    if override:
+        roots.append(Path(override).expanduser().resolve())
+    if RDSS_FILINGS_DIR.exists():
+        resolved = RDSS_FILINGS_DIR.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _added_filing_index(db: Path | None) -> dict[tuple[str, str], tuple[int, str]]:
+    """Map (slug, filename) -> (bytes, sha256) from added_deals in a workspace database."""
+    if db is None or not db.is_file():
+        return {}
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        try:
+            rows = conn.execute("SELECT slug, file, bytes, sha256 FROM added_deals").fetchall()
+        except sqlite3.OperationalError:
+            return {}
+        return {(r[0], r[1]): (int(r[2]), str(r[3])) for r in rows if r[0] and r[1] and r[3]}
+    finally:
+        conn.close()
+
+
+def _manifest_lookup(target: Path, cache: dict[Path, dict[str, tuple[int, str]]]) -> tuple[int, str] | None:
+    """Look up (bytes, sha256) for target in a sibling or parent MANIFEST.csv."""
+    for folder in (target.parent, target.parent.parent):
+        manifest_path = folder / "MANIFEST.csv"
+        if manifest_path not in cache:
+            entries: dict[str, tuple[int, str]] = {}
+            if manifest_path.is_file():
+                try:
+                    with manifest_path.open(newline="", encoding="utf-8") as handle:
+                        for row in csv.DictReader(handle):
+                            name = (row.get("file") or "").strip()
+                            sha = (row.get("sha256") or "").strip()
+                            size = (row.get("bytes") or "").strip()
+                            if name and sha and size.isdigit():
+                                entries[name] = (int(size), sha)
+                except OSError:
+                    pass
+            cache[manifest_path] = entries
+        if target.name in cache[manifest_path]:
+            return cache[manifest_path][target.name]
+    return None
+
+
+def _store_files(state: Path, db: Path | None = None) -> tuple[list[Path], list[dict[str, Any]]]:
+    """Return (files_to_copy, external_filings) for the store.
+
+    Filing symlinks backed by SEC_FILINGS_DIR / RDSS (or external targets tracked in
+    added_deals / MANIFEST.csv) are verified on disk and recorded in external_filings
+    instead of being re-copied on every snapshot; all mutable state and non-RDSS local
+    filings are copied in full.
+    """
+    state_resolved = state.resolve()
+    external_roots = _external_filing_roots()
+    added_index = _added_filing_index(db)
+    manifest_cache: dict[Path, dict[str, tuple[int, str]]] = {}
+    files: list[Path] = []
+    external_filings: list[dict[str, Any]] = []
     for name in STORE:
         top = state / name
         if not top.is_dir() or top.is_symlink():
@@ -247,14 +313,27 @@ def _store_files(state: Path) -> list[Path]:
                              and not (name == "versions" and d.startswith(".import-")))
             for entry in sorted(names):
                 path = Path(folder) / entry
+                rel = path.relative_to(state)
                 if path.is_symlink():
                     if name != "filings":
                         continue
                     if not path.is_file():
                         raise BackupError(f"filing symlink does not resolve to a regular file: {path}")
+                    resolved = path.resolve()
+                    slug = rel.parts[1] if len(rel.parts) >= 3 else ""
+                    tracked = added_index.get((slug, entry)) or _manifest_lookup(resolved, manifest_cache)
+                    in_external_root = any(root == resolved or root in resolved.parents for root in external_roots)
+                    outside_state = state_resolved not in resolved.parents
+                    if in_external_root or (outside_state and tracked is not None):
+                        size = resolved.stat().st_size
+                        if tracked is not None and size != tracked[0]:
+                            raise BackupError(f"external filing {rel.as_posix()} size {size} differs from tracked size {tracked[0]}")
+                        sha = tracked[1] if tracked is not None else _sha(resolved)
+                        external_filings.append({"path": rel.as_posix(), "target": str(resolved), "bytes": size, "sha256": sha})
+                        continue
                 if path.is_file() and not entry.endswith(("-wal", "-shm")):
-                    files.append(path.relative_to(state))
-    return files
+                    files.append(rel)
+    return files, external_filings
 
 
 def _git_head(root: Path) -> str | None:
@@ -345,15 +424,16 @@ def create(repo_root: Path = REPO, dest: Path = DEFAULT_DEST, keep_days: int | N
     try:
         # The database first: every version it names was written to the store before its row.
         tables = _copy_database(state / DB, partial / DB)
+        copied_files, external_filings = _store_files(state, partial / DB)
         files = []
-        for relative in _store_files(state):
+        for relative in copied_files:
             target = partial / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(state / relative, target)
             files.append({"path": relative.as_posix(), "bytes": target.stat().st_size, "sha256": _sha(target)})
         manifest = {"created_at": now.isoformat(timespec="seconds"), "state": str(state), "git_head": _git_head(repo_root), **_code_on_disk(repo_root),
                     "database": {"path": DB, "bytes": (partial / DB).stat().st_size, "sha256": _sha(partial / DB), "tables": tables},
-                    "files": files, "summary": _summary_of(repo_root, partial / DB)}
+                    "files": files, "external_filings": external_filings, "summary": _summary_of(repo_root, partial / DB)}
         (partial / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.rename(partial, final)
     except BaseException:
@@ -372,6 +452,7 @@ def verify(backup: Path) -> dict[str, Any]:
     try:
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
         entries = [manifest["database"], *manifest["files"]]
+        external = manifest.get("external_filings", [])
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise BackupError(f"{backup} has no readable manifest ({exc})") from exc
     for entry in entries:
@@ -381,6 +462,13 @@ def verify(backup: Path) -> dict[str, Any]:
         path = backup / relative
         if not path.is_file() or path.is_symlink() or path.stat().st_size != entry["bytes"] or _sha(path) != entry["sha256"]:
             raise BackupError(f"{entry['path']} does not match the manifest; nothing was restored")
+    for entry in external:
+        relative = Path(entry["path"])
+        target = Path(entry["target"])
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[0] != "filings":
+            raise BackupError(f"manifest lists an unsafe external filing path {entry['path']!r}")
+        if not target.is_absolute() or not target.is_file() or target.stat().st_size != entry["bytes"] or _sha(target) != entry["sha256"]:
+            raise BackupError(f"external filing {entry['path']} -> {target} is missing or does not match the manifest; nothing was restored")
     return manifest
 
 
@@ -415,6 +503,10 @@ def restore(backup: Path, target: Path, replace: bool = False, repo_root: Path =
             destination = building / entry["path"]
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(backup / entry["path"], destination)
+        for entry in manifest.get("external_filings", []):
+            destination = building / entry["path"]
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.symlink_to(Path(entry["target"]))
         (building / "lookups").mkdir()
         if occupied:
             aside = target.with_name(f"{target.name}.before-restore-{stamp}")
