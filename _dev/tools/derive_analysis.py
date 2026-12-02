@@ -1439,11 +1439,77 @@ def compare_derived(
     }
 
 
+def run_stack(workbooks: list[Path], out: Path) -> dict[str, Any]:
+    """Stack multiple Version 1 workbooks into one set of estimation CSVs plus one manifest.json."""
+    if not workbooks:
+        raise DeriveError("at least one workbook is required")
+    known = known_deals()
+    stacked: dict[str, list[dict[str, Any]]] = {
+        "bids": [], "other_scope": [], "rounds": [], "participation": [], "deal": [], "questions": [],
+    }
+    inputs: list[dict[str, Any]] = []
+    deadline_outcomes: list[dict[str, Any]] = []
+    reviews: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen_deals: dict[str, Path] = {}
+    for workbook in workbooks:
+        ledger = load(workbook)
+        deal, guessed = deal_from_name(workbook, ledger["source"], known)
+        if deal in seen_deals:
+            raise DeriveError(f"duplicate deal slug {deal!r} in stack ({seen_deals[deal].name} and {workbook.name})")
+        seen_deals[deal] = workbook
+        result = derive(ledger, deal)
+        if guessed:
+            warnings.append(f"{deal}: {guessed}")
+        for w in result["warnings"]:
+            warnings.append(f"{deal}: {w}")
+        for table_key in stacked:
+            stacked[table_key].extend(result[table_key])
+        for item in result["deadline_outcomes"]:
+            deadline_outcomes.append({"deal": deal, **item})
+        for item in result["review"]:
+            reviews.append({"deal": deal, **item})
+        kind = "five-sheet cockpit download" if ledger["source"] is not None else "four-sheet workbook"
+        inputs.append({
+            "deal": deal, "path": str(workbook), "sha256": sha256(workbook), "kind": kind,
+            "sheets": ledger["sheets"], "source_sheet": ledger["source"],
+            "outputs": {f"{k}.csv": len(result[k]) for k in stacked}, "review_count": len(result["review"]),
+        })
+    out.mkdir(parents=True, exist_ok=True)
+    tables = {
+        "bids.csv": (BID_COLUMNS, stacked["bids"]), "other_scope.csv": (OTHER_COLUMNS, stacked["other_scope"]),
+        "rounds.csv": (ROUND_COLUMNS, stacked["rounds"]), "participation.csv": (PARTICIPATION_COLUMNS, stacked["participation"]),
+        "deal.csv": (DEAL_COLUMNS, stacked["deal"]), "questions.csv": (QUESTION_COLUMNS, stacked["questions"]),
+    }
+    for name, (columns, rows) in tables.items():
+        write_csv(out / name, columns, rows)
+    incomplete: list[str] = []
+    if any(not item.get("sha256") or not item.get("path") for item in inputs):
+        incomplete.append("inputs")
+    if any(d.get("class") in (None, "", "unmapped") for d in deadline_outcomes):
+        incomplete.append("deadline_outcomes.class")
+    manifest = {
+        "tool": "derive_analysis.py", "tool_version": TOOL_VERSION, "mode": "stack", "code": code_identity(),
+        "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+        "deals": list(seen_deals), "deal_count": len(seen_deals), "inputs": inputs,
+        "ledger_schema": LEDGER_SCHEMA, "checker_version": check_lean.CHECKER_VERSION,
+        "readings": {"computed": ["T0", "T1", "T1u", "T2", "T3"], "all_cash_from": "Stock %",
+                     "package": "Price + CVR/earnout value; package_basis says what each sum is (E13)",
+                     "default": None},
+        "switches": SWITCHES, "deadline_outcomes": deadline_outcomes,
+        "outputs": {name: len(rows) for name, (_, rows) in tables.items()},
+        "review": reviews, "warnings": warnings, "incomplete": incomplete,
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False, default=cell) + "\n", encoding="utf-8")
+    return manifest
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("workbook", type=Path, help="a Version 1 ledger workbook (raw version or cockpit download)")
-    parser.add_argument("--deal", help="deal slug (default: from the file name)")
+    parser.add_argument("workbook", nargs="+", type=Path, help="one or more Version 1 ledger workbooks (multiple workbooks emit stacked CSVs)")
+    parser.add_argument("--deal", help="deal slug (single-workbook mode only; default: from the file name)")
     parser.add_argument("--compare", type=Path, help="second Version 1 workbook to compare derived moments against")
+    parser.add_argument("--stack", action="store_true", help="emit stacked multi-workbook manifest format even for one workbook")
     parser.add_argument("--out", type=Path, help="new or empty output folder (required unless --compare is given)")
     return parser.parse_args(argv)
 
@@ -1451,8 +1517,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.compare is not None:
+        if len(args.workbook) != 1:
+            print("derive_analysis: --compare takes exactly one positional workbook", file=sys.stderr)
+            return 2
         try:
-            left_wb, right_wb = args.workbook.resolve(), args.compare.resolve()
+            left_wb, right_wb = args.workbook[0].resolve(), args.compare.resolve()
             left_led, right_led = load(left_wb), load(right_wb)
             known = known_deals()
             slug = args.deal or deal_from_name(left_wb, left_led["source"], known)[0]
@@ -1471,10 +1540,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is None:
         print("derive_analysis: --out is required unless --compare is given", file=sys.stderr)
         return 2
+    if args.stack or len(args.workbook) > 1:
+        if args.deal:
+            print("derive_analysis: --deal applies only to a single workbook", file=sys.stderr)
+            return 2
+        try:
+            check_out(args.out)
+            args.out.mkdir(parents=True, exist_ok=True)
+            manifest = run_stack([wb.resolve() for wb in args.workbook], args.out)
+        except (DeriveError, OSError) as exc:
+            print(f"derive_analysis: {exc}", file=sys.stderr)
+            return 2
+        print(f"stack ({manifest['deal_count']} deals, {manifest['ledger_schema']}): "
+              + ", ".join(f"{k} {v}" for k, v in manifest["outputs"].items())
+              + f"; {len(manifest['review'])} review item(s)")
+        return 0 if not manifest["incomplete"] else 1
     try:
         check_out(args.out)
         args.out.mkdir(parents=True, exist_ok=True)
-        manifest = run(args.workbook.resolve(), args.out, args.deal)
+        manifest = run(args.workbook[0].resolve(), args.out, args.deal)
     except (DeriveError, OSError) as exc:
         print(f"derive_analysis: {exc}", file=sys.stderr)
         return 2

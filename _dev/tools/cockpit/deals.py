@@ -9,6 +9,7 @@ backups dereference and preserve the bytes).
 """
 from __future__ import annotations
 
+import argparse
 import csv
 import datetime as dt
 import hashlib
@@ -17,9 +18,13 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import fetch_filing
 import make_seed
@@ -323,6 +328,12 @@ class Deals:
             source = f"the seed ({seed['deal']})" if seed else "a pasted link"
             trace._activity(conn, slug, user, "deal_added", summary=f"Added {row['name']} ({form}, filed {date}) from {source}", at=row["added_at"])
             conn.commit()
+            if external:
+                fetch_filing.upsert_manifest(external / "MANIFEST.csv", {
+                    "file": row["file"], "deal": slug, "form_type": form, "date_filed": date,
+                    "source_url": row["source_url"], "document": document, "fetched_utc": row["fetched_utc"],
+                    "bytes": row["bytes"], "sha256": row["sha256"],
+                })
         except Exception:
             conn.rollback()
             if created_link:
@@ -333,3 +344,119 @@ class Deals:
         finally:
             conn.close()
         return {"slug": slug}
+
+    def register_seed_filings(
+        self,
+        user: str,
+        filings_dir: Path | None = None,
+        deals_filter: list[str] | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Bulk-register 'ok' ref/seed.csv deals already fetched into filings_dir (with MANIFEST.csv).
+
+        Reads only the seed's identifying columns, verifies each filing's byte size and SHA-256
+        against the unified RDSS MANIFEST.csv, symlinks into state/filings/<slug>/, and inserts
+        into added_deals.
+        """
+        root_dir = Path(filings_dir).expanduser().resolve() if filings_dir else self.external_filings_dir()
+        if root_dir is None or not root_dir.is_dir():
+            raise WorkspaceError("a readable external filings directory (--filings-dir or SEC_FILINGS_DIR) is required")
+        manifest_rows = fetch_filing.read_csv(root_dir / "MANIFEST.csv")
+        by_deal = {r["deal"]: r for r in manifest_rows if r.get("deal")}
+        wanted = set(deals_filter) if deals_filter else None
+        catalog_deals = set(self.workspace.catalog()["deals"])
+        existing_added = {r["slug"] for r in self.added()}
+        registered: list[str] = []
+        skipped_existing: list[str] = []
+        skipped_missing: list[str] = []
+        from cockpit import trace
+
+        for seed in self.seed():
+            slug = seed["deal"]
+            if seed["status"] != "ok" or (wanted is not None and slug not in wanted):
+                continue
+            if slug in catalog_deals or slug in existing_added:
+                skipped_existing.append(slug)
+                continue
+            entry = by_deal.get(slug)
+            if not entry:
+                skipped_missing.append(slug)
+                continue
+            filename = entry["file"]
+            target_path = root_dir / slug / filename
+            if not target_path.is_file() and (root_dir / filename).is_file():
+                target_path = root_dir / filename
+            if not target_path.is_file():
+                skipped_missing.append(slug)
+                continue
+            raw = target_path.read_bytes()
+            if len(raw) != int(entry["bytes"]) or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise WorkspaceError(f"{slug}: filing {target_path} does not match MANIFEST.csv hash/bytes")
+            if dry_run:
+                registered.append(slug)
+                continue
+            now = _now()
+            row = {
+                "slug": slug, "name": display_name(seed["target_name"]) or slug,
+                "form_type": entry["form_type"] or seed["form_type"],
+                "date_filed": entry["date_filed"] or seed["date_filed"],
+                "file": filename, "source_kind": "seed", "seed_deal": slug,
+                "index_url": seed["index_url"], "source_url": entry["source_url"],
+                "document": entry["document"], "fetched_utc": entry["fetched_utc"] or now,
+                "bytes": int(entry["bytes"]), "sha256": entry["sha256"],
+                "added_by": user, "added_at": now,
+            }
+            link_path = self.filing_path(row)
+            created_link = False
+            conn = self.workspace._connect(write=True)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM added_deals WHERE slug=?", (slug,)).fetchone():
+                    skipped_existing.append(slug)
+                    conn.rollback()
+                    continue
+                if link_path.exists() or link_path.is_symlink():
+                    if not (link_path.is_symlink() and link_path.resolve() == target_path.resolve()):
+                        raise Conflict(f"a different filing already exists at {link_path}")
+                else:
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    link_path.symlink_to(target_path)
+                    created_link = True
+                conn.execute(f"INSERT INTO added_deals ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+                trace._activity(conn, slug, user, "deal_added",
+                                summary=f"Added {row['name']} ({row['form_type']}, filed {row['date_filed']}) from the seed ({slug})", at=now)
+                conn.commit()
+                existing_added.add(slug)
+                registered.append(slug)
+            except Exception:
+                conn.rollback()
+                if created_link:
+                    shutil.rmtree(link_path.parent, ignore_errors=True)
+                raise
+            finally:
+                conn.close()
+        return {"registered": registered, "skipped_existing": skipped_existing, "skipped_missing": skipped_missing, "dry_run": dry_run}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Register external RDSS seed filings into the cockpit database.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    reg = commands.add_parser("register-seed", help="bulk-register verified 'ok' seed deals from an external filings folder")
+    reg.add_argument("--repo-root", type=Path, default=data.REPO_ROOT)
+    reg.add_argument("--filings-dir", type=Path, help="external filings dir with MANIFEST.csv (default: SEC_FILINGS_DIR)")
+    reg.add_argument("--user", default="austin", choices=("austin", "alex", "local"))
+    reg.add_argument("--deals", nargs="*", help="optional subset of deal slugs to register")
+    reg.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    ck = data.Cockpit(args.repo_root.resolve())
+    try:
+        report = ck.deals.register_seed_filings(args.user, args.filings_dir, args.deals or None, dry_run=args.dry_run)
+    except (WorkspaceError, OSError, ValueError) as exc:
+        print(f"deals.py: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({k: len(v) if isinstance(v, list) else v for k, v in report.items()}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

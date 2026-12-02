@@ -6,6 +6,7 @@ repository, readable only by their owner, and never leave the server.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import datetime as dt
 import json
@@ -13,9 +14,13 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
+
+if str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import models
 from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now, add_column
@@ -466,3 +471,54 @@ def _minutes_ago(minutes: int) -> str:
 
 def _days_ahead(days: int) -> str:
     return (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Batch-enqueue cockpit extraction jobs through Runs.job_action.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    enq = commands.add_parser("enqueue", help="enqueue extraction jobs for selected or all pending deals")
+    enq.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[3])
+    enq.add_argument("--user", required=True, choices=USERS)
+    enq.add_argument("--engine", default=DEFAULT_ENGINE, choices=tuple(ENGINES))
+    enq.add_argument("--effort", help="effort level (default: engine default)")
+    enq.add_argument("--instruction", dest="instruction_id", help="instruction id or published name (default: cockpit default)")
+    enq.add_argument("--service-tier", choices=("standard", "priority"))
+    enq.add_argument("--timeout-minutes", type=int, default=90)
+    enq.add_argument("--deals", nargs="*", help="deal slugs to enqueue")
+    enq.add_argument("--all-pending", action="store_true", help="enqueue every visible deal with no extraction yet")
+    enq.add_argument("--no-skip-active", action="store_true", help="enqueue even if the deal already has an active job")
+    enq.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.deals and not args.all_pending:
+        parser.error("pass --deals SLUG ... or --all-pending")
+    from cockpit import data
+    ck = data.Cockpit(args.repo_root.resolve())
+    hidden = ck.deals.hidden()
+    active = ck.runs.active_jobs_all()
+    if args.all_pending:
+        all_slugs = sorted(set(ck.workspace.catalog()["deals"]) | {r["slug"] for r in ck.deals.added()})
+        targets = [s for s in all_slugs if s not in hidden and ck.workspace.item(s).get("pending")]
+    else:
+        targets = list(args.deals)
+    req: dict[str, Any] = {"action": "extract", "engine": args.engine, "timeout_minutes": args.timeout_minutes}
+    if args.effort: req["effort"] = args.effort
+    if args.instruction_id: req["instruction_id"] = args.instruction_id
+    if args.service_tier: req["service_tier"] = args.service_tier
+    enqueued, skipped = [], []
+    try:
+        for slug in targets:
+            if not args.no_skip_active and active.get(slug, 0) > 0:
+                skipped.append(slug)
+                continue
+            if not args.dry_run:
+                ck.runs.job_action(slug, args.user, req)
+            enqueued.append(slug)
+    except (WorkspaceError, data.DealNotFound) as exc:
+        print(f"runs.py: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps({"enqueued": enqueued, "skipped_active": skipped, "dry_run": args.dry_run}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

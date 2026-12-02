@@ -201,19 +201,34 @@ def atomic_write(path, data):
 def write_manifest(rows, manifest_path=MANIFEST):
     rows.sort(key=lambda r: r["file"])
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=MANIFEST_FIELDS)
+    writer = csv.DictWriter(buffer, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(manifest_path, buffer.getvalue().encode("utf-8"))
 
 
-def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST):
+def upsert_manifest(manifest_path, entry):
+    """Add or update one manifest row (keyed by file/deal) atomically in manifest_path."""
+    rows = read_csv(manifest_path)
+    rows = [r for r in rows if r.get("file") != entry["file"] and r.get("deal") != entry["deal"]]
+    rows.append({k: entry[k] for k in MANIFEST_FIELDS})
+    write_manifest(rows, manifest_path)
+
+
+def filing_path_for(raw_dir, deal, filename, *, nested=None):
+    """Canonical filing path: flat under raw_filing/, nested <dir>/<deal>/<file> under external/RDSS dirs."""
+    use_nested = (Path(raw_dir).resolve() != RAW.resolve()) if nested is None else bool(nested)
+    return (Path(raw_dir) / deal / filename) if use_nested else (Path(raw_dir) / filename)
+
+
+def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST, *, nested=None):
     deal = seed_row["deal"]
     if seed_row["status"] != "ok":
         raise FetchError("%s: seed row needs review first (%s)" % (deal, seed_row["status"]))
-    raw_dir.mkdir(parents=True, exist_ok=True)
     name = "%s_%s_%s.htm" % (deal, seed_row["date_filed"], seed_row["form_type"].replace(" ", ""))
-    path = raw_dir / name
+    path = filing_path_for(raw_dir, deal, name, nested=nested)
+    path.parent.mkdir(parents=True, exist_ok=True)
     recorded = next((r for r in manifest if r["file"] == name), None)
     if path.exists() and recorded and not force:
         data = path.read_bytes()
@@ -229,7 +244,7 @@ def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST):
     else:
         atomic_write(path, data)
         note = "%s: saved, %d bytes" % (name, len(data))
-    manifest[:] = [r for r in manifest if r["file"] != name]
+    manifest[:] = [r for r in manifest if r["file"] != name and r.get("deal") != deal]
     manifest.append({
         "file": name, "deal": deal, "form_type": seed_row["form_type"], "date_filed": seed_row["date_filed"],
         "source_url": url, "document": document, "fetched_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -239,10 +254,12 @@ def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST):
     return note
 
 
-def verify(manifest, raw_dir=RAW):
+def verify(manifest, raw_dir=RAW, *, nested=None):
     bad = 0
     for r in manifest:
-        path = raw_dir / r["file"]
+        path = filing_path_for(raw_dir, r["deal"], r["file"], nested=nested)
+        if not path.exists() and (Path(raw_dir) / r["file"]).is_file():
+            path = Path(raw_dir) / r["file"]
         local = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
         index_url = r["source_url"][:-len(".txt")] + "-index.htm"
         remote = hashlib.sha256(main_document(index_url, r["form_type"], r.get("document"))[2]).hexdigest()
@@ -257,13 +274,18 @@ def verify(manifest, raw_dir=RAW):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("deals", nargs="*", help="short names from the deal column of ref/seed.csv")
+    ap.add_argument("--all-ok", action="store_true", help="fetch every 'ok' deal from ref/seed.csv")
     ap.add_argument("--list", metavar="TEXT", help="show seed rows whose short or target name contains TEXT")
     ap.add_argument("--verify", action="store_true", help="re-download every manifest entry and compare hashes")
     ap.add_argument("--force", action="store_true", help="replace files that are already present")
-    ap.add_argument("--dir", type=Path, default=RAW, help="target filing directory (default: raw_filing/; pass an RDSS folder for bulk downloads)")
+    ap.add_argument("--dir", type=Path, default=RAW, help="target filing directory (default: raw_filing/; external/RDSS dirs use nested <dir>/<deal>/<file> layout)")
+    layout = ap.add_mutually_exclusive_group()
+    layout.add_argument("--nested", action="store_true", help="force nested <dir>/<deal>/<file> layout")
+    layout.add_argument("--flat", action="store_true", help="force flat <dir>/<file> layout")
     args = ap.parse_args()
 
     raw_dir = args.dir.resolve()
+    nested = True if args.nested else False if args.flat else None
     manifest_path = raw_dir / "MANIFEST.csv"
     seed = read_csv(SEED)
     if not seed:
@@ -277,17 +299,18 @@ def main():
                 print("%-34s %-8s %s  %s" % (r["deal"], r["form_type"], r["date_filed"], r["status"]))
         return
     if args.verify:
-        sys.exit(1 if verify(manifest, raw_dir) else 0)
-    if not args.deals:
-        ap.error("name at least one deal, or use --list or --verify")
+        sys.exit(1 if verify(manifest, raw_dir, nested=nested) else 0)
+    targets = [r["deal"] for r in seed if r["status"] == "ok"] if args.all_ok else args.deals
+    if not targets:
+        ap.error("name at least one deal, or use --all-ok, --list or --verify")
 
     by_name = {r["deal"]: r for r in seed}
     failed = 0
-    for deal in args.deals:
+    for deal in targets:
         try:
             if deal not in by_name:
                 raise FetchError("%s: not in ref/seed.csv (try --list)" % deal)
-            print(fetch(by_name[deal], manifest, args.force, raw_dir, manifest_path))
+            print(fetch(by_name[deal], manifest, args.force, raw_dir, manifest_path, nested=nested))
         except FetchError as e:
             failed += 1
             print("FAILED " + str(e), file=sys.stderr)
