@@ -23,7 +23,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by TEXT NOT NULL, updated_at TEXT NOT NULL)",
 )
 REPOSITORY_INSTRUCTION = "SEC_Deal_Ledger_Extraction_Instruction.md"
-NAME_RE = re.compile(r"[A-Za-z0-9._ -]{1,40}\Z")
+NAME_MAX = 40
+NAME_RE = re.compile(rf"[A-Za-z0-9._ -]{{1,{NAME_MAX}}}\Z")
 ID_RE = re.compile(r"[0-9a-f]{12}\Z")
 SHA_RE = re.compile(r"[0-9a-f]{64}\Z")
 MAX_TEXT = 400 * 1024
@@ -49,6 +50,59 @@ def label(row: sqlite3.Row) -> str:
     if row["status"] == "published":
         return row["name"]
     return f"draft {row['sha256'][:7]} ({NAMES.get(row['created_by'], row['created_by'])})"
+
+
+def same_instruction_text(a_sha256: str | None, b_sha256: str | None) -> bool | None:
+    """Strict SHA-256 equality between two instruction texts; None if either hash is missing/invalid.
+
+    Never falls back to instruction name, label, or id.
+    """
+    if not isinstance(a_sha256, str) or not isinstance(b_sha256, str):
+        return None
+    left = a_sha256.strip().lower()
+    right = b_sha256.strip().lower()
+    if not SHA_RE.fullmatch(left) or not SHA_RE.fullmatch(right):
+        return None
+    return left == right
+
+
+def default_readonly(state_root: Path) -> dict[str, Any] | None:
+    """Read-only lookup of the default published instruction from state_root/workspace.sqlite3.
+
+    Returns None when the database, tables, or default published instruction do not exist,
+    and never creates workspace.sqlite3 or any directory.
+    """
+    db_path = Path(state_root) / "workspace.sqlite3"
+    if not db_path.is_file():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        setting = conn.execute("SELECT value FROM settings WHERE key='default_instruction'").fetchone()
+        if setting is None:
+            return None
+        row = conn.execute(
+            "SELECT * FROM instructions WHERE id=? AND status='published'",
+            (setting["value"],),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "label": label(row),
+            "status": row["status"],
+            "sha256": row["sha256"],
+            "note": row["note"],
+            "published_by": row["published_by"],
+            "published_at": row["published_at"],
+            "is_default": True,
+        }
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
 
 
 class Instructions:

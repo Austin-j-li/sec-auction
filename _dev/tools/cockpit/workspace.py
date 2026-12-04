@@ -218,6 +218,15 @@ class Workspace:
         finally:
             if conn: conn.close()
 
+    def readonly_connection(self) -> sqlite3.Connection | None:
+        """Return a read-only SQLite connection iff workspace.sqlite3 exists, never creating it."""
+        if not self.db_path.is_file():
+            return None
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+
     def _connect(self, write: bool = False) -> sqlite3.Connection | None:
         if not write and not self.db_path.is_file():
             return None

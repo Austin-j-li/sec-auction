@@ -16,6 +16,7 @@ import http.client
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,9 +38,10 @@ import derive_analysis  # noqa: E402
 import diff_workbooks  # noqa: E402
 import fetch_filing  # noqa: E402
 import models  # noqa: E402
+import repo_check  # noqa: E402
 import review_list  # noqa: E402
 import schema  # noqa: E402
-from cockpit import data, export_repo, provenance, server  # noqa: E402
+from cockpit import data, export_repo, instructions, provenance, server  # noqa: E402
 from cockpit.workspace import WorkspaceError  # noqa: E402
 from sandbox import run_model  # noqa: E402
 
@@ -298,6 +300,14 @@ class CockpitSecurityContracts(unittest.TestCase):
                         body=payload,
                     )
                     self.assertEqual(status, 415)
+                    # Payload exceeding MAX_JSON (>1MB) -> 413
+                    oversized = b'{"x":"' + (b"a" * server.MAX_JSON) + b'"}'
+                    status, _, _ = self._request(
+                        port, "POST", "/api/deals",
+                        headers={"Origin": origin, "Content-Type": "application/json", "X-Cockpit-CSRF": csrf},
+                        body=oversized,
+                    )
+                    self.assertEqual(status, 413)
                     # Disallowed HTTP method -> 405
                     status, _, _ = self._request(port, "PUT", "/api/deals")
                     self.assertEqual(status, 405)
@@ -395,6 +405,56 @@ class IsolationAndWriteGuardContracts(unittest.TestCase):
             ck = data.Cockpit(repo)
             with self.assertRaises(export_repo.Refused):
                 export_repo.check_targets(ck, [("extraction/stec.xlsx", b"x")], repo)
+
+    def test_instructions_sha256_and_readonly_helpers(self) -> None:
+        h1 = "a" * 64
+        h2 = "b" * 64
+        self.assertTrue(instructions.same_instruction_text(h1, h1.upper()))
+        self.assertFalse(instructions.same_instruction_text(h1, h2))
+        # Missing, blank, or non-SHA label/id values never fall back to name matching.
+        for pair in ((None, h1), (h1, None), ("", h1), ("v1.3", "v1.3"), ("8cd20cbce6b0", "8cd20cbce6b0")):
+            self.assertIsNone(instructions.same_instruction_text(*pair))
+
+        with tempfile.TemporaryDirectory(prefix="sec-ro-") as tmp:
+            repo = _make_temp_repo_copy(Path(tmp))
+            shutil.copy2(
+                REPO_ROOT / "SEC_Deal_Ledger_Extraction_Instruction.md",
+                repo / "SEC_Deal_Ledger_Extraction_Instruction.md",
+            )
+            state_dir = repo / "_dev/cockpit/state"
+            ck = data.Cockpit(repo)
+
+            # Fresh checkout: both read-only helpers return None and create zero files.
+            self.assertIsNone(ck.workspace.readonly_connection())
+            self.assertIsNone(instructions.default_readonly(state_dir))
+            self.assertFalse(state_dir.exists())
+
+            # After seeding instructions DB: readonly_connection enforces query_only and default_readonly succeeds.
+            listed = ck.instructions.list()
+            self.assertTrue(listed["default_id"])
+            conn = ck.workspace.readonly_connection()
+            self.assertIsNotNone(conn)
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute("CREATE TABLE should_fail (x INTEGER)")
+            finally:
+                conn.close()
+
+            default = instructions.default_readonly(state_dir)
+            self.assertIsNotNone(default)
+            self.assertEqual(default["id"], listed["default_id"])
+            self.assertEqual(default["status"], "published")
+            self.assertTrue(default["is_default"])
+            self.assertTrue(instructions.SHA_RE.fullmatch(default["sha256"]))
+
+    def test_repo_check_catches_broken_markdown_link(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sec-md-") as tmp:
+            fake_root = Path(tmp)
+            (fake_root / "_dev/tools").mkdir(parents=True)
+            (fake_root / "AGENTS.md").write_text("See [missing](DOES_NOT_EXIST.md).\n", encoding="utf-8")
+            errs: list[str] = []
+            repo_check._check_hygiene(fake_root, errs)
+            self.assertTrue(any("docs.links:" in e and "DOES_NOT_EXIST.md" in e for e in errs))
 
 
 class RealFilingAndSeedContracts(unittest.TestCase):

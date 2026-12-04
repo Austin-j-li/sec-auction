@@ -271,8 +271,11 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append(f"ssot.frontend: trace.js kind sets {sorted(js_kinds)} != trace.KINDS {sorted(trace.KINDS)}")
 
     inst_js = (fe_src / "instructions.js").read_text(encoding="utf-8")
+    m_name = re.search(r"\bNAME_MAX\s*=\s*(\d+)", inst_js)
     m_note = re.search(r"\bNOTE_MAX\s*=\s*(\d+)", inst_js)
     m_text = re.search(r"\bTEXT_MAX_BYTES\s*=\s*(\d+)\s*\*\s*1024", inst_js)
+    if not m_name or int(m_name.group(1)) != instructions.NAME_MAX:
+        errors.append("ssot.frontend: instructions.js NAME_MAX != instructions.NAME_MAX")
     if not m_note or int(m_note.group(1)) != instructions.MAX_NOTE:
         errors.append("ssot.frontend: instructions.js NOTE_MAX != instructions.MAX_NOTE")
     if not m_text or int(m_text.group(1)) * 1024 != instructions.MAX_TEXT:
@@ -289,6 +292,49 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
     for sheet in schema.SHEETS:
         if sheet not in api_js:
             errors.append(f"ssot.frontend: api.js missing sheet name {sheet!r}")
+
+
+PRIVATE_STORAGE_ATTRS = frozenset({"_connect", "_tables", "_rows"})
+# Existing internal cross-module private SQLite/storage helper call counts.
+# New endpoints/helpers must use public APIs (Workspace.readonly_connection, instructions.default_readonly).
+ALLOWED_PRIVATE_STORAGE_CALLS: dict[tuple[str, str], int] = {
+    ("backup.py", "_connect"): 2,
+    ("data.py", "_rows"): 4,
+    ("deals.py", "_connect"): 7,
+    ("export_repo.py", "_connect"): 3,
+    ("instructions.py", "_connect"): 1,
+    ("provenance.py", "_connect"): 1,
+    ("runs.py", "_connect"): 6,
+    ("trace.py", "_connect"): 7,
+    ("worker.py", "_connect"): 1,
+    ("workspace.py", "_rows"): 2,
+}
+
+
+def _check_cockpit_encapsulation(root: Path, errors: list[str]) -> None:
+    cockpit_dir = root / "_dev/tools/cockpit"
+    if not cockpit_dir.is_dir():
+        return
+    for path in sorted(cockpit_dir.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        counts: dict[str, int] = {}
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            attr = node.func.attr
+            if attr not in PRIVATE_STORAGE_ATTRS:
+                continue
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "self":
+                continue
+            counts[attr] = counts.get(attr, 0) + 1
+        for attr, count in sorted(counts.items()):
+            allowed = ALLOWED_PRIVATE_STORAGE_CALLS.get((path.name, attr), 0)
+            if count > allowed:
+                errors.append(
+                    f"encapsulation.cockpit: _dev/tools/cockpit/{path.name} has {count} cross-module "
+                    f"call(s) to .{attr}() (allowed: {allowed}); use public read-only helpers "
+                    "(Workspace.readonly_connection / instructions.default_readonly)"
+                )
 
 
 def _check_hygiene(root: Path, errors: list[str]) -> dict[str, Any]:
@@ -395,6 +441,7 @@ def run_checks(root: Path, *, check_dist: bool = False) -> dict[str, Any]:
     syntax = _check_syntax(root, errors)
     manifests = _check_data_manifests(root, errors)
     _check_ssot(root, errors)
+    _check_cockpit_encapsulation(root, errors)
     hygiene = _check_hygiene(root, errors)
     if check_dist:
         _check_dist(root, errors)

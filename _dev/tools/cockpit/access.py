@@ -5,8 +5,8 @@ through to the app. The server takes a reader's email only from a token that ver
 the team's published key set, issued by the team domain, for this app's audience tag and not expired. The plain
 `Cf-Access-Authenticated-User-Email` header is never trusted, because any local process can send it.
 
-Configuration, in the environment of ledger-cockpit.service (SWITCHOVER.md, "Point services at the approved
-deployment"):
+Configuration, in the environment of ledger-cockpit.service (see
+deploy/ledger-cockpit.service.d/30-access.conf.example):
 
     COCKPIT_ACCESS_TEAM_DOMAIN  the Zero Trust team domain, https://<team>.cloudflareaccess.com
     COCKPIT_ACCESS_AUD          the Access application's Application Audience (AUD) tag
