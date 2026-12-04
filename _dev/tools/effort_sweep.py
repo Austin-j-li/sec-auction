@@ -52,7 +52,7 @@ PRICES = {
     "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_write_1h": 10.0, "cache_write_5m": 6.25},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20, "cache_write_1h": 4.0, "cache_write_5m": 2.50},
 }
-# A shell command that could reach the network from inside the sandbox (which shares the host network).
+# A shell command that tries to reach the network from inside the sandbox (isolated via AllowlistProxy).
 NETWORK = re.compile(r"\b(curl|wget|urllib|requests\.|http\.client|socket\.|pip3? install)\b|https?://", re.I)
 
 
@@ -112,8 +112,9 @@ def plan(args: argparse.Namespace) -> None:
                      "model": model, "effort": effort, "service_tier": service_tier})
     if unknown or not arms:
         raise SystemExit(f"not an available deal or arm (provider:model:effort): {', '.join(unknown) or 'no arms'}")
-    if not 10 <= args.timeout_minutes <= 360:
-        raise SystemExit("--timeout-minutes must be between 10 and 360")
+    min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
+    if not min_minutes <= args.timeout_minutes <= max_minutes:
+        raise SystemExit(f"--timeout-minutes must be between {min_minutes} and {max_minutes}")
     cells = []
     for replicate in range(1, args.replicates + 1):
         # Every replicate block covers all deal-arm pairs in its own seeded random order, so the
@@ -545,7 +546,7 @@ def parser() -> argparse.ArgumentParser:
                    help="service tier for every Codex arm ('priority' for Fast, 'standard' for normal speed)")
     p.add_argument("--replicates", type=int, default=2)
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--timeout-minutes", type=int, default=run_model.TIMEOUT_SECONDS // 60)
+    p.add_argument("--timeout-minutes", type=int, default=models.TIMEOUT_MINUTES_DEFAULT)
     p.set_defaults(func=plan)
     p = sub.add_parser("run", help="prepare, launch and record the planned cells (authorized runs only)")
     p.add_argument("--packet", required=True)

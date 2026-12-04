@@ -42,8 +42,10 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
 import fetch_filing  # noqa: E402
-from cockpit import data, runs, trace  # noqa: E402
+import models  # noqa: E402
+from cockpit import data, instructions, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
+from sandbox import run_model  # noqa: E402
 
 REPO = HERE.parents[2]
 RUNNER = Path(os.environ.get("COCKPIT_RUNNER") or HERE.parent / "sandbox/run_model.py")
@@ -63,9 +65,9 @@ DEVICE_LINK_RE = re.compile(r"https://auth\.openai\.com/\S+")
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 # A sandboxed run cannot write back a refreshed Codex login, so the runner refuses one within
 # 7 hours of expiry. A queued run can request a refresh outside the sandbox.
-RUN_MARGIN_HOURS = 7
+RUN_MARGIN_HOURS = run_model.CODEX_TOKEN_MARGIN_HOURS
 REFRESH_INTERVAL = 3600
-REFRESH_COMMAND = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", "gpt-6.2-sol",
+REFRESH_COMMAND = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", models.default_model("sol"),
                    "-c", 'model_reasoning_effort="low"', "Reply with OK."]
 TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
 USAGE_LIMIT_BACKOFF_SECONDS = 900
@@ -79,8 +81,7 @@ def log(message: str) -> None:
 
 
 def instruction_version(path: Path = INSTRUCTION) -> str | None:
-    found = re.search(r"\bv(\d+\.\d+(?:\.\d+)?)\b", path.read_text(encoding="utf-8")[:600])
-    return f"v{found.group(1)}" if found else None
+    return instructions.header_version(path.read_text(encoding="utf-8"))
 
 
 def engine_of(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:

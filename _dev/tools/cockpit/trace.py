@@ -28,7 +28,8 @@ SCHEMA = (
 EDIT_KINDS = ("revision", "restore", "rebase")
 RUN_KINDS = ("extraction", "extraction_failed")
 COMMENT_KINDS = ("comment", "reply")
-KINDS = EDIT_KINDS + COMMENT_KINDS + RUN_KINDS + ("resolve", "reopen", "comment_edit", "comment_delete", "hide", "unhide", "deal_added", "hide_deal", "unhide_deal", "deal_review")
+INSTRUCTION_KINDS = ("instruction_draft", "instruction_published", "instruction_default")
+KINDS = EDIT_KINDS + COMMENT_KINDS + RUN_KINDS + INSTRUCTION_KINDS + ("resolve", "reopen", "comment_edit", "comment_delete", "hide", "unhide", "deal_added", "hide_deal", "unhide_deal", "deal_review")
 MAX_BODY = 20000
 # A deal's review status belongs to its working copy and records the revision it was set at,
 # so a later save shows that the working copy has changed since.

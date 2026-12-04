@@ -800,7 +800,7 @@ class Cockpit:
 
     def resolve(
         self, slug: str, manifest: dict[str, dict[str, str]] | None = None
-    ) -> tuple[Path, Path, dict[str, str]]:
+    ) -> tuple[Path | None, Path, dict[str, str]]:
         """Return (workbook, filing, manifest row) for a valid slug, else DealNotFound."""
 
         if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
@@ -974,7 +974,7 @@ class Cockpit:
         latest_revs: dict[str, sqlite3.Row] = {}
         last_rebase_rev: dict[str, int] = {}
 
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             if conn is not None:
                 for row in runs._rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):

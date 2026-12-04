@@ -1,8 +1,8 @@
 """The cockpit's Excel download, with the filing's EDGAR links and the run's provenance on a Source sheet.
 
 The sheet is added here on download. `Workspace.export` produces the four-sheet workbook used by
-`export_repo.py` and the checker. A workbook with a Source sheet fails the checker's sheet rule by design; the
-four-sheet file is one option away. Links come from the filing's records and hashes from receipts
+`export_repo.py` and the checker; `check_lean.py` also accepts a trailing `Source` sheet, and the
+four-sheet file remains one option away. Links come from the filing's records and hashes from receipts
 (the manifest, the catalog, the versions table); a value that is not recorded says so.
 """
 from __future__ import annotations
