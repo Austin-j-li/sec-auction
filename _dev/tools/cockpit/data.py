@@ -800,7 +800,7 @@ class Cockpit:
 
     def resolve(
         self, slug: str, manifest: dict[str, dict[str, str]] | None = None
-    ) -> tuple[Path, Path, dict[str, str]]:
+    ) -> tuple[Path | None, Path, dict[str, str]]:
         """Return (workbook, filing, manifest row) for a valid slug, else DealNotFound."""
 
         if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):

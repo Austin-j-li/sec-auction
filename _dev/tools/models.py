@@ -5,10 +5,34 @@ the cockpit frontend via `GET /api/account`. Edit here to add, retire, or re-def
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Literal, TypedDict
 
-EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
-AGY_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+Provider = Literal["opus", "sol", "agy"]
+Account = Literal["claude", "chatgpt", "antigravity"]
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+ServiceTier = Literal["standard", "priority"]
+FastMode = Literal["optional", "always"] | None
+
+
+class EngineSpec(TypedDict):
+    label: str
+    name: str
+    provider: Provider
+    model: str
+    account: Account
+    group: Account
+    legacy: bool
+    fast_mode: FastMode
+    efforts: tuple[Effort, ...]
+    default_effort: Effort
+    experimental: bool
+    note: str | None
+
+
+EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh", "max")
+AGY_EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh")
+TIMEOUT_MINUTES_DEFAULT = 90
+TIMEOUT_MINUTES_BOUNDS: tuple[int, int] = (10, 360)
 CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."
 
 # Ordered by provider group. First non-legacy model per provider is that provider's CLI default.
@@ -16,7 +40,7 @@ CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."
 # "account" is whose subscription pays ("claude", "chatgpt", "antigravity").
 # Codex's "ultra" level delegates to subagents automatically, so it is never offered.
 # All Codex engines default to standard speed (service_tier=None) with optional Fast ("priority").
-ENGINES: dict[str, dict[str, Any]] = {
+ENGINES: dict[str, EngineSpec] = {
     "opus55": {
         "label": "Opus 5.5",
         "name": "Claude Opus 5.5",
@@ -147,27 +171,27 @@ ENGINES: dict[str, dict[str, Any]] = {
 
 DEFAULT_ENGINE = "opus55"
 LEGACY_ENGINE = "opus55"
-DEFAULT_EFFORT: dict[str, str] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
-BY_MODEL: dict[str, dict[str, Any]] = {spec["model"]: spec for spec in ENGINES.values()}
-MODELS: dict[str, tuple[str, ...]] = {
+DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
+BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
+MODELS: dict[Provider, tuple[str, ...]] = {
     provider: tuple(spec["model"] for spec in ENGINES.values() if spec["provider"] == provider)
     for provider in ("sol", "opus", "agy")
 }
-PROVIDER_EFFORTS: dict[str, tuple[str, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
+PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
 
 
-def default_model(provider: str) -> str:
+def default_model(provider: Provider) -> str:
     return MODELS[provider][0]
 
 
-def allowed_efforts(provider: str, model: str | None) -> tuple[str, ...]:
+def allowed_efforts(provider: Provider, model: str | None) -> tuple[Effort, ...]:
     spec = BY_MODEL.get(model or "")
     if spec and spec["provider"] == provider:
         return spec["efforts"]
     return PROVIDER_EFFORTS[provider]
 
 
-def default_effort(provider: str, model: str | None) -> str:
+def default_effort(provider: Provider, model: str | None) -> Effort:
     spec = BY_MODEL.get(model or "")
     if spec and spec["provider"] == provider:
         return spec["default_effort"]

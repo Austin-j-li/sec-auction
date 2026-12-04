@@ -1,0 +1,43 @@
+name: Repo checks and contract verification
+
+on:
+  pull_request:
+    branches: [extraction-v2]
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: _dev/tools/cockpit/frontend/package-lock.json
+
+      - name: Install Python dependencies
+        run: python3 -m pip install -r _dev/tools/requirements.txt pytest
+
+      - name: Install frontend dependencies
+        working-directory: _dev/tools/cockpit/frontend
+        run: npm ci
+
+      - name: Run repo checks
+        run: python3 _dev/tools/repo_check.py
+
+      - name: Run offline contract tests
+        run: pytest -q _dev/tools/verify_contracts.py
+
+      - name: Verify release script syntax
+        run: bash -n _dev/tools/cockpit/deploy/release.sh
+
+      - name: Verify frontend dist is up to date
+        run: |
+          npm --prefix _dev/tools/cockpit/frontend run build
+          git diff --exit-code _dev/tools/cockpit/dist

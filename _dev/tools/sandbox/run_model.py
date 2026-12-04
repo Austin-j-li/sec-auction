@@ -128,8 +128,8 @@ import openpyxl as _openpyxl
 PYLIB_HOST = Path(_openpyxl.__file__).resolve().parents[1]  # site-packages that holds openpyxl
 PYLIB = Path("/opt/pylib")
 REPORT_NAME = "checker_report.md"
-TIMEOUT_SECONDS = 90 * 60
-TIMEOUT_BOUNDS = (10 * 60, 6 * 60 * 60)
+TIMEOUT_SECONDS = models.TIMEOUT_MINUTES_DEFAULT * 60
+TIMEOUT_BOUNDS = (models.TIMEOUT_MINUTES_BOUNDS[0] * 60, models.TIMEOUT_MINUTES_BOUNDS[1] * 60)
 RUNS = PROJECT / "_dev" / "runs"
 # The running provider's process group and whether SIGTERM asked the worker to cancel the run.
 _PROVIDER = {"pgid": None, "cancelled": False}

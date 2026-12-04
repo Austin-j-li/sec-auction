@@ -407,9 +407,11 @@ class Runs:
                 engine_id = request.get("engine", DEFAULT_ENGINE)
                 if engine_id not in ENGINES: raise WorkspaceError("unknown engine")
                 engine = ENGINES[engine_id]
-                effort, minutes = request.get("effort", DEFAULT_EFFORT[engine_id]), request.get("timeout_minutes", 90)
+                effort, minutes = request.get("effort", DEFAULT_EFFORT[engine_id]), request.get("timeout_minutes", models.TIMEOUT_MINUTES_DEFAULT)
                 if effort not in engine["efforts"]: raise WorkspaceError("invalid effort")
-                if type(minutes) is not int or not 10 <= minutes <= 360: raise WorkspaceError("time limit must be 10 to 360 minutes")
+                min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
+                if type(minutes) is not int or not min_minutes <= minutes <= max_minutes:
+                    raise WorkspaceError(f"time limit must be {min_minutes} to {max_minutes} minutes")
                 try:
                     service_tier = models.normalize_service_tier(engine["provider"], request.get("service_tier"))
                 except ValueError as exc:
@@ -483,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     enq.add_argument("--effort", help="effort level (default: engine default)")
     enq.add_argument("--instruction", dest="instruction_id", help="instruction id or published name (default: cockpit default)")
     enq.add_argument("--service-tier", choices=("standard", "priority"))
-    enq.add_argument("--timeout-minutes", type=int, default=90)
+    enq.add_argument("--timeout-minutes", type=int, default=models.TIMEOUT_MINUTES_DEFAULT)
     enq.add_argument("--deals", nargs="*", help="deal slugs to enqueue")
     enq.add_argument("--all-pending", action="store_true", help="enqueue every visible deal with no extraction yet")
     enq.add_argument("--no-skip-active", action="store_true", help="enqueue even if the deal already has an active job")
