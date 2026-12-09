@@ -1131,6 +1131,9 @@ class LedgerValidator:
         event_index: dict[str, int] = {}
         resolved_terms: dict[str, dict[str, Any]] = {}
         group_ancestors: dict[tuple[str, str], set[str]] = defaultdict(set)
+        group_parents: dict[tuple[str, str], list[tuple[int, str]]] = defaultdict(list)
+        group_leaves: dict[tuple[str, str], list[int]] = defaultdict(list)
+        party_resets: dict[tuple[str, str], list[tuple[int, str, str]]] = defaultdict(list)
         latest_priced_bid: dict[tuple[str, str], tuple[str, Any]] = {}
 
         used_processes: set[str] = set()
@@ -1149,6 +1152,43 @@ class LedgerValidator:
         alt_refs: list[tuple[str, str, dict[str, Any]]] = []  # (path, eid, ev)
 
         previous_sort: dt.date | None = None
+
+        def _has_unbroken_spell(
+            proc_key: str,
+            src_pid: str,
+            src_idx: int,
+            dst_pid: str,
+            dst_idx: int,
+        ) -> bool:
+            """Return True iff participation flows unbroken from (src_pid, src_idx) to (dst_pid, dst_idx)."""
+            memo: dict[tuple[str, int], bool] = {}
+
+            def _reach(unit: str, end_i: int) -> bool:
+                state = (unit, end_i)
+                if state in memo:
+                    return memo[state]
+                memo[state] = False
+                resets = party_resets.get((proc_key, unit), ())
+                leaves = group_leaves.get((proc_key, unit), ())
+                if (
+                    unit == src_pid
+                    and not any(src_idx < r_i < end_i for r_i, _, _ in resets)
+                    and not any(src_idx < l_i < end_i for l_i in leaves)
+                ):
+                    memo[state] = True
+                    return True
+                for gc_i, parent_pid in group_parents.get((proc_key, unit), ()):
+                    if src_idx < gc_i < end_i:
+                        if (
+                            not any(gc_i < r_i < end_i for r_i, _, _ in resets)
+                            and not any(gc_i < l_i < end_i for l_i in leaves)
+                            and _reach(parent_pid, gc_i)
+                        ):
+                            memo[state] = True
+                            return True
+                return False
+
+            return _reach(dst_pid, dst_idx)
 
         for idx, ev in enumerate(events):
             path = f"events[{idx}]"
@@ -1532,6 +1572,37 @@ class LedgerValidator:
                                         event_id=eid,
                                     )
                                 else:
+                                    target_idx = event_index[same_ref]
+                                    across_reentry = False
+                                    if valid_proc and isinstance(party_id, str) and isinstance(target_pid, str):
+                                        lineage_units = {party_id, target_pid} | ancestors
+                                        intervening_resets: list[tuple[int, str, str, str]] = [
+                                            (r_i, r_eid, r_et, u)
+                                            for u in lineage_units
+                                            for r_i, r_eid, r_et in party_resets.get((proc_id, u), ())
+                                            if target_idx < r_i < idx
+                                        ]
+                                        if intervening_resets and not _has_unbroken_spell(
+                                            proc_id, target_pid, target_idx, party_id, idx
+                                        ):
+                                            across_reentry = True
+                                            preferred = (
+                                                [item for item in intervening_resets if item[3] == party_id]
+                                                or [item for item in intervening_resets if item[3] == target_pid]
+                                                or intervening_resets
+                                            )
+                                            _, r_eid, r_et, _ = max(preferred, key=lambda item: item[0])
+                                            self.err(
+                                                "bid.same_offer_across_reentry",
+                                                f"{path}.same_offer_as",
+                                                f"same_offer_as {same_ref!r} crosses an intervening exit or re-entry "
+                                                f"({r_et} {r_eid!r}) in process {proc_id!r}; a post-re-entry bid "
+                                                "starts a fresh participation spell and must omit same_offer_as "
+                                                "(use event_type 'bid' and record explicit 'upfront' or 'unpriced_basis', "
+                                                "'stock', and any 'cvr').",
+                                                event_id=eid,
+                                            )
+
                                     if same_ref in resolved_terms:
                                         # Compare any explicitly repeated terms against target's resolved terms
                                         base = resolved_terms[same_ref]
@@ -1548,7 +1619,7 @@ class LedgerValidator:
                                         if eid:
                                             resolved_terms[eid] = dict(base)
                                         # Semantic check: intervening different price by same unit
-                                        if valid_proc and isinstance(party_id, str):
+                                        if not across_reentry and valid_proc and isinstance(party_id, str):
                                             latest = latest_priced_bid.get((proc_id, party_id))
                                             base_price_sig = (_canonical_value(base.get("upfront")), _canonical_value(base.get("cvr")))
                                             if latest is not None and latest[0] != same_ref and latest[1] != base_price_sig:
@@ -1727,6 +1798,11 @@ class LedgerValidator:
                             inherited |= group_ancestors.get((proc_id, fid), set())
                         for tid in to_ids:
                             group_ancestors[(proc_id, tid)] |= inherited
+                            for fid in from_ids:
+                                group_parents[(proc_id, tid)].append((idx, fid))
+                        for fid in from_ids:
+                            if fid not in to_ids:
+                                group_leaves[(proc_id, fid)].append(idx)
 
             elif valid_etype and etype == "activist":
                 if "activist_stance" not in ev:
@@ -1785,6 +1861,16 @@ class LedgerValidator:
 
             elif valid_etype and etype == "merger_announced":
                 announced_events.append(idx)
+
+            if (
+                valid_proc
+                and valid_etype
+                and (etype in spec.EXIT_EVENT_TYPES or etype == "re_entered")
+                and isinstance(party_id, str)
+                and not is_target
+            ):
+                party_resets[(proc_id, party_id)].append((idx, eid or f"#{idx + 1}", etype))
+                latest_priced_bid.pop((proc_id, party_id), None)
 
         # Post-pass: alternative_to FK verification (can reference earlier or later simultaneous bid)
         for path, eid, ev in alt_refs:
