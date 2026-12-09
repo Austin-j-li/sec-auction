@@ -562,6 +562,7 @@ class Version1WorkbookRoundTripContracts(unittest.TestCase):
             for reading in ("T0", "T1", "T1u", "T2", "T1_T2", "T3"):
                 self.assertIn(reading, bids[0])
             self.assertIn("formal_upgrade", bids[0])
+            self.assertIn("formal_upgrade_readings", bids[0])
             manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["readings"]["computed"], ["T0", "T1", "T1u", "T2", "T1_T2", "T3"])
             self.assertEqual(manifest["readings"]["default"], "T1")
@@ -759,7 +760,8 @@ class InstructionV14EconometricContracts(unittest.TestCase):
         )
         self.assertEqual(derive_analysis.count_bounds(None, "Count: 12-10 parties"), (1, None, None, "unknown (invalid Count: range)"))
         self.assertEqual(derive_analysis.count_bounds(None, "Count: approximately 20 parties"), (1, None, 20, "approximately"))
-        self.assertEqual(derive_analysis.count_bounds(None, "Count: nearly 20 parties"), (1, 19, None, "nearly"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: nearly 20 parties"), (1, 19, 19, "nearly"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: nearly 1 parties"), (1, 1, 1, "nearly"))
         self.assertEqual(derive_analysis.count_bounds(None, "Count: fewer than 1 parties"), (1, 1, None, "fewer than"))
         self.assertIsNone(schema.COUNT_RANGE_RE.search("Count: 10 and 12 parties"))
 
@@ -855,20 +857,68 @@ class InstructionV14EconometricContracts(unittest.TestCase):
         self.assertEqual((bids[14]["same_price_revision"], bids[14]["price_obs__same_price_as_new"], bids[14]["price_obs__same_price_as_terms"]), ("Y", 1, 0))
         self.assertEqual((bids[15]["price_low"], bids[15]["cvr_value"], bids[15]["package_low"], bids[15]["package_high"], bids[15]["same_price_revision"], bids[15]["price_obs__same_price_as_terms"]), (24.0, 2.5, 26.5, 26.5, "", 1))
 
-        # (F) Deduplication guard: formal upgrades kept, pure reiterations & within-stage legal tweaks dropped
-        self.assertEqual((bids[5]["formal_upgrade"], bids[5]["price_obs__same_price_as_new"], bids[5]["price_obs__same_price_as_terms"]), (1, 1, 1))
-        self.assertEqual((bids[6]["formal_upgrade"], bids[6]["price_obs__same_price_as_new"], bids[6]["price_obs__same_price_as_terms"]), (0, 0, 0))
-        self.assertEqual((bids[8]["formal_upgrade"], bids[8]["same_price_revision"], bids[8]["price_obs__same_price_as_new"], bids[8]["price_obs__same_price_as_terms"]), (1, "Y", 1, 1))
-        self.assertEqual((bids[9]["formal_upgrade"], bids[9]["same_price_revision"], bids[9]["price_obs__same_price_as_new"], bids[9]["price_obs__same_price_as_terms"]), (0, "Y", 1, 0))
+        # (F) Deduplication guard: T1 formal upgrades kept, pure reiterations & within-stage legal tweaks dropped
+        self.assertEqual((bids[5]["formal_upgrade"], bids[5]["formal_upgrade_readings"], bids[5]["price_obs__same_price_as_new"], bids[5]["price_obs__same_price_as_terms"]), (1, "T0;T1;T1u;T1_T2", 1, 1))
+        self.assertEqual((bids[6]["formal_upgrade"], bids[6]["formal_upgrade_readings"], bids[6]["price_obs__same_price_as_new"], bids[6]["price_obs__same_price_as_terms"]), (0, "", 0, 0))
+        self.assertEqual((bids[8]["formal_upgrade"], bids[8]["formal_upgrade_readings"], bids[8]["same_price_revision"], bids[8]["price_obs__same_price_as_new"], bids[8]["price_obs__same_price_as_terms"]), (1, "T1;T1u;T1_T2", "Y", 1, 1))
+        self.assertEqual((bids[9]["formal_upgrade"], bids[9]["formal_upgrade_readings"], bids[9]["same_price_revision"], bids[9]["price_obs__same_price_as_new"], bids[9]["price_obs__same_price_as_terms"]), (0, "", "Y", 1, 0))
         self.assertEqual((bids[19]["formal_upgrade"], bids[19]["same_price_revision"], bids[19]["price_obs__same_price_as_terms"]), (0, "", 1))
-        self.assertEqual((bids[20]["formal_upgrade"], bids[20]["same_price_revision"], bids[20]["price_obs__same_price_as_terms"]), (1, "Y", 1))
-        self.assertEqual((bids[24]["formal_upgrade"], bids[24]["price_obs__same_price_as_new"], bids[24]["price_obs__same_price_as_terms"]), (1, 1, 1))
+        self.assertEqual((bids[20]["formal_upgrade"], bids[20]["formal_upgrade_readings"], bids[20]["same_price_revision"], bids[20]["price_obs__same_price_as_terms"]), (1, "T0;T1;T1u;T1_T2", "Y", 1))
+        self.assertEqual((bids[24]["formal_upgrade"], bids[24]["formal_upgrade_readings"], bids[24]["price_obs__same_price_as_new"], bids[24]["price_obs__same_price_as_terms"]), (1, "T0;T1;T1u;T1_T2", 1, 1))
 
         # compare_derived tracks formal_upgrades and T1_T2_formal
         cmp_self = derive_analysis.compare_derived(derived, derived)
         self.assertEqual(cmp_self["diffs"], [])
         self.assertEqual(cmp_self["summary"]["left"]["bids"]["formal_upgrades"], 4)
         self.assertIn("T1_T2_formal", cmp_self["summary"]["left"]["bids"])
+
+    def test_f_per_reading_upgrades_and_post_reentry_same_as(self) -> None:
+        d1 = dt.date(2013, 3, 13)
+        d2 = dt.date(2013, 4, 1)
+        d3 = dt.date(2013, 4, 15)
+        d4 = dt.date(2013, 5, 1)
+        d5 = dt.date(2013, 5, 15)
+
+        rows = [
+            self._row(1, d1, "sTec", "Round opened", Round=1, Note="Target outreach."),
+            # Party G: T3-only flip (Formal None in non-final Round 1 -> Same as in Announced as final Round 2)
+            self._bid(2, d2, "Party G", rnd=1, low=30.0, high=30.0, formality="Formal", conditions="None", note="Non-final formal offer."),
+            # Party H: T1u-only flip (Formal Unclear -> Same as Formal Light)
+            self._bid(3, d2, "Party H", rnd=1, low=31.0, high=31.0, formality="Formal", conditions="Unclear", dd="Incomplete", fin="Committed", note="Diligence ongoing."),
+            self._bid(4, d3, "Party H", rnd=1, low=31.0, high=31.0, formality="Formal", conditions="Light", dd="Incomplete", fin="Committed", note="Same as #3; only confirmatory diligence left."),
+            # Party I: T0-only flip (Informal Heavy -> Same as Formal Heavy, still Informal under T1)
+            self._bid(5, d2, "Party I", rnd=1, low=32.0, high=32.0, formality="Informal", conditions="Heavy", fin="Contingent", note="H1: financing contingent."),
+            self._bid(6, d3, "Party I", rnd=1, low=32.0, high=32.0, formality="Formal", conditions="Heavy", fin="Contingent", note="Same as #5; H1: markup sent but financing still contingent."),
+            # Party J: Post-re-entry Same as #pre_exit starts a new participation spell and stays a fresh price obs
+            self._bid(7, d2, "Party J", rnd=1, low=33.0, high=33.0, formality="Formal", conditions="None", note="Pre-exit offer."),
+            self._row(8, d3, "Party J", "Withdrew", Type="Strategic", Round=1, Count=1, **{"Exit reason": "Other stated reason"}, Note="Withdrew."),
+            self._row(9, d4, "sTec", "Round opened", Round=2, Note="Trigger 3: first final request."),
+            self._bid(10, d4, "Party G", event="Bid reaffirmed", rnd=2, low=30.0, high=30.0, formality="Formal", conditions="None", note="Same as #2; reiterated in final round."),
+            self._row(11, d4, "Party J", "Re-entered", Type="Strategic", Round=2, Count=1, Note="Invited back."),
+            self._bid(12, d5, "Party J", rnd=2, low=33.0, high=33.0, formality="Formal", conditions="None", note="Same as #7; returned at same price."),
+        ]
+        rounds = [
+            dict(zip(schema.ROUND_COLUMNS, [1, 1, d1, "Target outreach", "4 bidders", "none stated", schema.NO_DEADLINE, "Not final", "4 bidders", "Final round opened"])),
+            dict(zip(schema.ROUND_COLUMNS, [1, 2, d4, "Trigger 3: first final request", "2 bidders", "none stated", schema.NO_DEADLINE, "Announced as final", "2 bidders", "Ended"])),
+        ]
+        derived = derive_analysis.derive(
+            {"ledger": rows, "rounds": rounds, "questions": [], "facts": {
+                "Target": "sTec, Inc.", "Acquirer": "Party G", "Acquirer type": "Strategic",
+                "Initiation": "target-led", "Number of processes": 1,
+                "Auction screen": "Met (process 1): 4 parties", "Whole-company bids": "Yes",
+            }},
+            "stec",
+        )
+        bids = {b["row"]: b for b in derived["bids"]}
+
+        # Non-T1 flips are recorded in formal_upgrade_readings without leaking into baseline T1 price_obs__*
+        self.assertEqual((bids[10]["formal_upgrade"], bids[10]["formal_upgrade_readings"], bids[10]["price_obs__same_price_as_new"], bids[10]["price_obs__same_price_as_terms"]), (0, "T3", 0, 0))
+        self.assertEqual((bids[4]["formal_upgrade"], bids[4]["formal_upgrade_readings"], bids[4]["price_obs__same_price_as_new"], bids[4]["price_obs__same_price_as_terms"]), (0, "T1u", 0, 0))
+        self.assertEqual((bids[6]["formal_upgrade"], bids[6]["formal_upgrade_readings"], bids[6]["price_obs__same_price_as_new"], bids[6]["price_obs__same_price_as_terms"]), (0, "T0", 0, 0))
+
+        # Post-re-entry Same as pointing before exit counts as a fresh price observation and raises a review note
+        self.assertEqual((bids[12]["formal_upgrade"], bids[12]["formal_upgrade_readings"], bids[12]["price_obs__same_price_as_new"], bids[12]["price_obs__same_price_as_terms"]), (0, "", 1, 1))
+        self.assertTrue(any(item["row"] == 12 and "intervening exit or re-entry" in item["issue"] for item in derived["review"]))
 
     def test_e_f8_regulatory_trigger5_target_count_and_review_list(self) -> None:
         d1 = dt.date(2013, 3, 13)
@@ -880,24 +930,27 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             self._row(1, d1, "sTec", "Round opened", Round=1, Note="Target outreach."),
             # (A) Stated range -> warning ledger.count_range citing Section 2 (not error)
             self._row(2, d1, "10-12 NDA signers", "NDA signed", Type="Financial", Round=1, Count=None, Note="Count: between 10 and 12 signers."),
-            # (E) Regulatory = Concern blocks None (error), allows Light (when diligence Complete) or Unclear without forcing Heavy
+            # (E) Regulatory = Concern blocks None (error), lands silent Formal in Light (0 warnings, Formal under T1 & T1u),
+            # warns conditions.light_expected if silent Formal + Concern is left Unclear, and allows Informal + Concern as Unclear
             self._bid(3, d2, "WDC", rnd=1, low=6.85, high=6.85, formality="Formal", conditions="None", dd="Complete", fin="Not needed", reg="Concern", note="Bad None with Concern."),
-            self._bid(4, d2, "Party B", rnd=1, low=6.50, high=6.50, formality="Formal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Concern allows Unclear."),
+            self._bid(4, d2, "Party B", rnd=1, low=6.50, high=6.50, formality="Formal", conditions="Light", dd="Not stated", fin="Not stated", reg="Concern", antitrust="Y", note="Silent Formal + Concern gives Light."),
             self._bid(5, d2, "Party L", rnd=1, low=6.60, high=6.60, formality="Formal", conditions="Light", dd="Complete", fin="Not needed", reg="Concern", antitrust="Y", note="Concern + Complete diligence gives Light."),
+            self._bid(6, d2, "Party U", rnd=1, low=6.40, high=6.40, formality="Formal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Silent Formal + Concern left Unclear warns."),
+            self._bid(7, d2, "Party I", rnd=1, low=6.30, high=6.30, formality="Informal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Informal + Concern stays Unclear."),
             # Target-side Other material event & Exclusivity changed with Count filled -> warning ledger.count_target_event
-            self._row(6, d2, "sTec", "Other material event", Round=1, Count=1, Note="Board set price feedback."),
-            self._row(7, d2, "sTec board", "Exclusivity changed", Round=1, Count=1, Note="Board ended exclusivity."),
+            self._row(8, d2, "sTec", "Other material event", Round=1, Count=1, Note="Board set price feedback."),
+            self._row(9, d2, "sTec board", "Exclusivity changed", Round=1, Count=1, Note="Board ended exclusivity."),
             # Bidder-side Other material event with Count filled (incl. "Company A") -> NO target-event warning
-            self._row(8, d2, "Company A", "Other material event", Type="Strategic", Round=1, Count=1, Note="Admit Company A to diligence."),
+            self._row(10, d2, "Company A", "Other material event", Type="Strategic", Round=1, Count=1, Note="Admit Company A to diligence."),
             # Partial-only candidate with NDA + Other-scope bid (for review_list per-bidder surfacing)
-            self._row(9, d2, "Party P", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
-            self._row(10, d2, "Party P", "Other-scope bid", Type="Financial", Round=1, Count=1, Formality="Informal", Conditions="Unclear", **{"Stock %": 0, "Due diligence": "Not stated", "Financing": "Not stated", "Regulatory": "Not stated", "Exclusivity": "Not stated"}, Note="Asset carve-out offer of $50M."),
+            self._row(11, d2, "Party P", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
+            self._row(12, d2, "Party P", "Other-scope bid", Type="Financial", Round=1, Count=1, Formality="Informal", Conditions="Unclear", **{"Stock %": 0, "Due diligence": "Not stated", "Financing": "Not stated", "Regulatory": "Not stated", "Exclusivity": "Not stated"}, Note="Asset carve-out offer of $50M."),
             # Trigger 5 Round 2 without a Process: Question -> warning questions.process_missing
-            self._row(11, d3, "sTec", "Round opened", Round=2, Note="Trigger 5: renewed outreach after exclusivity ended."),
-            self._row(12, d4, "WDC", "Merger agreement signed", Type="Strategic", Round=2, Count=1, Note="Signed.", **{"Quote and page": STEC_QUOTE_SIGNED}),
+            self._row(13, d3, "sTec", "Round opened", Round=2, Note="Trigger 5: renewed outreach after exclusivity ended."),
+            self._row(14, d4, "WDC", "Merger agreement signed", Type="Strategic", Round=2, Count=1, Note="Signed.", **{"Quote and page": STEC_QUOTE_SIGNED}),
         ]
         rounds_rows = [
-            [1, 1, d1, "Target outreach", "12 parties", "none stated", schema.NO_DEADLINE, "Not final", "3 (WDC, Party B, Party L)", "Exclusivity ended"],
+            [1, 1, d1, "Target outreach", "12 parties", "none stated", schema.NO_DEADLINE, "Not final", "5 (WDC, Party B, Party L, Party U, Party I)", "Exclusivity ended"],
             [1, 2, d3, "Trigger 5: ended exclusivity", "2 parties", "none stated", schema.NO_DEADLINE, "Inferred final", "0", "Signed"],
         ]
 
@@ -908,9 +961,13 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             report = check_lean.LeanChecker(wb_path, STEC_FILING).run()
             by_code = {i["code"]: [x for x in report["issues"] if x["code"] == i["code"]] for i in report["issues"]}
 
-            # (E) Regulatory = Concern blocks None (row #3 -> Excel row 4), allows Unclear (#4) & Light (#5) with 0 issues
+            # (E) Regulatory = Concern blocks None (row #3 -> Excel row 4), allows silent Formal Light (#4) & Complete Light (#5)
+            # with 0 warnings, warns conditions.light_expected on silent Formal Unclear (#6 -> Excel row 7), and allows Informal Unclear (#7)
             self.assertIn("conditions.none_support", by_code)
             self.assertEqual([i["row"] for i in by_code["conditions.none_support"]], [4])
+            self.assertIn("conditions.light_expected", by_code)
+            self.assertEqual([i["row"] for i in by_code["conditions.light_expected"]], [7])
+            self.assertEqual(by_code["conditions.light_expected"][0]["severity"], "warning")
             self.assertNotIn("conditions.none_expected", by_code)
             self.assertNotIn("conditions.light_support", by_code)
             self.assertNotIn("conditions.financing_heavy", by_code)
@@ -926,9 +983,9 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             self.assertEqual(by_code["ledger.count_range"][0]["severity"], "warning")
             self.assertIn("Section 2", by_code["ledger.count_range"][0]["message"])
 
-            # Target-side Count warning on rows #6 & #7 (Excel rows 7 & 8), NOT on Company A (#8 -> Excel row 9)
+            # Target-side Count warning on rows #8 & #9 (Excel rows 9 & 10), NOT on Company A (#10 -> Excel row 11)
             self.assertIn("ledger.count_target_event", by_code)
-            self.assertEqual([i["row"] for i in by_code["ledger.count_target_event"]], [7, 8])
+            self.assertEqual([i["row"] for i in by_code["ledger.count_target_event"]], [9, 10])
             self.assertTrue(all(i["severity"] == "warning" for i in by_code["ledger.count_target_event"]))
 
             # Trigger 5 missing Process: Question warning (exclusivity phrasings, pause, and negated pause guard)
@@ -966,7 +1023,7 @@ class InstructionV14EconometricContracts(unittest.TestCase):
                     "Process: Why did Round 2 reopen under Trigger 5?",
                     "Renewed outreach after exclusivity ended.",
                     "p. 26",
-                    "#11",
+                    "#13",
                     "Round count changes.",
                     None,
                 ]],
@@ -978,8 +1035,8 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             loaded = derive_analysis.load(wb_path)
             derived_e = derive_analysis.derive(loaded, "stec")
             bids_e = {b["row"]: b for b in derived_e["bids"]}
-            self.assertEqual(bids_e[4]["T1"], "Formal")
-            self.assertEqual(bids_e[5]["T1"], "Formal")
+            self.assertEqual((bids_e[4]["T1"], bids_e[4]["T1u"]), ("Formal", "Formal"))
+            self.assertEqual((bids_e[5]["T1"], bids_e[5]["T1u"]), ("Formal", "Formal"))
             rev_items = review_list.build_review_list(loaded)
             self.assertTrue(
                 any(i["category"] == "participation_reconciliation" and "partial-only candidate" in i["detail"] for i in rev_items),
@@ -999,6 +1056,37 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             )
             rev_partial = review_list.build_review_list(derive_analysis.load(wb_partial_label))
             self.assertTrue(any(i["category"] == "partial_only" for i in rev_partial))
+
+    def test_v14_instruction_document_hygiene_and_schema_parity(self) -> None:
+        raw = (REPO_ROOT / "SEC_Deal_Ledger_Extraction_Instruction.md").read_bytes()
+        text = raw.decode("utf-8")
+        self.assertEqual(raw.count(b"\r"), 0, msg="Instruction file must use LF line endings only")
+        self.assertEqual(text.count("\u2014"), 0, msg="Instruction v1.4 must contain zero em dashes")
+        self.assertEqual(instructions.header_version(text), "v1.4")
+        self.assertNotIn("Version 1", text[:600])
+        self.assertIsNone(check_lean.re.search(r"\b(?:E\d{1,2}|D[1-5]|Part [BF])\b", text))
+        for vocab in (
+            [schema.LEDGER_SHEET, schema.ROUNDS_SHEET, schema.QUESTIONS_SHEET, schema.FACTS_SHEET],
+            schema.LEDGER_COLUMNS,
+            schema.ROUND_COLUMNS,
+            schema.QUESTION_COLUMNS,
+            schema.FACT_FIELDS,
+            schema.EVENTS,
+            schema.TYPES,
+            schema.FORMALITY,
+            schema.CONDITIONS,
+            schema.STOCK_CODES,
+            schema.DUE_DILIGENCE,
+            schema.FINANCING,
+            schema.REGULATORY,
+            schema.EXCLUSIVITY,
+            schema.FINALITY,
+            schema.DEADLINE_OUTCOMES,
+            schema.EXIT_REASONS,
+            schema.INITIATION,
+        ):
+            for token in vocab:
+                self.assertIn(token, text, msg=f"Missing controlled token {token!r} in instruction")
 
 
 if __name__ == "__main__":

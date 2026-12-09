@@ -139,7 +139,8 @@ _BGC_BECOMES_RE = re.compile(
 )
 # (lo, hi, point) for each qualifier COUNT_QUALIFIER_RE accepts, given the figure after it.
 # "Approximately/about/around N" keeps honest open hard bounds [1, None] with point = N for sensitivity;
-# "nearly N" is strictly below N ([1, max(1, N - 1)], point = None); "several" (>= 2) and "some" need no figure.
+# "nearly N" is strictly below N ([1, max(1, N - 1)], point = max(1, N - 1) for sensitivity);
+# "several" (>= 2) and "some" need no figure.
 COUNT_QUALIFIER_BOUNDS = {
     "at least": lambda n: (n, None, None),
     "more than": lambda n: (n + 1, None, None), "over": lambda n: (n + 1, None, None),
@@ -147,7 +148,7 @@ COUNT_QUALIFIER_BOUNDS = {
     "fewer than": lambda n: (1, max(1, n - 1), None), "less than": lambda n: (1, max(1, n - 1), None),
     "approximately": lambda n: (1, None, n), "about": lambda n: (1, None, n), "around": lambda n: (1, None, n),
     "some": lambda n: (1, None, n),
-    "nearly": lambda n: (1, max(1, n - 1), None),
+    "nearly": lambda n: (1, max(1, n - 1), max(1, n - 1)),
     "several": lambda n: (2, None, None),
 }
 
@@ -166,7 +167,7 @@ SWITCHES = [
                  "cohort entries counts inside the cohort (Section 2), unless a cohort Note excludes it, its own contact row follows "
                  "them, or no cohort remains open.",
      "variants": {"bounds": "live_lo, live_hi (and count_lo, count_hi): honest hard bounds; stated ranges and qualifiers stay ranges",
-                  "point_approx": "live_point (sensitivity: approximately/about/around N read as N)",
+                  "point_approx": "live_point (sensitivity: approximately/about/around N read as N; nearly N read as N - 1)",
                   "one_bound": "live_lo or live_hi alone"}},
     {"id": "unclear", "source": "Section 4, Section 6", "default": "T1",
      "question": "How Unclear and Not stated values are treated.",
@@ -182,11 +183,11 @@ SWITCHES = [
      "variants": {"de_facto_extended": "Enforced -> hard; Extended, Extended (late bid accepted), Passed without action -> extended; Unclear -> missing; No deadline stated -> no deadline"}},
     {"id": "same_price_revisions", "source": "Section 5, Section 6", "default": "terms_dedup",
      "question": "Whether a same-price revision of terms is a new price observation.",
-     "variants": {"terms_dedup": "price_obs__same_price_as_terms (deduplicates pure within-stage legal/terms tweaks at the same price while preserving formal_upgrade == 1)",
-                  "new_observation": "price_obs__same_price_as_new (keeps every non-Same-offer priced bid plus formal_upgrade == 1)"}},
+     "variants": {"terms_dedup": "price_obs__same_price_as_terms (deduplicates pure within-stage legal/terms tweaks at the same price while preserving primary T1 upgrades, formal_upgrade == 1; formal_upgrade_readings lists upgrades for all T0/T1/T1u/T1_T2/T3 specs)",
+                  "new_observation": "price_obs__same_price_as_new (keeps every non-Same-offer priced bid plus primary T1 upgrades, formal_upgrade == 1)"}},
     {"id": "same_offer_restatements", "source": "Section 5, Section 6", "default": "upgrades_only",
      "question": "Whether a Same-offer row (the bidder says its offer stands or confirms it by documents) is kept as a bid observation.",
-     "variants": {"upgrades_only": "Same-offer / Bid reaffirmed rows enter price_obs__* only when formal_upgrade == 1 or returns_to_older_price == 1; pure unchanged reiterations are dropped",
+     "variants": {"upgrades_only": "Same-offer / Bid reaffirmed rows enter price_obs__* only on a primary T1 formal upgrade (formal_upgrade == 1), return to an older price, or fresh post-re-entry spell; formal_upgrade_readings tracks per-reading upgrades for robustness specs",
                   "all_kept": "every bids.csv row"}},
     {"id": "inferred_exits", "source": "Section 7", "default": "dropout",
      "question": "Whether bidder-side inferred exits enter as dropouts or as censoring (target exclusions are always target_exclusion).",
@@ -206,7 +207,7 @@ BID_COLUMNS = [
     "package_high", "package_basis",
     "stock_pct", "stock_kind", "stock_lo", "stock_hi", "all_cash", "formality", "conditions", "due_diligence", "financing",
     "regulatory", "antitrust", "exclusivity", "inferred", "flag", "same_offer_of", "returns_to_older_price", "same_price_revision",
-    "formal_upgrade", "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "round_finality",
+    "formal_upgrade", "formal_upgrade_readings", "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "round_finality",
     "T0", "T1", "T1u", "T2", "T1_T2", "T3",
     "live_lo", "live_hi", "live_point", "note",
 ]
@@ -1048,14 +1049,19 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
     bids, previous, bid_rows, last_priced = [], {}, {}, {}
     price_streak: dict[tuple[Any, str], tuple[tuple[float | None, float | None, str, float | None], set[str]]] = {}
     bid_readings: dict[int, set[str]] = {}
+    spell_reset: dict[tuple[Any, str], int] = {}
     for r in whole:
         event = text(r.get("Event"))
         process, rnd = row_round(r)
         key = unit_key(r.get("Who"))
         if event in EXIT_EVENTS | {"Re-entered"}:
-            # Withdrawal / re-entry clears the bidder's active price streak and prior formality qualification (Section 6).
+            # Withdrawal / re-entry clears the bidder's active price streak and prior formality qualification (Section 5, Section 6).
             price_streak.pop((process, key), None)
             previous.pop((process, key), None)
+            last_priced.pop((process, key), None)
+            reset_num = as_integer(r.get("#"))
+            if reset_num is not None:
+                spell_reset[(process, key)] = reset_num
             continue
         if event not in WHOLE_BIDS:
             continue
@@ -1067,8 +1073,8 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         same_as = SAME_AS_RE.match(text(r.get("Note")))
         same_offer_of = int(same_as.group(1)) if same_as else None
         # Section 5: a return to an older price is a revision, so a "Same as #n" row after a different stated price
-        # of this bidder in the same process is a price observation.
-        returns_to_older = False
+        # of this bidder in the same process is a price observation. A post-re-entry bid starts a new participation spell.
+        returns_to_older, after_reentry = False, False
         source, source_key, same_unit, same_offer_valid = None, "", False, False
         if same_offer_of is not None:
             source, number_here = bid_rows.get(same_offer_of), as_integer(r.get("#"))
@@ -1078,6 +1084,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             if (source is None or row_round(source)[0] != process or not same_unit
                     or number_here is None or same_offer_of >= number_here):
                 note_review(r, f"'Same as #{same_offer_of}' does not point to an earlier whole-company bid row of this bidder in the same process (Section 5)")
+            elif same_offer_of < spell_reset.get((process, key), -1):
+                after_reentry = True
+                note_review(r, f"'Same as #{same_offer_of}' points across an intervening exit or re-entry: a post-re-entry bid starts "
+                            "a new participation spell and is counted as a fresh price observation (Section 5)")
             else:
                 same_offer_valid = True
                 if (number(source.get("Price low")), number(source.get("Price high"))) != (low, high):
@@ -1122,7 +1132,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         t3 = reading(t0, finality in FINAL and isinstance(rnd, int) and rnd >= 1)
         reading_map = {"T0": t0, "T1": t1, "T1u": t1u, "T2": t2, "T1_T2": t1_t2, "T3": t3}
         current_formal = {name for name in UPGRADE_READINGS if reading_map[name] == "Formal"}
-        formal_upgrade = 0
+        upgraded_readings: list[str] = []
         if usable:
             streak = price_streak.get((process, key))
             source_matches_price = (
@@ -1134,7 +1144,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             if (streak is None and source_matches_price
                     and source_key in group_ancestors.get((process, key), ())):
                 streak = (price_key, set(bid_readings.get(same_offer_of, set())))
-            same_price_streak = not returns_to_older and (
+            same_price_streak = not returns_to_older and not after_reentry and (
                 (streak is not None and streak[0] == price_key) or source_matches_price
             )
             if same_price_streak:
@@ -1143,11 +1153,13 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                     if (streak is not None and streak[0] == price_key)
                     else set(bid_readings.get(same_offer_of, set()))
                 )
-                if current_formal - seen_formal:
-                    formal_upgrade = 1
+                upgraded_readings = [name for name in UPGRADE_READINGS if name in (current_formal - seen_formal)]
                 price_streak[(process, key)] = (price_key, seen_formal | current_formal)
             else:
                 price_streak[(process, key)] = (price_key, set(current_formal))
+        formal_upgrade = int("T1" in upgraded_readings)
+        formal_upgrade_readings = ";".join(upgraded_readings)
+        fresh_offer = same_offer_of is None or after_reentry
         if as_integer(r.get("#")) is not None:
             bid_readings[as_integer(r.get("#"))] = set(current_formal)
         # Package = upfront + CVR/earnout value; missing where a CVR is marked but its value is not given. package_basis
@@ -1178,11 +1190,13 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             "returns_to_older_price": int(returns_to_older),
             "same_price_revision": same,
             "formal_upgrade": formal_upgrade,
-            # Section 5 & Section 6: pure Same-offer reiterations and within-stage legal tweaks are deduplicated,
-            # while Informal -> Formal / condition-clearing upgrades (formal_upgrade == 1) and returns to an older
-            # price are preserved as price observations under both variants.
-            "price_obs__same_price_as_new": 1 if usable and (same_offer_of is None or returns_to_older or formal_upgrade) else 0,
-            "price_obs__same_price_as_terms": 1 if usable and ((same_offer_of is None and not same) or returns_to_older or formal_upgrade) else 0,
+            "formal_upgrade_readings": formal_upgrade_readings,
+            # Section 5 & Section 6: pure Same-offer reiterations and within-stage legal tweaks are deduplicated
+            # for the baseline T1 price sample, while T1 Informal -> Formal / condition-clearing upgrades
+            # (formal_upgrade == 1), returns to an older price, and post-re-entry bids are preserved.
+            # Robustness specs (T0, T1u, T1_T2, T3) read formal_upgrade_readings without leaking into baseline T1.
+            "price_obs__same_price_as_new": 1 if usable and (fresh_offer or returns_to_older or formal_upgrade) else 0,
+            "price_obs__same_price_as_terms": 1 if usable and ((fresh_offer and not same) or returns_to_older or formal_upgrade) else 0,
             "round_finality": finality, "T0": t0, "T1": t1, "T1u": t1u, "T2": t2, "T1_T2": t1_t2, "T3": t3,
             "live_lo": live_lo, "live_hi": live_hi, "live_point": live_point, "note": text(r.get("Note"))})
 
