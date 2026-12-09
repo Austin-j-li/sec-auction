@@ -1406,6 +1406,7 @@ def _synthesize_auto_exits(
     rounds_by_proc_num: dict[tuple[str, int], str],
     party_by_id: dict[str, dict[str, Any]],
     audit: _AuditCollector,
+    scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]]]:
     """Run Pass 1 per process to synthesize Priority 1-5 silent exits (with undo).
 
@@ -1433,7 +1434,7 @@ def _synthesize_auto_exits(
         party = party_by_id.get(pid)
         role = party.get("role") if party else None
         is_partial_only = bool(party and party.get("scope_only_partial") is True)
-        if is_partial_only or et == "other_scope_bid":
+        if is_partial_only or et == "other_scope_bid" or (proc_id, pid) in scope_uncertain:
             continue
 
         if et in {"process_terminated", "process_restarted"}:
@@ -1612,7 +1613,7 @@ def _synthesize_auto_exits(
                     sp["ai_closed"] = True
                     spells.append(sp)
             for tid in to_ids:
-                if (proc_id, tid) not in active_spell:
+                if (proc_id, tid) not in active_spell and (proc_id, tid) not in scope_uncertain:
                     t_party = party_by_id.get(tid)
                     active_spell[(proc_id, tid)] = {
                         "proc_id": proc_id,
@@ -2062,6 +2063,45 @@ def derive_deal(
 
     audit = _AuditCollector(deal=deal_slug)
 
+    # Identify unflagged partial-only candidates BEFORE Pass 1 auto-closure so synthetic
+    # auto-exits cannot mask unclosed partial-only parties or leak them into whole-company counts.
+    bid_types_by_proc_party: dict[tuple[str, str], set[str]] = defaultdict(set)
+    non_partial_by_proc_party: set[tuple[str, str]] = set()
+    exit_by_proc_party: set[tuple[str, str]] = set()
+    for ev in raw_events:
+        proc_id, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
+        if pid == spec.TARGET_PARTY_ID:
+            continue
+        if et in spec.BID_EVENT_TYPES:
+            bid_types_by_proc_party[(proc_id, pid)].add(et)
+        if et != "other_scope_bid":
+            non_partial_by_proc_party.add((proc_id, pid))
+        if et in spec.EXIT_EVENT_TYPES | {"re_entered"}:
+            exit_by_proc_party.add((proc_id, pid))
+
+    partial_only_candidates: set[tuple[str, str]] = {
+        pair for pair, evs in bid_types_by_proc_party.items() if evs == {"other_scope_bid"}
+    }
+    scope_uncertain: set[tuple[str, str]] = set()
+    for proc_id, pid in sorted(partial_only_candidates):
+        party = party_by_id.get(pid, {})
+        if party.get("scope_only_partial") is True:
+            continue
+        if (proc_id, pid) not in non_partial_by_proc_party:
+            continue
+        if (proc_id, pid) not in exit_by_proc_party:
+            scope_uncertain.add((proc_id, pid))
+            audit.add(
+                "high",
+                "scope.partial_only_unclosed",
+                f"{_who(pid)} has only other_scope_bid rows plus non-partial rows with no pivot exit; "
+                "counted as [0, 1] with point 0 in participation.",
+                process_id=proc_id,
+                process=process_num_by_id.get(proc_id),
+                party_id=pid,
+                who=_who(pid),
+            )
+
     # -----------------------------------------------------------------------
     # Pass 1: Synthesize Priority 1-5 silent exits with "never-left" undo
     # -----------------------------------------------------------------------
@@ -2073,6 +2113,7 @@ def derive_deal(
         rounds_by_proc_num=rounds_by_proc_num,
         party_by_id=party_by_id,
         audit=audit,
+        scope_uncertain=scope_uncertain,
     )
 
     # Assign final unified sequential row numbers 1..M
@@ -2127,45 +2168,6 @@ def derive_deal(
             party_id=pid,
             who=_who(pid),
         )
-
-    # Identify unflagged partial-only candidates (parties not marked scope_only_partial
-    # whose every bid in a process is other_scope_bid and have non-partial events).
-    bid_types_by_proc_party: dict[tuple[str, str], set[str]] = defaultdict(set)
-    non_partial_by_proc_party: set[tuple[str, str]] = set()
-    exit_by_proc_party: set[tuple[str, str]] = set()
-    for ev in unified_events:
-        proc_id, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
-        if pid == spec.TARGET_PARTY_ID:
-            continue
-        if et in spec.BID_EVENT_TYPES:
-            bid_types_by_proc_party[(proc_id, pid)].add(et)
-        if et != "other_scope_bid":
-            non_partial_by_proc_party.add((proc_id, pid))
-        if et in spec.EXIT_EVENT_TYPES | {"re_entered"}:
-            exit_by_proc_party.add((proc_id, pid))
-
-    partial_only_candidates: set[tuple[str, str]] = {
-        pair for pair, evs in bid_types_by_proc_party.items() if evs == {"other_scope_bid"}
-    }
-    scope_uncertain: set[tuple[str, str]] = set()
-    for proc_id, pid in sorted(partial_only_candidates):
-        party = party_by_id.get(pid, {})
-        if party.get("scope_only_partial") is True:
-            continue
-        if (proc_id, pid) not in non_partial_by_proc_party:
-            continue
-        if (proc_id, pid) not in exit_by_proc_party:
-            scope_uncertain.add((proc_id, pid))
-            audit.add(
-                "high",
-                "scope.partial_only_unclosed",
-                f"{_who(pid)} has only other_scope_bid rows plus non-partial rows with no pivot exit; "
-                "counted as [0, 1] with point 0 in participation.",
-                process_id=proc_id,
-                process=process_num_by_id.get(proc_id),
-                party_id=pid,
-                who=_who(pid),
-            )
 
     # -----------------------------------------------------------------------
     # Pass 2: Participation & Live Rival Bounds on unified chronological stream
@@ -4246,8 +4248,10 @@ def derive_deal(
     def _derive_proc_auction_screen(proc_id: str, pnum: int) -> dict[str, Any]:
         # Count distinct whole-company nda_signed units in this process, accounting for cohorts & bounds cleanly.
         nda_cohorts: dict[str, tuple[int, int | None, int | None]] = {}
+        uncertain_nda_cohorts: dict[str, int | None] = {}
         nda_cohort_includes: set[str] = set()
         nda_singles: set[str] = set()
+        uncertain_nda_singles: set[str] = set()
         emerged_by_cid: dict[str, set[str]] = defaultdict(set)
         for (p_i, pid), cid in member_of_cohort.items():
             if p_i == proc_id:
@@ -4264,6 +4268,15 @@ def derive_deal(
             if party["role"] == "cohort":
                 cnt = ev.get("count") or {}
                 lo, hi, pt, _ = count_bounds(cnt)
+                if (proc_id, pid) in scope_uncertain:
+                    if pid in uncertain_nda_cohorts:
+                        prev_hi = uncertain_nda_cohorts[pid]
+                        uncertain_nda_cohorts[pid] = (
+                            None if (prev_hi is None or hi is None) else max(prev_hi, hi)
+                        )
+                    else:
+                        uncertain_nda_cohorts[pid] = hi
+                    continue
                 nda_cohort_includes.update(cnt.get("includes_ids") or ())
                 if pid in nda_cohorts:
                     prev_lo, prev_hi, prev_pt = nda_cohorts[pid]
@@ -4288,11 +4301,14 @@ def derive_deal(
                 continue
             if member_of_cohort.get((proc_id, pid)) in nda_cohorts:
                 continue
-            nda_singles.add(pid)
+            if (proc_id, pid) in scope_uncertain:
+                uncertain_nda_singles.add(pid)
+            else:
+                nda_singles.add(pid)
 
         total_lo = len(nda_singles)
         hi_open = False
-        total_hi = len(nda_singles)
+        total_hi = len(nda_singles) + len(uncertain_nda_singles)
         pt_open = False
         total_pt = len(nda_singles)
 
@@ -4308,6 +4324,12 @@ def derive_deal(
                 pt_open = True
             else:
                 total_pt += max(c_pt, len(emerged_by_cid.get(cid, ())))
+
+        for u_hi in uncertain_nda_cohorts.values():
+            if u_hi is None:
+                hi_open = True
+            else:
+                total_hi += u_hi
 
         final_hi: int | None = None if hi_open else total_hi
         final_pt: int | None = None if pt_open else total_pt

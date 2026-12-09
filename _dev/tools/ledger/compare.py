@@ -89,6 +89,10 @@ _QUOTE_ERROR_CODES = frozenset({
     "quote.missing",
     "quote.format",
 })
+_PARTIAL_LEAKAGE_FLAG_CODES = frozenset({
+    "scope.partial_only_unclosed",
+    "scope.partial_only_uncertain",
+})
 
 
 class CompareError(ValueError):
@@ -696,7 +700,7 @@ def _detect_intrinsic_json_violations(
         if str(p.get("party_id") or "") in partial_pids:
             partial_leak_details.append(f"participation row {p.get('row')} by scope_only_partial party {p.get('who')}")
     for af in derived.audit_flags:
-        if af.get("code") == "scope.partial_only_uncertain":
+        if af.get("code") in _PARTIAL_LEAKAGE_FLAG_CODES:
             partial_leak_details.append(str(af.get("message") or "partial-only candidate in participation without exit"))
 
     if isinstance(raw_doc, dict) and isinstance(raw_doc.get("events"), list):
@@ -1543,8 +1547,10 @@ def _normalize_from_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     high_flags = sum(1 for af in audit_rows if excel_schema.text(af.get("priority")).casefold() == "high")
     underflow_count = sum(1 for af in audit_rows if excel_schema.text(af.get("code")) == "participation.underflow")
     for af in audit_rows:
-        if excel_schema.text(af.get("code")) == "scope.partial_only_uncertain":
-            partial_leak_details.append(excel_schema.text(af.get("message")))
+        if excel_schema.text(af.get("code")) in _PARTIAL_LEAKAGE_FLAG_CODES:
+            partial_leak_details.append(
+                excel_schema.text(af.get("message")) or "partial-only candidate in participation without exit"
+            )
 
     if not audit_rows and (folder / "manifest.json").is_file():
         with contextlib.suppress(OSError, ValueError):

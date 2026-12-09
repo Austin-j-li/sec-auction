@@ -525,18 +525,28 @@ def _load_json_object(path: Path, label: str) -> dict:
     return doc
 
 
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
 def _is_repair_record(doc: dict, deal: str) -> bool:
     if doc.get("mode") == "repair":
         return True
-    depth = doc.get("repair_depth")
-    if isinstance(depth, int) and not isinstance(depth, bool) and depth >= 1:
+    if _is_positive_int(doc.get("repair_depth")):
         return True
     if doc.get("repaired_from_sha256") or doc.get("pre_repair_output") or doc.get("pre_repair_sha256"):
         return True
     nested = doc.get("repair")
     if isinstance(nested, dict):
-        ndepth = nested.get("depth")
-        if (isinstance(ndepth, int) and not isinstance(ndepth, bool) and ndepth >= 1) or nested.get("performed") or nested.get("is_repair"):
+        if (
+            _is_positive_int(nested.get("depth"))
+            or _is_positive_int(nested.get("repair_depth"))
+            or nested.get("performed")
+            or nested.get("is_repair")
+            or nested.get("repaired")
+            or nested.get("attempted")
+            or nested.get("pre_repair_sha256")
+        ):
             return True
     deals = doc.get("deals")
     if isinstance(deals, dict) and isinstance(deals.get(deal), dict):
@@ -571,7 +581,17 @@ def check_repair_source(repair_src: Path, deal: str) -> None:
                 continue
             if not isinstance(doc, dict):
                 continue
-            if not always_match and doc.get("deal") != deal and doc.get("expected_output") != repair_src.name:
+            cell_doc = doc.get("cell")
+            cell_deal = cell_doc.get("deal") if isinstance(cell_doc, dict) else None
+            deals_doc = doc.get("deals")
+            has_deal_entry = isinstance(deals_doc, dict) and deal in deals_doc
+            if (
+                not always_match
+                and doc.get("deal") != deal
+                and cell_deal != deal
+                and not has_deal_entry
+                and doc.get("expected_output") != repair_src.name
+            ):
                 continue
             if _is_repair_record(doc, deal):
                 raise SystemExit(

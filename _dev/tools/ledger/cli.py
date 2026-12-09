@@ -249,7 +249,8 @@ def _cmd_compare(args: argparse.Namespace) -> int:
         )
         mode_desc = f"left={args.left}, right={args.right}"
 
-    rec = result.get("recommendation") or result.get("decision") or "done"
+    gates = result.get("gates") if isinstance(result.get("gates"), dict) else {}
+    rec = gates.get("recommendation") or result.get("recommendation") or result.get("decision") or "done"
     print(f"compare [{rec}]: {mode_desc} -> out={args.out}")
     return 0
 
