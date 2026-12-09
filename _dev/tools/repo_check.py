@@ -231,6 +231,17 @@ def _check_exp_pilot(root: Path, errors: list[str]) -> None:
         if b"\r" in exp_file.read_bytes():
             errors.append(f"ssot.exp: {exp_file.relative_to(root).as_posix()} contains CR/CRLF bytes (must be LF)")
 
+    for brief_name in ("brief_arm_b.md", "brief_arm_c.md"):
+        brief_path = exp_dir / brief_name
+        if not brief_path.is_file():
+            errors.append(f"ssot.exp: _dev/exp/{brief_name} is missing")
+        else:
+            brief_text = brief_path.read_text(encoding="utf-8")
+            if "\u2014" in brief_text:
+                errors.append(
+                    f"ssot.exp: _dev/exp/{brief_name} contains em dash (U+2014); v1.4 briefs must be em-dash-free"
+                )
+
     arms_pilot_path = exp_dir / "arms_pilot.json"
     if not arms_pilot_path.is_file():
         errors.append("ssot.exp: _dev/exp/arms_pilot.json is missing")

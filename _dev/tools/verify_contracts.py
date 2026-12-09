@@ -300,12 +300,16 @@ class CockpitSecurityContracts(unittest.TestCase):
                         body=payload,
                     )
                     self.assertEqual(status, 415)
-                    # Payload exceeding MAX_JSON (>1MB) -> 413
-                    oversized = b'{"x":"' + (b"a" * server.MAX_JSON) + b'"}'
+                    # Payload exceeding MAX_JSON (>1MB) -> 413 (declare oversized Content-Length
+                    # without flooding an unread 1MB body after early 413 close, avoiding Windows RST)
                     status, _, _ = self._request(
                         port, "POST", "/api/deals",
-                        headers={"Origin": origin, "Content-Type": "application/json", "X-Cockpit-CSRF": csrf},
-                        body=oversized,
+                        headers={
+                            "Origin": origin,
+                            "Content-Type": "application/json",
+                            "X-Cockpit-CSRF": csrf,
+                            "Content-Length": str(server.MAX_JSON + 1),
+                        },
                     )
                     self.assertEqual(status, 413)
                     # Disallowed HTTP method -> 405

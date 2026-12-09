@@ -1160,7 +1160,33 @@ class TestSuite2FormalityTruthTableAndDecisionsBDEF(unittest.TestCase):
                 ),
             ],
         )
-        self.assertTrue(ledger_validate.validate_ledger(doc).ok)
+        # 1. Layer-1 validator strictly rejects same_offer_as across an intervening exit / re_entered (v1.4 3a5f8c9)
+        rep_reentry = ledger_validate.validate_ledger(doc)
+        self.assertFalse(rep_reentry.ok)
+        self.assertEqual(
+            [err.code for err in rep_reentry.mechanical_errors],
+            ["bid.same_offer_across_reentry"],
+        )
+
+        # Fresh post-re-entry spell omitting same_offer_as (recording explicit terms) validates cleanly!
+        clean_doc = copy.deepcopy(doc)
+        clean_e8 = clean_doc["events"][-1]
+        clean_e8["event_type"] = "bid"
+        clean_e8.pop("same_offer_as", None)
+        clean_e8["upfront"] = {"kind": "point", "val": 11.0}
+        clean_e8["stock"] = {"kind": "exact", "pct": 0}
+        rep_clean = ledger_validate.validate_ledger(clean_doc)
+        self.assertTrue(
+            rep_clean.ok,
+            f"Fresh post-re-entry bid should validate cleanly; got {[e.code for e in rep_clean.mechanical_errors]}",
+        )
+        der_clean = ledger_derive.derive_deal(clean_doc, slug="route1-dec-e-reentry-clean")
+        clean_e8_bid = {b["event_id"]: b for b in der_clean.bids}["e8"]
+        self.assertEqual(clean_e8_bid["same_price_revision"], "")
+        self.assertEqual(clean_e8_bid["price_obs_terms__T1"], 1)
+        self.assertFalse(any(af["code"] == "bid.same_offer_across_reentry" for af in der_clean.audit_flags))
+
+        # 2. Layer-3 derive_deal still defensively handles cross-reentry same_offer_as as a fresh spell + audit flag
         derived = ledger_derive.derive_deal(doc, slug="route1-dec-e-reentry")
         by_eid = {b["event_id"]: b for b in derived.bids}
 
@@ -1181,13 +1207,17 @@ class TestSuite2FormalityTruthTableAndDecisionsBDEF(unittest.TestCase):
         self.assertEqual(e4["T0"], "Informal")
         self.assertEqual(e4["T1"], "Informal")
 
-        # Decision F post-re-entry spell reset: e8 reaffirms e5 AFTER exit -> fresh price_obs=1, NOT suppressed!
+        # Decision F post-re-entry spell reset: e8 reaffirms e5 AFTER exit -> fresh price_obs=1 + audit flag!
         e8 = by_eid["e8"]
         self.assertEqual(e8["same_price_revision"], "")
         self.assertEqual(e8["price_obs__same_price_as_terms"], 1)
         self.assertEqual(e8["price_obs_terms__T1"], 1)
         self.assertEqual(e8["formal_upgrade__T1"], 0)
         self.assertEqual(e8["formal_upgrade_readings"], "")
+        self.assertTrue(
+            any(af["code"] == "bid.same_offer_across_reentry" for af in derived.audit_flags),
+            f"Expected bid.same_offer_across_reentry audit flag, got {[af['code'] for af in derived.audit_flags]}",
+        )
 
 
 # ===========================================================================
@@ -2437,13 +2467,18 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
             tuple(ledger_spec.FORMALITY_READINGS),
         )
         self.assertIn("T1_T2", compare_alex.READINGS)
+        for brief_name in ("brief_arm_b.md", "brief_arm_c.md"):
+            brief_txt = (REPO_ROOT / "_dev" / "exp" / brief_name).read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", brief_txt, f"_dev/exp/{brief_name} must be em-dash-free")
 
-        # 2. Negative check on _check_exp_pilot: CRLF + invalid model + missing instruction caught
+        # 2. Negative check on _check_exp_pilot: CRLF + em dash + invalid model + missing instruction caught
         with tempfile.TemporaryDirectory(prefix="sec-exp-neg-") as tmp:
             fake_root = Path(tmp)
             exp_dir = fake_root / "_dev" / "exp"
             exp_dir.mkdir(parents=True)
             (exp_dir / "note.md").write_bytes(b"line1\r\nline2\r\n")
+            (exp_dir / "brief_arm_b.md").write_text("Arm B \u2014 em dash violation\n", encoding="utf-8", newline="\n")
+            (exp_dir / "brief_arm_c.md").write_text("Arm C \u2014 em dash violation\n", encoding="utf-8", newline="\n")
             bad_cfg = {
                 "defaults": {"engine": "nonexistent_engine"},
                 "arms": [{
@@ -2460,6 +2495,8 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
             repo_check._check_exp_pilot(fake_root, neg_errors)
             joined = "\n".join(neg_errors)
             self.assertIn("CR/CRLF", joined)
+            self.assertIn("_dev/exp/brief_arm_b.md contains em dash", joined)
+            self.assertIn("_dev/exp/brief_arm_c.md contains em dash", joined)
             self.assertIn("nonexistent_engine", joined)
             self.assertIn("invalid model", joined)
             self.assertIn("invalid output_format", joined)
