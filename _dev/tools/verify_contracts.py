@@ -788,28 +788,30 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             self._bid(7, d2, "Party B", low=20.0, high=20.0, formality="Formal", conditions="Heavy", fin="Contingent", note="H1: financing contingent."),
             self._bid(8, d3, "Party B", low=20.0, high=20.0, formality="Formal", conditions="None", fin="Committed", note="Financing committed."),
             self._bid(9, d4, "Party B", low=20.0, high=20.0, formality="Formal", conditions="None", fin="Committed", note="Termination fee tweak."),
-            # Party C: Formal Unclear (T1 vs T1u), Formal Range (T1 vs T2/T1_T2), Kraton unquantified CVR & quantified CVR
+            # Party C: Formal Unclear (T1 vs T1u), Formal Range (T1 vs T2/T1_T2), $24 cash -> $24 + unquantified CVR -> legal tweak -> $24 + quantified CVR
             self._bid(10, d2, "Party C", low=21.0, high=21.0, formality="Formal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Regulatory concern; conditions unclear."),
             self._bid(11, d3, "Party C", low=21.0, high=23.0, formality="Formal", conditions="None", note="Range offer."),
-            self._bid(12, d4, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=None, note="Unquantified earnout."),
-            self._bid(13, d5, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=2.5, note="Quantified CVR up to $2.50."),
+            self._bid(12, d4, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", note="Upfront cash offer."),
+            self._bid(13, d4, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=None, note="Added unquantified earnout."),
+            self._bid(14, d5, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=None, note="Legal tweak on unquantified earnout."),
+            self._bid(15, d5, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=2.5, note="Quantified CVR up to $2.50."),
             # Party D: Withdrawal + Re-entry resets price streak, then Informal -> Formal upgrade
-            self._bid(14, d2, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Pre-exit formal offer."),
-            self._row(15, d3, "Party D", "Withdrew", Type="Strategic", Round=1, Count=1, **{"Exit reason": "Other stated reason"}, Note="Withdrew."),
-            self._row(16, d4, "Party D", "Re-entered", Type="Strategic", Round=1, Count=1, Note="Returned."),
-            self._bid(17, d5, "Party D", low=25.0, high=25.0, formality="Informal", conditions="Light", dd="Incomplete", note="Post-reentry informal offer."),
-            self._bid(18, d6, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Post-reentry formal upgrade."),
+            self._bid(16, d2, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Pre-exit formal offer."),
+            self._row(17, d3, "Party D", "Withdrew", Type="Strategic", Round=1, Count=1, **{"Exit reason": "Other stated reason"}, Note="Withdrew."),
+            self._row(18, d4, "Party D", "Re-entered", Type="Strategic", Round=1, Count=1, Note="Returned."),
+            self._bid(19, d5, "Party D", low=25.0, high=25.0, formality="Informal", conditions="Light", dd="Incomplete", note="Post-reentry informal offer."),
+            self._bid(20, d6, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Post-reentry formal upgrade."),
             # Party E + Party F: pre-merge Informal -> Bidding group changed -> Bid reaffirmed Formal
-            self._bid(19, d2, "Party E", low=22.0, high=22.0, formality="Informal", conditions="Light", dd="Incomplete", note="Solo informal bid."),
-            self._row(20, d2, "Party F", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
-            self._row(21, d3, "Party E / Party F", "Bidding group changed", Type="Mixed", Round=1, Count=1, Note="2 independent units become 1 joint bidder."),
-            self._bid(22, d4, "Party E / Party F", event="Bid reaffirmed", low=22.0, high=22.0, formality="Formal", conditions="None", note="Same as #19; joint formal confirmation."),
+            self._bid(21, d2, "Party E", low=22.0, high=22.0, formality="Informal", conditions="Light", dd="Incomplete", note="Solo informal bid."),
+            self._row(22, d2, "Party F", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
+            self._row(23, d3, "Party E / Party F", "Bidding group changed", Type="Mixed", Round=1, Count=1, Note="2 independent units become 1 joint bidder."),
+            self._bid(24, d4, "Party E / Party F", event="Bid reaffirmed", low=22.0, high=22.0, formality="Formal", conditions="None", note="Same as #21; joint formal confirmation."),
             # Exits testing C (bidder-only guardrail vs target_exclusion)
-            self._row(23, d7, "Party A", "Did not submit", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Missed due date."),
-            self._row(24, d8, "Party B", "Dropped by target", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Lower offer than rivals"}, Note="Not invited to next stage."),
-            self._row(25, d9, "Party E / Party F", "Dropped by target", Type="Mixed", Round=1, Count=1, **{"Exit reason": "Terms or process"}, Note="Excluded by target."),
-            self._row(26, d10, "Party D", "Not selected at signing", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Not selected."),
-            self._row(27, d10, "Party C", "Merger agreement signed", Type="Strategic", Round=1, Count=1, Note="Signed at $24 + $2.50 CVR.", **{"Quote and page": STEC_QUOTE_SIGNED}),
+            self._row(25, d7, "Party A", "Did not submit", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Missed due date."),
+            self._row(26, d8, "Party B", "Dropped by target", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Lower offer than rivals"}, Note="Not invited to next stage."),
+            self._row(27, d9, "Party E / Party F", "Dropped by target", Type="Mixed", Round=1, Count=1, **{"Exit reason": "Terms or process"}, Note="Excluded by target."),
+            self._row(28, d10, "Party D", "Not selected at signing", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Not selected."),
+            self._row(29, d10, "Party C", "Merger agreement signed", Type="Strategic", Round=1, Count=1, Note="Signed at $24 + $2.50 CVR.", **{"Quote and page": STEC_QUOTE_SIGNED}),
         ]
         rounds_rows = [[
             1, 1, d1, "Target outreach", "6 bidders",
@@ -838,27 +840,29 @@ class InstructionV14EconometricContracts(unittest.TestCase):
         self.assertEqual((bids[8]["T0"], bids[8]["T1"], bids[8]["T1u"], bids[8]["T1_T2"]), ("Formal", "Formal", "Formal", "Formal"))
 
         # (C) Bidder-only dropout/censoring guardrail; target exclusions are target_exclusion & still reduce live count
-        self.assertEqual((parts[15]["exit_actor"], parts[15]["exit__inferred_as_dropout"], parts[15]["exit__inferred_as_censoring"]), ("bidder", "dropout", "dropout"))
-        self.assertEqual((parts[23]["exit_actor"], parts[23]["exit__inferred_as_dropout"], parts[23]["exit__inferred_as_censoring"]), ("bidder", "dropout", "censored"))
-        self.assertEqual((parts[24]["exit_actor"], parts[24]["exit__inferred_as_dropout"], parts[24]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
-        self.assertEqual((parts[25]["exit_actor"], parts[25]["exit__inferred_as_dropout"], parts[25]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[17]["exit_actor"], parts[17]["exit__inferred_as_dropout"], parts[17]["exit__inferred_as_censoring"]), ("bidder", "dropout", "dropout"))
+        self.assertEqual((parts[25]["exit_actor"], parts[25]["exit__inferred_as_dropout"], parts[25]["exit__inferred_as_censoring"]), ("bidder", "dropout", "censored"))
         self.assertEqual((parts[26]["exit_actor"], parts[26]["exit__inferred_as_dropout"], parts[26]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
-        self.assertEqual((parts[27]["live_lo"], parts[27]["live_hi"], parts[27]["live_point"]), (0, 0, 0))
+        self.assertEqual((parts[27]["exit_actor"], parts[27]["exit__inferred_as_dropout"], parts[27]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[28]["exit_actor"], parts[28]["exit__inferred_as_dropout"], parts[28]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[29]["live_lo"], parts[29]["live_hi"], parts[29]["live_point"]), (0, 0, 0))
 
-        # (D) Option 3 estimation price: unquantified CVR preserves upfront price observation; quantified CVR computes package
-        self.assertEqual((bids[12]["price_low"], bids[12]["price_high"], bids[12]["cvr_earnout"], bids[12]["cvr_value"]), (24.0, 24.0, "Y", None))
-        self.assertIsNone(bids[12]["package_low"])
-        self.assertEqual(bids[12]["price_obs__same_price_as_terms"], 1)
-        self.assertEqual((bids[13]["price_low"], bids[13]["cvr_value"], bids[13]["package_low"], bids[13]["package_high"]), (24.0, 2.5, 26.5, 26.5))
+        # (D + F) Option 3 estimation price: adding an unquantified CVR at the same upfront price is a new observation,
+        # while a subsequent legal tweak on the same unquantified CVR is deduplicated; quantified CVR computes package.
+        self.assertEqual((bids[13]["price_low"], bids[13]["price_high"], bids[13]["cvr_earnout"], bids[13]["cvr_value"]), (24.0, 24.0, "Y", None))
+        self.assertIsNone(bids[13]["package_low"])
+        self.assertEqual((bids[13]["same_price_revision"], bids[13]["price_obs__same_price_as_new"], bids[13]["price_obs__same_price_as_terms"]), ("", 1, 1))
+        self.assertEqual((bids[14]["same_price_revision"], bids[14]["price_obs__same_price_as_new"], bids[14]["price_obs__same_price_as_terms"]), ("Y", 1, 0))
+        self.assertEqual((bids[15]["price_low"], bids[15]["cvr_value"], bids[15]["package_low"], bids[15]["package_high"], bids[15]["same_price_revision"], bids[15]["price_obs__same_price_as_terms"]), (24.0, 2.5, 26.5, 26.5, "", 1))
 
         # (F) Deduplication guard: formal upgrades kept, pure reiterations & within-stage legal tweaks dropped
         self.assertEqual((bids[5]["formal_upgrade"], bids[5]["price_obs__same_price_as_new"], bids[5]["price_obs__same_price_as_terms"]), (1, 1, 1))
         self.assertEqual((bids[6]["formal_upgrade"], bids[6]["price_obs__same_price_as_new"], bids[6]["price_obs__same_price_as_terms"]), (0, 0, 0))
         self.assertEqual((bids[8]["formal_upgrade"], bids[8]["same_price_revision"], bids[8]["price_obs__same_price_as_new"], bids[8]["price_obs__same_price_as_terms"]), (1, "Y", 1, 1))
         self.assertEqual((bids[9]["formal_upgrade"], bids[9]["same_price_revision"], bids[9]["price_obs__same_price_as_new"], bids[9]["price_obs__same_price_as_terms"]), (0, "Y", 1, 0))
-        self.assertEqual((bids[17]["formal_upgrade"], bids[17]["same_price_revision"], bids[17]["price_obs__same_price_as_terms"]), (0, "", 1))
-        self.assertEqual((bids[18]["formal_upgrade"], bids[18]["same_price_revision"], bids[18]["price_obs__same_price_as_terms"]), (1, "Y", 1))
-        self.assertEqual((bids[22]["formal_upgrade"], bids[22]["price_obs__same_price_as_new"], bids[22]["price_obs__same_price_as_terms"]), (1, 1, 1))
+        self.assertEqual((bids[19]["formal_upgrade"], bids[19]["same_price_revision"], bids[19]["price_obs__same_price_as_terms"]), (0, "", 1))
+        self.assertEqual((bids[20]["formal_upgrade"], bids[20]["same_price_revision"], bids[20]["price_obs__same_price_as_terms"]), (1, "Y", 1))
+        self.assertEqual((bids[24]["formal_upgrade"], bids[24]["price_obs__same_price_as_new"], bids[24]["price_obs__same_price_as_terms"]), (1, 1, 1))
 
         # compare_derived tracks formal_upgrades and T1_T2_formal
         cmp_self = derive_analysis.compare_derived(derived, derived)
@@ -927,11 +931,29 @@ class InstructionV14EconometricContracts(unittest.TestCase):
             self.assertEqual([i["row"] for i in by_code["ledger.count_target_event"]], [7, 8])
             self.assertTrue(all(i["severity"] == "warning" for i in by_code["ledger.count_target_event"]))
 
-            # Trigger 5 missing Process: Question warning (ended exclusivity AND 30-day pause regex)
+            # Trigger 5 missing Process: Question warning (exclusivity phrasings, pause, and negated pause guard)
             self.assertIn("questions.process_missing", by_code)
             self.assertIn("Trigger 5", by_code["questions.process_missing"][0]["message"])
-            self.assertIsNotNone(check_lean.TRIGGER_5_RE.search("Trigger 5: 30-day pause"))
-            self.assertIsNotNone(check_lean.TRIGGER_5_RE.search("Renewed outreach after 30-day pause"))
+            for phrase in (
+                "Trigger 5: 30-day pause",
+                "Renewed outreach after 30-day pause",
+                "Renewed approach after end of exclusivity",
+                "Expiration of exclusivity",
+                "Lapse of exclusivity",
+                "Termination of exclusivity",
+                "Terminated exclusivity",
+                "Exclusivity period ended",
+            ):
+                self.assertIsNotNone(check_lean.TRIGGER_5_RE.search(phrase), msg=phrase)
+            for non_trigger in (
+                "Stage admission (no pause)",
+                "Stage admission (without pause)",
+                "Stage admission (without a pause)",
+                "Stage admission (not a pause)",
+                "Definitive negotiation (exclusivity granted)",
+                "Target outreach",
+            ):
+                self.assertIsNone(check_lean.TRIGGER_5_RE.search(non_trigger), msg=non_trigger)
 
             # Adding a Process: Question clears questions.process_missing
             wb_with_q = t / "v14-with-q.xlsx"

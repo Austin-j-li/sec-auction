@@ -129,9 +129,9 @@ SORT_RAISED_RE = re.compile(
 )
 TRIGGER_5_RE = re.compile(
     r"\btrigger\s*5\b"
-    r"|\b(?:\d+[- ]day\s+)?pause\b"
-    r"|\bexclusivity\s+(?:end(?:ed|s|ing)?|expir(?:ed|es|ing)|laps(?:ed|es|ing)|terminat(?:ed|es|ing))\b"
-    r"|\b(?:end(?:ed)?|expir(?:ed)?|laps(?:ed)?)\s+exclusivity\b",
+    r"|(?<!\bno\s)(?<!\bwithout\s)(?<!\bwithout\sa\s)(?<!\bnot\s)(?<!\bnot\sa\s)\b(?:\d+[- ]day\s+)?pause\b"
+    r"|\bexclusivity(?:\s+period)?\s+(?:end(?:ed|s|ing)?|expir(?:ed|es|ing)|laps(?:ed|es|ing)|terminat(?:ed|es|ing))\b"
+    r"|\b(?:end(?:ed|ing)?|expir(?:ed|ation|y)|laps(?:ed|e)|terminat(?:ed|ion))\s+(?:of\s+)?exclusivity\b",
     re.IGNORECASE,
 )
 _TARGET_SUFFIX_RE = re.compile(

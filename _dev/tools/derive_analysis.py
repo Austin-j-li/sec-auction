@@ -1046,7 +1046,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
 
     # Bids.
     bids, previous, bid_rows, last_priced = [], {}, {}, {}
-    price_streak: dict[tuple[Any, str], tuple[tuple[float | None, float | None, float | None], set[str]]] = {}
+    price_streak: dict[tuple[Any, str], tuple[tuple[float | None, float | None, str, float | None], set[str]]] = {}
     bid_readings: dict[int, set[str]] = {}
     for r in whole:
         event = text(r.get("Event"))
@@ -1060,7 +1060,9 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         if event not in WHOLE_BIDS:
             continue
         low, high = number(r.get("Price low")), number(r.get("Price high"))
+        cvr_flag = text(r.get("CVR/earnout"))
         cvr = number(r.get("CVR/earnout value"))
+        price_key = (low, high, cvr_flag, cvr)
         # A Same-offer row (Section 5: "Same as #n") copies #n's price; it is a restatement, never a same-price revision.
         same_as = SAME_AS_RE.match(text(r.get("Note")))
         same_offer_of = int(same_as.group(1)) if same_as else None
@@ -1086,10 +1088,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                                 "price is a revision (Section 5), so the row is counted as a price observation")
         same = ""
         prior = previous.get((process, key))
-        if event == "Bid" and same_offer_of is None and prior and (low, high) != (None, None) and (low, high, cvr) == prior:
+        if event == "Bid" and same_offer_of is None and prior and (low, high) != (None, None) and price_key == prior:
             same = "Y"
         if (low, high) != (None, None):
-            previous[(process, key)] = (low, high, cvr)
+            previous[(process, key)] = price_key
         if (low, high) != (None, None) and as_integer(r.get("#")) is not None:
             last_priced[(process, key)] = (as_integer(r.get("#")), low, high)
         if as_integer(r.get("#")) is not None:
@@ -1121,14 +1123,13 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         reading_map = {"T0": t0, "T1": t1, "T1u": t1u, "T2": t2, "T1_T2": t1_t2, "T3": t3}
         current_formal = {name for name in UPGRADE_READINGS if reading_map[name] == "Formal"}
         formal_upgrade = 0
-        price_key = (low, high, cvr)
         if usable:
             streak = price_streak.get((process, key))
             source_matches_price = (
                 same_offer_valid
                 and source is not None
                 and (number(source.get("Price low")), number(source.get("Price high")),
-                     number(source.get("CVR/earnout value"))) == price_key
+                     text(source.get("CVR/earnout")), number(source.get("CVR/earnout value"))) == price_key
             )
             if (streak is None and source_matches_price
                     and source_key in group_ancestors.get((process, key), ())):
@@ -1152,7 +1153,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         # Package = upfront + CVR/earnout value; missing where a CVR is marked but its value is not given. package_basis
         # says what the sum is, so packages on different bases are not read as comparable (Section 5).
         # A price cell the checker rejects gives no package (price_low/high still show the cell as read).
-        cvr_unvalued = text(r.get("CVR/earnout")) == "Y" and cvr is None
+        cvr_unvalued = cvr_flag == "Y" and cvr is None
         invalid = [c for c in ("Price low", "Price high") if not is_blank(r.get(c)) and valid_price(r.get(c)) is None]
         package = (lambda p: None if p is None or cvr_unvalued or invalid or price_kind == "invalid" else p + (cvr or 0))
         basis, basis_issue = package_basis(r, low, high, cvr)
