@@ -1840,6 +1840,8 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
                     "--packet", str(pkt),
                     "--runs-dir", str(runs_dir),
                     "--max-cost-usd", "25.00",
+                    "--allow-unpriced-provider",
+                    "--max-cells", "6",
                     "--dry-run",
                 ])
             dry_doc = json.loads(dry_out.getvalue())
@@ -1856,6 +1858,8 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
                     "--packet", str(pkt),
                     "--runs-dir", str(runs_dir),
                     "--max-cost-usd", "25.00",
+                    "--allow-unpriced-provider",
+                    "--max-cells", "6",
                 ])
             self.assertIn("--approve-paid", str(cm.exception))
 
