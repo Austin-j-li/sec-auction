@@ -218,12 +218,110 @@ def _check_data_manifests(root: Path, errors: list[str]) -> dict[str, Any]:
     return {"manifest_filings": len(manifest_rows), "seed_deals": seed_count}
 
 
+def _check_exp_pilot(root: Path, errors: list[str]) -> None:
+    import models
+    from sandbox import run_model
+
+    exp_dir = root / "_dev/exp"
+    if not exp_dir.is_dir():
+        errors.append("ssot.exp: _dev/exp directory is missing")
+        return
+
+    for exp_file in sorted(p for p in exp_dir.rglob("*") if p.is_file()):
+        if b"\r" in exp_file.read_bytes():
+            errors.append(f"ssot.exp: {exp_file.relative_to(root).as_posix()} contains CR/CRLF bytes (must be LF)")
+
+    arms_pilot_path = exp_dir / "arms_pilot.json"
+    if not arms_pilot_path.is_file():
+        errors.append("ssot.exp: _dev/exp/arms_pilot.json is missing")
+        return
+
+    try:
+        pilot_cfg = json.loads(arms_pilot_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        errors.append(f"ssot.exp: _dev/exp/arms_pilot.json failed to parse: {exc}")
+        return
+    if not isinstance(pilot_cfg, dict):
+        errors.append("ssot.exp: _dev/exp/arms_pilot.json root must be a JSON object")
+        return
+
+    defaults = pilot_cfg.get("defaults")
+    if isinstance(defaults, dict):
+        eng = defaults.get("engine")
+        if eng is not None and eng not in models.ENGINES:
+            errors.append(f"ssot.exp: arms_pilot.json defaults.engine {eng!r} not in models.ENGINES")
+        d_prov = defaults.get("provider")
+        d_mod = defaults.get("model")
+        d_eff = defaults.get("effort")
+        if d_prov is not None:
+            if d_prov not in models.MODELS:
+                errors.append(f"ssot.exp: arms_pilot.json defaults.provider {d_prov!r} invalid")
+            elif d_mod is not None and d_mod not in models.MODELS[d_prov]:
+                errors.append(f"ssot.exp: arms_pilot.json defaults.model {d_mod!r} invalid for {d_prov!r}")
+            elif d_mod is not None and d_eff is not None and d_eff not in models.allowed_efforts(d_prov, d_mod):
+                errors.append(f"ssot.exp: arms_pilot.json defaults.effort {d_eff!r} invalid for {d_prov}:{d_mod}")
+
+    arms = pilot_cfg.get("arms")
+    if not isinstance(arms, list) or not arms:
+        errors.append("ssot.exp: arms_pilot.json must define a non-empty 'arms' list")
+        return
+
+    seen_arm_ids: set[str] = set()
+    for idx, arm in enumerate(arms):
+        if not isinstance(arm, dict):
+            errors.append(f"ssot.exp: arms_pilot.json arms[{idx}] must be a JSON object")
+            continue
+        arm_id = arm.get("id")
+        if not isinstance(arm_id, str) or not arm_id.strip():
+            errors.append(f"ssot.exp: arms_pilot.json arms[{idx}] missing valid 'id'")
+        elif arm_id in seen_arm_ids:
+            errors.append(f"ssot.exp: arms_pilot.json duplicate arm id {arm_id!r}")
+        else:
+            seen_arm_ids.add(arm_id)
+        prov = arm.get("provider") or (defaults.get("provider") if isinstance(defaults, dict) else None)
+        mod = arm.get("model") or (defaults.get("model") if isinstance(defaults, dict) else None)
+        eff = arm.get("effort") or (defaults.get("effort") if isinstance(defaults, dict) else None)
+        if prov not in models.MODELS:
+            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid provider {prov!r}")
+        elif mod not in models.MODELS[prov]:
+            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid model {mod!r} for {prov!r}")
+        elif eff not in models.allowed_efforts(prov, mod):
+            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid effort {eff!r} for {prov}:{mod}")
+        out_fmt = arm.get("output_format")
+        if out_fmt not in run_model.OUTPUT_FORMATS:
+            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid output_format {out_fmt!r}")
+        inst_raw = arm.get("instruction_path")
+        if not isinstance(inst_raw, str) or not inst_raw.strip():
+            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} missing instruction_path")
+        else:
+            inst_path = Path(inst_raw)
+            resolved_inst = inst_path if inst_path.is_absolute() else (root / inst_path)
+            if not resolved_inst.is_file():
+                errors.append(
+                    f"ssot.exp: arms_pilot.json arm {arm_id!r} instruction_path does not exist: {inst_raw}"
+                )
+        schema_raw = arm.get("schema_path")
+        if schema_raw is not None:
+            if not isinstance(schema_raw, str) or not schema_raw.strip():
+                errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid schema_path {schema_raw!r}")
+            else:
+                schema_path = Path(schema_raw)
+                resolved_schema = schema_path if schema_path.is_absolute() else (root / schema_path)
+                if not resolved_schema.is_file():
+                    errors.append(
+                        f"ssot.exp: arms_pilot.json arm {arm_id!r} schema_path does not exist: {schema_raw}"
+                    )
+
+
 def _check_ssot(root: Path, errors: list[str]) -> None:
     import compare_alex
+    import derive_analysis
+    import effort_sweep
     import models
     import review_list
     import schema
     from cockpit import data, deals, instructions, runs, trace, worker
+    from ledger import derive as ledger_derive, spec as ledger_spec
     from sandbox import run_model
 
     # 1. Models & runner/worker/sweep constants
@@ -247,12 +345,36 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.worker: RUN_MARGIN_HOURS disagrees with run_model.CODEX_TOKEN_MARGIN_HOURS")
     if models.default_model("sol") not in worker.REFRESH_COMMAND:
         errors.append("ssot.worker: REFRESH_COMMAND does not use models.default_model('sol')")
+    if effort_sweep.TERMINAL_STATES is not run_model.TERMINAL_STATES:
+        errors.append("ssot.sweep: effort_sweep.TERMINAL_STATES must be identical object to run_model.TERMINAL_STATES")
+    if effort_sweep.count_agy_subagents is not run_model.count_agy_subagents:
+        errors.append("ssot.sweep: effort_sweep.count_agy_subagents must be identical function to run_model.count_agy_subagents")
 
-    # 2. Schema / compare_alex
+    # 2. Schema / ledger / compare_alex parity
     for code, (events, _) in compare_alex.CODES.items():
         unknown = events - schema.EVENTS
         if unknown:
             errors.append(f"ssot.schema: compare_alex.CODES[{code!r}] has unknown events {sorted(unknown)}")
+    try:
+        ledger_spec.verify_excel_schema_parity()
+    except AssertionError as exc:
+        errors.append(f"ssot.ledger: {exc}")
+
+    readings_alex = tuple(compare_alex.READINGS)
+    readings_da = tuple(derive_analysis.FORMALITY_READINGS)
+    readings_spec = tuple(ledger_spec.FORMALITY_READINGS)
+    readings_derive = tuple(ledger_derive.FORMALITY_READINGS)
+    if not (readings_alex == readings_da == readings_spec == readings_derive):
+        errors.append(
+            f"ssot.readings: formality readings diverged "
+            f"(compare_alex={readings_alex}, derive_analysis={readings_da}, "
+            f"ledger.spec={readings_spec}, ledger.derive={readings_derive})"
+        )
+    elif "T1_T2" not in readings_alex:
+        errors.append("ssot.readings: 'T1_T2' missing from canonical formality readings")
+
+    # 2b. Experimental pilot config & _dev/exp/* LF line-ending hygiene
+    _check_exp_pilot(root, errors)
 
     # 3. Trace activity kinds across cockpit Python modules
     emitted: set[str] = set()
