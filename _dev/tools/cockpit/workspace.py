@@ -706,7 +706,7 @@ class Workspace:
             try: number = float(value)
             except ValueError:
                 if check_lean.STOCK_RANGE_RE.fullmatch(value.strip()):
-                    raise WorkspaceError("Stock % takes no range: enter Part stock and give the range in the Note (E13)")
+                    raise WorkspaceError("Stock % takes no range: enter Part stock and give the range in the Note (Section 5)")
                 return value.strip()
             if not math.isfinite(number): raise WorkspaceError("invalid number")
             return int(number) if number.is_integer() else number

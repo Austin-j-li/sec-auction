@@ -22,6 +22,7 @@ from schema import (
     EXIT_EVENTS,
     NO_DEADLINE,
     WHOLE_BIDS,
+    WHOLE_COMPANY_FIELDS,
     as_integer,
     as_integer_or_text,
     check_initiation,
@@ -47,7 +48,6 @@ COUNT_CHANGING_EVENTS = (
 )
 _DERIVE_OVERLAP_MARKERS = (
     "Initiation is ",
-    "partial-only candidate",
     "the Note gives a numeric Count range",
     "Count is blank and the Note gives no parseable",
     "the Count qualifier bounds a total",
@@ -101,7 +101,7 @@ def build_review_list(ledger: dict[str, Any], disabled: set[str] | None = None,
 
     all_bid_events = {r.get("Event") for r in rows if r.get("Event") in BID_EVENTS}
     partial_only = "Other-scope bid" in all_bid_events and (
-        text(facts.get("Whole-company bids")).startswith("No")
+        derive_analysis.fact(facts, WHOLE_COMPANY_FIELDS).startswith("No")
         or all_bid_events == {"Other-scope bid"})
     round_triggers = {(as_integer_or_text(r.get("Process")), as_integer_or_text(r.get("Round"))):
                       text(r.get("How opened")) for r in ledger["rounds"]}

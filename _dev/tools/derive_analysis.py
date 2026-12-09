@@ -3,9 +3,10 @@
 
     python3 _dev/tools/derive_analysis.py LEDGER.xlsx --out DIR [--deal SLUG]
 
-The tool is mechanical: it never corrects the ledger, and every research choice awaiting Alex is a
-switch with no default, emitted as side-by-side columns. It writes only into the --out folder, which
-must be new or empty, and never under `extraction/`, `raw_filing/` or `ref/`.
+The tool is mechanical: it never corrects the ledger. Settled econometric defaults are recorded in
+SWITCHES and manifest.json, while robustness variants continue to be emitted as side-by-side columns.
+It writes only into the --out folder, which must be new or empty, and never under `extraction/`,
+`raw_filing/` or `ref/`.
 
 Outputs: bids.csv, other_scope.csv, rounds.csv, participation.csv, deal.csv, questions.csv and
 manifest.json. The manifest records the code that made them (commit and file hashes). Its "review"
@@ -13,7 +14,7 @@ list holds what a person should look at: disagreements with the Rounds sheet, pa
 counts that cannot be parsed, and the like.
 
 The workbook must have the Version 1 29-column Deal ledger; any other header is an error. An exit's
-Inferred = Y is an inferred exit, and Initiation is derived by D5's rule and checked against Deal
+Inferred = Y is an inferred exit, and Initiation is derived by Section 8's rule and checked against Deal
 facts. Every bid gets upfront_price_kind (a blank or invalid price is no price observation) and
 same_offer_of (a Note beginning "Same as #n"). A five-sheet cockpit download's Source sheet is read
 for provenance.
@@ -70,7 +71,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 FORBIDDEN_OUT = ("extraction", "raw_filing", "ref")
 
 ENTRY_EVENTS = {"NDA signed", "Bid", "Bid reaffirmed"}
-# A party's own contact row: after the cohort entries, it marks a new entrant, not a cohort member (E3).
+# A party's own contact row: after the cohort entries, it marks a new entrant, not a cohort member (Section 2).
 CONTACT_EVENTS = {"Contact", "Bidder interest", "Target interest"}
 # Entries whose unit takes back exactly what it added when it exits with the same inexact count.
 OWN_ENTRIES = {"entry", "re-entry", "entry (late contact)"}
@@ -97,7 +98,7 @@ FINAL = {"Announced as final", "Inferred final"}
 # One class per due date. Longest labels first for prefix matching.
 DEADLINE_CLASSES = {
     "Extended (late bid accepted)": "extended",
-    "Passed without action": "soft",
+    "Passed without action": "extended",
     NO_DEADLINE: "no deadline",
     "Enforced": "hard",
     "Extended": "extended",
@@ -109,7 +110,7 @@ USABLE_PRICE_KINDS = {"point", "range", "lower_bound", "upper_bound"}
 # T2 (ruling of 12 October 2026): a bid expressed as a range or a one-sided bound is Informal; a blank
 # price says nothing about that, so it keeps T0. An invalid price cell is not read as a single price.
 T2_FORMAL_PRICE_KINDS = {"point", "not_available"}
-# E13 leaves a Stock % range to the Note ("Part stock", the range in the Note); require stock/shares
+# Section 5 leaves a Stock % range to the Note ("Part stock", the range in the Note); require stock/shares
 # consideration context so premiums ("20-30% stock price premium") or fees ("3-4% fee") are not misread.
 NOTE_STOCK_RANGE_RE = re.compile(
     r"(?:\bstock(?:\s+(?:component|consideration|portion|share|mix))?\s*[:=]?\s*(?:of\s+|at\s+)?"
@@ -136,48 +137,67 @@ _BGC_BECOMES_RE = re.compile(
     rf"({_NUM_TOKEN})(?:\s+{_UNIT_NOUN})?(?:\s*\(([^()]+)\))?",
     re.IGNORECASE,
 )
-# (lo, hi, point) for each qualifier COUNT_QUALIFIER_RE accepts, given the figure after it. "Approximately
-# N is N" is the presumed point; "several" (at least 2) and "some" need no figure.
+# (lo, hi, point) for each qualifier COUNT_QUALIFIER_RE accepts, given the figure after it.
+# "Approximately/about/around N" keeps honest open hard bounds [1, None] with point = N for sensitivity;
+# "nearly N" is strictly below N ([1, max(1, N - 1)], point = max(1, N - 1) for sensitivity);
+# "several" (>= 2) and "some" need no figure.
 COUNT_QUALIFIER_BOUNDS = {
     "at least": lambda n: (n, None, None),
     "more than": lambda n: (n + 1, None, None), "over": lambda n: (n + 1, None, None),
     "at most": lambda n: (1, n, None), "up to": lambda n: (1, n, None),
-    "fewer than": lambda n: (1, n - 1, None), "less than": lambda n: (1, n - 1, None),
+    "fewer than": lambda n: (1, max(1, n - 1), None), "less than": lambda n: (1, max(1, n - 1), None),
     "approximately": lambda n: (1, None, n), "about": lambda n: (1, None, n), "around": lambda n: (1, None, n),
     "some": lambda n: (1, None, n),
-    "nearly": lambda n: (1, n, n),
+    "nearly": lambda n: (1, max(1, n - 1), max(1, n - 1)),
     "several": lambda n: (2, None, None),
 }
 
+FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3")
+UPGRADE_READINGS = ("T0", "T1", "T1u", "T1_T2", "T3")
+READINGS_MANIFEST = {
+    "computed": list(FORMALITY_READINGS),
+    "all_cash_from": "Stock %",
+    "package": "Price + CVR/earnout value; package_basis says what each sum is (Section 5)",
+    "default": "T1",
+}
+
 SWITCHES = [
-    {"id": "count_ranges", "source": "E3; Alex Decision 3",
-     "question": "How estimation uses counts that are ranges or bounds. Under every variant, a party first seen bidding after "
-                 "cohort entries counts inside the cohort (E3), unless a cohort Note excludes it, its own contact row follows "
+    {"id": "count_ranges", "source": "Section 2", "default": "bounds",
+     "question": "How estimation uses counts that are stated ranges or bounds. Under every variant, a party first seen bidding after "
+                 "cohort entries counts inside the cohort (Section 2), unless a cohort Note excludes it, its own contact row follows "
                  "them, or no cohort remains open.",
-     "variants": {"bounds": "live_lo, live_hi (and count_lo, count_hi)",
-                  "presumed ordinary sequence": "live_point (approximately N is N)",
-                  "one bound": "live_lo or live_hi alone"}},
-    {"id": "unclear", "source": "E11, E12, E9",
+     "variants": {"bounds": "live_lo, live_hi (and count_lo, count_hi): honest hard bounds; stated ranges and qualifiers stay ranges",
+                  "point_approx": "live_point (sensitivity: approximately/about/around N read as N; nearly N read as N - 1)",
+                  "one_bound": "live_lo or live_hi alone"}},
+    {"id": "unclear", "source": "Section 4, Section 6", "default": "T1",
      "question": "How Unclear and Not stated values are treated.",
-     "variants": {"missing": "Formality Unclear is missing under every reading; deadline Unclear has class missing",
-                  "Conditions Unclear as not Heavy": "T1", "Conditions Unclear as Heavy": "T1u"}},
-    {"id": "formality_reading", "source": "E11, E12; Alex Decision 3b",
+     "variants": {"T1": "Conditions Unclear stays Formal (baseline); Formality Unclear is missing; deadline Unclear has class missing",
+                  "T1u": "Conditions Unclear downgraded to Informal (robustness)"}},
+    {"id": "formality_reading", "source": "Section 5, Section 6", "default": "T1",
      "question": "Which Formality reading is primary.",
-     "variants": {"T0": "T0", "T1": "T1", "T1u": "T1u", "T2": "T2", "T3": "T3"}},
-    {"id": "same_price_revisions", "source": "E10; Alex Decision 3b",
+     "variants": {"T0": "T0", "T1": "T1", "T1u": "T1u", "T2": "T2",
+                  "T1_T2": "T1_T2 (Heavy conditions and price ranges/bounds both downgraded to Informal)",
+                  "T3": "T3"}},
+    {"id": "deadline_outcomes", "source": "Section 4", "default": "de_facto_extended",
+     "question": "How Deadline outcome labels map to deadline classes.",
+     "variants": {"de_facto_extended": "Enforced -> hard; Extended, Extended (late bid accepted), Passed without action -> extended; Unclear -> missing; No deadline stated -> no deadline"}},
+    {"id": "same_price_revisions", "source": "Section 5, Section 6", "default": "terms_dedup",
      "question": "Whether a same-price revision of terms is a new price observation.",
-     "variants": {"new observation": "price_obs__same_price_as_new", "change of terms only": "price_obs__same_price_as_terms"}},
-    {"id": "same_offer_restatements", "source": "E10",
+     "variants": {"terms_dedup": "price_obs__same_price_as_terms (deduplicates pure within-stage legal/terms tweaks at the same price while preserving primary T1 upgrades, formal_upgrade == 1; formal_upgrade_readings lists upgrades for all T0/T1/T1u/T1_T2/T3 specs)",
+                  "new_observation": "price_obs__same_price_as_new (keeps every non-Same-offer priced bid plus primary T1 upgrades, formal_upgrade == 1)"}},
+    {"id": "same_offer_restatements", "source": "Section 5, Section 6", "default": "upgrades_only",
      "question": "Whether a Same-offer row (the bidder says its offer stands or confirms it by documents) is kept as a bid observation.",
-     "variants": {"kept": "every bids.csv row",
-                  "dropped": "bids.csv rows with same_offer_of blank or returns_to_older_price 1 (a revision, E10)"}},
-    {"id": "inferred_exits", "source": "E14; Alex Decision 3b",
-     "question": "Whether inferred exits enter as dropouts or as censoring.",
-     "variants": {"dropout": "exit__inferred_as_dropout",
-                  "censoring": "exit__inferred_as_censoring"}},
-    {"id": "estimation_price", "source": "E13",
-     "question": "Upfront or package (upfront + CVR/earnout value) as the estimation price.",
-     "variants": {"upfront": "price_low, price_high", "package": "package_low, package_high, compared only within one package_basis"}},
+     "variants": {"upgrades_only": "Same-offer / Bid reaffirmed rows enter price_obs__* only on a primary T1 formal upgrade (formal_upgrade == 1), return to an older price, or fresh post-re-entry spell; formal_upgrade_readings tracks per-reading upgrades for robustness specs",
+                  "all_kept": "every bids.csv row"}},
+    {"id": "inferred_exits", "source": "Section 7", "default": "dropout",
+     "question": "Whether bidder-side inferred exits enter as dropouts or as censoring (target exclusions are always target_exclusion).",
+     "variants": {"dropout": "exit__inferred_as_dropout (C1 baseline: bidder-side Withdrew/Did not submit -> dropout; target-side Dropped by target/Not selected at signing -> target_exclusion)",
+                  "censoring": "exit__inferred_as_censoring (C2 robustness: bidder-side inferred exits -> censored, reported bidder exits -> dropout; target-side exits -> target_exclusion)"}},
+    {"id": "estimation_price", "source": "Section 5", "default": "upfront_plus_cvr_covariate",
+     "question": "How upfront prices and contingent CVR/earnout payments enter estimation.",
+     "variants": {"upfront_plus_cvr_covariate": "Option 3 baseline: upfront price_low/price_high paired with cvr_earnout and cvr_value for P_eff = P_upfront + lambda * CVR_max (preserves unquantified CVR bids)",
+                  "upfront": "price_low, price_high (lambda = 0 robustness)",
+                  "package": "package_low, package_high (lambda = 1 robustness, compared only within one package_basis)"}},
 ]
 
 
@@ -187,7 +207,8 @@ BID_COLUMNS = [
     "package_high", "package_basis",
     "stock_pct", "stock_kind", "stock_lo", "stock_hi", "all_cash", "formality", "conditions", "due_diligence", "financing",
     "regulatory", "antitrust", "exclusivity", "inferred", "flag", "same_offer_of", "returns_to_older_price", "same_price_revision",
-    "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "round_finality", "T0", "T1", "T1u", "T2", "T3",
+    "formal_upgrade", "formal_upgrade_readings", "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "round_finality",
+    "T0", "T1", "T1u", "T2", "T1_T2", "T3",
     "live_lo", "live_hi", "live_point", "note",
 ]
 OTHER_COLUMNS = ["deal", "process", "round", "row", "when", "sort_date", "date_from", "date_to", "who", "type", "event",
@@ -331,7 +352,7 @@ def _count_clause(note_text: str) -> str:
 
 
 def cohort_includes(note: Any, key: str, number: int | None) -> bool:
-    """Whether an entry-cohort Note counts this unit inside the cohort (E3): it names the unit or cites its row
+    """Whether an entry-cohort Note counts this unit inside the cohort (Section 2): it names the unit or cites its row
     outside a "less ..." clause. A list or range after the plural also names it."""
     inside = COHORT_EXCLUSION_RE.sub(" ", text(note)).casefold()
     return _clause_names(inside, key, number)
@@ -377,7 +398,7 @@ def _group_renamed_target(record: dict[str, Any]) -> str | None:
 
 
 def group_change_delta(record: dict[str, Any], open_units_proc: dict[str, Any], prior: str | None) -> int | None:
-    """Net change in live bidder units for a Bidding group changed row (E4), or None if unreadable."""
+    """Net change in live bidder units for a Bidding group changed row (Section 7), or None if unreadable."""
     note = text(record.get("Note"))
     if _BGC_SAME_RE.search(note):
         return 0
@@ -385,7 +406,7 @@ def group_change_delta(record: dict[str, Any], open_units_proc: dict[str, Any], 
         before, after = leading_figure(m.group(1)), leading_figure(m.group(2))
         if before is not None and after is not None:
             return after - before
-    # E4: Count is the number of resulting live whole-company units.
+    # Section 7: Count is the number of resulting live whole-company units.
     after = as_integer(record.get("Count"))
     if after is None:
         return None
@@ -409,6 +430,12 @@ def count_bounds(count: Any, note: Any) -> tuple[int | None, int | None, int | N
         return 1, None, None, "unknown (no Count: prefix)"
     if (m := COUNT_RANGE_RE.search(note)):
         lo, hi = (int(n) for n in re.findall(r"\d+", m.group(0)))
+        if lo <= 0 or lo > hi:
+            return 1, None, None, "unknown (invalid Count: range)"
+        rest_clause = _FIRST_CLAUSE_RE.match(note[m.end():])
+        if rest_clause and (excluded := COHORT_EXCLUSION_RE.search(rest_clause.group(0))):
+            excluded_n = _excluded_name_count(excluded.group(1))
+            return max(0, lo - excluded_n), max(0, hi - excluded_n), None, "residual of a stated range"
         return lo, hi, None, "range"
     if (m := COUNT_QUALIFIER_RE.search(note)):
         word = re.sub(r"(?i)^Count:\s*[\"']?", "", m.group(0)).casefold()
@@ -434,7 +461,7 @@ def count_bounds(count: Any, note: Any) -> tuple[int | None, int | None, int | N
 
 
 def stock_bounds(value: Any, note: Any = None) -> tuple[str, float | None, float | None]:
-    """(kind, lo, hi) for a Stock % cell. E13 records a stated range as Part stock with the range in the Note, so a
+    """(kind, lo, hi) for a Stock % cell. Section 5 records a stated range as Part stock with the range in the Note, so a
     Part stock row takes its bounds from a stock-context percentage range in the Note."""
     if is_blank(value):
         return "blank", None, None
@@ -480,7 +507,7 @@ def upfront_price_kind(record: dict[str, Any]) -> str:
 
 def package_basis(record: dict[str, Any], low: float | None, high: float | None,
                   cvr: float | None) -> tuple[str, str | None]:
-    """(what package_low and package_high are, a review issue or None). E13 fixes the basis: the CVR/earnout value is
+    """(what package_low and package_high are, a review issue or None). Section 5 fixes the basis: the CVR/earnout value is
     the stated per-share amount, the maximum where several, and a package stated only as a whole leaves the price
     cells blank."""
     marker = text(record.get("CVR/earnout"))
@@ -497,7 +524,7 @@ def package_basis(record: dict[str, Any], low: float | None, high: float | None,
     if marker != "Y":
         return ("upfront + CVR/earnout value, with CVR/earnout not marked Y",
                 "a CVR/earnout value without CVR/earnout Y: the package adds it anyway; check the row")
-    return "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; E13)", None
+    return "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 5)", None
 
 
 def deadline_class(value: str) -> str | None:
@@ -590,7 +617,7 @@ _SCREEN_EXACT_RE = re.compile(
 
 
 def auction_screen(value: str) -> dict[int, dict[str, Any]]:
-    """Per process: status (Met or Not met; E1 has no Uncertain) and the supported count as bounds."""
+    """Per process: status (Met or Not met; Section 2 has no Uncertain) and the supported count as bounds."""
     marks = list(re.finditer(r"\b(Met|Not met)\b\s*(?:\(\s*process\s*(\d+)\s*\))?\s*:?", value, re.IGNORECASE))
     out: dict[int, dict[str, Any]] = {}
     for i, m in enumerate(marks):
@@ -617,7 +644,7 @@ def auction_screen(value: str) -> dict[int, dict[str, Any]]:
 # ---- derivation --------------------------------------------------------------------------------
 
 def reading(t0: str, formal_if: bool) -> str:
-    """Formal where T0 is Formal and the reading's test holds, otherwise Informal; missing only where T0 is (§7.10)."""
+    """Formal where T0 is Formal and the reading's test holds, otherwise Informal; missing only where T0 is (Section 6)."""
     if not t0:
         return ""
     return "Formal" if t0 == "Formal" and formal_if else "Informal"
@@ -638,7 +665,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
 
     # Scope: Other-scope bid rows leave the whole-company contest. A (process, Who) whose every bid row in that
     # process is Other-scope is only a candidate for a partial-only party: a bidder may enter the whole-company
-    # contest and switch to a partial offer, which closes its participation at the switch with an exit row (E1).
+    # contest and switch to a partial offer, which closes its participation at the switch with an exit row (Section 2).
     # Parties whose only rows in that process are Other-scope bids stay cleanly in other_scope.csv with no warning.
     partial_only = partial_only_parties(rows)
     other_scope, whole = [], []
@@ -661,13 +688,13 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         exits = [r for r in own if text(r.get("Event")) in EXIT_EVENTS | {"Re-entered"}]
         if exits:
             issue = (f"partial-only candidate in process {proc} (every bid row is Other-scope), but the ledger records whole-company participation "
-                     f"ending at #{cell(exits[0].get('#'))} {text(exits[0].get('Event'))}: read as a switch to a partial offer (E1); "
+                     f"ending at #{cell(exits[0].get('#'))} {text(exits[0].get('Event'))}: read as a switch to a partial offer (Section 2); "
                      "its entry and exit stay in the whole-company counts")
             if (as_date(exits[0].get("Sort date")) or dt.date.min) > (as_date(first_partial.get("Sort date")) or dt.date.max):
-                issue += f"; the exit follows its first partial offer #{cell(first_partial.get('#'))}, and E1 closes participation at the switch"
+                issue += f"; the exit follows its first partial offer #{cell(first_partial.get('#'))}, and Section 2 closes participation at the switch"
         else:
             scope_uncertain.add((proc, key))
-            issue = (f"partial-only candidate in process {proc} (every bid row is Other-scope) with no exit row: partial from the start (no entry, E1, E3) "
+            issue = (f"partial-only candidate in process {proc} (every bid row is Other-scope) with no exit row: partial from the start (no entry, Section 2) "
                      "or a switch to a partial offer whose exit row is missing; its entry counts as [0, n] with point 0 in participation.csv")
         review.append({"sheet": "Deal ledger", "row": numbers, "who": key, "issue": issue})
 
@@ -676,7 +703,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         key = (as_integer_or_text(line.get("Process")), as_integer_or_text(line.get("Round")))
         rounds[key] = line
 
-    # Participation: E14's formula, per process, as bounds and a presumed point.
+    # Participation: Section 7's formula, per process, as bounds and a presumed point.
     participation, live_at, status_at, changed = [], {}, {}, set()
     # hi_open and point_open hold what leaves a bound unknown: the key of a unit's own entry, or "" for any other row.
     state = defaultdict(lambda: {"lo": 0, "hi": 0, "point": 0, "hi_open": set(), "point_open": set()})
@@ -769,7 +796,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 change, delta = "entry", (lo, hi, point)
                 status[(process, key)] = "live"
             else:
-                # A party first seen bidding or admitted after cohort entries may belong to an open cohort (E3).
+                # A party first seen bidding or admitted after cohort entries may belong to an open cohort (Section 2).
                 # If no cohort remains open it is a new entrant; otherwise a cohort Note naming it settles
                 # membership, a later contact row or explicit "less ..." exclusion makes it a new entrant.
                 row_num = as_integer(r.get("#"))
@@ -788,14 +815,14 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 elif contact is not None:
                     change, delta = "entry (late contact)", (lo, hi, point)
                     note_review(r, f"first seen bidding after cohort entries; its own {text(contact.get('Event'))} row "
-                                f"#{cell(contact.get('#'))} follows them and no cohort Note names it: counted as a new entrant (E3)")
+                                f"#{cell(contact.get('#'))} follows them and no cohort Note names it: counted as a new entrant (Section 2)")
                 elif compatible and all(cohort_excludes(note, key, row_num) for note in compatible):
                     change, delta = "entry", (lo, hi, point)
                 else:
-                    # E3: a party that may belong to an earlier total counts inside it, in every bound.
+                    # Section 2: a party that may belong to an earlier total counts inside it, in every bound.
                     change, delta = "entry (presumed cohort member)", (0, 0, 0)
                     note_review(r, "first seen bidding after cohort entries, and no cohort Note names it or cites its row: "
-                                "counted inside the cohort (E3)")
+                                "counted inside the cohort (Section 2)")
                 status[(process, key)] = "live"
             if change in OWN_ENTRIES:
                 entered[(process, key)] = (lo, hi, point)
@@ -841,11 +868,24 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 else:
                     own = None
             if event in EXIT_EVENTS:
-                # Inferred = Y marks an inferred event (Part B), so on an exit it is an inferred exit.
+                # Inferred = Y marks an inferred event (Section 1), so on an exit it is an inferred exit.
+                # Dropout (C1 baseline) vs. censoring (C2 robustness) applies strictly to bidder-side exits
+                # (Withdrew / Did not submit); target exclusions are never labeled bidder dropouts or censored.
                 inference = "inferred exit" if text(r.get("Inferred")) == "Y" else ""
-                extra = {"exit_inferred": inference, "exit_actor": EXIT_ACTOR[event], "exit_reason": text(r.get("Exit reason")),
-                         "exit__inferred_as_dropout": "dropout",
-                         "exit__inferred_as_censoring": "censored" if inference else "dropout"}
+                actor = EXIT_ACTOR[event]
+                if actor == "bidder":
+                    as_dropout = "dropout"
+                    as_censoring = "censored" if inference else "dropout"
+                else:
+                    as_dropout = "target_exclusion"
+                    as_censoring = "target_exclusion"
+                extra = {
+                    "exit_inferred": inference,
+                    "exit_actor": actor,
+                    "exit_reason": text(r.get("Exit reason")),
+                    "exit__inferred_as_dropout": as_dropout,
+                    "exit__inferred_as_censoring": as_censoring,
+                }
         elif event == "Bidding group changed":
             d = group_change_delta(r, open_units[process], prior)
             if d is not None:
@@ -888,7 +928,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                 if popped:
                     group_ancestors[(process, target_unit)].update(popped)
                 if status.get((process, target_unit)) != "live":
-                    # E4: this row counts the resulting unit, so its later bids are not new entries.
+                    # Section 7: this row counts the resulting unit, so its later bids are not new entries.
                     status[(process, target_unit)] = "live"
                     open_units[process][target_unit] = r.get("#")
                     if as_integer(r.get("Count")) == 1:
@@ -988,10 +1028,13 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             openings[(process, rnd)] = {**s, "hi_open": set(s["hi_open"]), "point_open": set(s["point_open"])}
             opened_on[process] = ((process, rnd), as_date(r.get("Sort date")))
         if kind == "range":
-            note_review(r, "the Note gives a numeric Count range, which the ledger does not create (B, E3): read as bounds")
+            note_review(r, "the Note gives a numeric Count range: read as honest [lo, hi] bounds (Section 2); verify the filing states this range")
         if kind.startswith("unknown (") and (event in ENTRY_EVENTS | EXIT_EVENTS | {"Re-entered"} or admit):
             note_review(r, f"Count is blank and the Note gives no parseable 'Count: ...' ({kind})")
-        if kind.startswith("residual of a qualified total") and (event in ENTRY_EVENTS | EXIT_EVENTS | {"Re-entered"} or admit):
+        if kind == "residual of a stated range" and (event in ENTRY_EVENTS | EXIT_EVENTS | {"Re-entered"} or admit):
+            note_review(r, f"the Note gives a numeric Count range less named parties it may include, so the residual is "
+                        f"read as [{lo}, {hi}]" + (" (it may be empty)" if lo == 0 else ""))
+        elif kind.startswith("residual of a qualified total") and (event in ENTRY_EVENTS | EXIT_EVENTS | {"Re-entered"} or admit):
             note_review(r, f"the Count qualifier bounds a total less named parties it may include, so the residual's size is "
                         f"unknown: read as at least {lo}" + (" (it may be empty)" if lo == 0 else ""))
     for process in sorted(set(open_units) | set(state), key=str):
@@ -1004,20 +1047,35 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
 
     # Bids.
     bids, previous, bid_rows, last_priced = [], {}, {}, {}
+    price_streak: dict[tuple[Any, str], tuple[tuple[float | None, float | None, str, float | None], set[str]]] = {}
+    bid_readings: dict[int, set[str]] = {}
+    spell_reset: dict[tuple[Any, str], int] = {}
     for r in whole:
         event = text(r.get("Event"))
-        if event not in WHOLE_BIDS:
-            continue
         process, rnd = row_round(r)
         key = unit_key(r.get("Who"))
+        if event in EXIT_EVENTS | {"Re-entered"}:
+            # Withdrawal / re-entry clears the bidder's active price streak and prior formality qualification (Section 5, Section 6).
+            price_streak.pop((process, key), None)
+            previous.pop((process, key), None)
+            last_priced.pop((process, key), None)
+            reset_num = as_integer(r.get("#"))
+            if reset_num is not None:
+                spell_reset[(process, key)] = reset_num
+            continue
+        if event not in WHOLE_BIDS:
+            continue
         low, high = number(r.get("Price low")), number(r.get("Price high"))
+        cvr_flag = text(r.get("CVR/earnout"))
         cvr = number(r.get("CVR/earnout value"))
-        # A Same-offer row (E10: "Same as #n") copies #n's price; it is a restatement, never a same-price revision.
+        price_key = (low, high, cvr_flag, cvr)
+        # A Same-offer row (Section 5: "Same as #n") copies #n's price; it is a restatement, never a same-price revision.
         same_as = SAME_AS_RE.match(text(r.get("Note")))
         same_offer_of = int(same_as.group(1)) if same_as else None
-        # E10: a return to an older price is a revision, so a "Same as #n" row after a different stated price
-        # of this bidder in the same process is a price observation.
-        returns_to_older = False
+        # Section 5: a return to an older price is a revision, so a "Same as #n" row after a different stated price
+        # of this bidder in the same process is a price observation. A post-re-entry bid starts a new participation spell.
+        returns_to_older, after_reentry = False, False
+        source, source_key, same_unit, same_offer_valid = None, "", False, False
         if same_offer_of is not None:
             source, number_here = bid_rows.get(same_offer_of), as_integer(r.get("#"))
             source_key = unit_key(source.get("Who")) if source is not None else ""
@@ -1025,19 +1083,25 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             between = last_priced.get((process, key)) or (last_priced.get((process, source_key)) if source_key else None)
             if (source is None or row_round(source)[0] != process or not same_unit
                     or number_here is None or same_offer_of >= number_here):
-                note_review(r, f"'Same as #{same_offer_of}' does not point to an earlier whole-company bid row of this bidder in the same process (E10)")
-            elif (number(source.get("Price low")), number(source.get("Price high"))) != (low, high):
-                note_review(r, f"a Same-offer row whose prices differ from #{same_offer_of}'s (E10 copies the price)")
-            elif between and between[0] > same_offer_of and between[1:] != (low, high):
-                returns_to_older = True
-                note_review(r, f"'Same as #{same_offer_of}' follows #{between[0]} at a different price: a return to an older "
-                            "price is a revision (E10), so the row is counted as a price observation")
+                note_review(r, f"'Same as #{same_offer_of}' does not point to an earlier whole-company bid row of this bidder in the same process (Section 5)")
+            elif same_offer_of < spell_reset.get((process, key), -1):
+                after_reentry = True
+                note_review(r, f"'Same as #{same_offer_of}' points across an intervening exit or re-entry: a post-re-entry bid starts "
+                            "a new participation spell and is counted as a fresh price observation (Section 5)")
+            else:
+                same_offer_valid = True
+                if (number(source.get("Price low")), number(source.get("Price high"))) != (low, high):
+                    note_review(r, f"a Same-offer row whose prices differ from #{same_offer_of}'s (Section 5 copies the price)")
+                elif between and between[0] > same_offer_of and between[1:] != (low, high):
+                    returns_to_older = True
+                    note_review(r, f"'Same as #{same_offer_of}' follows #{between[0]} at a different price: a return to an older "
+                                "price is a revision (Section 5), so the row is counted as a price observation")
         same = ""
         prior = previous.get((process, key))
-        if event == "Bid" and same_offer_of is None and prior and (low, high) != (None, None) and (low, high, cvr) == prior:
+        if event == "Bid" and same_offer_of is None and prior and (low, high) != (None, None) and price_key == prior:
             same = "Y"
         if (low, high) != (None, None):
-            previous[(process, key)] = (low, high, cvr)
+            previous[(process, key)] = price_key
         if (low, high) != (None, None) and as_integer(r.get("#")) is not None:
             last_priced[(process, key)] = (as_integer(r.get("#")), low, high)
         if as_integer(r.get("#")) is not None:
@@ -1058,10 +1122,50 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         if t0 == "Formal" and level not in CONDITIONS:
             note_review(r, (f"Conditions {level!r} is not a listed value" if level else "Conditions is blank")
                         + " on a Formal bid: T1 reads it as not Heavy (Formal), T1u as not None or Light (Informal)")
+        t1 = reading(t0, level != "Heavy")
+        t1u = reading(t0, level in ("None", "Light"))
+        # T2 removes Formal from a range, a one-sided bound or an invalid price; a blank price (no stated price, or an
+        # unsplittable package, Section 5) keeps T0. T1_T2 applies both T1 and T2. Round 0, post and a round with no
+        # Rounds line are not final.
+        t2 = reading(t0, price_kind in T2_FORMAL_PRICE_KINDS)
+        t1_t2 = reading(t0, level != "Heavy" and price_kind in T2_FORMAL_PRICE_KINDS)
+        t3 = reading(t0, finality in FINAL and isinstance(rnd, int) and rnd >= 1)
+        reading_map = {"T0": t0, "T1": t1, "T1u": t1u, "T2": t2, "T1_T2": t1_t2, "T3": t3}
+        current_formal = {name for name in UPGRADE_READINGS if reading_map[name] == "Formal"}
+        upgraded_readings: list[str] = []
+        if usable:
+            streak = price_streak.get((process, key))
+            source_matches_price = (
+                same_offer_valid
+                and source is not None
+                and (number(source.get("Price low")), number(source.get("Price high")),
+                     text(source.get("CVR/earnout")), number(source.get("CVR/earnout value"))) == price_key
+            )
+            if (streak is None and source_matches_price
+                    and source_key in group_ancestors.get((process, key), ())):
+                streak = (price_key, set(bid_readings.get(same_offer_of, set())))
+            same_price_streak = not returns_to_older and not after_reentry and (
+                (streak is not None and streak[0] == price_key) or source_matches_price
+            )
+            if same_price_streak:
+                seen_formal = (
+                    streak[1]
+                    if (streak is not None and streak[0] == price_key)
+                    else set(bid_readings.get(same_offer_of, set()))
+                )
+                upgraded_readings = [name for name in UPGRADE_READINGS if name in (current_formal - seen_formal)]
+                price_streak[(process, key)] = (price_key, seen_formal | current_formal)
+            else:
+                price_streak[(process, key)] = (price_key, set(current_formal))
+        formal_upgrade = int("T1" in upgraded_readings)
+        formal_upgrade_readings = ";".join(upgraded_readings)
+        fresh_offer = same_offer_of is None or after_reentry
+        if as_integer(r.get("#")) is not None:
+            bid_readings[as_integer(r.get("#"))] = set(current_formal)
         # Package = upfront + CVR/earnout value; missing where a CVR is marked but its value is not given. package_basis
-        # says what the sum is, so packages on different bases are not read as comparable (E13).
+        # says what the sum is, so packages on different bases are not read as comparable (Section 5).
         # A price cell the checker rejects gives no package (price_low/high still show the cell as read).
-        cvr_unvalued = text(r.get("CVR/earnout")) == "Y" and cvr is None
+        cvr_unvalued = cvr_flag == "Y" and cvr is None
         invalid = [c for c in ("Price low", "Price high") if not is_blank(r.get(c)) and valid_price(r.get(c)) is None]
         package = (lambda p: None if p is None or cvr_unvalued or invalid or price_kind == "invalid" else p + (cvr or 0))
         basis, basis_issue = package_basis(r, low, high, cvr)
@@ -1085,17 +1189,15 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             "inferred": text(r.get("Inferred")), "flag": text(r.get("Flag")), "same_offer_of": same_offer_of,
             "returns_to_older_price": int(returns_to_older),
             "same_price_revision": same,
-            # E10: the price a Same-offer row copies is not a new price observation under either variant, unless the
-            # row returns to that price after a different one.
-            "price_obs__same_price_as_new": 1 if usable and (same_offer_of is None or returns_to_older) else 0,
-            "price_obs__same_price_as_terms": 1 if usable and (same_offer_of is None or returns_to_older) and not same else 0,
-            "round_finality": finality, "T0": t0,
-            "T1": reading(t0, level != "Heavy"),
-            "T1u": reading(t0, level in ("None", "Light")),
-            # T2 removes Formal from a range, a one-sided bound or an invalid price; a blank price (no stated price, or an
-            # unsplittable package, E13) keeps T0. Round 0, post and a round with no Rounds line are not final.
-            "T2": reading(t0, price_kind in T2_FORMAL_PRICE_KINDS),
-            "T3": reading(t0, finality in FINAL and isinstance(rnd, int) and rnd >= 1),
+            "formal_upgrade": formal_upgrade,
+            "formal_upgrade_readings": formal_upgrade_readings,
+            # Section 5 & Section 6: pure Same-offer reiterations and within-stage legal tweaks are deduplicated
+            # for the baseline T1 price sample, while T1 Informal -> Formal / condition-clearing upgrades
+            # (formal_upgrade == 1), returns to an older price, and post-re-entry bids are preserved.
+            # Robustness specs (T0, T1u, T1_T2, T3) read formal_upgrade_readings without leaking into baseline T1.
+            "price_obs__same_price_as_new": 1 if usable and (fresh_offer or returns_to_older or formal_upgrade) else 0,
+            "price_obs__same_price_as_terms": 1 if usable and ((fresh_offer and not same) or returns_to_older or formal_upgrade) else 0,
+            "round_finality": finality, "T0": t0, "T1": t1, "T1u": t1u, "T2": t2, "T1_T2": t1_t2, "T3": t3,
             "live_lo": live_lo, "live_hi": live_hi, "live_point": live_point, "note": text(r.get("Note"))})
 
     # Rounds.
@@ -1111,7 +1213,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
             continue
         hi_now = live_at.get(id(r), (None, None, None))[1]
         max_hi[key] = None if hi_now is None or max_hi[key] is None else max(max_hi[key], hi_now)
-    # Who was in counts the bidders admitted to a round or entering it (D3): the units live at its opening, plus each
+    # Who was in counts the bidders admitted to a round or entering it (Section 8): the units live at its opening, plus each
     # entry and re-entry not already included in that opening. A unit that later leaves and re-enters counts twice,
     # so this is an upper bound. It differs from live_max_hi, the most units present at one time.
     admitted_most: dict[tuple[Any, Any], int | None] = {key: live[1] for key, live in opening_live.items()}
@@ -1169,10 +1271,10 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
         admitted_hi = admitted_most.get((process, rnd))
         if admitted is not None and admitted_hi is not None and admitted > admitted_hi:
             note_review(line, f"process {process} round {rnd}: Who was in says {admitted}, more than the bidders the ledger admits to "
-                        f"the round or enters in it (at most {admitted_hi}); D3 counts admitted bidders, not contacts", "Rounds")
+                        f"the round or enters in it (at most {admitted_hi}); Section 8 counts admitted bidders, not contacts", "Rounds")
         if admitted is not None and open_lo is not None and admitted < open_lo:
             note_review(line, f"process {process} round {rnd}: Who was in says {admitted}, fewer than the {open_lo} unit(s) "
-                        f"live at round opening (may reflect an uninvited/undo carryover under E14, or a missing exit before opening)", "Rounds")
+                        f"live at round opening (may reflect an uninvited/undo carryover under Section 7, or a missing exit before opening)", "Rounds")
         round_rows.append({
             "deal": deal, "process": process, "round": rnd, "opened": cell(as_date(line.get("Opened"))),
             "how_opened": text(line.get("How opened")), "finality": text(line.get("Finality")),
@@ -1208,7 +1310,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                         "initiation_first_event uses " + (f"#{cell(first.get('#'))} {text(first.get('Event'))}" if first else "no row"))
         if check == "differs":
             review.append({"sheet": "Deal facts", "row": "", "who": "", "issue":
-                           f"Initiation is {recorded_initiation!r}, but D5's rule gives {derived} from "
+                           f"Initiation is {recorded_initiation!r}, but Section 8's rule gives {derived} from "
                            f"#{cell(first.get('#'))} {text(first.get('Event'))} in process 1"})
         met = {"Met": 1, "Not met": 0}.get(s.get("status"))
         whole_flag = 1 if whole_bids.startswith("Yes") else 0 if whole_bids.startswith("No") else None
@@ -1236,7 +1338,7 @@ def derive(ledger: dict[str, Any], deal: str) -> dict[str, Any]:
                "stock_pct": cell(r.get("Stock %")), "formality": text(r.get("Formality")),
                "conditions": text(r.get("Conditions")), "flag": text(r.get("Flag")), "note": text(r.get("Note"))}
               for r, reason in other_scope]
-    # The Questions sheet as it stands: the open source questions a reviewer answers (Part F traceability).
+    # The Questions sheet as it stands: the open source questions a reviewer answers (Section 8 traceability).
     questions = [{"deal": deal, **dict(zip(QUESTION_COLUMNS[1:], (text(q.get(c)) for c in SCHEMA_QUESTION_COLUMNS)))}
                  for q in ledger["questions"]]
     return {"bids": bids, "other_scope": others, "rounds": round_rows, "participation": participation,
@@ -1360,9 +1462,7 @@ def run(workbook: Path, out: Path, deal: str | None = None) -> dict[str, Any]:
         "input": {"path": str(workbook), "sha256": sha256(workbook), "kind": kind, "sheets": ledger["sheets"],
                   "source_sheet": ledger["source"]},
         "ledger_schema": ledger["schema"], "checker_version": check_lean.CHECKER_VERSION,
-        "readings": {"computed": ["T0", "T1", "T1u", "T2", "T3"], "all_cash_from": "Stock %",
-                     "package": "Price + CVR/earnout value; package_basis says what each sum is (E13)",
-                     "default": None},
+        "readings": dict(READINGS_MANIFEST),
         "switches": SWITCHES,
         "deadline_outcomes": result["deadline_outcomes"],
         "outputs": {name: len(rows) for name, (_, rows) in tables.items()},
@@ -1400,7 +1500,8 @@ def compare_derived(
             "total": len(bids),
             "price_obs_new": sum(b.get("price_obs__same_price_as_new", 0) for b in bids),
             "price_obs_terms": sum(b.get("price_obs__same_price_as_terms", 0) for b in bids),
-            **{f"{r}_formal": sum(1 for b in bids if b.get(r) == "Formal") for r in ("T0", "T1", "T1u", "T2", "T3")},
+            "formal_upgrades": sum(b.get("formal_upgrade", 0) for b in bids),
+            **{f"{r}_formal": sum(1 for b in bids if b.get(r) == "Formal") for r in FORMALITY_READINGS},
         }
 
     def part_summary(res: dict[str, Any]) -> dict[Any, dict[str, Any]]:
@@ -1493,9 +1594,7 @@ def run_stack(workbooks: list[Path], out: Path) -> dict[str, Any]:
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
         "deals": list(seen_deals), "deal_count": len(seen_deals), "inputs": inputs,
         "ledger_schema": LEDGER_SCHEMA, "checker_version": check_lean.CHECKER_VERSION,
-        "readings": {"computed": ["T0", "T1", "T1u", "T2", "T3"], "all_cash_from": "Stock %",
-                     "package": "Price + CVR/earnout value; package_basis says what each sum is (E13)",
-                     "default": None},
+        "readings": dict(READINGS_MANIFEST),
         "switches": SWITCHES, "deadline_outcomes": deadline_outcomes,
         "outputs": {name: len(rows) for name, (_, rows) in tables.items()},
         "review": reviews, "warnings": warnings, "incomplete": incomplete,
