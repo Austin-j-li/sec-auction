@@ -548,7 +548,7 @@ class Version1WorkbookRoundTripContracts(unittest.TestCase):
             q_codes = {i["code"] for i in json.loads(report_q.read_text(encoding="utf-8"))["issues"]}
             self.assertIn("quote.not_contiguous_in_filing", q_codes)
 
-            # 4. derive_analysis produces all 7 files with T0-T3 columns and no forced switch default
+            # 4. derive_analysis produces all 7 files with T0-T3 + T1_T2, formal_upgrade, and settled switch defaults
             out_dir = t / "derived"
             self.assertEqual(derive_analysis.main([str(wb5_path), "--out", str(out_dir), "--deal", "stec"]), 0)
             expected_files = {
@@ -559,12 +559,27 @@ class Version1WorkbookRoundTripContracts(unittest.TestCase):
             with (out_dir / "bids.csv").open(newline="", encoding="utf-8") as handle:
                 bids = list(csv.DictReader(handle))
             self.assertEqual(len(bids), 1)
-            for reading in ("T0", "T1", "T1u", "T2", "T3"):
+            for reading in ("T0", "T1", "T1u", "T2", "T1_T2", "T3"):
                 self.assertIn(reading, bids[0])
+            self.assertIn("formal_upgrade", bids[0])
             manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
-            self.assertTrue(manifest["switches"])
-            for sw in manifest["switches"]:
-                self.assertIsNone(sw.get("default"))
+            self.assertEqual(manifest["readings"]["computed"], ["T0", "T1", "T1u", "T2", "T1_T2", "T3"])
+            self.assertEqual(manifest["readings"]["default"], "T1")
+            expected_defaults = {
+                "count_ranges": "bounds",
+                "unclear": "T1",
+                "formality_reading": "T1",
+                "deadline_outcomes": "de_facto_extended",
+                "same_price_revisions": "terms_dedup",
+                "same_offer_restatements": "upgrades_only",
+                "inferred_exits": "dropout",
+                "estimation_price": "upfront_plus_cvr_covariate",
+            }
+            switches_by_id = {sw["id"]: sw for sw in manifest["switches"]}
+            self.assertEqual(set(switches_by_id), set(expected_defaults))
+            for sw_id, expected_default in expected_defaults.items():
+                self.assertEqual(switches_by_id[sw_id].get("default"), expected_default)
+                self.assertIn(expected_default, switches_by_id[sw_id]["variants"])
 
             # 5. review_list runs cleanly
             review_out = t / "review.json"
@@ -586,6 +601,382 @@ class Version1WorkbookRoundTripContracts(unittest.TestCase):
             finally:
                 wb_a.close()
                 wb_b.close()
+
+
+class InstructionV14EconometricContracts(unittest.TestCase):
+    """Real-input regression tests for Instruction v1.4 and locked-in econometric rules A-F."""
+
+    @staticmethod
+    def _row(num: int, day: dt.date, who: str, event: str, **extra: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "#": num,
+            "When": day.strftime("%m/%d/%Y"),
+            "Who": who,
+            "Type": extra.pop("Type", None),
+            "Event": event,
+            "Process": extra.pop("Process", 1),
+            "Round": extra.pop("Round", 1),
+            "Quote and page": extra.pop("Quote and page", STEC_QUOTE_MEETING),
+            "Sort date": day,
+            "Date from": day,
+            "Date to": day,
+        }
+        base.update(extra)
+        return {col: base.get(col) for col in schema.LEDGER_COLUMNS}
+
+    @staticmethod
+    def _bid(
+        num: int,
+        day: dt.date,
+        who: str,
+        *,
+        event: str = "Bid",
+        rnd: object = 1,
+        low: object = 20.0,
+        high: object = 20.0,
+        formality: str = "Formal",
+        conditions: str = "None",
+        dd: str = "Complete",
+        fin: str = "Committed",
+        reg: str = "No concern",
+        antitrust: object = None,
+        excl: str = "Not stated",
+        cvr: object = None,
+        cvr_val: object = None,
+        note: str = "Offer.",
+    ) -> dict[str, object]:
+        return InstructionV14EconometricContracts._row(
+            num,
+            day,
+            who,
+            event,
+            Type="Strategic",
+            Round=rnd,
+            **{
+                "Price low": low,
+                "Price high": high,
+                "Stock %": 0,
+                "CVR/earnout": cvr,
+                "CVR/earnout value": cvr_val,
+                "Formality": formality,
+                "Conditions": conditions,
+                "Due diligence": dd,
+                "Financing": fin,
+                "Regulatory": reg,
+                "Antitrust": antitrust,
+                "Exclusivity": excl,
+                "Count": 1,
+                "Note": note,
+                "Quote and page": STEC_QUOTE_BID,
+            },
+        )
+
+    @staticmethod
+    def _write_workbook(
+        path: Path,
+        ledger_rows: list[dict[str, object]],
+        rounds_rows: list[list[object]],
+        questions_rows: list[list[object]] | None = None,
+        fact_overrides: dict[str, object] | None = None,
+        whole_company_field_name: str = "Whole-company bids",
+    ) -> None:
+        wb = openpyxl.Workbook()
+        ws_ledger = wb.active
+        ws_ledger.title = schema.LEDGER_SHEET
+        ws_ledger.append(schema.LEDGER_COLUMNS)
+        for rec in ledger_rows:
+            ws_ledger.append([rec.get(c) for c in schema.LEDGER_COLUMNS])
+        date_cols = [schema.LEDGER_COLUMNS.index(c) + 1 for c in schema.DATE_COLUMNS]
+        for r_idx in range(2, ws_ledger.max_row + 1):
+            for c_idx in date_cols:
+                if ws_ledger.cell(r_idx, c_idx).value is not None:
+                    ws_ledger.cell(r_idx, c_idx).number_format = "mm/dd/yyyy"
+
+        ws_rounds = wb.create_sheet(schema.ROUNDS_SHEET)
+        ws_rounds.append(schema.ROUND_COLUMNS)
+        for r in rounds_rows:
+            ws_rounds.append(r)
+        for r_idx in range(2, ws_rounds.max_row + 1):
+            ws_rounds.cell(r_idx, schema.ROUND_COLUMNS.index("Opened") + 1).number_format = "mm/dd/yyyy"
+
+        ws_questions = wb.create_sheet(schema.QUESTIONS_SHEET)
+        ws_questions.append(schema.QUESTION_COLUMNS)
+        for q in (questions_rows or []):
+            ws_questions.append(q)
+
+        ws_facts = wb.create_sheet(schema.FACTS_SHEET)
+        ws_facts.append(schema.FACT_COLUMNS)
+        facts = {
+            "Target": "sTec, Inc.",
+            "Acquirer": "Western Digital Corporation (WDC)",
+            "Acquirer type": "Strategic",
+            "Agreed price and consideration": "$6.85 per share in cash",
+            "Merger agreement signed": "2013-06-23",
+            "Merger announced": "2013-06-24",
+            "Filing type and date": "DEFM14A, 2013-08-08",
+            "Background pages": "pp. 23-35",
+            "Initiation": "target-led",
+            "Number of processes": 1,
+            "Earlier approaches": "None reported",
+            "Auction screen": "Met (process 1): 3 parties",
+            "Whole-company bids": "Yes",
+            "Currency and units of bid prices": "USD per share",
+            "Target financial advisers": "BofA Merrill Lynch",
+            "Target legal advisers": "Gibson, Dunn & Crutcher LLP",
+            "Account": "Synthetic test ledger using real sTec quotes.",
+        }
+        if fact_overrides:
+            facts.update(fact_overrides)
+        for field in schema.FACT_FIELDS:
+            label = whole_company_field_name if field == "Whole-company bids" else field
+            ws_facts.append([label, facts[field]])
+
+        for ws, cols in (
+            (ws_ledger, schema.LEDGER_COLUMNS),
+            (ws_rounds, schema.ROUND_COLUMNS),
+            (ws_questions, schema.QUESTION_COLUMNS),
+            (ws_facts, schema.FACT_COLUMNS),
+        ):
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{ws.max_row}"
+            for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=1, max_col=len(cols)):
+                for cell in row:
+                    if cell.value is not None:
+                        cell.alignment = Alignment(wrap_text=True)
+        wb.save(path)
+        wb.close()
+
+    def test_a_count_ranges_and_qualifiers(self) -> None:
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: 10-12 parties"), (10, 12, None, "range"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: between 10 and 12 parties"), (10, 12, None, "range"))
+        self.assertEqual(
+            derive_analysis.count_bounds(None, "Count: 10-12 signers less Parties A and B"),
+            (8, 10, None, "residual of a stated range"),
+        )
+        self.assertEqual(
+            derive_analysis.count_bounds(None, "Count: between 5 and 7 signers excluding Party A"),
+            (4, 6, None, "residual of a stated range"),
+        )
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: 12-10 parties"), (1, None, None, "unknown (invalid Count: range)"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: approximately 20 parties"), (1, None, 20, "approximately"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: nearly 20 parties"), (1, 19, None, "nearly"))
+        self.assertEqual(derive_analysis.count_bounds(None, "Count: fewer than 1 parties"), (1, 1, None, "fewer than"))
+        self.assertIsNone(schema.COUNT_RANGE_RE.search("Count: 10 and 12 parties"))
+
+    def test_b1_b2_c_d_f_econometric_rules(self) -> None:
+        d1 = dt.date(2013, 3, 13)
+        d2 = dt.date(2013, 4, 1)
+        d3 = dt.date(2013, 4, 15)
+        d4 = dt.date(2013, 5, 1)
+        d5 = dt.date(2013, 5, 10)
+        d6 = dt.date(2013, 5, 20)
+        d7 = dt.date(2013, 6, 1)
+        d8 = dt.date(2013, 6, 10)
+        d9 = dt.date(2013, 6, 20)
+        d10 = dt.date(2013, 6, 23)
+
+        rows = [
+            self._row(1, d1, "sTec", "Round opened", Round=1, Note="Target outreach."),
+            # B.2 deadlines in Round 1: Passed without action -> extended, Unclear -> missing
+            self._row(2, d2, "sTec", "Deadline", Round=1, Note="First due date passed without action."),
+            self._row(3, d3, "sTec", "Deadline", Round=1, Note="Second due date with silence after."),
+            # Party A (Penford/Providence style): Informal $19 -> Bid reaffirmed Formal $19 -> unchanged reiteration
+            self._bid(4, d2, "Party A", low=19.0, high=19.0, formality="Informal", conditions="Light", dd="Incomplete", note="Initial informal bid."),
+            self._bid(5, d3, "Party A", event="Bid reaffirmed", low=19.0, high=19.0, formality="Formal", conditions="None", dd="Complete", note="Same as #4; confirmation by documents."),
+            self._bid(6, d4, "Party A", event="Bid reaffirmed", low=19.0, high=19.0, formality="Formal", conditions="None", dd="Complete", note="Same as #5; phone reiteration."),
+            # Party B (Zep style): Formal Heavy $20 -> Formal None $20 (condition-clearing) -> within-stage legal tweak $20
+            self._bid(7, d2, "Party B", low=20.0, high=20.0, formality="Formal", conditions="Heavy", fin="Contingent", note="H1: financing contingent."),
+            self._bid(8, d3, "Party B", low=20.0, high=20.0, formality="Formal", conditions="None", fin="Committed", note="Financing committed."),
+            self._bid(9, d4, "Party B", low=20.0, high=20.0, formality="Formal", conditions="None", fin="Committed", note="Termination fee tweak."),
+            # Party C: Formal Unclear (T1 vs T1u), Formal Range (T1 vs T2/T1_T2), Kraton unquantified CVR & quantified CVR
+            self._bid(10, d2, "Party C", low=21.0, high=21.0, formality="Formal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Regulatory concern; conditions unclear."),
+            self._bid(11, d3, "Party C", low=21.0, high=23.0, formality="Formal", conditions="None", note="Range offer."),
+            self._bid(12, d4, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=None, note="Unquantified earnout."),
+            self._bid(13, d5, "Party C", low=24.0, high=24.0, formality="Formal", conditions="None", cvr="Y", cvr_val=2.5, note="Quantified CVR up to $2.50."),
+            # Party D: Withdrawal + Re-entry resets price streak, then Informal -> Formal upgrade
+            self._bid(14, d2, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Pre-exit formal offer."),
+            self._row(15, d3, "Party D", "Withdrew", Type="Strategic", Round=1, Count=1, **{"Exit reason": "Other stated reason"}, Note="Withdrew."),
+            self._row(16, d4, "Party D", "Re-entered", Type="Strategic", Round=1, Count=1, Note="Returned."),
+            self._bid(17, d5, "Party D", low=25.0, high=25.0, formality="Informal", conditions="Light", dd="Incomplete", note="Post-reentry informal offer."),
+            self._bid(18, d6, "Party D", low=25.0, high=25.0, formality="Formal", conditions="None", note="Post-reentry formal upgrade."),
+            # Party E + Party F: pre-merge Informal -> Bidding group changed -> Bid reaffirmed Formal
+            self._bid(19, d2, "Party E", low=22.0, high=22.0, formality="Informal", conditions="Light", dd="Incomplete", note="Solo informal bid."),
+            self._row(20, d2, "Party F", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
+            self._row(21, d3, "Party E / Party F", "Bidding group changed", Type="Mixed", Round=1, Count=1, Note="2 independent units become 1 joint bidder."),
+            self._bid(22, d4, "Party E / Party F", event="Bid reaffirmed", low=22.0, high=22.0, formality="Formal", conditions="None", note="Same as #19; joint formal confirmation."),
+            # Exits testing C (bidder-only guardrail vs target_exclusion)
+            self._row(23, d7, "Party A", "Did not submit", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Missed due date."),
+            self._row(24, d8, "Party B", "Dropped by target", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Lower offer than rivals"}, Note="Not invited to next stage."),
+            self._row(25, d9, "Party E / Party F", "Dropped by target", Type="Mixed", Round=1, Count=1, **{"Exit reason": "Terms or process"}, Note="Excluded by target."),
+            self._row(26, d10, "Party D", "Not selected at signing", Type="Strategic", Round=1, Count=1, Inferred="Y", **{"Exit reason": "Not stated"}, Note="Not selected."),
+            self._row(27, d10, "Party C", "Merger agreement signed", Type="Strategic", Round=1, Count=1, Note="Signed at $24 + $2.50 CVR.", **{"Quote and page": STEC_QUOTE_SIGNED}),
+        ]
+        rounds_rows = [[
+            1, 1, d1, "Target outreach", "6 bidders",
+            "04/01/2013; 04/15/2013", "Passed without action; Unclear", "Not final",
+            "6 bidders", "Merger agreement signed",
+        ]]
+        derived = derive_analysis.derive(
+            {"ledger": rows, "rounds": [dict(zip(schema.ROUND_COLUMNS, rounds_rows[0]))], "questions": [], "facts": {
+                "Target": "sTec, Inc.", "Acquirer": "Party C", "Acquirer type": "Strategic",
+                "Initiation": "target-led", "Number of processes": 1,
+                "Auction screen": "Met (process 1): 6 parties", "Whole-company bids": "Yes",
+            }},
+            "stec",
+        )
+        bids = {b["row"]: b for b in derived["bids"]}
+        parts = {p["row"]: p for p in derived["participation"]}
+
+        # (B.2) Deadlines: Passed without action -> extended, Unclear -> missing
+        self.assertEqual(derived["rounds"][0]["deadline_classes"], "extended; missing")
+        self.assertEqual([d["class"] for d in derived["deadline_outcomes"]], ["extended", "missing"])
+
+        # (B.1) Formality readings: T1, T1u, T2, T1_T2
+        self.assertEqual((bids[7]["T0"], bids[7]["T1"], bids[7]["T2"], bids[7]["T1_T2"]), ("Formal", "Informal", "Formal", "Informal"))
+        self.assertEqual((bids[10]["T0"], bids[10]["T1"], bids[10]["T1u"], bids[10]["T1_T2"]), ("Formal", "Formal", "Informal", "Formal"))
+        self.assertEqual((bids[11]["T0"], bids[11]["T1"], bids[11]["T2"], bids[11]["T1_T2"]), ("Formal", "Formal", "Informal", "Informal"))
+        self.assertEqual((bids[8]["T0"], bids[8]["T1"], bids[8]["T1u"], bids[8]["T1_T2"]), ("Formal", "Formal", "Formal", "Formal"))
+
+        # (C) Bidder-only dropout/censoring guardrail; target exclusions are target_exclusion & still reduce live count
+        self.assertEqual((parts[15]["exit_actor"], parts[15]["exit__inferred_as_dropout"], parts[15]["exit__inferred_as_censoring"]), ("bidder", "dropout", "dropout"))
+        self.assertEqual((parts[23]["exit_actor"], parts[23]["exit__inferred_as_dropout"], parts[23]["exit__inferred_as_censoring"]), ("bidder", "dropout", "censored"))
+        self.assertEqual((parts[24]["exit_actor"], parts[24]["exit__inferred_as_dropout"], parts[24]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[25]["exit_actor"], parts[25]["exit__inferred_as_dropout"], parts[25]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[26]["exit_actor"], parts[26]["exit__inferred_as_dropout"], parts[26]["exit__inferred_as_censoring"]), ("target", "target_exclusion", "target_exclusion"))
+        self.assertEqual((parts[27]["live_lo"], parts[27]["live_hi"], parts[27]["live_point"]), (0, 0, 0))
+
+        # (D) Option 3 estimation price: unquantified CVR preserves upfront price observation; quantified CVR computes package
+        self.assertEqual((bids[12]["price_low"], bids[12]["price_high"], bids[12]["cvr_earnout"], bids[12]["cvr_value"]), (24.0, 24.0, "Y", None))
+        self.assertIsNone(bids[12]["package_low"])
+        self.assertEqual(bids[12]["price_obs__same_price_as_terms"], 1)
+        self.assertEqual((bids[13]["price_low"], bids[13]["cvr_value"], bids[13]["package_low"], bids[13]["package_high"]), (24.0, 2.5, 26.5, 26.5))
+
+        # (F) Deduplication guard: formal upgrades kept, pure reiterations & within-stage legal tweaks dropped
+        self.assertEqual((bids[5]["formal_upgrade"], bids[5]["price_obs__same_price_as_new"], bids[5]["price_obs__same_price_as_terms"]), (1, 1, 1))
+        self.assertEqual((bids[6]["formal_upgrade"], bids[6]["price_obs__same_price_as_new"], bids[6]["price_obs__same_price_as_terms"]), (0, 0, 0))
+        self.assertEqual((bids[8]["formal_upgrade"], bids[8]["same_price_revision"], bids[8]["price_obs__same_price_as_new"], bids[8]["price_obs__same_price_as_terms"]), (1, "Y", 1, 1))
+        self.assertEqual((bids[9]["formal_upgrade"], bids[9]["same_price_revision"], bids[9]["price_obs__same_price_as_new"], bids[9]["price_obs__same_price_as_terms"]), (0, "Y", 1, 0))
+        self.assertEqual((bids[17]["formal_upgrade"], bids[17]["same_price_revision"], bids[17]["price_obs__same_price_as_terms"]), (0, "", 1))
+        self.assertEqual((bids[18]["formal_upgrade"], bids[18]["same_price_revision"], bids[18]["price_obs__same_price_as_terms"]), (1, "Y", 1))
+        self.assertEqual((bids[22]["formal_upgrade"], bids[22]["price_obs__same_price_as_new"], bids[22]["price_obs__same_price_as_terms"]), (1, 1, 1))
+
+        # compare_derived tracks formal_upgrades and T1_T2_formal
+        cmp_self = derive_analysis.compare_derived(derived, derived)
+        self.assertEqual(cmp_self["diffs"], [])
+        self.assertEqual(cmp_self["summary"]["left"]["bids"]["formal_upgrades"], 4)
+        self.assertIn("T1_T2_formal", cmp_self["summary"]["left"]["bids"])
+
+    def test_e_f8_regulatory_trigger5_target_count_and_review_list(self) -> None:
+        d1 = dt.date(2013, 3, 13)
+        d2 = dt.date(2013, 4, 10)
+        d3 = dt.date(2013, 5, 10)
+        d4 = dt.date(2013, 6, 23)
+
+        rows = [
+            self._row(1, d1, "sTec", "Round opened", Round=1, Note="Target outreach."),
+            # (A) Stated range -> warning ledger.count_range citing Section 2 (not error)
+            self._row(2, d1, "10-12 NDA signers", "NDA signed", Type="Financial", Round=1, Count=None, Note="Count: between 10 and 12 signers."),
+            # (E) Regulatory = Concern blocks None (error), allows Light (when diligence Complete) or Unclear without forcing Heavy
+            self._bid(3, d2, "WDC", rnd=1, low=6.85, high=6.85, formality="Formal", conditions="None", dd="Complete", fin="Not needed", reg="Concern", note="Bad None with Concern."),
+            self._bid(4, d2, "Party B", rnd=1, low=6.50, high=6.50, formality="Formal", conditions="Unclear", dd="Not stated", fin="Not stated", reg="Concern", note="Concern allows Unclear."),
+            self._bid(5, d2, "Party L", rnd=1, low=6.60, high=6.60, formality="Formal", conditions="Light", dd="Complete", fin="Not needed", reg="Concern", antitrust="Y", note="Concern + Complete diligence gives Light."),
+            # Target-side Other material event & Exclusivity changed with Count filled -> warning ledger.count_target_event
+            self._row(6, d2, "sTec", "Other material event", Round=1, Count=1, Note="Board set price feedback."),
+            self._row(7, d2, "sTec board", "Exclusivity changed", Round=1, Count=1, Note="Board ended exclusivity."),
+            # Bidder-side Other material event with Count filled (incl. "Company A") -> NO target-event warning
+            self._row(8, d2, "Company A", "Other material event", Type="Strategic", Round=1, Count=1, Note="Admit Company A to diligence."),
+            # Partial-only candidate with NDA + Other-scope bid (for review_list per-bidder surfacing)
+            self._row(9, d2, "Party P", "NDA signed", Type="Financial", Round=1, Count=1, Note="Signed NDA."),
+            self._row(10, d2, "Party P", "Other-scope bid", Type="Financial", Round=1, Count=1, Formality="Informal", Conditions="Unclear", **{"Stock %": 0, "Due diligence": "Not stated", "Financing": "Not stated", "Regulatory": "Not stated", "Exclusivity": "Not stated"}, Note="Asset carve-out offer of $50M."),
+            # Trigger 5 Round 2 without a Process: Question -> warning questions.process_missing
+            self._row(11, d3, "sTec", "Round opened", Round=2, Note="Trigger 5: renewed outreach after exclusivity ended."),
+            self._row(12, d4, "WDC", "Merger agreement signed", Type="Strategic", Round=2, Count=1, Note="Signed.", **{"Quote and page": STEC_QUOTE_SIGNED}),
+        ]
+        rounds_rows = [
+            [1, 1, d1, "Target outreach", "12 parties", "none stated", schema.NO_DEADLINE, "Not final", "3 (WDC, Party B, Party L)", "Exclusivity ended"],
+            [1, 2, d3, "Trigger 5: ended exclusivity", "2 parties", "none stated", schema.NO_DEADLINE, "Inferred final", "0", "Signed"],
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="sec-v14-") as tmp:
+            t = Path(tmp)
+            wb_path = t / "v14.xlsx"
+            self._write_workbook(wb_path, rows, rounds_rows)
+            report = check_lean.LeanChecker(wb_path, STEC_FILING).run()
+            by_code = {i["code"]: [x for x in report["issues"] if x["code"] == i["code"]] for i in report["issues"]}
+
+            # (E) Regulatory = Concern blocks None (row #3 -> Excel row 4), allows Unclear (#4) & Light (#5) with 0 issues
+            self.assertIn("conditions.none_support", by_code)
+            self.assertEqual([i["row"] for i in by_code["conditions.none_support"]], [4])
+            self.assertNotIn("conditions.none_expected", by_code)
+            self.assertNotIn("conditions.light_support", by_code)
+            self.assertNotIn("conditions.financing_heavy", by_code)
+            # Zero stale v1.2 E1-E14/D1-D5/Part B/Part F citations in checker output or derive SWITCHES
+            stale_re = check_lean.re.compile(r"\b(?:E\d{1,2}|D[1-5]|Part [BF])\b")
+            for issue in report["issues"]:
+                self.assertIsNone(stale_re.search(issue["message"]), msg=issue["message"])
+            for sw in derive_analysis.SWITCHES:
+                self.assertIsNone(stale_re.search(json.dumps(sw)), msg=sw)
+
+            # (A) Stated range -> warning ledger.count_range (not error)
+            self.assertIn("ledger.count_range", by_code)
+            self.assertEqual(by_code["ledger.count_range"][0]["severity"], "warning")
+            self.assertIn("Section 2", by_code["ledger.count_range"][0]["message"])
+
+            # Target-side Count warning on rows #6 & #7 (Excel rows 7 & 8), NOT on Company A (#8 -> Excel row 9)
+            self.assertIn("ledger.count_target_event", by_code)
+            self.assertEqual([i["row"] for i in by_code["ledger.count_target_event"]], [7, 8])
+            self.assertTrue(all(i["severity"] == "warning" for i in by_code["ledger.count_target_event"]))
+
+            # Trigger 5 missing Process: Question warning (ended exclusivity AND 30-day pause regex)
+            self.assertIn("questions.process_missing", by_code)
+            self.assertIn("Trigger 5", by_code["questions.process_missing"][0]["message"])
+            self.assertIsNotNone(check_lean.TRIGGER_5_RE.search("Trigger 5: 30-day pause"))
+            self.assertIsNotNone(check_lean.TRIGGER_5_RE.search("Renewed outreach after 30-day pause"))
+
+            # Adding a Process: Question clears questions.process_missing
+            wb_with_q = t / "v14-with-q.xlsx"
+            self._write_workbook(
+                wb_with_q,
+                rows,
+                rounds_rows,
+                questions_rows=[[
+                    "Q1",
+                    "Process: Why did Round 2 reopen under Trigger 5?",
+                    "Renewed outreach after exclusivity ended.",
+                    "p. 26",
+                    "#11",
+                    "Round count changes.",
+                    None,
+                ]],
+            )
+            report_q = check_lean.LeanChecker(wb_with_q, STEC_FILING).run()
+            self.assertNotIn("questions.process_missing", {i["code"] for i in report_q["issues"]})
+
+            # review_list surfaces per-bidder partial-only candidate AND honors schema.WHOLE_COMPANY_FIELDS
+            loaded = derive_analysis.load(wb_path)
+            derived_e = derive_analysis.derive(loaded, "stec")
+            bids_e = {b["row"]: b for b in derived_e["bids"]}
+            self.assertEqual(bids_e[4]["T1"], "Formal")
+            self.assertEqual(bids_e[5]["T1"], "Formal")
+            rev_items = review_list.build_review_list(loaded)
+            self.assertTrue(
+                any(i["category"] == "participation_reconciliation" and "partial-only candidate" in i["detail"] for i in rev_items),
+                msg=f"expected per-bidder partial-only candidate in review_list, got {rev_items!r}",
+            )
+
+            wb_partial_label = t / "v14-partial-label.xlsx"
+            self._write_workbook(
+                wb_partial_label,
+                [
+                    self._row(1, d1, "sTec", "Round opened", Round=1, Note="Target outreach."),
+                    self._row(2, d2, "Party P", "Other-scope bid", Type="Financial", Round=1, Count=1, Formality="Informal", Conditions="Unclear", **{"Stock %": 0, "Due diligence": "Not stated", "Financing": "Not stated", "Regulatory": "Not stated", "Exclusivity": "Not stated"}, Note="Asset offer $50M."),
+                ],
+                [[1, 1, d1, "Target outreach", "1 party", "none stated", schema.NO_DEADLINE, "Not final", "0 (1 Other-scope)", "Ended"]],
+                fact_overrides={"Whole-company bids": "No — division only"},
+                whole_company_field_name="Whole-company bids (Yes, or No with what was bid for)",
+            )
+            rev_partial = review_list.build_review_list(derive_analysis.load(wb_partial_label))
+            self.assertTrue(any(i["category"] == "partial_only" for i in rev_partial))
 
 
 if __name__ == "__main__":

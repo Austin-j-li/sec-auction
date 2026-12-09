@@ -169,7 +169,7 @@ NO_BIDDER_COUNT_EVENTS = {
     "Go-shop changed",
 }
 PROCESS_MARKERS = {"Process terminated", "Process restarted"}
-# Inferred = Y marks only these row events (Part B, D1 col 22).
+# Inferred = Y marks only these row events (Section 1, Section 8).
 INFERRED_EVENTS = EXIT_EVENTS | {"Round opened", "Process restarted"}
 INITIATION_EVENTS = {
     "Target interest": "target-led",
@@ -183,7 +183,7 @@ FORMALITY = {"Formal", "Informal", "Unclear"}
 CONDITIONS = {"None", "Light", "Heavy", "Unclear"}
 STOCK_CODES = {"Part stock", "Not stated", "Varies"}
 STOCK_RANGE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*[-\u2013]\s*(\d+(?:\.\d+)?)")
-MARKER = {"Y"}  # D1 cols 11 and 18: Y or blank; a cohort split goes in the Note.
+MARKER = {"Y"}  # Section 8 cols 11 and 18: Y or blank; a cohort split goes in the Note.
 DUE_DILIGENCE = {"Complete", "Incomplete", "Not begun", "Not stated", "Varies"}
 FINANCING = {"Not needed", "Committed", "Contingent", "Not stated", "Varies"}
 REGULATORY = {"No concern", "Concern", "Not stated", "Varies"}
@@ -242,7 +242,10 @@ COUNT_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 COUNT_UNKNOWN_RE = re.compile(r"\bCount:\s*[\"\u201c\u2018']?(?:unknown|not stated)\b", re.IGNORECASE)
-COUNT_RANGE_RE = re.compile(r"\bCount:\s*[\"\u201c\u2018']?\d+\s*(?:[-\u2013\u2014]|to)\s*\d+", re.IGNORECASE)
+COUNT_RANGE_RE = re.compile(
+    r"\bCount:\s*[\"\u201c\u2018']?(?:between\s+\d+\s+and\s+\d+|\d+\s*(?:[-\u2013\u2014]|to)\s*\d+)\b",
+    re.IGNORECASE,
+)
 ADMIT_NOTE_RE = re.compile(r"^(?:admit(?:s|ted)?|admission)\b", re.IGNORECASE)
 ADMIT_REFUSED_RE = re.compile(
     r"^admission[^.;:]*\b(?:refus(?:ed|es|ing)|den(?:ied|ies|ying)|declin(?:ed|es|ing)|reject(?:ed|s|ing))\b",
@@ -358,7 +361,7 @@ def is_cohort(record: dict[str, Any]) -> bool:
 
 
 def is_admit_entry(record: dict[str, Any]) -> bool:
-    """Whether an Other material event row records a target admission of a bidder unit (E3, D2)."""
+    """Whether an Other material event row records a target admission of a bidder unit (Section 2, Section 3)."""
     note = text(record.get("Note"))
     return (
         row_event(record) == "Other material event"
@@ -369,7 +372,7 @@ def is_admit_entry(record: dict[str, Any]) -> bool:
 
 
 def partial_only_parties(rows: list[dict[str, Any]]) -> set[tuple[Any, str]]:
-    """(Process, unit_key) pairs whose every bid row in that process is an Other-scope bid (E1)."""
+    """(Process, unit_key) pairs whose every bid row in that process is an Other-scope bid (Section 2)."""
     bid_events: dict[tuple[Any, str], set[str]] = defaultdict(set)
     for row in rows:
         event = row_event(row)
@@ -385,7 +388,7 @@ def scope_uncertain_parties(
     rows: list[dict[str, Any]],
     partial_only: set[tuple[Any, str]] | None = None,
 ) -> set[tuple[Any, str]]:
-    """Per-process partial-only candidates that have non-partial rows and no exit/re-entry in that process (E1)."""
+    """Per-process partial-only candidates that have non-partial rows and no exit/re-entry in that process (Section 2)."""
     candidates = partial_only_parties(rows) if partial_only is None else partial_only
     if not candidates:
         return set()
@@ -403,7 +406,7 @@ def scope_uncertain_parties(
 
 
 def target_opened_round_one(records: list[dict[str, Any]], *, parse_iso: bool = False) -> int | None:
-    """Index of the first round-1 Round opened row in one process's rows when D5 reads it as the
+    """Index of the first round-1 Round opened row in one process's rows when Section 8 reads it as the
     target's step (a round 'opened by the target's outreach'), else None."""
     approached: set[str] = set()
     for index, record in enumerate(records):
@@ -422,7 +425,7 @@ def target_opened_round_one(records: list[dict[str, Any]], *, parse_iso: bool = 
 
 
 def first_target_step(records: list[dict[str, Any]], *, parse_iso: bool = False) -> int:
-    """Index of the target's first sale step (D5) in one process's rows, else len(records)."""
+    """Index of the target's first sale step (Section 8) in one process's rows, else len(records)."""
     opening = target_opened_round_one(records, parse_iso=parse_iso)
     return next(
         (
@@ -441,7 +444,7 @@ def derive_process_initiation(
     *,
     check_recorded: bool = False,
 ) -> dict[str, Any]:
-    """Derive D5 Initiation for one process's non-Other-scope rows and optionally check Deal facts."""
+    """Derive Section 8 Initiation for one process's non-Other-scope rows and optionally check Deal facts."""
     opening_index = next(
         (
             i
@@ -509,7 +512,7 @@ def derive_process_initiation(
 
 
 def check_initiation(rows: list[dict[str, Any]], facts: dict[str, Any]) -> dict[str, Any]:
-    """Lightweight Process 1 D5 initiation check from raw ledger rows and Deal facts."""
+    """Lightweight Process 1 Section 8 initiation check from raw ledger rows and Deal facts."""
     whole_p1 = [
         row
         for row in rows

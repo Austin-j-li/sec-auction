@@ -15,21 +15,20 @@ Mechanical readings of rules the instruction states in words:
 - A cohort row is a row whose Count is above 1, or (when Count is blank) whose Who
   names a group (starts with an integer >= 2, or names parties, bidders, signers and the
   like in the plural).
-- The process Question (Part F) is the first Question whose Question text begins
+- The process Question (Section 8) is the first Question whose Question text begins
   "Process:" or whose Rows affected cites a Process terminated or Process restarted row
   by #. It does not count toward the five-Question cap; one is expected when the ledger
-  has more than one process or a Round opened row with Inferred = Y. Rounds opened by
-  trigger (d) also call for it, but they cannot be recognised mechanically, so they are
-  not checked.
+  has more than one process, a round opened under Trigger 5 (Section 4), or a Round opened
+  row with Inferred = Y.
 - A bidder unit is followed by its Who without parentheticals, case-folded (unit_key),
   as derive_analysis.py follows it.
-- The target's first sale step (D5) is its first Target interest or Target sale decision
+- The target's first sale step (Section 8) is its first Target interest or Target sale decision
   row, or the first round-1 Round opened row unless that row shares its Sort date with an
-  NDA signed or Bid row of a party that approached the target before it (E6's bilateral
+  NDA signed or Bid row of a party that approached the target before it (Section 4's bilateral
   fallback), whatever the opening row's Who.
 - On Merger agreement signed, Count is blank or 1. Who is live at signing is not
   reconstructed: a blank Count beside a Bid or Bid reaffirmed row of the signer's unit,
-  or a Count of 1 where every bid row of that unit is an Other-scope bid, is a warning (D1).
+  or a Count of 1 where every bid row of that unit is an Other-scope bid, is a warning (Section 8).
 - Count is required on whole-company Bid, Bid reaffirmed, NDA signed, Re-entered,
   Bidding group changed, and exit rows (unless qualified in the Note). A blank Count on a
   Process terminated or Process restarted marker warns only when the marker closes an
@@ -126,6 +125,22 @@ SORT_RAISED_RE = re.compile(
     r"\bsort\s+date\b"
     r"|\b(?:raised|moved|adjusted|placed|kept)\b.*\b(?:order|follow|after\b|prior|previous|non-?decreasing)\b"
     r"|\b(?:preserve|keep|filing|event|chronological)\s+order\b",
+    re.IGNORECASE,
+)
+TRIGGER_5_RE = re.compile(
+    r"\btrigger\s*5\b"
+    r"|\b(?:\d+[- ]day\s+)?pause\b"
+    r"|\bexclusivity\s+(?:end(?:ed|s|ing)?|expir(?:ed|es|ing)|laps(?:ed|es|ing)|terminat(?:ed|es|ing))\b"
+    r"|\b(?:end(?:ed)?|expir(?:ed)?|laps(?:ed)?)\s+exclusivity\b",
+    re.IGNORECASE,
+)
+_TARGET_SUFFIX_RE = re.compile(
+    r"(?:,\s*|\s+)(?:inc|corp|corporation|co|company|ltd|limited|llc|l\.?p\.?|l\.?l\.?p\.?|plc)\.?$",
+    re.IGNORECASE,
+)
+TARGET_ACTOR_RE = re.compile(
+    r"\b(?:target|the\s+company|board(?:\s+of\s+directors)?|special\s+committee|"
+    r"transaction\s+committee|independent\s+directors?|committee|management)\b",
     re.IGNORECASE,
 )
 ONE_SIDED_PRICE_MARKERS = (
@@ -242,7 +257,7 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
     """Return explicit ledger row references and whether the syntax was parseable.
 
     Accepted forms include ``#2, #4-#6`` and ``Rows 2, 4-6``. Without ``#``, semicolons separate
-    segments, and a segment that is not a row list (a source event the ledger omits, D4) is skipped,
+    segments, and a segment that is not a row list (a source event the ledger omits, Section 8) is skipped,
     so ``Rows 4, 6; June 5 board meeting, omitted`` cites rows 4 and 6. Narrative/global
     descriptions with no row list are left unparsed so the checker does not invent references.
     """
@@ -275,7 +290,7 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
 
 
 def is_process_question(question: Any, rows_affected: Any, marker_rows: set[int]) -> bool:
-    """Part F's process Question: its Question begins "Process:" or its Rows affected cites, by #, a
+    """Section 8's process Question: its Question begins "Process:" or its Rows affected cites, by #, a
     Process terminated or Process restarted row (marker_rows holds those rows' numbers)."""
     cleaned = text(question).lower()
     refs, _ = parse_affected_rows(rows_affected)
@@ -436,7 +451,7 @@ class LeanChecker:
             )
 
     def check_bid_terms(self, ws: Any, excel_row: int, record: dict[str, Any]) -> None:
-        """Consideration and condition columns on one bid row (E12, E13)."""
+        """Consideration and condition columns on one bid row (Section 5, Section 6)."""
 
         def issue(severity: str, code: str, message: str, column: str) -> None:
             self.add(severity, code, message, sheet=ws.title, row=excel_row, column=column)
@@ -455,7 +470,7 @@ class LeanChecker:
                 stock_ok = True
             elif match:
                 issue("error", "controlled.stock_pct", f"Stock % {stock!r} is a range; a stated range is Part stock, "
-                      "with the range in the Note (E13).", "Stock %")
+                      "with the range in the Note (Section 5).", "Stock %")
                 reported = True
             else:
                 try:
@@ -469,14 +484,14 @@ class LeanChecker:
             issue(
                 "error",
                 "controlled.stock_pct",
-                f"Stock % must be a number from 0 to 100, or Part stock, Not stated or Varies (E13); found {stock!r}.",
+                f"Stock % must be a number from 0 to 100, or Part stock, Not stated or Varies (Section 5); found {stock!r}.",
                 "Stock %",
             )
 
         for marker in ("CVR/earnout", "Antitrust"):
             if not is_blank(record[marker]) and record[marker] not in MARKER:
                 code = "controlled." + marker.lower().replace("/", "_")
-                issue("error", code, f"{marker} must be Y or blank; a cohort's split goes in the Note (D1); "
+                issue("error", code, f"{marker} must be Y or blank; a cohort's split goes in the Note (Section 5, Section 6); "
                       f"found {record[marker]!r}.", marker)
 
         cvr_value = record["CVR/earnout value"]
@@ -492,24 +507,24 @@ class LeanChecker:
                     issue(
                         "error",
                         "bid.other_scope_per_share",
-                        f"{column} must be blank on Other-scope bid rows; give the amount, units and scope in the Note (D2).",
+                        f"{column} must be blank on Other-scope bid rows; give the amount, units and scope in the Note (Section 2).",
                         column,
                     )
             if is_blank(record["Note"]):
-                issue("warning", "bid.other_scope_note", "Other-scope bid row has no Note; give the amount, units and scope there (D1).", "Note")
+                issue("warning", "bid.other_scope_note", "Other-scope bid row has no Note; give the amount, units and scope there (Section 2).", "Note")
 
         if record["Antitrust"] == "Y" and record["Regulatory"] != "Concern":
             issue(
                 "error",
                 "conditions.antitrust_regulatory",
-                f"Antitrust is Y but Regulatory is {record['Regulatory']!r}; Antitrust Y needs Regulatory Concern (E12).",
+                f"Antitrust is Y but Regulatory is {record['Regulatory']!r}; Antitrust Y needs Regulatory Concern (Section 6).",
                 "Antitrust",
             )
 
         if as_integer(record["Count"]) == 1:
             for column in TERM_COLUMNS:
                 if record[column] == "Varies":
-                    issue("error", "bid.varies_single", f"{column} is Varies on a row for one bidder; Varies is for cohort rows whose members differ or for which the filing reports the term for only some members (E12).", column)
+                    issue("error", "bid.varies_single", f"{column} is Varies on a row for one bidder; Varies is for cohort rows whose members differ or for which the filing reports the term for only some members (Section 2, Section 6).", column)
 
         level = record["Conditions"]
         diligence, financing, regulatory = record["Due diligence"], record["Financing"], record["Regulatory"]
@@ -517,11 +532,11 @@ class LeanChecker:
         after_same = SAME_AS_RE.sub("", note, count=1)
         stated_heavy_trigger = bool(HEAVY_TRIGGER_RE.search(after_same))
         if financing == "Contingent" and level in CONDITIONS and level != "Heavy":
-            issue("error", "conditions.financing_heavy", f"Financing is Contingent, so Conditions must be Heavy (E12, H1); found {level!r}.", "Conditions")
+            issue("error", "conditions.financing_heavy", f"Financing is Contingent, so Conditions must be Heavy (Section 6, H1); found {level!r}.", "Conditions")
         if (stated_heavy_trigger and level in CONDITIONS and level != "Heavy"
                 and not (level == "Unclear" and is_cohort(record))):
             issue("error", "conditions.heavy_trigger_level",
-                  "The Note states an H1, H2 or H3 trigger, so Conditions must be Heavy (E12).", "Conditions")
+                  "The Note states an H1, H2 or H3 trigger, so Conditions must be Heavy (Section 6).", "Conditions")
         fully_supported = (diligence == "Complete" and financing in {"Committed", "Not needed"}
                            and regulatory in {"No concern", "Not stated"})
         silent_formal = (record["Formality"] == "Formal"
@@ -533,37 +548,37 @@ class LeanChecker:
                 "error",
                 "conditions.none_support",
                 "Conditions None needs supported absence of remaining conditions (a Formal bid may be silent), "
-                "and Exclusivity must not be Required (E12); found "
+                "and Exclusivity must not be Required (Section 6); found "
                 f"{diligence!r}, {financing!r}, {regulatory!r}, {record['Exclusivity']!r}.",
                 "Conditions",
             )
         if (level == "Unclear" and (fully_supported or silent_formal) and record["Exclusivity"] != "Required"
                 and not stated_heavy_trigger and not is_cohort(record)):
-            # E12 takes None before Light and Unclear; a silent Formal bid with no H trigger meets it.
+            # Section 6 takes None before Light and Unclear; a silent Formal bid with no H trigger meets it.
             issue(
                 "warning",
                 "conditions.none_expected",
-                "Conditions is Unclear, but E12 gives None: no H trigger, Exclusivity not Required, and Due diligence, "
+                "Conditions is Unclear, but Section 6 gives None: no H trigger, Exclusivity not Required, and Due diligence, "
                 "Financing and Regulatory meet None's tests (a Formal bid may be silent on them); found "
                 f"{record['Formality']!r}, {diligence!r}, {financing!r}, {regulatory!r}, {record['Exclusivity']!r}.",
                 "Conditions",
             )
         if level == "Light" and diligence not in {"Complete", "Incomplete"} and record["Exclusivity"] != "Required":
-            # A warning: E12's "only documentation remains" route can be read with diligence Not stated.
+            # A warning: Section 6's "only documentation remains" route can be read with diligence Not stated.
             issue(
                 "warning",
                 "conditions.light_support",
-                f"Conditions Light needs Due diligence Complete or Incomplete (E12); found {diligence!r}.",
+                f"Conditions Light needs Due diligence Complete or Incomplete (Section 6); found {diligence!r}.",
                 "Conditions",
             )
         if record["Exclusivity"] == "Required" and level == "Unclear" and not is_cohort(record):
             issue("error", "conditions.exclusivity_level",
-                  "Required exclusivity makes Conditions at least Light for a single bidder (E12).", "Conditions")
+                  "Required exclusivity makes Conditions at least Light for a single bidder (Section 6).", "Conditions")
         if record["Formality"] == "Unclear" and not is_cohort(record):
             issue(
                 "error",
                 "bid.formality_unclear",
-                "Formality Unclear is only for a cohort row whose members differ (D1); code Formal or Informal (E11).",
+                "Formality Unclear is only for a cohort row whose members differ; code Formal or Informal (Section 6).",
                 "Formality",
             )
         if level == "Heavy" and not HEAVY_TRIGGER_RE.search(after_same):
@@ -575,12 +590,12 @@ class LeanChecker:
             )
         if record["Event"] == "Bid reaffirmed":
             if record["Formality"] != "Formal":
-                issue("error", "bid.reaffirmed_formal", f"Bid reaffirmed is Formal (E11 route 3); found {record['Formality']!r}.", "Formality")
+                issue("error", "bid.reaffirmed_formal", f"Bid reaffirmed is Formal (Section 6 route 3); found {record['Formality']!r}.", "Formality")
             if not SAME_AS_RE.match(note):
-                issue("error", "bid.reaffirmed_same_as", "Bid reaffirmed is a Same-offer row; its Note begins 'Same as #n' (E10).", "Note")
+                issue("error", "bid.reaffirmed_same_as", "Bid reaffirmed is a Same-offer row; its Note begins 'Same as #n' (Section 5).", "Note")
 
     def check_review_sequences(self, ws: Any, rows: list[tuple[int, dict[str, Any]]]) -> None:
-        """Review warnings that compare ledger rows (E10, E14)."""
+        """Review warnings that compare ledger rows (Section 5, Section 7)."""
 
         def who(record: dict[str, Any]) -> str:
             return unit_key(record["Who"])
@@ -599,7 +614,7 @@ class LeanChecker:
                     "warning",
                     "ledger.exclusivity_duplicate",
                     f"Exclusivity changed has the same Who and Sort date as bid row #{bid_number}, which codes an "
-                    "exclusivity request; if this row repeats the bid's own request, remove it (E10); a grant, "
+                    "exclusivity request; if this row repeats the bid's own request, remove it (Section 5); a grant, "
                     "execution or extension is its own event.",
                     sheet=ws.title,
                     row=excel_row,
@@ -612,7 +627,7 @@ class LeanChecker:
         def day(record: dict[str, Any]) -> dt.date | None:
             return as_date(record["Date to"]) or as_date(record["Sort date"])
 
-        # E14: a bidder asked to bid by a due date that has not bid by then exits at the due date.
+        # Section 7: a bidder asked to bid by a due date that has not bid by then exits at the due date.
         due_days: dict[tuple[Any, Any], set[dt.date]] = defaultdict(set)
         for _, record in rows:
             if record["Event"] == "Deadline" and numbered_round(record) is not None and day(record):
@@ -626,13 +641,13 @@ class LeanChecker:
                     "exit.did_not_submit_date",
                     f"Did not submit is dated {exit_day:%m/%d/%Y}, but no Deadline row of Process {key[0]} Round "
                     f"{key[1]} falls on that day; a bidder asked to bid by a due date that has not bid by then exits "
-                    "at the due date (E14).",
+                    "at the due date (Section 7).",
                     sheet=ws.title,
                     row=excel_row,
                     column="Date to",
                 )
 
-        # Rounds whose Deadline outcome records that the target considered a late bid (E9).
+        # Rounds whose Deadline outcome records that the target considered a late bid (Section 4).
         late_bid_rounds: set[tuple[Any, Any]] = set()
         if "Rounds" in self.wb:
             summary = self.wb["Rounds"]
@@ -662,7 +677,7 @@ class LeanChecker:
                         "exit.late_bid_in_round",
                         f"{record['Who']} did not submit at #{number}, and this {event} row follows in the same round"
                         + ("" if event == "Re-entered" else ", whose Deadline outcome includes Extended (late bid accepted)")
-                        + "; review the exit against the rules for a late bid (E14 closing events; E9).",
+                        + "; review the exit against the rules for a late bid (Section 7 closing events; Section 4).",
                         sheet=ws.title,
                         row=excel_row,
                         column="Event",
@@ -672,14 +687,14 @@ class LeanChecker:
                         "warning",
                         "exit.activity_without_reentry",
                         f"{record['Who']} left at #{number}, and this {event} row follows in the same process "
-                        "with no Re-entered between them; add Re-entered if the bidder came back, or review the exit (E14).",
+                        "with no Re-entered between them; add Re-entered if the bidder came back, or review the exit (Section 7).",
                         sheet=ws.title,
                         row=excel_row,
                         column="Event",
                     )
 
     def check_same_as_and_round_zero(self, ws: Any, rows: list[tuple[int, dict[str, Any]]]) -> None:
-        """Checks that compare ledger rows: 'Same as #n' (E10) and Round 0 (E6)."""
+        """Checks that compare ledger rows: 'Same as #n' (Section 5) and Round 0 (Section 4)."""
 
         def who(record: dict[str, Any]) -> str:
             return unit_key(record["Who"])
@@ -705,9 +720,9 @@ class LeanChecker:
                 problem = f"#{target_num} is {target['Who']!r}'s row, not this bidder's"
             if problem:
                 self.add("error", "ledger.same_as", f"'Same as #{target_num}' must point to an earlier bid row with the "
-                         f"same Who and Process (E10); {problem}.", sheet=ws.title, row=excel_row, column="Note")
+                         f"same Who and Process (Section 5); {problem}.", sheet=ws.title, row=excel_row, column="Note")
                 continue
-            # E10: a return to an older price is a revision. The latest stated price of this bidder in the same
+            # Section 5: a return to an older price is a revision. The latest stated price of this bidder in the same
             # process before this row should be the price it copies.
             price = (record["Price low"], record["Price high"])
             later = [(as_integer(r["#"]), (r["Price low"], r["Price high"])) for _, r in rows
@@ -719,7 +734,7 @@ class LeanChecker:
             if latest and latest[1] != price:
                 self.add("warning", "ledger.same_as_after_revision",
                          f"'Same as #{target_num}' follows #{latest[0]}, a different price from this bidder. "
-                         "A return to an older price is a revision (E10): make it a Bid row without 'Same as', "
+                         "A return to an older price is a revision (Section 5): make it a Bid row without 'Same as', "
                          f"or check that the offer of #{target_num} still stood.",
                          sheet=ws.title, row=excel_row, column="Note")
 
@@ -730,10 +745,10 @@ class LeanChecker:
                 opened.add(process)
             elif (process in opened and as_integer(record["Round"]) == 0 and record["Round"] != "post"
                   and record["Event"] not in EXIT_EVENTS):
-                # An exit row carries the round being left (E6), and the exits an opening causes follow its
-                # Round opened row (E8, E14 rule 1), so a round-0 bidder's exit may follow round 1's opening.
+                # An exit row carries the round being left (Section 3, Section 4), and the exits an opening causes
+                # follow its Round opened row (Section 3, Section 7), so a round-0 bidder's exit may follow round 1's opening.
                 self.add("error", "round.zero_after_opening", f"Round 0 is only for rows before round 1 of Process {process} "
-                         "opens (D1, E6); this row follows its Round opened row.", sheet=ws.title, row=excel_row, column="Round")
+                         "opens (Section 4, Section 8); this row follows its Round opened row.", sheet=ws.title, row=excel_row, column="Round")
 
     def check_ledger(self) -> dict[str, Any]:
         ws = self.wb["Deal ledger"]
@@ -746,6 +761,7 @@ class LeanChecker:
                 "by_number": {},
                 "rounds": defaultdict(list),
                 "round_openings": defaultdict(list),
+                "trigger_5_rounds": set(),
                 "deadlines": Counter(),
                 "deadline_rows": defaultdict(list),
                 "flags": {},
@@ -758,6 +774,7 @@ class LeanChecker:
         by_number: dict[int, int] = {}
         round_rows: dict[tuple[int, int], list[int]] = defaultdict(list)
         round_openings: dict[tuple[int, int], list[tuple[int, dt.date | None]]] = defaultdict(list)
+        trigger_5_rounds: set[tuple[int, int]] = set()
         deadline_counts: Counter[tuple[int, int]] = Counter()
         deadline_rows: dict[tuple[int, int], list[tuple[str, dt.date | None]]] = defaultdict(list)
         flags: dict[int, set[str]] = {}
@@ -767,13 +784,18 @@ class LeanChecker:
         pool_exits: Counter[int] = Counter()
         previous_sort: tuple[dt.date, int] | None = None
 
-        # D1: On Merger agreement signed, Who is the signing acquirer, never the target.
+        # Section 7: On Merger agreement signed, Who is the signing acquirer, never the target.
+        # Section 3: Count is blank on target-side Other material event and Exclusivity changed rows.
         target_names = {"target", "the target", "company", "the company"}
         if "Deal facts" in self.wb:
             facts_sheet = self.wb["Deal facts"]
             for fact_row in nonempty_rows(facts_sheet, len(FACT_COLUMNS)):
                 if facts_sheet.cell(fact_row, 1).value == "Target" and unit_key(facts_sheet.cell(fact_row, 2).value):
-                    target_names.add(unit_key(facts_sheet.cell(fact_row, 2).value))
+                    full_target = unit_key(facts_sheet.cell(fact_row, 2).value)
+                    target_names.add(full_target)
+                    short_target = _TARGET_SUFFIX_RE.sub("", full_target).strip(" .,;:")
+                    if short_target:
+                        target_names.add(short_target)
 
         def value(row: int, column: str) -> Any:
             return ws.cell(row, columns[column]).value
@@ -836,7 +858,7 @@ class LeanChecker:
                 )
             if event == "Activist" and not str(record["Note"] or "").startswith(("Demands sale", "Sale one option")):
                 self.add("warning", "activist.note_prefix",
-                         "An Activist Note begins 'Demands sale' or 'Sale one option' (D2).",
+                         "An Activist Note begins 'Demands sale' or 'Sale one option' (Section 2, Section 3).",
                          sheet=ws.title, row=excel_row, column="Note")
 
             process = as_integer(record["Process"])
@@ -871,6 +893,8 @@ class LeanChecker:
                 round_rows[key].append(excel_row)
                 if event == "Round opened":
                     round_openings[key].append((excel_row, as_date(record["Sort date"])))
+                    if numbered_round > 1 and TRIGGER_5_RE.search(text(record["Note"])):
+                        trigger_5_rounds.add(key)
                 if event == "Deadline":
                     deadline_counts[key] += 1
                 if event in {"Deadline", "Deadline set", "Deadline revised"}:
@@ -904,6 +928,17 @@ class LeanChecker:
                     row=excel_row,
                     column="Count",
                 )
+            if event in {"Other material event", "Exclusivity changed"} and not is_blank(count):
+                who_key = unit_key(record["Who"])
+                if who_key in target_names or (is_blank(type_value) and bool(TARGET_ACTOR_RE.search(who_key))):
+                    self.add(
+                        "warning",
+                        "ledger.count_target_event",
+                        f"Count should be blank on target-side {event} rows (Section 3); found {count!r}.",
+                        sheet=ws.title,
+                        row=excel_row,
+                        column="Count",
+                    )
             if event in PROCESS_MARKERS:
                 target_proc = process if event == "Process terminated" else (process - 1 if process is not None else None)
                 proc_units = open_units.get(target_proc, {}) if target_proc is not None else {}
@@ -916,7 +951,7 @@ class LeanChecker:
                         "warning",
                         "ledger.count_marker",
                         f"Count is blank on a {event} row; it holds the number of open participations the marker "
-                        "closes, and stays blank only when it closes none (E5).",
+                        "closes, and stays blank only when it closes none (Section 4).",
                         sheet=ws.title,
                         row=excel_row,
                         column="Count",
@@ -938,13 +973,13 @@ class LeanChecker:
             if event in COUNT_REQUIRED_EVENTS and is_blank(count):
                 count_note = text(record["Note"])
                 if COUNT_QUALIFIER_RE.search(count_note):
-                    pass  # a qualified figure keeps its qualifier, with Count blank (E3)
+                    pass  # a qualified figure keeps its qualifier, with Count blank (Section 2)
                 elif COUNT_RANGE_RE.search(count_note) or COUNT_UNKNOWN_RE.search(count_note):
                     self.add(
                         "warning",
                         "ledger.count_range",
-                        "Count is blank and the Note gives a range or an unknown population; keep the filing's own "
-                        "figure or qualifier ('Count: more than ten') and create no range (B, E3).",
+                        "Count is blank and the Note gives a numeric range or unknown population; verify the filing "
+                        "truly states that range or omits the count rather than an exact integer or qualifier (Section 2).",
                         sheet=ws.title,
                         row=excel_row,
                         column="Count",
@@ -953,8 +988,8 @@ class LeanChecker:
                     self.add(
                         "error",
                         "ledger.count_bidder",
-                        f"Count is required on {event} rows unless the filing's figure is qualified, with the Note "
-                        "beginning 'Count: more than ten' (E3, E4).",
+                        f"Count is required on {event} rows unless the filing states a qualifier, range, or unknown "
+                        "count in the Note (e.g., 'Count: more than ten' or 'Count: 10-12') (Section 2, Section 7).",
                         sheet=ws.title,
                         row=excel_row,
                         column="Count",
@@ -1059,7 +1094,7 @@ class LeanChecker:
                 self.add(
                     "error",
                     "ledger.inferred_event",
-                    f"Inferred = Y marks only an inferred exit, Round opened or Process restarted row (B); "
+                    f"Inferred = Y marks only an inferred exit, Round opened or Process restarted row (Section 1); "
                     f"this is a {event!r} row. Coding a column is never an inference.",
                     sheet=ws.title,
                     row=excel_row,
@@ -1070,8 +1105,8 @@ class LeanChecker:
                 self.add(
                     "warning",
                     "ledger.inference_note",
-                    "An inferred Process restarted row gives the last reported acquirer contact in its Note (E5), and "
-                    "an inferred cohort Did not submit row gives its Count arithmetic (E3).",
+                    "An inferred Process restarted row gives the last reported acquirer contact in its Note (Section 4), and "
+                    "an inferred cohort Did not submit row gives its Count arithmetic (Section 2, Section 7).",
                     sheet=ws.title,
                     row=excel_row,
                     column="Note",
@@ -1297,7 +1332,7 @@ class LeanChecker:
             if sort_date:
                 previous_sort = (sort_date, excel_row)
 
-        # D1: on Merger agreement signed, Count is 1 for a whole-company signer, otherwise blank. Only the
+        # Section 7: on Merger agreement signed, Count is 1 for a whole-company signer, otherwise blank. Only the
         # signer's bid rows are compared; who is live at signing is not reconstructed.
         bid_events_of: dict[str, set[str]] = defaultdict(set)
         for record in records:
@@ -1309,21 +1344,21 @@ class LeanChecker:
             signer = unit_key(record["Who"])
             if signer in target_names:
                 self.add("warning", "ledger.signing_who",
-                         "On Merger agreement signed, Who is the signing acquirer, not the target (D1).",
+                         "On Merger agreement signed, Who is the signing acquirer, not the target (Section 7).",
                          sheet=ws.title, row=excel_row, column="Who")
             count, signer_bids = record["Count"], bid_events_of.get(signer, set())
             if not is_blank(count) and as_integer(count) != 1:
                 self.add("error", "ledger.count_signing",
-                         f"Count on Merger agreement signed is 1 or blank (D1); found {count!r}.",
+                         f"Count on Merger agreement signed is 1 or blank (Section 7); found {count!r}.",
                          sheet=ws.title, row=excel_row, column="Count")
             elif is_blank(count) and signer_bids & {"Bid", "Bid reaffirmed"}:
                 self.add("warning", "ledger.count_signing_scope",
                          "Count is blank, but the signer has a whole-company Bid row; a whole-company signer has "
-                         "Count 1 (D1).", sheet=ws.title, row=excel_row, column="Count")
+                         "Count 1 (Section 7).", sheet=ws.title, row=excel_row, column="Count")
             elif as_integer(count) == 1 and signer_bids == {"Other-scope bid"}:
                 self.add("warning", "ledger.count_signing_scope",
                          "Count is 1, but every bid row of the signer is an Other-scope bid; a signer outside the "
-                         "whole-company contest has blank Count (D1).", sheet=ws.title, row=excel_row, column="Count")
+                         "whole-company contest has blank Count (Section 7).", sheet=ws.title, row=excel_row, column="Count")
 
         self.check_review_sequences(ws, list(zip(rows, records)))
         self.check_same_as_and_round_zero(ws, list(zip(rows, records)))
@@ -1372,6 +1407,7 @@ class LeanChecker:
             "by_number": by_number,
             "rounds": round_rows,
             "round_openings": round_openings,
+            "trigger_5_rounds": trigger_5_rounds,
             "deadlines": deadline_counts,
             "deadline_rows": deadline_rows,
             "flags": flags,
@@ -1407,6 +1443,8 @@ class LeanChecker:
                 continue
             key = (process, round_number)
             keys.append(key)
+            if round_number > 1 and TRIGGER_5_RE.search(text(values["How opened"])):
+                ledger.setdefault("trigger_5_rounds", set()).add(key)
             if key in opened:
                 self.add(
                     "error",
@@ -1521,7 +1559,7 @@ class LeanChecker:
                                 "rounds.extended_without_new_date",
                                 f"Outcome {position} is Extended, but the ledger has no Deadline set or Deadline revised "
                                 f"row in this round on or after that deadline ({day:%m/%d/%Y}); record the new due date "
-                                "or review the outcome (E9).",
+                                "or review the outcome (Section 4).",
                                 sheet=ws.title,
                                 row=excel_row,
                                 column="Deadline outcome",
@@ -1534,7 +1572,7 @@ class LeanChecker:
                                 "rounds.new_date_not_extended",
                                 f"Outcome {position} is {part}, but the ledger sets a later due date in this round on or "
                                 f"after that deadline ({day:%m/%d/%Y}) and reaches it; check whether the outcome is "
-                                "Extended (E9, item 1).",
+                                "Extended (Section 4).",
                                 sheet=ws.title,
                                 row=excel_row,
                                 column="Deadline outcome",
@@ -1716,20 +1754,26 @@ class LeanChecker:
             self.add(
                 "warning",
                 "questions.count",
-                f"{counted} Questions besides the process Question; raise at most {QUESTION_CAP} (F).",
+                f"{counted} Questions besides the process Question; raise at most {QUESTION_CAP} (Section 8).",
                 sheet=ws.title,
             )
         inferred_openings = [record.get("#") for record in ledger.get("records", [])
                              if record.get("Event") == "Round opened" and record.get("Inferred") == "Y"]
-        reasons = (["the ledger has more than one process"] if len(ledger["processes"]) > 1 else []) + (
-            [f"a round opened by inference (#{', #'.join(str(n) for n in inferred_openings)})"] if inferred_openings else [])
+        trigger_5_rounds = sorted(ledger.get("trigger_5_rounds", set()))
+        reasons = (
+            (["the ledger has more than one process"] if len(ledger["processes"]) > 1 else [])
+            + ([f"a round opened under Trigger 5 ({', '.join(f'Process {p} Round {r}' for p, r in trigger_5_rounds)})"]
+               if trigger_5_rounds else [])
+            + ([f"a round opened by inference (#{', #'.join(str(n) for n in inferred_openings)})"]
+               if inferred_openings else [])
+        )
         if reasons and process_question is None:
             because = " and ".join(reasons)
             self.add(
                 "warning",
                 "questions.process_missing",
                 f"{because[0].upper() + because[1:]}, but no Question is recognisably the process Question "
-                "(its Question begins 'Process:' or its Rows affected cites a Process terminated or restarted row) (F).",
+                "(its Question begins 'Process:' or its Rows affected cites a Process terminated or restarted row) (Section 8).",
                 sheet=ws.title,
             )
 
@@ -1798,7 +1842,7 @@ class LeanChecker:
                        and str(record.get("Note") or "").startswith("Demands sale")
                        for i, record in enumerate(ledger_rows)):
                 self.add("error", "initiation.activist_support",
-                         "Activist-influenced needs a 'Demands sale' Activist row before the target's first sale step (D5).",
+                         "Activist-influenced needs a 'Demands sale' Activist row before the target's first sale step (Section 8).",
                          sheet=ws.title, row=self._fact_row(rows, ws, "Initiation"), column="Value")
         process_count = values.get("Number of processes")
         expected_process_count = len(ledger["processes"])
@@ -1818,7 +1862,7 @@ class LeanChecker:
             self.add(
                 "error",
                 "facts.auction_screen",
-                "Auction screen entries start with Met or Not met and give the number of parties (E1), "
+                "Auction screen entries start with Met or Not met and give the number of parties (Section 2), "
                 "for example 'Met (process 1): 3 parties'.",
                 sheet=ws.title,
                 row=self._fact_row(rows, ws, "Auction screen"),
@@ -1856,6 +1900,7 @@ class LeanChecker:
                     "by_number": {},
                     "rounds": defaultdict(list),
                     "round_openings": defaultdict(list),
+                    "trigger_5_rounds": set(),
                     "deadlines": Counter(),
                     "deadline_rows": defaultdict(list),
                     "flags": {},
