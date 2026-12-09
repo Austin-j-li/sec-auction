@@ -2728,6 +2728,96 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
             )
             self.assertEqual(rep["gates"]["recommendation"], "INSUFFICIENT_EVIDENCE")
 
+    def test_step2_brief_guardrails_and_layer3_financing_persistence_switch(self) -> None:
+        # 1. Arm C brief restores v1.4 timing/round/finality guardrails + Policy 1A/2A (and stays em-dash-free)
+        brief_c = (REPO_ROOT / "_dev" / "exp" / "brief_arm_c.md").read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", brief_c)
+        self.assertIn(">=90", brief_c)
+        self.assertIn(">=30", brief_c)
+        self.assertIn("price negotiation", brief_c.lower())
+        self.assertIn("private-equity fund equity commitment without explicit cash wording", brief_c.lower())
+        self.assertIn("financing-persistence robustness", brief_c.lower())
+
+        # 2. Layer 3 financing_persistence switch carries Contingent across silent revisions,
+        #    clears on Committed/Not needed, and resets cleanly across exit + re_entered!
+        doc = _base_ledger(
+            slug="fin-persist-switch",
+            acquirer_id="b1",
+            signed_date="2015-04-07",
+            parties=[{"id": "b1", "name": "New Mountain Capital", "role": "bidder", "bidder_type": "financial"}],
+            rounds=[{
+                "id": "r1",
+                "process_id": "p1",
+                "round_num": 1,
+                "opening_trigger": "single_bidder_launch",
+                "finality": "not_final",
+                "how_opened_note": "Single-bidder negotiation.",
+                "how_ended_note": "Signed.",
+            }],
+            events=[
+                _ev("e1", "round_opened", "target", "2015-02-19", round_id="r1"),
+                # Bid 1: contingent financing ("highly confident" letter)
+                _ev(
+                    "e2", "bid", "b1", "2015-02-19", round_id="r1",
+                    upfront={"kind": "point", "val": 19.25},
+                    stock={"kind": "not_stated"},
+                    conditions={"due_diligence": "not_begun", "financing": "contingent", "regulatory": "not_stated", "exclusivity": "requested"},
+                ),
+                # Bid 2: silent on financing, markup + exclusivity required -> baseline Light/Formal, persistent Heavy/Informal
+                _ev(
+                    "e3", "bid", "b1", "2015-02-26", round_id="r1",
+                    upfront={"kind": "point", "val": 20.05},
+                    stock={"kind": "not_stated"},
+                    has_agreement_markup=True,
+                    conditions={"due_diligence": "not_begun", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "required"},
+                ),
+                # Bid 3: financing becomes committed -> clears persistence!
+                _ev(
+                    "e4", "bid", "b1", "2015-03-15", round_id="r1",
+                    upfront={"kind": "point", "val": 20.05},
+                    stock={"kind": "exact", "pct": 0},
+                    conditions={"due_diligence": "complete", "financing": "committed", "regulatory": "no_concern", "exclusivity": "not_stated"},
+                ),
+                # Bid 4: contingent again, followed by exit + re_entered + silent Bid 5 -> reset clears persistence!
+                _ev(
+                    "e5", "bid", "b1", "2015-03-20", round_id="r1",
+                    upfront={"kind": "point", "val": 20.10},
+                    stock={"kind": "exact", "pct": 0},
+                    conditions={"due_diligence": "complete", "financing": "contingent", "regulatory": "no_concern", "exclusivity": "not_stated"},
+                ),
+                _ev("e6", "withdrew", "b1", "2015-03-22", round_id="r1", exit_reason="other_stated"),
+                _ev("e7", "re_entered", "b1", "2015-03-28", round_id="r1"),
+                _ev(
+                    "e8", "bid", "b1", "2015-03-29", round_id="r1",
+                    upfront={"kind": "point", "val": 20.25},
+                    stock={"kind": "exact", "pct": 0},
+                    has_agreement_markup=True,
+                    conditions={"due_diligence": "complete", "financing": "not_stated", "regulatory": "no_concern", "exclusivity": "not_stated"},
+                ),
+                _ev("e9", "merger_agreement_signed", "b1", "2015-04-07", round_id="r1"),
+            ],
+        )
+        derived = ledger_derive.derive_deal(doc, slug="fin-persist-switch")
+        by_eid = {b["event_id"]: b for b in derived.bids}
+        # e2: both Heavy
+        self.assertEqual(by_eid["e2"]["conditions"], "Heavy")
+        self.assertEqual(by_eid["e2"]["conditions_fin_persist"], "Heavy")
+        # e3: baseline strictly per-communication (Light / Formal); persistence switch carries Contingent (Heavy / Informal)
+        self.assertEqual(by_eid["e3"]["financing"], "Not stated")
+        self.assertEqual(by_eid["e3"]["conditions"], "Light")
+        self.assertEqual(by_eid["e3"]["T1"], "Formal")
+        self.assertEqual(by_eid["e3"]["financing_persistent"], "Contingent")
+        self.assertEqual(by_eid["e3"]["conditions_fin_persist"], "Heavy")
+        self.assertEqual(by_eid["e3"]["T1_fin_persist"], "Informal")
+        # e4: Committed clears persistence
+        self.assertEqual(by_eid["e4"]["financing_persistent"], "Committed")
+        self.assertEqual(by_eid["e4"]["conditions_fin_persist"], "None")
+        self.assertEqual(by_eid["e4"]["T1_fin_persist"], "Formal")
+        # e8: post-reentry spell reset clears prior e5 Contingent
+        self.assertEqual(by_eid["e8"]["financing_persistent"], "Not stated")
+        self.assertEqual(by_eid["e8"]["conditions_fin_persist"], "None")
+        self.assertEqual(by_eid["e8"]["T1_fin_persist"], "Formal")
+
 
 if __name__ == "__main__":
     unittest.main()

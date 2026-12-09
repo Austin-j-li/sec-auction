@@ -161,6 +161,16 @@ SWITCHES: list[dict[str, Any]] = [
             "package": "package_low, package_high (lambda = 1 robustness, compared within one package_basis)",
         },
     },
+    {
+        "id": "financing_persistence",
+        "source": "Decision B.1 / Step 2 robustness",
+        "default": "contemporaneous",
+        "question": "Whether an earlier uncommitted/contingent financing disclosure persists across later silent revisions within an unbroken participation spell.",
+        "variants": {
+            "contemporaneous": "financing, conditions, T1 (baseline v1.4: strictly per-communication disclosure; silence stays Not stated)",
+            "persistent_contingent": "financing_persistent, conditions_fin_persist, T1_fin_persist (robustness: carries Contingent forward across Not stated revisions until Committed/Not needed or exit/re-entry)",
+        },
+    },
 ]
 
 
@@ -426,6 +436,9 @@ BID_COLUMNS: tuple[str, ...] = (
     "T2",
     "T1_T2",
     "T3",
+    "financing_persistent",
+    "conditions_fin_persist",
+    "T1_fin_persist",
     "live_lo",
     "live_hi",
     "live_point",
@@ -3026,6 +3039,7 @@ def derive_deal(
     # Track per-(proc_id, party_id) continuous-participation state
     active_markup: dict[tuple[str, str], bool] = {}
     in_def_neg_state: dict[tuple[str, str], bool] = {}
+    active_fin_contingent: dict[tuple[str, str], bool] = {}
     price_streak: dict[tuple[str, str], tuple[tuple[Any, ...], set[str]]] = {}
     previous_price_key: dict[tuple[str, str], tuple[Any, ...]] = {}
     seen_price_keys: dict[tuple[str, str], set[tuple[Any, ...]]] = defaultdict(set)
@@ -3054,6 +3068,7 @@ def derive_deal(
         key = (proc_id, pid)
         active_markup.pop(key, None)
         in_def_neg_state.pop(key, None)
+        active_fin_contingent.pop(key, None)
         price_streak.pop(key, None)
         previous_price_key.pop(key, None)
         seen_price_keys.pop(key, None)
@@ -3065,6 +3080,7 @@ def derive_deal(
         for d in (
             active_markup,
             in_def_neg_state,
+            active_fin_contingent,
             price_streak,
             previous_price_key,
             seen_price_keys,
@@ -3119,11 +3135,14 @@ def derive_deal(
             if action in NON_SPLIT_PROPAGATE_ACTIONS:
                 had_markup = any(active_markup.get((proc_id, f), False) for f in from_ids)
                 had_def_neg = any(in_def_neg_state.get((proc_id, f), False) for f in from_ids)
+                had_fin_cont = any(active_fin_contingent.get((proc_id, f), False) for f in from_ids)
                 for tid in to_ids:
                     if had_markup:
                         active_markup[(proc_id, tid)] = True
                     if had_def_neg:
                         in_def_neg_state[(proc_id, tid)] = True
+                    if had_fin_cont:
+                        active_fin_contingent[(proc_id, tid)] = True
                 if action == "rename" and len(from_ids) == 1 and len(to_ids) == 1:
                     src_k, dst_k = (proc_id, from_ids[0]), (proc_id, to_ids[0])
                     if src_k in price_streak:
@@ -3386,17 +3405,35 @@ def derive_deal(
             t0 = "Formal" if (basis_documents or basis_final_round or basis_definitive_neg) else "Informal"
             formality_excel = t0
 
-        # Conditions & H1-H3
+        # Conditions & H1-H3 (strictly per-communication baseline) + deterministic financing persistence switch
         cond = ev.get("conditions") or {}
         cond_level, h1, h2, h3 = derive_conditions(cond, t0=t0, is_cohort=is_cohort)
         heavy_triggers = "; ".join(
             tag for tag, flag in (("H1", h1), ("H2", h2), ("H3", h3)) if flag
         )
         dd_ex = spec.DUE_DILIGENCE_TO_EXCEL.get(cond.get("due_diligence", "not_stated"), "Not stated")
-        fin_ex = spec.FINANCING_TO_EXCEL.get(cond.get("financing", "not_stated"), "Not stated")
+        raw_fin = str(cond.get("financing", "not_stated"))
+        fin_ex = spec.FINANCING_TO_EXCEL.get(raw_fin, "Not stated")
         reg_ex = spec.REGULATORY_TO_EXCEL.get(cond.get("regulatory", "not_stated"), "Not stated")
         anti_ex = "Y" if cond.get("antitrust") is True else ""
         excl_ex = spec.EXCLUSIVITY_TO_EXCEL.get(cond.get("exclusivity", "not_stated"), "Not stated")
+
+        # Robustness switch: carry Contingent financing forward across silent revisions within an unbroken spell
+        if raw_fin == "contingent":
+            active_fin_contingent[(proc_id, pid)] = True
+            fin_persist_code = "contingent"
+        elif raw_fin in {"committed", "not_needed"}:
+            active_fin_contingent[(proc_id, pid)] = False
+            fin_persist_code = raw_fin
+        elif raw_fin == "not_stated" and active_fin_contingent.get((proc_id, pid), False):
+            fin_persist_code = "contingent"
+        else:
+            fin_persist_code = raw_fin
+        fin_persist_ex = spec.FINANCING_TO_EXCEL.get(fin_persist_code, "Not stated")
+        cond_fin_persist, _, _, _ = derive_conditions(
+            {**cond, "financing": fin_persist_code}, t0=t0, is_cohort=is_cohort
+        )
+        t1_fin_persist = reading(t0, cond_fin_persist != "Heavy")
 
         # All 6 Formality Readings (exact derive_analysis.py refinement semantics)
         t1 = reading(t0, cond_level != "Heavy")
@@ -3692,6 +3729,9 @@ def derive_deal(
             "T2": t2,
             "T1_T2": t1_t2,
             "T3": t3,
+            "financing_persistent": fin_persist_ex,
+            "conditions_fin_persist": cond_fin_persist,
+            "T1_fin_persist": t1_fin_persist,
             "live_lo": live_lo,
             "live_hi": live_hi,
             "live_point": live_pt,
