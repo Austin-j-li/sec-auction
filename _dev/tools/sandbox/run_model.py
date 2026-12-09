@@ -11,7 +11,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -34,7 +34,7 @@ from sandbox import agy_hook  # noqa: E402
 
 HOME_HOST = Path.home()
 SANDBOX_USER = os.environ.get("USER") or HOME_HOST.name or "sandbox"
-SANDBOX_HOME = Path("/home") / SANDBOX_USER
+SANDBOX_HOME = PurePosixPath("/home") / SANDBOX_USER
 WORK = SANDBOX_HOME / "work"
 RDSS_FILINGS = Path("/mnt/rdss/austin/data/sec-auction/sec_filings")
 INSTRUCTION_NAME = "SEC_Deal_Ledger_Extraction_Instruction.md"
@@ -110,9 +110,9 @@ CODEX_USAGE_LIMIT = "hit your usage limit"
 AGY_USAGE_LIMIT_MARKERS = ("quota_exhausted", "resource_exhausted", "model_quota_exhausted", "quota exceeded", "usage limit")
 MAX_CONTINUATIONS = 2  # Opus 5.5 or Gemini can end a turn with a progress report before saving the workbook
 SHEETS = schema.SHEETS
-CODEX_SANDBOX = Path("/opt/codex")
-CLAUDE_SANDBOX = Path("/opt/claude")
-AGY_SANDBOX = Path("/opt/agy")
+CODEX_SANDBOX = PurePosixPath("/opt/codex")
+CLAUDE_SANDBOX = PurePosixPath("/opt/claude")
+AGY_SANDBOX = PurePosixPath("/opt/agy")
 AGY_HOOK = BASE / "agy_hook.py"
 AGY_HOOK_SANDBOX = "/opt/sec-agy-hook.py"
 AGY_SETTINGS_SANDBOX = "/opt/sec-agy-settings.json"
@@ -126,7 +126,7 @@ AGY_SETTINGS = {
 }
 import openpyxl as _openpyxl
 PYLIB_HOST = Path(_openpyxl.__file__).resolve().parents[1]  # site-packages that holds openpyxl
-PYLIB = Path("/opt/pylib")
+PYLIB = PurePosixPath("/opt/pylib")
 REPORT_NAME = "checker_report.md"
 TIMEOUT_SECONDS = models.TIMEOUT_MINUTES_DEFAULT * 60
 TIMEOUT_BOUNDS = (models.TIMEOUT_MINUTES_BOUNDS[0] * 60, models.TIMEOUT_MINUTES_BOUNDS[1] * 60)
@@ -181,7 +181,7 @@ def sha256(path: Path) -> str:
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
 
@@ -522,7 +522,7 @@ def prepare(args: argparse.Namespace) -> None:
             f"and write extraction/revision_notes.md listing each finding, what you decided and why. "
             f"Work only from the instruction, the filing, the workbook and the findings."
         )
-    (run_dir / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
+    (run_dir / "prompt.txt").write_text(prompt + "\n", encoding="utf-8", newline="\n")
     metadata = {
         "prepared_at": now_iso(),
         "provider": args.provider,
@@ -641,8 +641,8 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
             }
         }
         settings_cfg = {**AGY_SETTINGS, "trustedWorkspaces": [work]}
-        (scratch / "agy-hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
-        (scratch / "agy-settings.json").write_text(json.dumps(settings_cfg, indent=2) + "\n", encoding="utf-8")
+        (scratch / "agy-hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (scratch / "agy-settings.json").write_text(json.dumps(settings_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
         command += [
             "--ro-bind", str(AGY_BIN), str(AGY_SANDBOX),
             "--ro-bind", str(AGY_HOOK), AGY_HOOK_SANDBOX,
@@ -702,7 +702,7 @@ class AllowlistProxy:
             threading.Thread(target=self._serve, args=(client,), daemon=True).start()
 
     def _record(self, request: str, allowed: bool) -> None:
-        with self.lock, self.log.open("a", encoding="utf-8") as stream:
+        with self.lock, self.log.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps({"at": now_iso(), "request": request[:200], "allowed": allowed}) + "\n")
 
     def _refuse(self, client: socket.socket, status: bytes) -> None:

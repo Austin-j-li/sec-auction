@@ -14,6 +14,7 @@ import ast
 import csv
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -59,10 +60,49 @@ def _check_syntax(root: Path, errors: list[str]) -> dict[str, Any]:
             errors.append(f"syntax.python: {path.relative_to(root)}:{exc.lineno}: {exc.msg}")
 
     release_sh = root / "_dev/tools/cockpit/deploy/release.sh"
+    bash_status = "missing"
+    bash_note: str | None = None
     if release_sh.is_file():
-        res = subprocess.run(["bash", "-n", str(release_sh)], capture_output=True, text=True)
-        if res.returncode != 0:
-            errors.append(f"syntax.bash: release.sh failed bash -n: {res.stderr.strip()}")
+        bash_bin = shutil.which("bash")
+        if os.name == "nt":
+            rel_release = release_sh.relative_to(root).as_posix()
+            usable = False
+            if bash_bin:
+                try:
+                    probe = subprocess.run(
+                        [bash_bin, "-c", f'test -f "{rel_release}"'],
+                        cwd=str(root),
+                        capture_output=True,
+                        text=True,
+                    )
+                    usable = probe.returncode == 0
+                except OSError:
+                    usable = False
+            if not usable:
+                bash_status = "skipped"
+                bash_note = "bash -n release.sh skipped on Windows (bash absent)"
+            else:
+                res = subprocess.run(
+                    [bash_bin, "-n", rel_release],
+                    cwd=str(root),
+                    capture_output=True,
+                    text=True,
+                )
+                if res.returncode != 0:
+                    errors.append(f"syntax.bash: release.sh failed bash -n: {res.stderr.strip()}")
+                    bash_status = "failed"
+                else:
+                    bash_status = "ok"
+        else:
+            if not bash_bin:
+                errors.append("syntax.bash: bash is required on POSIX to check release.sh")
+            else:
+                res = subprocess.run([bash_bin, "-n", str(release_sh)], capture_output=True, text=True)
+                if res.returncode != 0:
+                    errors.append(f"syntax.bash: release.sh failed bash -n: {res.stderr.strip()}")
+                    bash_status = "failed"
+                else:
+                    bash_status = "ok"
     else:
         errors.append("syntax.bash: _dev/tools/cockpit/deploy/release.sh is missing")
 
@@ -92,7 +132,14 @@ def _check_syntax(root: Path, errors: list[str]) -> dict[str, Any]:
             errors.append(f"syntax.frontend: JS/JSX parse failed: {res.stderr.strip()}")
         else:
             fe_checked = int(res.stdout.strip() or "0")
-    return {"python_files": len(py_files), "frontend_files_parsed": fe_checked}
+    out: dict[str, Any] = {
+        "python_files": len(py_files),
+        "bash_syntax": bash_status,
+        "frontend_files_parsed": fe_checked,
+    }
+    if bash_note:
+        out["bash_note"] = bash_note
+    return out
 
 
 def _check_data_manifests(root: Path, errors: list[str]) -> dict[str, Any]:
@@ -464,11 +511,13 @@ def main(argv: list[str] | None = None) -> int:
     else:
         status = "OK" if result["ok"] else f"FAILED ({len(result['errors'])} error(s))"
         s = result["summary"]
+        note = f" ({s['bash_note']})" if s.get("bash_note") else ""
         print(
             f"repo_check: {status} "
-            f"[py={s.get('python_files', 0)}, fe={s.get('frontend_files_parsed', 0)}, "
+            f"[py={s.get('python_files', 0)}, bash={s.get('bash_syntax', 'unknown')}, "
+            f"fe={s.get('frontend_files_parsed', 0)}, "
             f"filings={s.get('manifest_filings', 0)}, seed={s.get('seed_deals', 0)}, "
-            f"md_links={s.get('md_links_checked', 0)}]"
+            f"md_links={s.get('md_links_checked', 0)}]{note}"
         )
         for err in result["errors"]:
             print(f"  ERROR: {err}", file=sys.stderr)

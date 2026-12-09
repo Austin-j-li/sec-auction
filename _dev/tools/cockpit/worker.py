@@ -21,7 +21,6 @@ import datetime as dt
 import hashlib
 import json
 import os
-import pty
 import re
 import select
 import shutil
@@ -31,12 +30,17 @@ import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
-import fcntl
 from pathlib import Path
 from typing import Any
+
+if os.name != "nt":
+    import fcntl
+    import pty
+    import termios
+else:
+    fcntl = pty = termios = None  # type: ignore[assignment]
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
