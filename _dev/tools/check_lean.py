@@ -209,7 +209,9 @@ def parse_quote_and_page(value: Any) -> tuple[str, str] | None:
 
 
 def starts_with_canonical(value: Any, allowed: set[str]) -> bool:
-    cleaned = normalize_contiguous(value)
+    cleaned = text(value)
+    if not cleaned:
+        return False
     folded = cleaned.casefold()
     return any(
         folded == label.casefold()
@@ -227,7 +229,7 @@ def parse_flag_ids(value: Any) -> set[str] | None:
 
     if is_blank(value):
         return set()
-    cleaned = normalize_contiguous(value)
+    cleaned = text(value)
     ids = REVIEW_ID_RE.findall(cleaned)
     remainder = REVIEW_ID_RE.sub("", cleaned)
     remainder = re.sub(r"\band\b", "", remainder, flags=re.IGNORECASE)
@@ -253,6 +255,19 @@ def nonempty_rows(ws: Any, width: int) -> list[int]:
     ]
 
 
+_MAX_ROW_REF = 999
+_MAX_ROW_SPAN = 500
+_RANGE_TAIL_RE = re.compile(r"^\s*(?:$|[,;).:\]]|(?:and|or)\s+#?\s*\d+)", re.IGNORECASE)
+
+
+def _valid_row_range(start: int, end: int, *, has_second_hash: bool = False) -> bool:
+    if start <= 0 or end < start or (end - start) > _MAX_ROW_SPAN:
+        return False
+    if not has_second_hash and end > _MAX_ROW_REF:
+        return False
+    return True
+
+
 def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
     """Return explicit ledger row references and whether the syntax was parseable.
 
@@ -264,11 +279,15 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
 
     if is_blank(value):
         return set(), False
-    cleaned = normalize_contiguous(value)
+    cleaned = text(value)
     hash_refs = {int(number) for number in re.findall(r"#\s*(\d+)", cleaned)}
-    for start, end in re.findall(r"#\s*(\d+)\s*-\s*#?\s*(\d+)", cleaned):
-        lo, hi = sorted((int(start), int(end)))
-        hash_refs.update(range(lo, hi + 1))
+    for match in re.finditer(r"#\s*(\d+)(\s*-\s*)(#?)\s*(\d+)(?![\w./%-])", cleaned):
+        start, sep, hash2, end = int(match.group(1)), match.group(2), match.group(3), int(match.group(4))
+        if not _valid_row_range(start, end, has_second_hash=bool(hash2)):
+            continue
+        if not hash2 and " " in sep and not _RANGE_TAIL_RE.match(cleaned[match.end():]):
+            continue
+        hash_refs.update(range(start, end + 1))
     if "#" in cleaned:
         return hash_refs, bool(hash_refs)
 
@@ -278,14 +297,24 @@ def parse_affected_rows(value: Any) -> tuple[set[int], bool]:
         stripped = re.sub(r"(?i)^\s*rows?\s*:?\s*", "", segment).strip()
         if not re.fullmatch(r"\d+(?:\s*-\s*\d+)?(?:\s*,\s*\d+(?:\s*-\s*\d+)?)*", stripped):
             continue
-        parsed = True
+        seg_refs: set[int] = set()
+        seg_valid = True
         for token in re.split(r"\s*,\s*", stripped):
             if "-" in token:
                 start, end = (int(part.strip()) for part in token.split("-", 1))
-                lo, hi = sorted((start, end))
-                refs.update(range(lo, hi + 1))
+                if not _valid_row_range(start, end):
+                    seg_valid = False
+                    break
+                seg_refs.update(range(start, end + 1))
             else:
-                refs.add(int(token))
+                num = int(token)
+                if num <= 0 or num > _MAX_ROW_REF:
+                    seg_valid = False
+                    break
+                seg_refs.add(num)
+        if seg_valid:
+            parsed = True
+            refs.update(seg_refs)
     return refs, parsed
 
 
@@ -464,9 +493,9 @@ class LeanChecker:
         elif isinstance(stock, (int, float)):
             stock_ok = math.isfinite(float(stock)) and 0 <= float(stock) <= 100
         elif isinstance(stock, str):
-            text = stock.strip()
-            match = STOCK_RANGE_RE.fullmatch(text)
-            if text in STOCK_CODES:
+            stock_text = stock.strip()
+            match = STOCK_RANGE_RE.fullmatch(stock_text)
+            if stock_text in STOCK_CODES:
                 stock_ok = True
             elif match:
                 issue("error", "controlled.stock_pct", f"Stock % {stock!r} is a range; a stated range is Part stock, "
@@ -474,7 +503,7 @@ class LeanChecker:
                 reported = True
             else:
                 try:
-                    float(text)
+                    float(stock_text)
                 except ValueError:
                     pass
                 else:
@@ -528,7 +557,7 @@ class LeanChecker:
 
         level = record["Conditions"]
         diligence, financing, regulatory = record["Due diligence"], record["Financing"], record["Regulatory"]
-        note = normalize_contiguous(record["Note"]) if not is_blank(record["Note"]) else ""
+        note = text(record["Note"])
         after_same = SAME_AS_RE.sub("", note, count=1)
         stated_heavy_trigger = bool(HEAVY_TRIGGER_RE.search(after_same))
         if financing == "Contingent" and level in CONDITIONS and level != "Heavy":
@@ -655,7 +684,7 @@ class LeanChecker:
             for summary_row in nonempty_rows(summary, len(ROUND_COLUMNS)):
                 outcome = summary.cell(summary_row, outcome_column).value
                 if not is_blank(outcome) and "Extended (late bid accepted)" in [
-                        part.strip() for part in normalize_contiguous(outcome).split(";")]:
+                        part.strip() for part in text(outcome).split(";")]:
                     late_bid_rounds.add((as_integer(summary.cell(summary_row, 1).value),
                                          as_integer(summary.cell(summary_row, 2).value)))
 
@@ -1501,14 +1530,11 @@ class LeanChecker:
                     column="Finality",
                 )
 
-            due_dates = normalize_contiguous(values["Due dates"])
-            outcome = (
-                "" if is_blank(values["Deadline outcome"])
-                else normalize_contiguous(values["Deadline outcome"])
-            )
+            due_dates = text(values["Due dates"])
+            outcome = text(values["Deadline outcome"])
             deadline_count = ledger["deadlines"].get(key, 0)
             if outcome == "No deadline stated":
-                if not none_stated(due_dates):
+                if due_dates and not none_stated(due_dates):
                     self.add(
                         "error",
                         "rounds.no_deadline_pair",
@@ -1835,7 +1861,7 @@ class LeanChecker:
                 row=self._fact_row(rows, ws, "Initiation"),
                 column="Value",
             )
-        elif starts_with_canonical(initiation, {"activist-influenced"}):
+        elif not is_blank(initiation) and starts_with_canonical(initiation, {"activist-influenced"}):
             ledger_rows = [record for record in ledger.get("records", []) if as_integer(record.get("Process")) == 1]
             first_target = first_target_step(ledger_rows)
             if not any(i < first_target and record.get("Event") == "Activist"
@@ -1869,7 +1895,7 @@ class LeanChecker:
                 column="Value",
             )
         whole_company_field = next((field for field in WHOLE_COMPANY_FIELDS if field in values), None)
-        whole_company = normalize_contiguous(values.get(whole_company_field)) if whole_company_field else ""
+        whole_company = text(values.get(whole_company_field)) if whole_company_field else ""
         if whole_company and not starts_with_canonical(whole_company, {"Yes", "No"}):
             self.add(
                 "error",
