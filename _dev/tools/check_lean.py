@@ -572,6 +572,10 @@ class LeanChecker:
                          and diligence in {"Complete", "Not stated"}
                          and financing in {"Committed", "Not needed", "Not stated"}
                          and regulatory in {"No concern", "Not stated"})
+        silent_formal_reg_light = (record["Formality"] == "Formal"
+                                   and diligence in {"Complete", "Not stated"}
+                                   and financing in {"Committed", "Not needed", "Not stated"}
+                                   and regulatory == "Concern")
         if level == "None" and (not (fully_supported or silent_formal) or record["Exclusivity"] == "Required"):
             issue(
                 "error",
@@ -592,12 +596,25 @@ class LeanChecker:
                 f"{record['Formality']!r}, {diligence!r}, {financing!r}, {regulatory!r}, {record['Exclusivity']!r}.",
                 "Conditions",
             )
-        if level == "Light" and diligence not in {"Complete", "Incomplete"} and record["Exclusivity"] != "Required":
+        if (level == "Unclear" and silent_formal_reg_light and record["Exclusivity"] != "Required"
+                and not stated_heavy_trigger and not is_cohort(record)):
+            # Section 6 steps an otherwise clean silent Formal bid with Regulatory Concern down one notch to Light.
+            issue(
+                "warning",
+                "conditions.light_expected",
+                "Conditions is Unclear, but Section 6 gives Light: a Formal bid meeting every None test except "
+                "Regulatory Concern lands in Light so Regulatory Concern does not push clean Formal bids into Unclear; found "
+                f"{record['Formality']!r}, {diligence!r}, {financing!r}, {regulatory!r}, {record['Exclusivity']!r}.",
+                "Conditions",
+            )
+        if (level == "Light" and diligence not in {"Complete", "Incomplete"}
+                and record["Exclusivity"] != "Required" and not silent_formal_reg_light):
             # A warning: Section 6's "only documentation remains" route can be read with diligence Not stated.
             issue(
                 "warning",
                 "conditions.light_support",
-                f"Conditions Light needs Due diligence Complete or Incomplete (Section 6); found {diligence!r}.",
+                "Conditions Light needs Due diligence Complete or Incomplete, Exclusivity Required, or a silent Formal bid "
+                f"with Regulatory Concern (Section 6); found {diligence!r}.",
                 "Conditions",
             )
         if record["Exclusivity"] == "Required" and level == "Unclear" and not is_cohort(record):
