@@ -42,6 +42,7 @@ import derive_analysis  # noqa: E402
 import review_list  # noqa: E402
 import schema as excel_schema  # noqa: E402
 from ledger import derive as ledger_derive  # noqa: E402
+from ledger import project as ledger_project  # noqa: E402
 from ledger import spec as ledger_spec  # noqa: E402
 from ledger import validate as ledger_validate  # noqa: E402
 
@@ -963,6 +964,8 @@ def _normalize_from_json_derived(
     pass1_valid = bool(final_valid and not repair_attempted and (_to_int(repair_info.get("pass1_mechanical_errors")) in (None, 0)))
 
     high_flags = sum(1 for af in derived.audit_flags if af.get("priority") == "high")
+    wb_proj = ledger_project.build_workbook_dict(derived)
+    high_rev = len(review_list.build_review_list(wb_proj, high_only=True))
     q_count = len(derived.questions)
     cost_usd = _to_float((receipt or {}).get("cost_usd"))
     elapsed_s = _to_float((status_doc or {}).get("elapsed_seconds"))
@@ -992,9 +995,12 @@ def _normalize_from_json_derived(
             **intrinsic,
         },
         "operational_cell": {
-            "high_priority_review_items": high_flags + q_count + mech_errors,
+            "high_priority_review_items": high_rev + q_count + mech_errors,
+            "review_list_high_items": high_rev,
             "questions_count": q_count,
             "high_audit_flags": high_flags,
+            "mechanical_errors": mech_errors,
+            "review_metric_harmonized": True,
             "cost_usd": cost_usd,
             "elapsed_seconds": elapsed_s,
             "repaired": repaired_once,
@@ -1255,8 +1261,11 @@ def _normalize_from_xlsx(
         },
         "operational_cell": {
             "high_priority_review_items": high_rev + q_count + checker_errors,
+            "review_list_high_items": high_rev,
             "questions_count": q_count,
             "high_audit_flags": high_rev,
+            "mechanical_errors": checker_errors,
+            "review_metric_harmonized": True,
             "cost_usd": _to_float((receipt or {}).get("cost_usd")),
             "elapsed_seconds": _to_float((status_doc or {}).get("elapsed_seconds")),
             "repaired": False,
@@ -1601,8 +1610,11 @@ def _normalize_from_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
         },
         "operational_cell": {
             "high_priority_review_items": high_flags + q_count,
+            "review_list_high_items": None,
             "questions_count": q_count,
             "high_audit_flags": high_flags,
+            "mechanical_errors": 0,
+            "review_metric_harmonized": False,
             "cost_usd": None,
             "elapsed_seconds": None,
             "repaired": False,
@@ -2340,11 +2352,18 @@ def _compare_deal_pair(
 
 def _prf(tp: int, n_left: int, n_right: int) -> dict[str, Any]:
     if n_left == 0 and n_right == 0:
-        rec, prec, f1 = 1.0, 1.0, 1.0
-    else:
-        rec = (tp / n_left) if n_left > 0 else 1.0
-        prec = (tp / n_right) if n_right > 0 else 0.0
-        f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+        return {
+            "matched": 0,
+            "reference_count": 0,
+            "candidate_count": 0,
+            "recall": None,
+            "precision": None,
+            "f1": None,
+            "status": "insufficient_evidence",
+        }
+    rec = (tp / n_left) if n_left > 0 else 1.0
+    prec = (tp / n_right) if n_right > 0 else 0.0
+    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
     return {
         "matched": tp,
         "reference_count": n_left,
@@ -2352,10 +2371,11 @@ def _prf(tp: int, n_left: int, n_right: int) -> dict[str, Any]:
         "recall": round(rec, 6),
         "precision": round(prec, 6),
         "f1": round(f1, 6),
+        "status": "evaluated",
     }
 
 
-def _rate(num: int, den: int, *, empty_default: float = 1.0) -> float:
+def _rate(num: int, den: int, *, empty_default: float | None = 1.0) -> float | None:
     return round(num / den, 6) if den > 0 else empty_default
 
 
@@ -2377,17 +2397,21 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
         readings_out[r_name] = {
             "agree": ag,
             "compared": len(pairs),
-            "agreement": _rate(ag, len(pairs), empty_default=1.0),
+            "agreement": _rate(ag, len(pairs), empty_default=None),
             "kappa": cohens_kappa(pairs),
         }
 
     h_tp, h_fp, h_fn = tot["heavy_tp"], tot["heavy_fp"], tot["heavy_fn"]
     if (h_tp + h_fp + h_fn) == 0:
-        h_rec, h_prec, h_f1 = 1.0, 1.0, 1.0
+        h_rec: float | None = None
+        h_prec: float | None = None
+        h_f1: float | None = None
+        h_status = "insufficient_evidence"
     else:
-        h_rec = (h_tp / (h_tp + h_fn)) if (h_tp + h_fn) > 0 else 1.0
-        h_prec = (h_tp / (h_tp + h_fp)) if (h_tp + h_fp) > 0 else 0.0
-        h_f1 = (2.0 * h_prec * h_rec / (h_prec + h_rec)) if (h_prec + h_rec) > 0 else 0.0
+        h_rec = round(h_tp / (h_tp + h_fn), 6) if (h_tp + h_fn) > 0 else 1.0
+        h_prec = round(h_tp / (h_tp + h_fp), 6) if (h_tp + h_fp) > 0 else 0.0
+        h_f1 = round(2.0 * h_prec * h_rec / (h_prec + h_rec), 6) if (h_prec + h_rec) > 0 else 0.0
+        h_status = "evaluated"
 
     fu_stats = _prf(tot["fu_tp"], tot["fu_left"], tot["fu_right"])
     cvr_stats = _prf(tot["cvr_tp"], tot["cvr_left"], tot["cvr_right"])
@@ -2398,11 +2422,23 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
 
     l_rev = [dr["left_operational"]["high_priority_review_items"] for dr in deal_results]
     r_rev = [dr["right_operational"]["high_priority_review_items"] for dr in deal_results]
+    l_rl = [dr["left_operational"]["review_list_high_items"] for dr in deal_results if dr["left_operational"].get("review_list_high_items") is not None]
+    r_rl = [dr["right_operational"]["review_list_high_items"] for dr in deal_results if dr["right_operational"].get("review_list_high_items") is not None]
+    l_q = [dr["left_operational"]["questions_count"] for dr in deal_results]
+    r_q = [dr["right_operational"]["questions_count"] for dr in deal_results]
     l_cost = [dr["left_operational"]["cost_usd"] for dr in deal_results if dr["left_operational"]["cost_usd"] is not None]
     r_cost = [dr["right_operational"]["cost_usd"] for dr in deal_results if dr["right_operational"]["cost_usd"] is not None]
     l_lat = [dr["left_operational"]["elapsed_seconds"] for dr in deal_results if dr["left_operational"]["elapsed_seconds"] is not None]
     r_lat = [dr["right_operational"]["elapsed_seconds"] for dr in deal_results if dr["right_operational"]["elapsed_seconds"] is not None]
     r_rep = [1 if dr["right_operational"]["repaired"] else 0 for dr in deal_results]
+    rev_harmonized = bool(
+        deal_results
+        and all(
+            dr["left_operational"].get("review_metric_harmonized")
+            and dr["right_operational"].get("review_metric_harmonized")
+            for dr in deal_results
+        )
+    )
 
     return {
         "cohort": cohort_name,
@@ -2411,9 +2447,9 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
         "distinct_upfront_bids": _prf(tot["distinct_matched"], tot["distinct_left"], tot["distinct_right"]),
         "all_whole_company_bids": _prf(tot["all_bids_matched"], tot["all_bids_left"], tot["all_bids_right"]),
         "consideration": {
-            "all_cash_agreement": _rate(tot["all_cash_agree"], tot["all_cash_total"], empty_default=1.0),
+            "all_cash_agreement": _rate(tot["all_cash_agree"], tot["all_cash_total"], empty_default=None),
             "all_cash_compared": tot["all_cash_total"],
-            "stock_pct_agreement": _rate(tot["stock_agree"], tot["stock_total"], empty_default=1.0),
+            "stock_pct_agreement": _rate(tot["stock_agree"], tot["stock_total"], empty_default=None),
             "stock_pct_compared": tot["stock_total"],
             "cvr_detection": {
                 **cvr_stats,
@@ -2421,12 +2457,12 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
             },
         },
         "competition": {
-            "live_interval_overlap_rate": _rate(tot["live_overlap"], tot["live_total"], empty_default=1.0),
-            "live_exact_match_rate": _rate(tot["live_exact"], tot["live_total"], empty_default=1.0),
+            "live_interval_overlap_rate": _rate(tot["live_overlap"], tot["live_total"], empty_default=None),
+            "live_exact_match_rate": _rate(tot["live_exact"], tot["live_total"], empty_default=None),
             "live_compared": tot["live_total"],
             "cohort_double_count_rate": _rate(tot["cohort_excess_obs"], tot["cohort_obs_total"], empty_default=0.0),
             "cohort_observations": tot["cohort_obs_total"],
-            "winner_formal_buyer_type_agreement": _rate(tot["buyer_type_agree"], tot["buyer_type_total"], empty_default=1.0),
+            "winner_formal_buyer_type_agreement": _rate(tot["buyer_type_agree"], tot["buyer_type_total"], empty_default=None),
             "buyer_type_compared": tot["buyer_type_total"],
         },
         "formality_conditions": {
@@ -2443,22 +2479,23 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
                 "tp": h_tp,
                 "fp": h_fp,
                 "fn": h_fn,
-                "recall": round(h_rec, 6),
-                "precision": round(h_prec, 6),
-                "f1": round(h_f1, 6),
+                "recall": h_rec,
+                "precision": h_prec,
+                "f1": h_f1,
+                "status": h_status,
             },
             "formal_upgrade": fu_stats,
         },
         "architecture_deadlines": {
-            "process_count_match_rate": _rate(tot["process_match"], n_deals, empty_default=1.0),
+            "process_count_match_rate": _rate(tot["process_match"], n_deals, empty_default=None),
             "process_count_exact_deals": tot["process_match"],
             "process_misses": max(0, n_deals - tot["process_match"]),
-            "exact_round_count_match_rate": _rate(tot["exact_round_match"], n_deals, empty_default=1.0),
+            "exact_round_count_match_rate": _rate(tot["exact_round_match"], n_deals, empty_default=None),
             "exact_round_count_deals": tot["exact_round_match"],
             "round_count_misses": max(0, n_deals - tot["exact_round_match"]),
-            "binary_finality_agreement": _rate(tot["finality_agree"], tot["finality_total"], empty_default=1.0),
+            "binary_finality_agreement": _rate(tot["finality_agree"], tot["finality_total"], empty_default=None),
             "finality_rounds_compared": tot["finality_total"],
-            "deadline_class_agreement": _rate(tot["deadline_agree"], tot["deadline_total"], empty_default=1.0),
+            "deadline_class_agreement": _rate(tot["deadline_agree"], tot["deadline_total"], empty_default=None),
             "deadlines_compared": tot["deadline_total"],
         },
         "exits_selection": {
@@ -2467,15 +2504,21 @@ def _aggregate_cohort_deals(cohort_name: str, deal_results: list[dict[str, Any]]
             "unmatched_candidate_exits": tot["unmatched_exits_right"],
             "cross_actor_leakage_count": tot["cross_actor_leak"],
             "cross_actor_leakage_rate": leak_rate,
-            "inferred_exit_recall": _rate(tot["inferred_exits_recalled"], tot["inferred_exits_left"], empty_default=1.0),
+            "inferred_exit_recall": _rate(tot["inferred_exits_recalled"], tot["inferred_exits_left"], empty_default=None),
+            "inferred_exit_status": "evaluated" if tot["inferred_exits_left"] > 0 else "insufficient_evidence",
             "inferred_exits_reference": tot["inferred_exits_left"],
-            "c1_dropout_agreement": _rate(tot["c1_agree"], exit_den, empty_default=1.0 if total_exit_slots == 0 else 0.0),
-            "c2_censoring_agreement": _rate(tot["c2_agree"], exit_den, empty_default=1.0 if total_exit_slots == 0 else 0.0),
-            "c1_c2_coding_agreement": _rate(tot["c1_c2_agree"], exit_den, empty_default=1.0 if total_exit_slots == 0 else 0.0),
+            "c1_dropout_agreement": _rate(tot["c1_agree"], exit_den, empty_default=None if total_exit_slots == 0 else 0.0),
+            "c2_censoring_agreement": _rate(tot["c2_agree"], exit_den, empty_default=None if total_exit_slots == 0 else 0.0),
+            "c1_c2_coding_agreement": _rate(tot["c1_c2_agree"], exit_den, empty_default=None if total_exit_slots == 0 else 0.0),
         },
         "operational": {
+            "review_metric_harmonized": rev_harmonized,
             "reference_mean_high_priority_review_items": round(statistics.mean(l_rev), 3) if l_rev else None,
             "candidate_mean_high_priority_review_items": round(statistics.mean(r_rev), 3) if r_rev else None,
+            "reference_mean_review_list_high_items": round(statistics.mean(l_rl), 3) if l_rl else None,
+            "candidate_mean_review_list_high_items": round(statistics.mean(r_rl), 3) if r_rl else None,
+            "reference_mean_questions": round(statistics.mean(l_q), 3) if l_q else None,
+            "candidate_mean_questions": round(statistics.mean(r_q), 3) if r_q else None,
             "reference_mean_cost_usd": round(statistics.mean(l_cost), 4) if l_cost else None,
             "candidate_mean_cost_usd": round(statistics.mean(r_cost), 4) if r_cost else None,
             "reference_mean_latency_seconds": round(statistics.mean(l_lat), 2) if l_lat else None,
@@ -2555,8 +2598,10 @@ def _aggregate_arm_tier1(
 
 def _aggregate_arm_operational(arm_id: str, cells: list[dict[str, Any]], *, planned_cells: int | None = None) -> dict[str, Any]:
     revs = [c["operational_cell"]["high_priority_review_items"] for c in cells]
+    rls = [c["operational_cell"]["review_list_high_items"] for c in cells if c["operational_cell"].get("review_list_high_items") is not None]
     qs = [c["operational_cell"]["questions_count"] for c in cells]
     flags = [c["operational_cell"]["high_audit_flags"] for c in cells]
+    mechs = [c["operational_cell"].get("mechanical_errors", 0) for c in cells]
     costs = [c["operational_cell"]["cost_usd"] for c in cells if c["operational_cell"]["cost_usd"] is not None]
     lats = [c["operational_cell"]["elapsed_seconds"] for c in cells if c["operational_cell"]["elapsed_seconds"] is not None]
     reps = [1 if c["operational_cell"]["repaired"] else 0 for c in cells]
@@ -2565,8 +2610,10 @@ def _aggregate_arm_operational(arm_id: str, cells: list[dict[str, Any]], *, plan
         "planned_cells": planned_cells if planned_cells is not None else len(cells),
         "completed_cells": len(cells),
         "mean_high_priority_review_items": round(statistics.mean(revs), 3) if revs else None,
+        "mean_review_list_high_items": round(statistics.mean(rls), 3) if rls else None,
         "mean_questions": round(statistics.mean(qs), 3) if qs else None,
         "mean_high_audit_flags": round(statistics.mean(flags), 3) if flags else None,
+        "mean_mechanical_errors": round(statistics.mean(mechs), 3) if mechs else None,
         "mean_cost_usd": round(statistics.mean(costs), 4) if costs else None,
         "total_cost_usd": round(sum(costs), 4) if costs else None,
         "mean_latency_seconds": round(statistics.mean(lats), 2) if lats else None,
@@ -2741,7 +2788,7 @@ def _compute_alex_benchmark(
 # ---------------------------------------------------------------------------
 # Required Pure Helper 3: evaluate_gates (Tier 1, Tier 2, Arm B Spot-Check)
 # ---------------------------------------------------------------------------
-_VERDICT_RANK = {"GO": 0, "REFINE": 1, "REVERT": 2}
+_VERDICT_RANK = {"GO": 0, "INSUFFICIENT_EVIDENCE": 1, "REFINE": 2, "REVERT": 3}
 
 
 def _worst_verdict(verdicts: Iterable[str]) -> str:
@@ -2760,29 +2807,41 @@ def _evaluate_cohort_tier2(
 ) -> dict[str, Any]:
     deal_count = int(cm.get("deal_count") or 0)
     if deal_count == 0:
-        return {"active": False, "deal_count": 0, "verdict": "NOT_APPLICABLE", "domains": {}}
+        return {"active": False, "deal_count": 0, "verdict": "NOT_APPLICABLE", "domains": {}, "insufficient_evidence_metrics": []}
 
     domains: dict[str, dict[str, Any]] = {}
+    insufficient_metrics: list[str] = []
 
     # 1. Distinct Upfront Bids
     db = cm.get("distinct_upfront_bids") or {}
-    rec = float(db.get("recall") if db.get("recall") is not None else 1.0)
-    prec = float(db.get("precision") if db.get("precision") is not None else 1.0)
+    rec_raw = _to_float(db.get("recall"))
+    prec_raw = _to_float(db.get("precision"))
+    if rec_raw is None or prec_raw is None:
+        insufficient_metrics.append("distinct_upfront_bids")
+    rec = 1.0 if rec_raw is None else rec_raw
+    prec = 1.0 if prec_raw is None else prec_raw
     if rec < 0.90 or prec < 0.90 or (unseen_alex_bid_error_diff is not None and unseen_alex_bid_error_diff > 0.03 + 1e-9):
         v_bids = "REVERT"
     elif rec >= 0.95 and prec >= 0.95 and (unseen_alex_bid_error_diff is None or unseen_alex_bid_error_diff <= 1e-9):
         v_bids = "GO"
     else:
         v_bids = "REFINE"
-    domains["distinct_upfront_bids"] = {"verdict": v_bids, "recall": rec, "precision": prec}
+    domains["distinct_upfront_bids"] = {"verdict": v_bids, "recall": rec_raw, "precision": prec_raw}
 
     # 2. Stock % & CVRs
     cons = cm.get("consideration") or {}
-    ac = float(cons.get("all_cash_agreement") if cons.get("all_cash_agreement") is not None else 1.0)
-    sp = float(cons.get("stock_pct_agreement") if cons.get("stock_pct_agreement") is not None else 1.0)
+    ac_raw = _to_float(cons.get("all_cash_agreement"))
+    sp_raw = _to_float(cons.get("stock_pct_agreement"))
+    ac = 1.0 if ac_raw is None else ac_raw
+    sp = 1.0 if sp_raw is None else sp_raw
     cvr_d = cons.get("cvr_detection") or {}
-    cvr_rec = float(cvr_d.get("recall") if cvr_d.get("recall") is not None else 1.0)
-    cvr_prec = float(cvr_d.get("precision") if cvr_d.get("precision") is not None else 1.0)
+    cvr_rec_raw = _to_float(cvr_d.get("recall"))
+    cvr_prec_raw = _to_float(cvr_d.get("precision"))
+    cvr_status = str(cvr_d.get("status") or ("evaluated" if (cvr_rec_raw is not None and cvr_prec_raw is not None) else "insufficient_evidence"))
+    if cvr_status == "insufficient_evidence":
+        insufficient_metrics.append("cvr_detection")
+    cvr_rec = 1.0 if cvr_rec_raw is None else cvr_rec_raw
+    cvr_prec = 1.0 if cvr_prec_raw is None else cvr_prec_raw
     missed_unq = int(cvr_d.get("missed_unquantified_cvr_count") or 0)
     ref_cvr_n = int(cvr_d.get("reference_count") or 0)
     missed_total = max(0, ref_cvr_n - int(cvr_d.get("matched") or 0))
@@ -2796,18 +2855,22 @@ def _evaluate_cohort_tier2(
         v_cons = "REFINE"
     domains["consideration"] = {
         "verdict": v_cons,
-        "all_cash_agreement": ac,
-        "stock_pct_agreement": sp,
-        "cvr_recall": cvr_rec,
+        "all_cash_agreement": ac_raw,
+        "stock_pct_agreement": sp_raw,
+        "cvr_recall": cvr_rec_raw,
+        "cvr_status": cvr_status,
         "missed_unquantified_cvr_count": missed_unq,
     }
 
     # 3. Competition ([live_lo, live_hi], Cohort Double-Count, Buyer Types)
     comp = cm.get("competition") or {}
-    ov = float(comp.get("live_interval_overlap_rate") if comp.get("live_interval_overlap_rate") is not None else 1.0)
-    ex = float(comp.get("live_exact_match_rate") if comp.get("live_exact_match_rate") is not None else 1.0)
+    ov_raw = _to_float(comp.get("live_interval_overlap_rate"))
+    ex_raw = _to_float(comp.get("live_exact_match_rate"))
+    ov = 1.0 if ov_raw is None else ov_raw
+    ex = 1.0 if ex_raw is None else ex_raw
     dc = float(comp.get("cohort_double_count_rate") if comp.get("cohort_double_count_rate") is not None else 0.0)
-    bt = float(comp.get("winner_formal_buyer_type_agreement") if comp.get("winner_formal_buyer_type_agreement") is not None else 1.0)
+    bt_raw = _to_float(comp.get("winner_formal_buyer_type_agreement"))
+    bt = 1.0 if bt_raw is None else bt_raw
 
     if ov < 0.85 or dc > 0.10 + 1e-9:
         v_comp = "REVERT"
@@ -2817,20 +2880,32 @@ def _evaluate_cohort_tier2(
         v_comp = "REFINE"
     domains["competition"] = {
         "verdict": v_comp,
-        "live_interval_overlap_rate": ov,
-        "live_exact_match_rate": ex,
+        "live_interval_overlap_rate": ov_raw,
+        "live_exact_match_rate": ex_raw,
         "cohort_double_count_rate": dc,
-        "winner_formal_buyer_type_agreement": bt,
+        "winner_formal_buyer_type_agreement": bt_raw,
     }
 
     # 4. Formality & Conditions (T1, T1_T2, kappa, Heavy F1, formal_upgrade recall)
     fc = cm.get("formality_conditions") or {}
-    t1 = float(fc.get("T1_agreement") if fc.get("T1_agreement") is not None else 1.0)
-    t1_t2 = float(fc.get("T1_T2_agreement") if fc.get("T1_T2_agreement") is not None else 1.0)
+    t1_raw = _to_float(fc.get("T1_agreement"))
+    t1_t2_raw = _to_float(fc.get("T1_T2_agreement"))
+    t1 = 1.0 if t1_raw is None else t1_raw
+    t1_t2 = 1.0 if t1_t2_raw is None else t1_t2_raw
     k_t1 = fc.get("kappa_T1")
     k_t1_t2 = fc.get("kappa_T1_T2")
-    heavy_f1 = float((fc.get("heavy_conditions") or {}).get("f1", 1.0))
-    fu_rec = float((fc.get("formal_upgrade") or {}).get("recall", 1.0))
+    heavy_d = fc.get("heavy_conditions") or {}
+    heavy_f1_raw = _to_float(heavy_d.get("f1"))
+    heavy_status = str(heavy_d.get("status") or ("evaluated" if heavy_f1_raw is not None else "insufficient_evidence"))
+    if heavy_status == "insufficient_evidence":
+        insufficient_metrics.append("heavy_conditions")
+    heavy_f1 = 1.0 if heavy_f1_raw is None else heavy_f1_raw
+    fu_d = fc.get("formal_upgrade") or {}
+    fu_rec_raw = _to_float(fu_d.get("recall"))
+    fu_status = str(fu_d.get("status") or ("evaluated" if fu_rec_raw is not None else "insufficient_evidence"))
+    if fu_status == "insufficient_evidence":
+        insufficient_metrics.append("formal_upgrade")
+    fu_rec = 1.0 if fu_rec_raw is None else fu_rec_raw
 
     if (
         t1 < 0.80
@@ -2854,20 +2929,25 @@ def _evaluate_cohort_tier2(
         v_fc = "REFINE"
     domains["formality_conditions"] = {
         "verdict": v_fc,
-        "T1_agreement": t1,
-        "T1_T2_agreement": t1_t2,
+        "T1_agreement": t1_raw,
+        "T1_T2_agreement": t1_t2_raw,
         "kappa_T1": k_t1,
         "kappa_T1_T2": k_t1_t2,
-        "heavy_f1": heavy_f1,
-        "formal_upgrade_recall": fu_rec,
+        "heavy_f1": heavy_f1_raw,
+        "heavy_status": heavy_status,
+        "formal_upgrade_recall": fu_rec_raw,
+        "formal_upgrade_status": fu_status,
     }
 
     # 5. Architecture & Deadlines
     arch = cm.get("architecture_deadlines") or {}
     p_misses = int(arch.get("process_misses") if arch.get("process_misses") is not None else 0)
-    r_rate = float(arch.get("exact_round_count_match_rate") if arch.get("exact_round_count_match_rate") is not None else 1.0)
-    fin_ag = float(arch.get("binary_finality_agreement") if arch.get("binary_finality_agreement") is not None else 1.0)
-    dl_ag = float(arch.get("deadline_class_agreement") if arch.get("deadline_class_agreement") is not None else 1.0)
+    r_rate_raw = _to_float(arch.get("exact_round_count_match_rate"))
+    fin_ag_raw = _to_float(arch.get("binary_finality_agreement"))
+    dl_ag_raw = _to_float(arch.get("deadline_class_agreement"))
+    r_rate = 1.0 if r_rate_raw is None else r_rate_raw
+    fin_ag = 1.0 if fin_ag_raw is None else fin_ag_raw
+    dl_ag = 1.0 if dl_ag_raw is None else dl_ag_raw
 
     rounds_revert = (deal_count >= 2 and r_rate <= 0.5 + 1e-9) or (deal_count == 1 and r_rate == 0.0 and min(fin_ag, dl_ag) < 0.75)
     if p_misses >= 2 or rounds_revert or fin_ag < 0.75 or dl_ag < 0.75:
@@ -2879,16 +2959,21 @@ def _evaluate_cohort_tier2(
     domains["architecture_deadlines"] = {
         "verdict": v_arch,
         "process_misses": p_misses,
-        "exact_round_count_match_rate": r_rate,
-        "binary_finality_agreement": fin_ag,
-        "deadline_class_agreement": dl_ag,
+        "exact_round_count_match_rate": r_rate_raw,
+        "binary_finality_agreement": fin_ag_raw,
+        "deadline_class_agreement": dl_ag_raw,
     }
 
     # 6. Exits & Selection (Decision C)
     ex_s = cm.get("exits_selection") or {}
     leak = float(ex_s.get("cross_actor_leakage_rate") if ex_s.get("cross_actor_leakage_rate") is not None else 0.0)
-    inf_rec = float(ex_s.get("inferred_exit_recall") if ex_s.get("inferred_exit_recall") is not None else 1.0)
-    c1_c2 = float(ex_s.get("c1_c2_coding_agreement") if ex_s.get("c1_c2_coding_agreement") is not None else 1.0)
+    inf_rec_raw = _to_float(ex_s.get("inferred_exit_recall"))
+    inf_status = str(ex_s.get("inferred_exit_status") or ("evaluated" if inf_rec_raw is not None else "insufficient_evidence"))
+    if inf_status == "insufficient_evidence":
+        insufficient_metrics.append("inferred_exit_recall")
+    inf_rec = 1.0 if inf_rec_raw is None else inf_rec_raw
+    c1_c2_raw = _to_float(ex_s.get("c1_c2_coding_agreement"))
+    c1_c2 = 1.0 if c1_c2_raw is None else c1_c2_raw
 
     if leak > 0.10 + 1e-9 or inf_rec < 0.70:
         v_ex = "REVERT"
@@ -2899,11 +2984,12 @@ def _evaluate_cohort_tier2(
     domains["exits_selection"] = {
         "verdict": v_ex,
         "cross_actor_leakage_rate": leak,
-        "inferred_exit_recall": inf_rec,
-        "c1_c2_coding_agreement": c1_c2,
+        "inferred_exit_recall": inf_rec_raw,
+        "inferred_exit_status": inf_status,
+        "c1_c2_coding_agreement": c1_c2_raw,
     }
 
-    # 7. Operational Win
+    # 7. Operational Win (harmonized review burden + honest telemetry gate)
     op = cm.get("operational") or {}
     ref_rev = _to_float(op.get("reference_mean_high_priority_review_items"))
     cand_rev = _to_float(op.get("candidate_mean_high_priority_review_items"))
@@ -2925,18 +3011,24 @@ def _evaluate_cohort_tier2(
     if not rev_ok:
         v_op = "REVERT"
     elif not has_telemetry:
-        v_op = "GO" if rev_target_ok else "REFINE"
+        if audit_win and rev_target_ok:
+            v_op = "GO"
+        else:
+            v_op = "INSUFFICIENT_EVIDENCE"
+            insufficient_metrics.append("operational_telemetry")
     elif rev_target_ok and (cost_win or lat_win or audit_win):
         v_op = "GO"
     else:
         v_op = "REFINE"
     domains["operational"] = {
         "verdict": v_op,
+        "review_metric_harmonized": bool(op.get("review_metric_harmonized")),
         "reference_mean_high_priority_review_items": ref_rev,
         "candidate_mean_high_priority_review_items": cand_rev,
         "cost_reduction_20pct": cost_win if has_cost_pair else None,
         "latency_reduction_20pct": lat_win if has_lat_pair else None,
         "telemetry_available": has_telemetry,
+        "telemetry_status": "evaluated" if has_telemetry else "insufficient_evidence",
     }
 
     cohort_verdict = _worst_verdict(d["verdict"] for d in domains.values())
@@ -2945,6 +3037,7 @@ def _evaluate_cohort_tier2(
         "deal_count": deal_count,
         "verdict": cohort_verdict,
         "domains": domains,
+        "insufficient_evidence_metrics": insufficient_metrics,
     }
 
 
@@ -3320,6 +3413,8 @@ def _render_arm_comparison_markdown(report: dict[str, Any]) -> str:
 
     def _f_cvr(c: dict[str, Any]) -> str:
         cd = c["consideration"]["cvr_detection"]
+        if cd.get("status") == "insufficient_evidence" or cd.get("recall") is None:
+            return "insufficient evidence (n=0)"
         return f"{_fmt_pct(cd['recall'])} / {_fmt_pct(cd['precision'])}"
 
     def _f_live(c: dict[str, Any]) -> str:
@@ -3344,7 +3439,9 @@ def _render_arm_comparison_markdown(report: dict[str, Any]) -> str:
 
     def _f_heavy_fu(c: dict[str, Any]) -> str:
         fc = c["formality_conditions"]
-        return f"{_fmt_pct(fc['heavy_conditions']['f1'])} / {_fmt_pct(fc['formal_upgrade']['recall'])}"
+        h_str = "insuff. (n=0)" if fc["heavy_conditions"].get("f1") is None else _fmt_pct(fc["heavy_conditions"]["f1"])
+        fu_str = "insuff. (n=0)" if fc["formal_upgrade"].get("recall") is None else _fmt_pct(fc["formal_upgrade"]["recall"])
+        return f"{h_str} / {fu_str}"
 
     def _f_arch(c: dict[str, Any]) -> str:
         ar = c["architecture_deadlines"]
@@ -3356,21 +3453,30 @@ def _render_arm_comparison_markdown(report: dict[str, Any]) -> str:
 
     def _f_exits(c: dict[str, Any]) -> str:
         ex = c["exits_selection"]
+        inf_str = "insuff. (n=0)" if ex.get("inferred_exit_recall") is None else _fmt_pct(ex["inferred_exit_recall"])
         return (
             f"{_fmt_pct(ex['cross_actor_leakage_rate'])} / "
-            f"{_fmt_pct(ex['inferred_exit_recall'])} / "
+            f"{inf_str} / "
             f"{_fmt_pct(ex['c1_c2_coding_agreement'])}"
         )
 
     def _f_rev(c: dict[str, Any]) -> str:
         op = c["operational"]
+        tag = " [harmonized]" if op.get("review_metric_harmonized") else ""
         return (
             f"{_fmt_num(op['candidate_mean_high_priority_review_items'], 1)} vs "
-            f"{_fmt_num(op['reference_mean_high_priority_review_items'], 1)}"
+            f"{_fmt_num(op['reference_mean_high_priority_review_items'], 1)}{tag}"
         )
 
     def _f_cost_lat(c: dict[str, Any]) -> str:
         op = c["operational"]
+        if (
+            op["candidate_mean_cost_usd"] is None
+            and op["reference_mean_cost_usd"] is None
+            and op["candidate_mean_latency_seconds"] is None
+            and op["reference_mean_latency_seconds"] is None
+        ):
+            return "insufficient evidence (no telemetry)"
         c_cost = _fmt_num(op["candidate_mean_cost_usd"], 2, prefix="$")
         c_lat = _fmt_num(op["candidate_mean_latency_seconds"], 0, suffix="s")
         r_cost = _fmt_num(op["reference_mean_cost_usd"], 2, prefix="$")

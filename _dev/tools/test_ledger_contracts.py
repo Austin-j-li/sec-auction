@@ -29,6 +29,7 @@ import copy
 import csv
 import datetime as dt
 import gzip
+import hashlib
 import io
 import json
 import sqlite3
@@ -2505,6 +2506,227 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
             self.assertIn("invalid model", joined)
             self.assertIn("invalid output_format", joined)
             self.assertIn("instruction_path does not exist", joined)
+
+    def test_step1_audit_regressions_auction_screen_exits_partial_cvr_returns_and_scorecard(self) -> None:
+        # 1. Auction screen uses supported lower bound ONLY (nearly 10 -> lo=1 -> Not met; live_point=9 preserved)
+        doc_nearly = _base_ledger(
+            slug="nearly-ten-nda",
+            acquirer_id=None,
+            signed_date=None,
+            parties=[
+                {"id": "c1", "name": "Nearly 10 financial parties", "role": "cohort", "bidder_type": "financial"},
+            ],
+            rounds=[{
+                "id": "r1",
+                "process_id": "p1",
+                "round_num": 1,
+                "opening_trigger": "competitive_outreach",
+                "finality": "not_final",
+                "how_opened_note": "Outreach.",
+                "how_ended_note": "Ended.",
+            }],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-01-05", round_id="r1"),
+                _ev(
+                    "e2",
+                    "nda_signed",
+                    "c1",
+                    "2014-01-10",
+                    round_id="r1",
+                    count={"kind": "nearly", "n": 10, "raw_phrase": "nearly ten parties"},
+                ),
+            ],
+        )
+        d_nearly = ledger_derive.derive_deal(doc_nearly, slug="nearly-ten-nda")
+        self.assertEqual(d_nearly.processes[0]["auction_met"], 0)
+        self.assertEqual(d_nearly.processes[0]["auction_status"], "Not met")
+        self.assertEqual(d_nearly.processes[0]["auction_count_lo"], 1)
+        self.assertEqual(d_nearly.processes[0]["auction_count_hi"], 9)
+        e2_part = next(p for p in d_nearly.participation if p["event_id"] == "e2")
+        self.assertEqual(e2_part["live_point"], 9)
+        self.assertTrue(any(af["code"] == "auction_screen.uncertain_bound" for af in d_nearly.audit_flags))
+
+        # 2. Earliest-event exit attribution (later withdrawal superseded by earlier P1 exclusion & P3 deadline)
+        #    + silence after unsolicited bid does NOT trigger never-left undo!
+        doc_exit = _base_ledger(
+            slug="earliest-exit-audit",
+            acquirer_id="b1",
+            signed_date="2014-05-01",
+            parties=[
+                {"id": "b1", "name": "Bidder 1", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b2", "name": "Bidder 2", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b3", "name": "Bidder 3", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b4", "name": "Bidder 4", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b5", "name": "Bidder 5", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[
+                {
+                    "id": "r1",
+                    "process_id": "p1",
+                    "round_num": 1,
+                    "opening_trigger": "competitive_outreach",
+                    "finality": "not_final",
+                    "how_opened_note": "Round 1.",
+                    "how_ended_note": "Deadline reached.",
+                },
+                {
+                    "id": "r2",
+                    "process_id": "p1",
+                    "round_num": 2,
+                    "opening_trigger": "stage_admission",
+                    "finality": "announced_final",
+                    "how_opened_note": "Round 2 invites b1 only.",
+                    "how_ended_note": "Signed.",
+                },
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1", sets_due_date="2014-03-15"),
+                _ev("e2", "nda_signed", "b1", "2014-03-02", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2014-03-02", round_id="r1"),
+                _ev("e4", "nda_signed", "b3", "2014-03-02", round_id="r1"),
+                _ev("e5", "nda_signed", "b4", "2014-03-02", round_id="r1"),
+                _ev("e6", "nda_signed", "b5", "2014-03-02", round_id="r1"),
+                # b1, b3, b4 bid in Round 1; b2 misses March 15 deadline and withdraws March 18; b5 withdraws ON March 15
+                _ev("e7", "bid", "b1", "2014-03-15", round_id="r1", upfront={"kind": "point", "val": 20.0}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "incomplete", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e8", "bid", "b3", "2014-03-15", round_id="r1", upfront={"kind": "point", "val": 19.0}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "incomplete", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e9", "bid", "b4", "2014-03-15", round_id="r1", upfront={"kind": "point", "val": 18.5}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "incomplete", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e10", "deadline", "target", "2014-03-15", round_id="r1", deadline_outcome="enforced"),
+                _ev("e11", "withdrew", "b5", "2014-03-15", round_id="r1", exit_reason="value_below_market", note="Explicit withdrawal on due date."),
+                _ev("e12", "withdrew", "b2", "2014-03-18", round_id="r1", exit_reason="other_stated", note="Internal priorities."),
+                # Round 2 invites ONLY b1; b3 later withdraws March 28; b4 sends unsolicited bid March 29 followed by silence
+                _ev("e13", "round_opened", "target", "2014-03-25", round_id="r2", invited_party_ids=["b1"]),
+                _ev("e14", "withdrew", "b3", "2014-03-28", round_id="r2", exit_reason="lower_than_rivals", note="Notified banker."),
+                _ev("e15", "bid", "b4", "2014-03-29", round_id="r2", uninvited=True, upfront={"kind": "point", "val": 19.5}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "incomplete", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e16", "merger_agreement_signed", "b1", "2014-05-01", round_id="r2"),
+            ],
+            questions=[{
+                "id": "q1",
+                "kind": "substantive",
+                "question": "Should b2 exit on March 15 or March 18?",
+                "recommended_answer": "March 15 missed deadline.",
+                "rationale": "Missed Round 1 due date before March 18 call.",
+                "pages": ["p. 10"],
+                "event_ids": ["e12"],
+                "impact": "Exit date.",
+            }],
+        )
+        d_exit = ledger_derive.derive_deal(doc_exit, slug="earliest-exit-audit")
+        exits_by_pid = {
+            p["party_id"]: p for p in d_exit.participation if p["event_type"] in ledger_spec.EXIT_EVENT_TYPES
+        }
+        # b2: missed March 15 deadline supersedes March 18 withdrawal, preserving exit_reason + single exit
+        self.assertEqual(exits_by_pid["b2"]["event_type"], "did_not_submit")
+        self.assertEqual(exits_by_pid["b2"]["sort_date"], "2014-03-15")
+        self.assertEqual(exits_by_pid["b2"]["exit_reason"], "Other stated reason")
+        self.assertEqual(sum(1 for p in d_exit.participation if p["party_id"] == "b2" and p["event_type"] in ledger_spec.EXIT_EVENT_TYPES), 1)
+        # Question referencing superseded e12 resolves cleanly to anchored row
+        self.assertTrue(d_exit.questions[0]["rows_affected"].startswith("#"))
+        # b5: same-day explicit withdrawal on deadline day stays explicit withdrew
+        self.assertEqual(exits_by_pid["b5"]["event_type"], "withdrew")
+        self.assertEqual(exits_by_pid["b5"]["inferred"], "")
+        # b3: earlier March 25 Round 2 exclusion supersedes March 28 withdrawal -> target exclusion, preserving reason
+        self.assertEqual(exits_by_pid["b3"]["event_type"], "dropped_by_target")
+        self.assertEqual(exits_by_pid["b3"]["exit_actor"], "target")
+        self.assertEqual(exits_by_pid["b3"]["sort_date"], "2014-03-25")
+        self.assertEqual(exits_by_pid["b3"]["exit_reason"], "Lower offer than rivals")
+        # b4: silence after unsolicited bid does NOT reverse March 25 dropped_by_target
+        self.assertEqual(exits_by_pid["b4"]["event_type"], "dropped_by_target")
+        self.assertEqual(exits_by_pid["b4"]["sort_date"], "2014-03-25")
+
+        # 3. Partial-group CVR does NOT mark CVR/earnout='Y' or inflate group price floor, AND fresh $40->$42->$40 keeps returns_to_older_price=0
+        doc_cvr_ret = _base_ledger(
+            slug="partial-cvr-and-price-return",
+            acquirer_id="b1",
+            signed_date="2014-06-01",
+            parties=[
+                {"id": "c1", "name": "3 financial bidders", "role": "cohort", "bidder_type": "financial"},
+                {"id": "b1", "name": "Bidder 1", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[{
+                "id": "r1",
+                "process_id": "p1",
+                "round_num": 1,
+                "opening_trigger": "competitive_outreach",
+                "finality": "not_final",
+                "how_opened_note": "Round 1.",
+                "how_ended_note": "Signed.",
+            }],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-04-01", round_id="r1"),
+                _ev("e2", "nda_signed", "c1", "2014-04-02", round_id="r1", count={"kind": "exact", "n": 3}),
+                _ev(
+                    "e3",
+                    "bid",
+                    "c1",
+                    "2014-04-10",
+                    round_id="r1",
+                    count={"kind": "exact", "n": 3},
+                    upfront={"kind": "range", "lo": 10.0, "hi": 12.0},
+                    cvr={"max_value": 2.0, "terms": "one bidder included $2.00 CVR", "cohort_partial": True},
+                    stock={"kind": "exact", "pct": 0},
+                    conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                ),
+                _ev("e4", "bid", "b1", "2014-04-15", round_id="r1", from_cohort_id="c1", upfront={"kind": "point", "val": 40.0}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e5", "bid", "b1", "2014-04-20", round_id="r1", upfront={"kind": "point", "val": 42.0}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e6", "bid", "b1", "2014-04-25", round_id="r1", upfront={"kind": "point", "val": 40.0}, stock={"kind": "exact", "pct": 0}, conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"}),
+                _ev("e7", "merger_agreement_signed", "b1", "2014-06-01", round_id="r1"),
+            ],
+        )
+        d_cr = ledger_derive.derive_deal(doc_cvr_ret, slug="partial-cvr-and-price-return")
+        bids_cr = {b["event_id"]: b for b in d_cr.bids}
+        self.assertEqual(bids_cr["e3"]["cvr_earnout"], "")
+        self.assertIsNone(bids_cr["e3"]["cvr_value"])
+        self.assertEqual(bids_cr["e3"]["cvr_cohort_partial"], 1)
+        self.assertIsNone(bids_cr["e3"]["package_low"])
+        self.assertIsNone(bids_cr["e3"]["package_high"])
+        self.assertTrue(str(bids_cr["e3"]["package_basis"]).startswith("unresolved:"))
+        # Fresh $40 -> $42 -> $40 retains e6 as fresh revision with returns_to_older_price == 0 (matching derive_analysis.py)
+        self.assertEqual(bids_cr["e6"]["price_obs_terms__T1"], 1)
+        self.assertEqual(bids_cr["e6"]["returns_to_older_price"], 0)
+
+        # 4. Harmonized review items + insufficient_evidence on 0-example CVRs & missing telemetry + manifest filing sha256
+        with tempfile.TemporaryDirectory(prefix="sec-step1-reg-") as tmp:
+            root = Path(tmp)
+            stec_doc = _make_stec_roundtrip_ledger()
+            derived_stec = ledger_derive.derive_deal(stec_doc, slug="stec")
+            xlsx_a = ledger_project.project_xlsx(derived_stec, root / "arm_a.xlsx")
+            cell_dir = root / "runs" / "stec-arm_c-r1"
+            ext_dir = cell_dir / "extraction"
+            ext_dir.mkdir(parents=True)
+            json_c = _write_json_lf(ext_dir / "stec.json", stec_doc)
+            expected_sha = hashlib.sha256(STEC_FILING.read_bytes()).hexdigest()
+            _write_json_lf(cell_dir / "receipt.json", {
+                "cell": {
+                    "deal": "stec",
+                    "filing": STEC_FILING.name,
+                    "filing_dir": str(STEC_FILING.parent),
+                    "filing_sha256": expected_sha,
+                },
+                "state": "completed",
+            })
+
+            # build_store auto-carries filing_path and filing_sha256 from sibling receipt.json
+            store_dir = root / "store"
+            manifest = ledger_store.build_store([json_c], store_dir)
+            self.assertEqual(manifest["inputs"][0]["filing_sha256"], expected_sha)
+            self.assertTrue(manifest["inputs"][0]["filing_path"].endswith(STEC_FILING.name))
+
+            # Direct compare_sources without telemetry -> harmonized review counts + insufficient_evidence for CVR & operational
+            cmp_out = root / "cmp_out"
+            rep = ledger_compare.compare_sources(xlsx_a, json_c, cmp_out, deal="stec", blind_adjudication=False)
+            ovr = rep["cohorts"]["overall"]
+            self.assertTrue(ovr["operational"]["review_metric_harmonized"])
+            self.assertEqual(
+                ovr["operational"]["reference_mean_high_priority_review_items"],
+                ovr["operational"]["candidate_mean_high_priority_review_items"],
+            )
+            self.assertEqual(ovr["consideration"]["cvr_detection"]["status"], "insufficient_evidence")
+            self.assertIsNone(ovr["consideration"]["cvr_detection"]["recall"])
+            self.assertEqual(
+                rep["gates"]["tier2_by_cohort"]["overall"]["domains"]["operational"]["verdict"],
+                "INSUFFICIENT_EVIDENCE",
+            )
+            self.assertEqual(rep["gates"]["recommendation"], "INSUFFICIENT_EVIDENCE")
 
 
 if __name__ == "__main__":

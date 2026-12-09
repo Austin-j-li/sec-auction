@@ -367,6 +367,7 @@ BID_COLUMNS: tuple[str, ...] = (
     "cvr_unquantified",
     "cvr_value",
     "cvr_terms",
+    "cvr_cohort_partial",
     "package_low",
     "package_high",
     "package_basis",
@@ -981,11 +982,30 @@ def unpack_cvr_and_package(
         cvr_terms = ""
         cvr_cohort_partial = 0
     else:
-        cvr_earnout = "Y"
-        cvr_unquantified = 1 if cvr.get("unquantified") is True else 0
-        cvr_value = _valid_pos_num(cvr.get("max_value")) if not cvr_unquantified else None
-        cvr_terms = str(cvr.get("terms") or "")
         cvr_cohort_partial = 1 if cvr.get("cohort_partial") is True else 0
+        cvr_unquantified = 1 if cvr.get("unquantified") is True else 0
+        raw_cvr_val = _valid_pos_num(cvr.get("max_value")) if not cvr_unquantified else None
+        raw_terms = str(cvr.get("terms") or "").strip()
+        if cvr_cohort_partial:
+            # v1.4 Section 5: on cohort rows, mark CVR/earnout='Y' only if every member carries it;
+            # else leave CVR/earnout & CVR/earnout value blank, preserve subgroup details in terms/Note,
+            # and leave package_low/package_high unresolved so partial CVRs never inflate group floors.
+            cvr_earnout = ""
+            cvr_value = None
+            if raw_cvr_val is not None:
+                val_txt = f"{int(raw_cvr_val) if raw_cvr_val.is_integer() else round(raw_cvr_val, 6)}"
+                if raw_terms and val_txt not in raw_terms:
+                    cvr_terms = f"up to {val_txt}; {raw_terms}"
+                elif raw_terms:
+                    cvr_terms = raw_terms
+                else:
+                    cvr_terms = f"up to {val_txt}"
+            else:
+                cvr_terms = raw_terms
+        else:
+            cvr_earnout = "Y"
+            cvr_value = raw_cvr_val
+            cvr_terms = raw_terms
 
     if price_low is None and price_high is None:
         return (
@@ -996,6 +1016,12 @@ def unpack_cvr_and_package(
         return (
             cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
             None, None, "missing: the price range is reversed",
+        )
+    if cvr_cohort_partial:
+        return (
+            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
+            None, None,
+            "unresolved: CVR/earnout applies only to a subset of the cohort (cannot match terms to individual bidders)",
         )
     if cvr_earnout == "Y" and cvr_value is None:
         return (
@@ -1351,15 +1377,22 @@ def _classify_single_entry_cohort(
     return "entry (presumed cohort member)", eligible[0].cohort_id
 
 
-def _is_bid_immediately_rejected(
+def _is_bid_considered_by_target(
     events: list[dict[str, Any]],
     bid_idx: int,
     *,
     proc_id: str,
     pid: str,
     window_end: int,
+    next_open_ev: dict[str, Any] | None = None,
+    deadline_outcome: str | None = None,
 ) -> bool:
-    """Return True iff a bid at ``bid_idx`` is immediately refused with no target engagement."""
+    """Return True iff target engagement shows the bid at ``bid_idx`` was considered (v1.4 Sec. 7).
+
+    Silence after an unsolicited / uninvited bid is NOT evidence of target consideration.
+    On Priority 3 with ``deadline_outcome == "extended_late_bid"``, a late bid that is not
+    immediately refused counts as considered.
+    """
     for j in range(bid_idx + 1, window_end):
         other = events[j]
         if other.get("process_id") != proc_id:
@@ -1367,19 +1400,36 @@ def _is_bid_immediately_rejected(
         et = other.get("event_type")
         opid = other.get("party_id")
         if et == "differential_info" and pid in (other.get("recipient_party_ids") or ()):
-            return False
+            return True
         if et == "stage_admission" and (opid == pid or pid in (other.get("invited_party_ids") or ())):
-            return False
+            return True
         if opid != pid:
             continue
         if et == "other_material_event" and other.get("material_kind") == "admission_refused":
-            return True
+            return False
         if et == "dropped_by_target":
+            return False
+        if et in {"contact", "target_interest", "merger_agreement_signed", "deadline_revised", "deadline_set"}:
             return True
-        if et in {"bid", "bid_reaffirmed", "merger_agreement_signed", "exclusivity_changed"}:
-            return False
-        if et == "other_material_event" and other.get("material_kind") in {"price_feedback", "preferred_bidder"}:
-            return False
+        if et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"}:
+            return True
+        if et == "other_material_event" and other.get("material_kind") in {
+            "price_feedback",
+            "target_requirement",
+            "preferred_bidder",
+        }:
+            return True
+        if et in {"bid", "bid_reaffirmed"} and other.get("uninvited") is not True:
+            return True
+
+    if next_open_ev is not None:
+        next_inv = set(next_open_ev.get("invited_party_ids") or ())
+        if pid in next_inv:
+            return True
+
+    if deadline_outcome == "extended_late_bid":
+        return True
+
     return False
 
 
@@ -1407,11 +1457,15 @@ def _synthesize_auto_exits(
     party_by_id: dict[str, dict[str, Any]],
     audit: _AuditCollector,
     scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
-) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]]]:
+) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]], dict[str, str]]:
     """Run Pass 1 per process to synthesize Priority 1-5 silent exits (with undo).
 
-    Returns ``(unified_events, undo_notes)`` where ``unified_events`` interleaves
-    accepted ``layer3_auto`` synthetic exits in exact chronological placement.
+    Also enforces v1.4 Section 7 earliest-event closing priority: if a later reported
+    exit follows an earlier non-undone Priority 1-4 trigger, the exit is anchored at
+    the earliest trigger while preserving the later report's exit reason, date, and
+    quote, with no second exit.
+
+    Returns ``(unified_events, undo_notes, superseded_eid_map)``.
     """
     # Step 1a: Precompute per-process spell structure & cohort emergence on AI events.
     # A spell is an open interval [entry_idx, end_idx) for (proc_id, pid).
@@ -1565,6 +1619,9 @@ def _synthesize_auto_exits(
                         active_spell.pop(key)
                         sp["end_idx"] = idx
                         sp["ai_closed"] = True
+                        sp["closed_by_ai_exit"] = True
+                        sp["ai_exit_idx"] = idx
+                        sp["ai_exit_ev"] = ev
                         spells.append(sp)
                     else:
                         # Partial cohort exit: update remaining capacity
@@ -1587,6 +1644,9 @@ def _synthesize_auto_exits(
                     active_spell.pop(key)
                     sp["end_idx"] = idx
                     sp["ai_closed"] = True
+                    sp["closed_by_ai_exit"] = True
+                    sp["ai_exit_idx"] = idx
+                    sp["ai_exit_ev"] = ev
                     spells.append(sp)
                     cid = member_of_cohort.get(key)
                     if cid and cid in open_cohorts[proc_id]:
@@ -1653,15 +1713,19 @@ def _synthesize_auto_exits(
                 return j, None
         return hard_end, None
 
-    # Step 1b: For every unclosed spell (ai_closed == False), find earliest non-undone Priority 1-5 trigger.
-    # Insertions: list of (anchor_idx, placement_order, synthetic_event_dict)
+    # Step 1b: For every unclosed spell (and every spell closed by an AI exit, to enforce
+    # earliest-event closing priority under v1.4 Sec. 7), find earliest non-undone trigger.
+    # Insertions: list of (anchor_idx, placement_order, cohort_tie, synthetic_event_dict)
     # placement_order: -1 = immediately BEFORE anchor_idx (Priority 5 signing), +1 = immediately AFTER anchor_idx (P1-P4)
     insertions: list[tuple[int, int, int, dict[str, Any]]] = []
     undo_records: list[tuple[int, str, dict[str, Any]]] = []
+    superseded_ai_indices: set[int] = set()
+    superseded_eid_map: dict[str, str] = {}
     auto_seq = 0
 
     for sp in spells:
-        if sp["ai_closed"]:
+        is_ai_exit_spell = bool(sp.get("closed_by_ai_exit"))
+        if sp["ai_closed"] and not is_ai_exit_spell:
             continue
         proc_id: str = sp["proc_id"]
         pid: str = sp["party_id"]
@@ -1669,22 +1733,26 @@ def _synthesize_auto_exits(
         entry_idx: int = sp["entry_idx"]
         end_idx: int = sp["end_idx"]
         cohort_state: _CohortState | None = sp.get("cohort_state")
+        ai_exit_ev: dict[str, Any] | None = sp.get("ai_exit_ev") if is_ai_exit_spell else None
+        ai_exit_sort: dt.date | None = (
+            spec.resolve_event_dates(ai_exit_ev)[0] if ai_exit_ev is not None else None
+        )
+        ai_exit_is_explicit = bool(ai_exit_ev is not None and not ai_exit_ev.get("inferred"))
 
-        if is_cohort and cohort_state is not None and cohort_state.remainder_closed:
+        if not is_ai_exit_spell and is_cohort and cohort_state is not None and cohort_state.remainder_closed:
             continue
 
         unit_cohort_id: str | None = sp.get("cohort_id") or member_of_cohort.get((proc_id, pid))
         unit_ancestors: set[str] = group_ancestors.get((proc_id, pid), set())
 
         # Scan candidate triggers strictly inside (entry_idx, end_idx) in chronological order.
-        # Note: signing at end_idx is impossible here because signing of ANOTHER bidder is < end_idx.
         chosen: tuple[int, int, str, str, dict[str, Any], str | None, str | None] | None = None
         # tuple: (anchor_idx, placement, event_type, inferred_basis, trigger_ev, round_id, stage)
 
         for t_idx in events_by_proc[proc_id]:
             if t_idx <= entry_idx or t_idx >= end_idx:
                 continue
-            if is_cohort and cohort_state is not None and not cohort_state.has_remaining(as_of_pos=t_idx):
+            if not is_ai_exit_spell and is_cohort and cohort_state is not None and not cohort_state.has_remaining(as_of_pos=t_idx):
                 break
             trig = events[t_idx]
             tet = trig["event_type"]
@@ -1692,6 +1760,12 @@ def _synthesize_auto_exits(
 
             # ---- Priority 1: round_opened with explicit invited_party_ids omitting u ----
             if tet == "round_opened" and trig.get("invited_party_ids"):
+                if is_ai_exit_spell and ai_exit_ev is not None:
+                    if t_sort is not None and ai_exit_sort is not None:
+                        if t_sort > ai_exit_sort:
+                            continue
+                        if t_sort == ai_exit_sort and ai_exit_ev["event_type"] == "dropped_by_target":
+                            continue
                 invited = set(trig["invited_party_ids"])
                 explicit_excl = set(trig.get("explicit_exclusion_ids") or ())
                 is_invited = (
@@ -1708,7 +1782,7 @@ def _synthesize_auto_exits(
                 )
 
                 # Check "never-left" undo before this round ends (unless explicitly excluded).
-                win_end, _ = _next_round_or_end(proc_id, t_idx, end_idx)
+                win_end, next_open_ev = _next_round_or_end(proc_id, t_idx, end_idx)
                 undone = False
                 if not is_explicitly_excluded:
                     for j in events_by_proc[proc_id]:
@@ -1731,12 +1805,17 @@ def _synthesize_auto_exits(
                         ):
                             undone = True
                             break
-                        # Target-considered whole-company bid (not immediately rejected)
+                        # Target-considered whole-company bid (requires positive engagement, never silence)
                         if et_j in spec.WHOLE_BID_EVENT_TYPES and (
                             p_j == pid or (is_cohort and ev_j.get("from_cohort_id") == pid)
                         ):
-                            if not _is_bid_immediately_rejected(
-                                events, j, proc_id=proc_id, pid=p_j, window_end=win_end
+                            if _is_bid_considered_by_target(
+                                events,
+                                j,
+                                proc_id=proc_id,
+                                pid=p_j,
+                                window_end=win_end,
+                                next_open_ev=next_open_ev,
                             ):
                                 undone = True
                                 break
@@ -1757,6 +1836,12 @@ def _synthesize_auto_exits(
                 and trig["party_id"] != "target"
                 and trig["party_id"] != pid
             ):
+                if is_ai_exit_spell and ai_exit_ev is not None:
+                    if t_sort is not None and ai_exit_sort is not None:
+                        if t_sort > ai_exit_sort:
+                            continue
+                        if t_sort == ai_exit_sort and ai_exit_ev["event_type"] == "dropped_by_target":
+                            continue
                 chosen = (
                     t_idx,
                     1,
@@ -1770,6 +1855,15 @@ def _synthesize_auto_exits(
 
             # ---- Priority 3 & 4: reached deadline in round r ----
             if tet == "deadline" and trig.get("round_id"):
+                if is_ai_exit_spell and ai_exit_ev is not None:
+                    # On deadline day itself, an explicit reported exit (e.g. withdrew on due date)
+                    # is more specific than an inferred missed_deadline; supersede only when the
+                    # deadline is strictly earlier in date.
+                    if ai_exit_is_explicit:
+                        if t_sort is None or ai_exit_sort is None or not (t_sort < ai_exit_sort):
+                            continue
+                    elif t_sort is not None and ai_exit_sort is not None and not (t_sort < ai_exit_sort):
+                        continue
                 rid = trig["round_id"]
                 outcome = trig.get("deadline_outcome")
 
@@ -1834,8 +1928,14 @@ def _synthesize_auto_exits(
                         if is_cohort:
                             # Cohort itself submitting a late cohort bid or being admitted
                             if et_j in spec.WHOLE_BID_EVENT_TYPES and p_j == pid:
-                                if not _is_bid_immediately_rejected(
-                                    events, j, proc_id=proc_id, pid=pid, window_end=win_end
+                                if _is_bid_considered_by_target(
+                                    events,
+                                    j,
+                                    proc_id=proc_id,
+                                    pid=pid,
+                                    window_end=win_end,
+                                    next_open_ev=next_open_ev,
+                                    deadline_outcome=outcome,
                                 ):
                                     undone = True
                                     break
@@ -1859,8 +1959,14 @@ def _synthesize_auto_exits(
                         else:
                             # Single bidder u: late bid considered, admitted, or granted more time
                             if et_j in spec.WHOLE_BID_EVENT_TYPES and p_j == pid:
-                                if not _is_bid_immediately_rejected(
-                                    events, j, proc_id=proc_id, pid=pid, window_end=win_end
+                                if _is_bid_considered_by_target(
+                                    events,
+                                    j,
+                                    proc_id=proc_id,
+                                    pid=pid,
+                                    window_end=win_end,
+                                    next_open_ev=next_open_ev,
+                                    deadline_outcome=outcome,
                                 ):
                                     undone = True
                                     break
@@ -1907,7 +2013,7 @@ def _synthesize_auto_exits(
 
                 if is_cohort:
                     # Re-check if cohort still has remaining silent members at the anchor position
-                    if cohort_state is not None and not cohort_state.has_remaining(as_of_pos=late_cohort_anchor_idx):
+                    if not is_ai_exit_spell and cohort_state is not None and not cohort_state.has_remaining(as_of_pos=late_cohort_anchor_idx):
                         continue
                     chosen = (
                         late_cohort_anchor_idx,
@@ -1924,7 +2030,8 @@ def _synthesize_auto_exits(
 
             # ---- Priority 5: still open at whole-company merger_agreement_signed ----
             if (
-                tet == "merger_agreement_signed"
+                not is_ai_exit_spell
+                and tet == "merger_agreement_signed"
                 and trig.get("whole_company_signing") is not False
                 and trig["party_id"] != pid
             ):
@@ -1952,6 +2059,29 @@ def _synthesize_auto_exits(
             "cohort_non_submitter": f"Auto-closed (non-submitting cohort remainder at Round {rnum_disp} deadline)." if rnum_disp else "Auto-closed (non-submitting cohort remainder).",
             "open_at_signing": "Auto-closed (not selected at signing).",
         }
+        synth_exit_reason = "not_stated"
+        synth_quote = trig_ev["quote"]
+        synth_page = trig_ev["page"]
+        synth_note = note_by_basis[basis]
+        if is_ai_exit_spell and ai_exit_ev is not None:
+            ai_reason = str(ai_exit_ev.get("exit_reason") or "not_stated")
+            if ai_reason != "not_stated":
+                synth_exit_reason = ai_reason
+            if ai_exit_is_explicit:
+                synth_quote = ai_exit_ev["quote"]
+                synth_page = ai_exit_ev["page"]
+            ai_date_disp = (
+                ai_exit_sort.isoformat()
+                if ai_exit_sort is not None
+                else str(ai_exit_ev.get("when") or ai_exit_ev.get("date") or "later")
+            )
+            ai_ev_label = ai_exit_ev["event_type"].replace("_", " ")
+            ai_orig_note = str(ai_exit_ev.get("note") or "").strip()
+            later_detail = f" Later {ai_ev_label} on {ai_date_disp} supplies exit reason (no second exit)."
+            if ai_orig_note:
+                later_detail = f" Later {ai_ev_label} on {ai_date_disp}: {ai_orig_note}"
+            synth_note = f"{note_by_basis[basis]}{later_detail}"
+
         synth: dict[str, Any] = {
             "id": f"auto_{auto_seq}",
             "process_id": proc_id,
@@ -1959,14 +2089,18 @@ def _synthesize_auto_exits(
             "event_type": exit_et,
             "inferred": True,
             "inferred_basis": basis,
-            "exit_reason": "not_stated",
-            "quote": trig_ev["quote"],
-            "page": trig_ev["page"],
-            "note": note_by_basis[basis],
+            "exit_reason": synth_exit_reason,
+            "quote": synth_quote,
+            "page": synth_page,
+            "note": synth_note,
             "_synthetic": True,
             "_exit_source": "layer3_auto",
             "_source_event_id": trig_ev["id"],
         }
+        if is_ai_exit_spell and ai_exit_ev is not None:
+            synth["_superseded_event_id"] = ai_exit_ev["id"]
+            superseded_ai_indices.add(int(sp["ai_exit_idx"]))
+            superseded_eid_map[ai_exit_ev["id"]] = synth["id"]
         if exit_rid is not None:
             synth["round_id"] = exit_rid
         else:
@@ -1984,7 +2118,7 @@ def _synthesize_auto_exits(
         cohort_tie = 1 if is_cohort else 0
         insertions.append((anchor_idx, placement, cohort_tie, synth))
 
-    # Merge synthetic exits into unified chronological event stream.
+    # Merge synthetic exits into unified chronological event stream (dropping superseded duplicate exits).
     before_map: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
     after_map: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
     for anchor_idx, placement, cohort_tie, synth in insertions:
@@ -1998,12 +2132,13 @@ def _synthesize_auto_exits(
         if idx in before_map:
             for _, synth in sorted(before_map[idx], key=lambda x: (x[0], x[1]["party_id"])):
                 unified.append(synth)
-        unified.append(ev)
+        if idx not in superseded_ai_indices:
+            unified.append(ev)
         if idx in after_map:
             for _, synth in sorted(after_map[idx], key=lambda x: (x[0], x[1]["party_id"])):
                 unified.append(synth)
 
-    return unified, undo_records
+    return unified, undo_records, superseded_eid_map
 
 
 # ---------------------------------------------------------------------------
@@ -2105,7 +2240,7 @@ def derive_deal(
     # -----------------------------------------------------------------------
     # Pass 1: Synthesize Priority 1-5 silent exits with "never-left" undo
     # -----------------------------------------------------------------------
-    unified_events, undo_records = _synthesize_auto_exits(
+    unified_events, undo_records, superseded_eid_map = _synthesize_auto_exits(
         raw_events,
         process_num_by_id=process_num_by_id,
         process_id_by_num=process_id_by_num,
@@ -2116,40 +2251,62 @@ def derive_deal(
         scope_uncertain=scope_uncertain,
     )
 
-    # Assign final unified sequential row numbers 1..M
+    # Assign final unified sequential row numbers 1..M (mapping superseded AI exit IDs to their earliest trigger)
     eid_to_row: dict[str, int] = {ev["id"]: row_num for row_num, ev in enumerate(unified_events, start=1)}
+    for old_eid, new_eid in superseded_eid_map.items():
+        if new_eid in eid_to_row:
+            eid_to_row[old_eid] = eid_to_row[new_eid]
 
     # Invert questions[].event_ids -> Flag column on events
     event_flags: dict[str, list[str]] = defaultdict(list)
     for q_idx, q in enumerate(raw_questions, start=1):
         q_label = f"Q{q_idx}"
         for ref_eid in q.get("event_ids") or ():
-            if q_label not in event_flags[ref_eid]:
-                event_flags[ref_eid].append(q_label)
+            mapped_eid = superseded_eid_map.get(ref_eid, ref_eid)
+            if q_label not in event_flags[mapped_eid]:
+                event_flags[mapped_eid].append(q_label)
 
     def _flag_str(eid: str) -> str:
         return ", ".join(event_flags.get(eid, ()))
 
-    # Emit low-priority audit flags for every accepted auto-exit and undo.
+    # Emit audit flags for every accepted auto-exit and undo.
     for ev in unified_events:
         if ev.get("_synthetic"):
             proc_id = ev["process_id"]
             rid = ev.get("round_id") or ""
             pid = ev["party_id"]
-            audit.add(
-                "low",
-                f"auto_exit.{ev['inferred_basis']}",
-                f"Synthesized {ev['event_type']} ({ev['inferred_basis']}) for {_who(pid)} "
-                f"anchored on {ev['_source_event_id']} (#{eid_to_row.get(ev['_source_event_id'])}).",
-                process_id=proc_id,
-                process=process_num_by_id.get(proc_id),
-                round_id=rid,
-                round_val=_round_val(ev),
-                event_id=ev["id"],
-                row=eid_to_row[ev["id"]],
-                party_id=pid,
-                who=_who(pid),
-            )
+            superseded_id = ev.get("_superseded_event_id")
+            if superseded_id:
+                audit.add(
+                    "medium",
+                    "exit.superseded_by_earlier_trigger",
+                    f"Anchored exit for {_who(pid)} at earliest trigger {ev['_source_event_id']} "
+                    f"(#{eid_to_row.get(ev['_source_event_id'])}, {ev['inferred_basis']}); "
+                    f"superseded later AI exit {superseded_id} while preserving its exit reason and quote.",
+                    process_id=proc_id,
+                    process=process_num_by_id.get(proc_id),
+                    round_id=rid,
+                    round_val=_round_val(ev),
+                    event_id=ev["id"],
+                    row=eid_to_row[ev["id"]],
+                    party_id=pid,
+                    who=_who(pid),
+                )
+            else:
+                audit.add(
+                    "low",
+                    f"auto_exit.{ev['inferred_basis']}",
+                    f"Synthesized {ev['event_type']} ({ev['inferred_basis']}) for {_who(pid)} "
+                    f"anchored on {ev['_source_event_id']} (#{eid_to_row.get(ev['_source_event_id'])}).",
+                    process_id=proc_id,
+                    process=process_num_by_id.get(proc_id),
+                    round_id=rid,
+                    round_val=_round_val(ev),
+                    event_id=ev["id"],
+                    row=eid_to_row[ev["id"]],
+                    party_id=pid,
+                    who=_who(pid),
+                )
     for _, basis, info in undo_records:
         trig = info["trigger"]
         proc_id = info["proc_id"]
@@ -3337,14 +3494,6 @@ def derive_deal(
                             party_id=pid,
                             who=_who(pid),
                         )
-        elif has_price:
-            prior_pk_direct = previous_price_key.get((proc_id, pid))
-            if (
-                prior_pk_direct is not None
-                and prior_pk_direct != price_key
-                and price_key in seen_price_keys[(proc_id, pid)]
-            ):
-                returns_to_older = True
 
         prior_pk = previous_price_key.get((proc_id, pid))
         same_price_revision = (
@@ -3499,6 +3648,7 @@ def derive_deal(
             "cvr_unquantified": cvr_unq,
             "cvr_value": cvr_val,
             "cvr_terms": cvr_terms,
+            "cvr_cohort_partial": cvr_cp,
             "package_low": pkg_lo,
             "package_high": pkg_hi,
             "package_basis": pkg_basis,
@@ -4334,7 +4484,9 @@ def derive_deal(
         final_hi: int | None = None if hi_open else total_hi
         final_pt: int | None = None if pt_open else total_pt
 
-        met = total_lo >= 2 or (final_pt is not None and final_pt >= 2)
+        # v1.4 Section 2: Auction screen is Met strictly when the supported lower bound > 1;
+        # assumed sensitivity point estimates (nearly N, approx N) never decide sample eligibility.
+        met = total_lo >= 2
         if not met and total_lo == 1 and (final_hi is None or final_hi >= 2):
             audit.add(
                 "medium",

@@ -396,6 +396,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             b."cvr_unquantified",
             b."cvr_value",
             b."cvr_terms",
+            b."cvr_cohort_partial",
             b."package_low",
             b."package_high",
             b."package_basis",
@@ -473,6 +474,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             b."cvr_unquantified",
             b."cvr_value",
             b."cvr_terms",
+            b."cvr_cohort_partial",
             b."package_low",
             b."package_high",
             b."package_basis",
@@ -743,6 +745,103 @@ def _code_identity() -> dict[str, Any]:
     }
 
 
+def _filing_from_cell_record(rec: Mapping[str, Any]) -> tuple[str, str]:
+    """Extract ``(filing_path, filing_sha256)`` from a sweep cell or receipt record."""
+    f_path_str = ""
+    f_sha = str(rec.get("filing_sha256") or "").strip()
+    if rec.get("filing_path"):
+        f_path_str = str(rec["filing_path"])
+    elif rec.get("filing_dir") and rec.get("filing"):
+        f_path_str = str(Path(str(rec["filing_dir"])) / str(rec["filing"]))
+    elif rec.get("filing"):
+        f_path_str = str(rec["filing"])
+    if f_path_str and not f_sha:
+        fp = Path(f_path_str)
+        if fp.is_file():
+            f_sha = _sha256_file(fp)
+    return f_path_str, f_sha
+
+
+def _resolve_filing_provenance(
+    slug: str,
+    jpath: Path,
+    *,
+    filing_map: Mapping[str, Path | str] | None = None,
+    plan_index: Mapping[str, tuple[str, str]] | None = None,
+    filings_roots: Iterable[Path] = (),
+) -> tuple[str, str]:
+    """Resolve ``(filing_path, filing_sha256)`` from explicit map, receipt, plan, or filing roots."""
+    if filing_map and slug in filing_map:
+        fp = Path(filing_map[slug])
+        f_sha = _sha256_file(fp) if fp.is_file() else ""
+        return str(fp), f_sha
+
+    # Check sibling or parent cell receipt.json (e.g., runs/<cell>/extraction/<deal>.json -> runs/<cell>/receipt.json)
+    for rec_path in (jpath.parent / "receipt.json", jpath.parent.parent / "receipt.json"):
+        if rec_path.is_file():
+            try:
+                rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                rec_doc = None
+            if isinstance(rec_doc, dict):
+                cell = rec_doc.get("cell") if isinstance(rec_doc.get("cell"), dict) else rec_doc
+                fp_str, f_sha = _filing_from_cell_record(cell)
+                if not fp_str and not f_sha:
+                    fp_str, f_sha = _filing_from_cell_record(rec_doc)
+                if fp_str or f_sha:
+                    return fp_str, f_sha
+
+    # Check explicit plan.json or ancestor packet plan.json
+    if plan_index and slug in plan_index:
+        return plan_index[slug]
+    for ancestor in (jpath.parent, jpath.parent.parent, *jpath.parents[2:5]):
+        plan_candidate = ancestor / "plan.json"
+        if plan_candidate.is_file():
+            try:
+                pdoc = json.loads(plan_candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(pdoc, dict):
+                for cell in pdoc.get("cells") or ():
+                    if isinstance(cell, dict) and str(cell.get("deal") or "") == slug:
+                        fp_str, f_sha = _filing_from_cell_record(cell)
+                        if fp_str or f_sha:
+                            return fp_str, f_sha
+
+    # Fallback: search optional filing roots for <root>/<slug>/*.htm* or <root>/<slug>_*.htm*
+    for root in filings_roots:
+        for pat in (f"{slug}/*.htm", f"{slug}/*.html", f"{slug}_*.htm", f"{slug}_*.html", f"{slug}.htm", f"{slug}.html"):
+            matches = sorted(p for p in root.glob(pat) if p.is_file())
+            if matches:
+                return str(matches[0].resolve()), _sha256_file(matches[0])
+
+    return "", ""
+
+
+def _load_plan_filing_index(plan_path: Path | str | None) -> dict[str, tuple[str, str]]:
+    if plan_path is None:
+        return {}
+    p = Path(plan_path)
+    if not p.is_file():
+        raise StoreError(f"Plan file does not exist: {p}")
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise StoreError(f"Failed to read plan file {p}: {exc}") from exc
+    out: dict[str, tuple[str, str]] = {}
+    if isinstance(doc, dict):
+        for cell in doc.get("cells") or ():
+            if not isinstance(cell, dict):
+                continue
+            slug = str(cell.get("deal") or "").strip()
+            if not slug or slug in out:
+                continue
+            fp_str, f_sha = _filing_from_cell_record(cell)
+            if fp_str or f_sha:
+                out[slug] = (fp_str, f_sha)
+    return out
+
+
 def build_store(
     inputs: Iterable[Path | str] | Path | str,
     out_dir: Path | str,
@@ -750,6 +849,8 @@ def build_store(
     sqlite_path: Path | str | None = None,
     parquet: bool = False,
     filing_map: Mapping[str, Path | str] | None = None,
+    plan_path: Path | str | None = None,
+    filings_roots: Iterable[Path | str] = (),
 ) -> dict[str, Any]:
     """Compile 1..N ``ledger-json-v1`` deal files into ``deals.sqlite``, flat CSVs, and optional Parquet."""
     out_root = ensure_safe_output_path(out_dir, option="--out")
@@ -760,6 +861,8 @@ def build_store(
     )
 
     json_paths = resolve_deal_json_inputs(inputs)
+    plan_index = _load_plan_filing_index(plan_path)
+    resolved_filing_roots = [Path(r) for r in filings_roots if Path(r).is_dir()]
 
     # Derive all deals & enforce unique deal slugs
     derived_by_slug: dict[str, tuple[DerivedDeal, Path, str]] = {}
@@ -794,13 +897,13 @@ def build_store(
         for pr_row in d_obj.processes:
             deal_csv_rows.append({**d_obj.deal, **pr_row})
 
-        f_path_str = ""
-        f_sha = ""
-        if filing_map and slug in filing_map:
-            fp = Path(filing_map[slug])
-            f_path_str = str(fp)
-            if fp.is_file():
-                f_sha = _sha256_file(fp)
+        f_path_str, f_sha = _resolve_filing_provenance(
+            slug,
+            jpath,
+            filing_map=filing_map,
+            plan_index=plan_index,
+            filings_roots=resolved_filing_roots,
+        )
 
         auto_exits = int(d_obj.deal.get("auto_exit_count") or 0)
         ingest_rec = {

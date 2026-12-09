@@ -96,6 +96,20 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Also export typed Parquet tables alongside CSVs",
     )
+    p_store.add_argument(
+        "--plan",
+        type=Path,
+        default=None,
+        help="Optional sweep plan.json to carry SEC filing paths and SHA-256 fingerprints",
+    )
+    p_store.add_argument(
+        "--filings-root",
+        dest="filings_roots",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional SEC filings root directory (repeatable) to populate filing SHA-256 fingerprints",
+    )
 
     # 4. compare
     p_cmp = sub.add_parser(
@@ -197,6 +211,8 @@ def _cmd_build_store(args: argparse.Namespace) -> int:
         args.out,
         sqlite_path=args.sqlite,
         parquet=bool(args.parquet),
+        plan_path=args.plan,
+        filings_roots=args.filings_roots,
     )
     pq_note = f", parquet={len(manifest['parquet_files'])}" if manifest.get("parquet_exported") else ""
     print(

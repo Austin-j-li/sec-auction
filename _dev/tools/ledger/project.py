@@ -326,7 +326,10 @@ def _build_excel_event_and_note(
             if s_clause.lower().rstrip(".") not in raw_note.lower():
                 mid_parts.append(s_clause)
         if ev.get("cvr_cohort_partial") == 1:
-            mid_parts.append("CVR for subset of cohort.")
+            terms_txt = str(ev.get("cvr_terms") or "").strip().rstrip(".")
+            mid_parts.append(
+                f"CVR for subset of cohort ({terms_txt})." if terms_txt else "CVR for subset of cohort."
+            )
         elif ev.get("cvr_earnout") == "Y" and ev.get("cvr_terms") and not raw_note:
             mid_parts.append(f"CVR: {ev['cvr_terms']}".rstrip(".") + ".")
         if ev.get("alternative_to_row") is not None:
@@ -421,24 +424,13 @@ def _style_sheet(
         ws.column_dimensions[get_column_letter(col_idx)].width = max(lo_w, min(hi_w, max_len))
 
 
-def project_xlsx(
+def build_workbook_dict(
     data_or_derived: DerivedDeal | dict[str, Any] | Path | str,
-    xlsx_path: Path | str,
     *,
     slug: str | None = None,
-) -> Path:
-    """Compile a ``ledger-json-v1`` deal or ``DerivedDeal`` into a Version 1 4-sheet ``.xlsx``."""
-    out_path = ensure_safe_output_path(xlsx_path, option="--xlsx")
+) -> dict[str, Any]:
+    """Build in-memory Version 1 workbook sheets (SSOT for both ``project_xlsx`` and ``review_list``)."""
     derived = _coerce_derived(data_or_derived, slug=slug)
-
-    wb = openpyxl.Workbook()
-
-    # ------------------------------------------------------------------
-    # Sheet 1: Deal ledger (29 columns from schema.LEDGER_COLUMNS)
-    # ------------------------------------------------------------------
-    ws_ledger = wb.active
-    ws_ledger.title = excel_schema.LEDGER_SHEET
-    ws_ledger.append(list(excel_schema.LEDGER_COLUMNS))
 
     events_by_row: dict[int, dict[str, Any]] = {int(ev["row"]): ev for ev in derived.events}
     part_by_eid: dict[str, dict[str, Any]] = {
@@ -448,6 +440,7 @@ def project_xlsx(
         int(pr["process"]): pr for pr in derived.processes
     }
 
+    ledger_rows: list[dict[str, Any]] = []
     for ev in derived.events:
         et = str(ev.get("event_type") or "")
         is_bid = et in spec.BID_EVENT_TYPES
@@ -485,7 +478,7 @@ def project_xlsx(
         price_low = ev.get("price_low") if is_whole_bid else None
         price_high = ev.get("price_high") if is_whole_bid else None
 
-        row_map: dict[str, Any] = {
+        ledger_rows.append({
             "#": int(ev["row"]),
             "When": str(ev.get("when") or "") or None,
             "Who": _excel_who(ev),
@@ -515,7 +508,90 @@ def project_xlsx(
             "Sort date": sort_d,
             "Date from": from_d,
             "Date to": to_d,
-        }
+        })
+
+    round_rows: list[dict[str, Any]] = []
+    for rnd in derived.rounds:
+        opened_d = spec.parse_iso_date(rnd.get("opened"))
+        round_rows.append({
+            "Process": int(rnd["process"]),
+            "Round": int(rnd["round"]),
+            "Opened": opened_d,
+            "How opened": str(rnd.get("how_opened") or ""),
+            "Who was in": str(rnd.get("who_was_in") or ""),
+            "Due dates": str(rnd.get("due_dates") or "none stated"),
+            "Deadline outcome": str(rnd.get("deadline_outcome") or "") or None,
+            "Finality": str(rnd.get("finality") or ""),
+            "Bids received": str(rnd.get("bids_received") or "0"),
+            "How it ended": str(rnd.get("how_it_ended") or ""),
+        })
+
+    question_rows: list[dict[str, Any]] = []
+    for q in derived.questions:
+        q_text = str(q.get("question") or "").strip()
+        if q.get("kind") == "process" and not q_text.lower().startswith("process:"):
+            q_text = f"Process: {q_text}"
+        question_rows.append({
+            "Q": str(q["q"]),
+            "Question": q_text,
+            "Recommended answer": str(q.get("recommended_answer") or ""),
+            "Why, with page": str(q.get("why_with_page") or ""),
+            "Rows affected": str(q.get("rows_affected") or "Deal-level"),
+            "What changes if answered differently": str(
+                q.get("what_changes_if_answered_differently") or ""
+            ),
+            "Reviewer note": None,
+        })
+
+    d = derived.deal
+    fact_values: dict[str, Any] = {
+        "Target": str(d.get("target") or ""),
+        "Acquirer": str(d.get("acquirer") or "None"),
+        "Acquirer type": str(d.get("acquirer_type") or "") or "Unknown (no agreement signed)",
+        "Agreed price and consideration": str(d.get("agreed_price") or ""),
+        "Merger agreement signed": str(d.get("merger_signed") or "") or "Not signed",
+        "Merger announced": str(d.get("merger_announced") or "") or "None reported",
+        "Filing type and date": str(d.get("filing") or ""),
+        "Background pages": str(d.get("background_pages") or ""),
+        "Initiation": str(d.get("initiation_excel") or "") or "target-led",
+        "Number of processes": int(d.get("number_of_processes") or 1),
+        "Earlier approaches": str(d.get("earlier_approaches") or "None reported"),
+        "Auction screen": str(d.get("auction_screen") or "Not met (process 1): 0 parties signed NDAs"),
+        "Whole-company bids": str(d.get("whole_company_bids") or "No — none reported"),
+        "Currency and units of bid prices": str(d.get("currency_units") or "USD per share"),
+        "Target financial advisers": str(d.get("target_financial_advisers") or "None reported"),
+        "Target legal advisers": str(d.get("target_legal_advisers") or "None reported"),
+        "Account": str(d.get("account") or ""),
+    }
+
+    return {
+        "ledger": ledger_rows,
+        "rounds": round_rows,
+        "questions": question_rows,
+        "facts": fact_values,
+    }
+
+
+def project_xlsx(
+    data_or_derived: DerivedDeal | dict[str, Any] | Path | str,
+    xlsx_path: Path | str,
+    *,
+    slug: str | None = None,
+) -> Path:
+    """Compile a ``ledger-json-v1`` deal or ``DerivedDeal`` into a Version 1 4-sheet ``.xlsx``."""
+    out_path = ensure_safe_output_path(xlsx_path, option="--xlsx")
+    wb_data = build_workbook_dict(data_or_derived, slug=slug)
+
+    wb = openpyxl.Workbook()
+
+    # ------------------------------------------------------------------
+    # Sheet 1: Deal ledger (29 columns from schema.LEDGER_COLUMNS)
+    # ------------------------------------------------------------------
+    ws_ledger = wb.active
+    ws_ledger.title = excel_schema.LEDGER_SHEET
+    ws_ledger.append(list(excel_schema.LEDGER_COLUMNS))
+
+    for row_map in wb_data["ledger"]:
         ws_ledger.append([row_map[col] for col in excel_schema.LEDGER_COLUMNS])
 
     date_col_indices = [excel_schema.LEDGER_COLUMNS.index(c) + 1 for c in excel_schema.DATE_COLUMNS]
@@ -542,20 +618,7 @@ def project_xlsx(
     ws_rounds.append(list(excel_schema.ROUND_COLUMNS))
 
     opened_col_idx = excel_schema.ROUND_COLUMNS.index("Opened") + 1
-    for rnd in derived.rounds:
-        opened_d = spec.parse_iso_date(rnd.get("opened"))
-        rnd_map: dict[str, Any] = {
-            "Process": int(rnd["process"]),
-            "Round": int(rnd["round"]),
-            "Opened": opened_d,
-            "How opened": str(rnd.get("how_opened") or ""),
-            "Who was in": str(rnd.get("who_was_in") or ""),
-            "Due dates": str(rnd.get("due_dates") or "none stated"),
-            "Deadline outcome": str(rnd.get("deadline_outcome") or "") or None,
-            "Finality": str(rnd.get("finality") or ""),
-            "Bids received": str(rnd.get("bids_received") or "0"),
-            "How it ended": str(rnd.get("how_it_ended") or ""),
-        }
+    for rnd_map in wb_data["rounds"]:
         ws_rounds.append([rnd_map[col] for col in excel_schema.ROUND_COLUMNS])
 
     for r_idx in range(2, ws_rounds.max_row + 1):
@@ -586,21 +649,7 @@ def project_xlsx(
     ws_questions = wb.create_sheet(excel_schema.QUESTIONS_SHEET)
     ws_questions.append(list(excel_schema.QUESTION_COLUMNS))
 
-    for q in derived.questions:
-        q_text = str(q.get("question") or "").strip()
-        if q.get("kind") == "process" and not q_text.lower().startswith("process:"):
-            q_text = f"Process: {q_text}"
-        q_map: dict[str, Any] = {
-            "Q": str(q["q"]),
-            "Question": q_text,
-            "Recommended answer": str(q.get("recommended_answer") or ""),
-            "Why, with page": str(q.get("why_with_page") or ""),
-            "Rows affected": str(q.get("rows_affected") or "Deal-level"),
-            "What changes if answered differently": str(
-                q.get("what_changes_if_answered_differently") or ""
-            ),
-            "Reviewer note": None,
-        }
+    for q_map in wb_data["questions"]:
         ws_questions.append([q_map[col] for col in excel_schema.QUESTION_COLUMNS])
 
     _style_sheet(
@@ -623,26 +672,7 @@ def project_xlsx(
     ws_facts = wb.create_sheet(excel_schema.FACTS_SHEET)
     ws_facts.append(list(excel_schema.FACT_COLUMNS))
 
-    d = derived.deal
-    fact_values: dict[str, Any] = {
-        "Target": str(d.get("target") or ""),
-        "Acquirer": str(d.get("acquirer") or "None"),
-        "Acquirer type": str(d.get("acquirer_type") or "") or "Unknown (no agreement signed)",
-        "Agreed price and consideration": str(d.get("agreed_price") or ""),
-        "Merger agreement signed": str(d.get("merger_signed") or "") or "Not signed",
-        "Merger announced": str(d.get("merger_announced") or "") or "None reported",
-        "Filing type and date": str(d.get("filing") or ""),
-        "Background pages": str(d.get("background_pages") or ""),
-        "Initiation": str(d.get("initiation_excel") or "") or "target-led",
-        "Number of processes": int(d.get("number_of_processes") or 1),
-        "Earlier approaches": str(d.get("earlier_approaches") or "None reported"),
-        "Auction screen": str(d.get("auction_screen") or "Not met (process 1): 0 parties signed NDAs"),
-        "Whole-company bids": str(d.get("whole_company_bids") or "No — none reported"),
-        "Currency and units of bid prices": str(d.get("currency_units") or "USD per share"),
-        "Target financial advisers": str(d.get("target_financial_advisers") or "None reported"),
-        "Target legal advisers": str(d.get("target_legal_advisers") or "None reported"),
-        "Account": str(d.get("account") or ""),
-    }
+    fact_values = wb_data["facts"]
     for field_name in excel_schema.FACT_FIELDS:
         ws_facts.append([field_name, fact_values[field_name]])
 
