@@ -1,76 +1,87 @@
-"""The cockpit's Excel download, with the filing's EDGAR links and the run's provenance on a Source sheet.
+"""Download endpoints for canonical JSON and read-only Excel audit exports.
 
-The sheet is added here on download. `Workspace.export` produces the four-sheet workbook used by
-`export_repo.py` and the checker; `check_lean.py` also accepts a trailing `Source` sheet, and the
-four-sheet file remains one option away. Links come from the filing's records and hashes from receipts
-(the manifest, the catalog, the versions table); a value that is not recorded says so.
+- ``format=json``: canonical ``ledger-json-v1`` UTF-8 bytes.
+- ``format=xlsx``: clean read-only Excel audit workbook projected on demand in memory
+  from JSON via ``ledger.project.project_xlsx_bytes`` with a trailing ``Source`` sheet
+  carrying clickable EDGAR links and run provenance.
 """
 from __future__ import annotations
 
 import hashlib
-import io
+import json
 from typing import Any
-
-import openpyxl
-from openpyxl.styles import Font
 
 import fetch_filing
 from cockpit import data
 from cockpit.trace import DEAL_STATUSES, _deal_review
-from cockpit.workspace import REV_ID, Conflict, _decode, _now
+from cockpit.workspace import REV_ID, SAFE_ID, Conflict, Missing, WorkspaceError, _now, render_json
+from ledger import derive, project, spec
 
-SHEET = "Source"
 NOT_RECORDED = "not recorded"
 RAW_ONLY = "not applicable: a raw version, not the working copy"
+JSON_MEDIA_TYPE = "application/json; charset=utf-8"
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-def download(cockpit: data.Cockpit, slug: str, version: str = "working", source: bool | None = None) -> tuple[bytes, str]:
-    """(workbook bytes, file name) for GET /api/deal/<slug>/export.
-
-    The working copy and a past revision ("rev:N") get the Source sheet unless `source` is False,
-    and are named by their revision; a version is its raw bytes, unchanged, unless `source` is True.
-    """
+def download(
+    cockpit: data.Cockpit,
+    slug: str,
+    version: str = "working",
+    fmt: str = "json",
+) -> tuple[bytes, str, str]:
+    """Return ``(bytes, filename, content_type)`` for ``GET /api/deal/<slug>/export``."""
+    if fmt not in ("json", "xlsx"):
+        raise WorkspaceError("invalid format; expected 'json' or 'xlsx'")
     workspace = cockpit.workspace
-    past = REV_ID.fullmatch(version or "")
-    if source is None:
-        source = version == "working" or bool(past)
-    if version != "working" and not past:
-        content = workspace.export(slug, version)
-        if not source:
-            return content, f"{slug}-{version}.xlsx"
-        item = workspace.item(slug)
-        base = workspace.version(item, version)
-        state = workspace._base_state(slug, item, base)
-        return add_sheet(content, rows(cockpit, slug, item, base, state, None, None)), f"{slug}-{version}-with-source.xlsx"
     item = workspace.item(slug)
-    conn = workspace._connect()
+    past = REV_ID.fullmatch(version or "")
+
+    if version != "working" and not past:
+        if not SAFE_ID.fullmatch(version or ""):
+            raise Missing("unknown version")
+        base = workspace.version(item, version)
+        raw_bytes = workspace._path(base["path"]).read_bytes()
+        if fmt == "json":
+            return raw_bytes, f"{slug}-{version}.json", JSON_MEDIA_TYPE
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        revision: int | None = None
+        review: dict[str, Any] | None = None
+        stem = f"{slug}-{version}"
+    else:
+        conn = workspace.readonly_connection()
+        try:
+            if conn:
+                conn.execute("BEGIN")  # one read snapshot so doc, revision, and review status agree
+            if past:
+                revision = int(past.group(1))
+                state, base, _ = workspace._past(slug, item, conn, version)
+                doc = state["doc"]
+                raw_bytes = workspace._path(base["path"]).read_bytes() if revision == 0 else render_json(doc)
+            else:
+                state, row, base = workspace._state(slug, item, conn)
+                doc = state["doc"]
+                revision = row["revision"] if row else 0
+                raw_bytes = render_json(doc) if row else workspace._path(base["path"]).read_bytes()
+            review = _deal_review(conn, slug)
+        finally:
+            if conn:
+                conn.close()
+        stem = f"{slug}-working-r{revision}"
+        if fmt == "json":
+            return raw_bytes, f"{stem}.json", JSON_MEDIA_TYPE
+
     try:
-        if conn: conn.execute("BEGIN")  # one read snapshot, so the bytes, the revision and the review status agree
-        if past:
-            # As Workspace.export: revision 0 is the starting base's raw bytes, revision N its snapshot on its own base.
-            revision = int(past.group(1))
-            state, base, _ = workspace._past(slug, item, conn, version)
-            content = workspace._path(base["path"]).read_bytes() if revision == 0 else workspace._render_xlsx(base, state)
-        else:
-            state, row, base = workspace._state(slug, item, conn)
-            content = workspace._render_xlsx(base, state) if row else workspace._path(base["path"]).read_bytes()
-            revision = row["revision"] if row else 0
-        review = _deal_review(conn, slug)
-    finally:
-        if conn: conn.close()
-    name = f"{slug}-working-r{revision}.xlsx"
-    if not source:
-        return content, name
-    return add_sheet(content, rows(cockpit, slug, item, base, state, revision, review, past=bool(past))), name
+        derived = derive.derive_deal(doc, slug=slug)
+    except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
+        raise Conflict(f"cannot generate Excel audit workbook: {exc}") from exc
+
+    source_rows = rows(cockpit, slug, item, base, doc, revision, review, past=bool(past))
+    content = project.project_xlsx_bytes(derived, slug=slug, source_rows=source_rows)
+    return content, f"{stem}.xlsx", XLSX_MEDIA_TYPE
 
 
 def links(cockpit: data.Cockpit, slug: str, item: dict[str, Any], entry: dict[str, str]) -> tuple[str | None, str | None]:
-    """(EDGAR filing index, complete submission .txt) as recorded for the deal, or None where not recorded.
-
-    The .txt link is the filing's recorded source. The index link is the added deal's recorded
-    index_url, or the seed's index_url for a catalog deal, and is shown only when it equals the one
-    derived from the .txt link.
-    """
+    """Return ``(EDGAR filing index, complete submission .txt)`` as recorded for the deal."""
     submission = (entry.get("source_url") or "").strip()
     try:
         derived = fetch_filing.index_link(submission)
@@ -84,13 +95,7 @@ def links(cockpit: data.Cockpit, slug: str, item: dict[str, Any], entry: dict[st
 
 
 def review_text(review: dict[str, Any] | None, revision: int, past: bool = False) -> str:
-    """The deal's review status as it relates to the working revision shown.
-
-    Only the deal's latest status is kept, with the revision it was set at (always the working copy's
-    revision then, so later markings never carry an earlier revision). A revision at or after that one
-    therefore had this status, "edited since" where it is later. For a past revision older than the
-    status, the status it had then is not kept here (the deal's activity lists each marking), so none is claimed.
-    """
+    """The deal's review status as it relates to the working revision shown."""
     if review is None or review.get("revision") is None:
         return "not set"
     label = DEAL_STATUSES.get(review["status"], review["status"])
@@ -102,18 +107,27 @@ def review_text(review: dict[str, Any] | None, revision: int, past: bool = False
     return status
 
 
-def rows(cockpit: data.Cockpit, slug: str, item: dict[str, Any], base: dict[str, Any], state: dict[str, Any],
-         revision: int | None, review: dict[str, Any] | None, past: bool = False) -> list[tuple[str, str, bool]]:
-    """(field, value, is a link) for the Source sheet; revision and review are None for a raw version, and
-    `past` marks a past revision ("rev:N") rather than the working copy's latest."""
+def rows(
+    cockpit: data.Cockpit,
+    slug: str,
+    item: dict[str, Any],
+    base: dict[str, Any],
+    doc: dict[str, Any],
+    revision: int | None,
+    review: dict[str, Any] | None,
+    past: bool = False,
+) -> list[tuple[str, str, bool]]:
+    """Build ``(field, value, is_hyperlink)`` rows for the projected Excel ``Source`` sheet."""
     _, filing_path, entry = cockpit.resolve(slug)
     pinned = base.get("filing_sha256")
-    if pinned and ((entry.get("sha256") and entry["sha256"] != pinned)
-                   or hashlib.sha256(filing_path.read_bytes()).hexdigest() != pinned):
+    if pinned and (
+        (entry.get("sha256") and entry["sha256"] != pinned)
+        or hashlib.sha256(filing_path.read_bytes()).hexdigest() != pinned
+    ):
         raise Conflict("version filing hash does not match the current filing")
     index, submission = links(cockpit, slug, item, entry)
-    facts = [record["values"] for record in state["sheets"][data.FACTS_SHEET]["rows"]]
-    pages = next((data.display_value(_decode(values.get("Value"))) for values in facts if data.display_value(_decode(values.get("Field"))) == "Background pages"), "")
+    deal_obj = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
+    pages = str(deal_obj.get("background_pages") or "").strip()
     instruction = base.get("instruction_version") or base.get("instruction_id")
     if base.get("instruction_version") and base.get("instruction_id"):
         instruction = f"{base['instruction_version']} (cockpit instruction {base['instruction_id']})"
@@ -131,37 +145,16 @@ def rows(cockpit: data.Cockpit, slug: str, item: dict[str, Any], base: dict[str,
         ("Background pages", pages or NOT_RECORDED, False),
         ("Filing SHA-256", pinned or entry.get("sha256") or NOT_RECORDED, False),
         ("Instruction", instruction or NOT_RECORDED, False),
-        ("Instruction SHA-256", cockpit.workspace._instruction_hash(base) or NOT_RECORDED, False),
-        ("Version ID" if revision is None else f"Version ID (base of revision {revision})" if past else "Version ID (working-copy base)", base.get("id") or NOT_RECORDED, False),
-        ("Raw workbook SHA-256", base.get("sha256") or NOT_RECORDED, False),
+        ("Instruction SHA-256", cockpit.workspace.instruction_hash(base) or NOT_RECORDED, False),
+        ("Schema version", str(doc.get("schema_version") or spec.SCHEMA_VERSION), False),
+        ("Derive version", derive.DERIVE_VERSION, False),
+        (
+            "Version ID" if revision is None else f"Version ID (base of revision {revision})" if past else "Version ID (working-copy base)",
+            base.get("id") or NOT_RECORDED,
+            False,
+        ),
+        ("Base ledger SHA-256", base.get("sha256") or NOT_RECORDED, False),
         ("Working revision", revision_text, False),
         ("Review status", status, False),
         ("Exported at", _now(), False),
     ]
-
-
-def add_sheet(content: bytes, values: list[tuple[str, str, bool]]) -> bytes:
-    """The workbook with a Source sheet appended after its own sheets."""
-    wb = openpyxl.load_workbook(io.BytesIO(content))
-    if SHEET in wb.sheetnames:
-        wb.close()
-        raise Conflict(f"the workbook already has a sheet named {SHEET}")
-    ws = wb.create_sheet(SHEET)
-    ws.append(["Field", "Value"])
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
-    for field, value, link in values:
-        ws.append([field, value])
-        cell = ws.cell(ws.max_row, 2)
-        if value.startswith("="):
-            cell.data_type = "s"  # text copied from the workbook, never a formula
-        if link:
-            cell.hyperlink = value
-            cell.style = "Hyperlink"
-    ws.column_dimensions["A"].width = 32
-    ws.column_dimensions["B"].width = 100
-    ws.freeze_panes = "A2"
-    out = io.BytesIO()
-    wb.save(out)
-    wb.close()
-    return out.getvalue()

@@ -1,9 +1,8 @@
-"""Single source of truth for Layer 1 ``ledger-json-v1`` schema and enum contracts.
+"""Single source of truth for ``ledger-json-v1`` schema, enum contracts, and text helpers.
 
-Maps every Layer-1 JSON controlled vocabulary explicitly onto the canonical
-Version 1 Excel constants in ``_dev/tools/schema.py`` so Layers 1, 2, and 3
-cannot drift. Exports a valid Draft 2020-12 JSON Schema (``build_json_schema``,
-``write_schema_file`` / ``export_schema``) with zero third-party dependencies.
+Exports a valid Draft 2020-12 JSON Schema (``build_json_schema``,
+``write_schema_file`` / ``export_schema``), pure Unicode/quote text helpers,
+and repository output-path guards with zero third-party dependencies.
 """
 
 from __future__ import annotations
@@ -12,15 +11,93 @@ import datetime as dt
 import hashlib
 import json
 import re
-import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
-TOOLS_DIR = Path(__file__).resolve().parents[1]
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
 
-import schema as excel_schema  # noqa: E402
+REPO_ROOT = Path(__file__).resolve().parents[3]
+FORBIDDEN_OUT: tuple[str, ...] = ("extraction", "raw_filing", "ref")
+FORBIDDEN_FILES: tuple[str, ...] = ("SEC_Deal_Ledger_Extraction_Instruction.md",)
+
+
+class UnsafeOutputPathError(ValueError):
+    """Raised when an output path targets a protected repository directory or file."""
+
+
+def ensure_safe_output_path(
+    path: Path | str,
+    *,
+    option: str = "--out",
+    repo_root: Path | None = None,
+) -> Path:
+    """Refuse writing inside repo ``extraction/``, ``raw_filing/``, ``ref/``, or root instruction."""
+    raw_path = Path(path)
+    resolved = raw_path.resolve()
+    root = (repo_root or REPO_ROOT).resolve()
+
+    for folder in FORBIDDEN_OUT:
+        forbidden_dir = (root / folder).resolve()
+        if resolved == forbidden_dir or forbidden_dir in resolved.parents:
+            raise UnsafeOutputPathError(
+                f"Refusing to write {option} inside protected repository directory {root / folder}/: {raw_path}"
+            )
+
+    for filename in FORBIDDEN_FILES:
+        forbidden_file = (root / filename).resolve()
+        if resolved == forbidden_file:
+            raise UnsafeOutputPathError(
+                f"Refusing to overwrite protected repository file {root / filename}: {raw_path}"
+            )
+
+    return raw_path
+
+
+# Split into length-changing cleanup (nbsp/soft hyphen) and 1-to-1 punctuation folding so
+# cockpit/data.py can preserve display characters and exact highlight offsets.
+_SPACE_AND_INVISIBLE_TRANS = str.maketrans({
+    "\u00a0": " ",
+    "\u00ad": "",
+})
+_PUNCT_TRANS = str.maketrans({
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2212": "-",
+})
+
+
+def strip_invisible(value: str) -> str:
+    """Apply NFC, map NBSP to space, and strip soft hyphens."""
+    return unicodedata.normalize("NFC", value).translate(_SPACE_AND_INVISIBLE_TRANS)
+
+
+def fold_punctuation(value: str) -> str:
+    """Map typographic quotes and dashes 1-to-1 onto their ASCII equivalents."""
+    return value.translate(_PUNCT_TRANS)
+
+
+def normalize_contiguous(value: Any) -> str:
+    """Normalize Unicode, smart quotes/dashes, soft hyphens, and whitespace."""
+    cleaned = fold_punctuation(strip_invisible(str(value)))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def is_blank(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def text(value: Any) -> str:
+    return "" if is_blank(value) else normalize_contiguous(value)
+
+
+def unit_key(who: Any) -> str:
+    """The name a bidder unit is followed by: Who without parentheticals, case-folded."""
+    name = re.sub(r"\([^()]*\)", " ", text(who))
+    return re.sub(r"\s+", " ", name).strip(" .,;:").casefold()
 
 
 SCHEMA_VERSION = "ledger-json-v1"
@@ -243,6 +320,11 @@ COHORT_LINK_EVENT_TYPES = frozenset({
     "target_interest",
     "bidder_interest",
 })
+AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({
+    "bid",
+    "bid_reaffirmed",
+    "stage_admission",
+})
 
 # Cohort count kinds (Decision A)
 COUNT_KINDS = (
@@ -359,7 +441,7 @@ DEADLINE_OUTCOME_TO_CLASS: dict[str, str] = {
     "passed_without_action": "extended",
     "unclear": "missing",
 }
-NO_DEADLINE_EXCEL = excel_schema.NO_DEADLINE
+NO_DEADLINE_EXCEL = "No deadline stated"
 
 # Exits (Decision C)
 EXIT_REASON_TO_EXCEL: dict[str, str] = {
@@ -430,45 +512,8 @@ MATERIAL_KINDS = (
 
 QUESTION_KINDS = ("substantive", "process")
 
-# Shared econometric reading names (Layer 3 SSOT)
+# Shared econometric reading names (SSOT)
 FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3")
-EXCEL_FORMALITY = excel_schema.FORMALITY
-EXCEL_CONDITIONS = excel_schema.CONDITIONS
-EXCEL_INITIATION = excel_schema.INITIATION
-EXCEL_MARKER = excel_schema.MARKER
-
-
-# ---------------------------------------------------------------------------
-# Import-time SSOT parity verification against _dev/tools/schema.py
-# ---------------------------------------------------------------------------
-def verify_excel_schema_parity() -> None:
-    """Assert every JSON-to-Excel mapping matches ``_dev/tools/schema.py``."""
-    checks = [
-        ("EVENTS", set(EVENT_TYPE_TO_EXCEL.values()), excel_schema.EVENTS),
-        ("TYPES", set(BIDDER_TYPE_TO_EXCEL.values()), excel_schema.TYPES),
-        ("FINALITY", set(FINALITY_TO_EXCEL.values()), excel_schema.FINALITY),
-        ("DEADLINE_OUTCOMES", set(DEADLINE_OUTCOME_TO_EXCEL.values()), excel_schema.DEADLINE_OUTCOMES),
-        ("DUE_DILIGENCE", set(DUE_DILIGENCE_TO_EXCEL.values()), excel_schema.DUE_DILIGENCE),
-        ("FINANCING", set(FINANCING_TO_EXCEL.values()), excel_schema.FINANCING),
-        ("REGULATORY", set(REGULATORY_TO_EXCEL.values()), excel_schema.REGULATORY),
-        ("EXCLUSIVITY", set(EXCLUSIVITY_TO_EXCEL.values()), excel_schema.EXCLUSIVITY),
-        ("EXIT_REASONS", set(EXIT_REASON_TO_EXCEL.values()), excel_schema.EXIT_REASONS),
-        ("STOCK_CODES", set(STOCK_KIND_TO_EXCEL.values()), excel_schema.STOCK_CODES),
-        ("WHOLE_BIDS", {EVENT_TYPE_TO_EXCEL[e] for e in WHOLE_BID_EVENT_TYPES}, excel_schema.WHOLE_BIDS),
-        ("BID_EVENTS", {EVENT_TYPE_TO_EXCEL[e] for e in BID_EVENT_TYPES}, excel_schema.BID_EVENTS),
-        ("EXIT_EVENTS", {EVENT_TYPE_TO_EXCEL[e] for e in EXIT_EVENT_TYPES}, excel_schema.EXIT_EVENTS),
-        ("PROCESS_MARKERS", {EVENT_TYPE_TO_EXCEL[e] for e in PROCESS_MARKER_EVENT_TYPES}, excel_schema.PROCESS_MARKERS),
-        ("INFERRED_EVENTS", {EVENT_TYPE_TO_EXCEL[e] for e in INFERRED_EVENT_TYPES}, excel_schema.INFERRED_EVENTS),
-        ("NO_BIDDER_COUNT_EVENTS", {EVENT_TYPE_TO_EXCEL[e] for e in NO_BIDDER_COUNT_EVENT_TYPES}, excel_schema.NO_BIDDER_COUNT_EVENTS),
-    ]
-    for name, mapped, canonical in checks:
-        if mapped != canonical:
-            raise AssertionError(
-                f"SSOT parity failure for schema.{name}: mapped={sorted(mapped)} != canonical={sorted(canonical)}"
-            )
-
-
-verify_excel_schema_parity()
 
 
 # ---------------------------------------------------------------------------
@@ -583,6 +628,8 @@ for _et in COUNT_ALLOWED_EVENT_TYPES:
     EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"count"})
 for _et in COHORT_LINK_EVENT_TYPES:
     EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"from_cohort_id", "outside_cohorts"})
+for _et in AGGREGATE_COHORT_LINK_EVENT_TYPES:
+    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"from_cohort_ids"})
 
 EVENT_PAYLOAD_FIELDS_BY_TYPE["round_opened"] |= frozenset({
     "invited_party_ids",
@@ -831,14 +878,15 @@ def build_json_schema() -> dict[str, Any]:
     return {
         "$schema": JSON_SCHEMA_DRAFT,
         "$id": SCHEMA_ID,
-        "title": "SEC Deal Ledger Layer-1 Schema (ledger-json-v1)",
+        "title": "SEC Deal Ledger Schema (ledger-json-v1)",
         "description": (
             "Flat, sparse relational JSON schema capturing observable takeover sale-process facts. "
             "Strict sparsity: omit all null values, empty strings, empty arrays (only top-level "
-            "'questions' may be []), and false sparse booleans. Exact-day events use only "
+            "'questions' may be []), and default-valued booleans (omit false on true-only flags; "
+            "omit whole_company_signing when true). Exact-day events use only "
             "'date': 'YYYY-MM-DD' unless 'sort_date_raised': true. Single-bidder events omit "
             "'count'. Bids with 'same_offer_as' omit upfront/stock/cvr to inherit cleanly. "
-            "Never author downstream derived labels (Formality, summary Conditions, T0-T3, "
+            "Never author downstream derived labels (Formality, summary Conditions, "
             "Initiation, Auction screen, or live rival counts)."
         ),
         "type": "object",
@@ -904,7 +952,7 @@ def build_json_schema() -> dict[str, Any]:
                 "properties": {
                     "slug": _nonempty_str("Optional deal slug.", pattern=SLUG_PATTERN),
                     "target_name": _nonempty_str("Legal name of the target company."),
-                    "target_short_name": _nonempty_str("Short target name for prose/Excel (default 'Target')."),
+                    "target_short_name": _nonempty_str("Short target name for display/prose (default 'Target')."),
                     "acquirer_id": {
                         "type": "string",
                         "pattern": PARTY_ID_PATTERN,
@@ -1028,7 +1076,7 @@ def build_json_schema() -> dict[str, Any]:
                     "how_opened_note": _nonempty_str("Concise factual opening action."),
                     "how_ended_note": _nonempty_str("Concise factual round ending."),
                     "reported_admitted_note": _nonempty_str(
-                        "Optional summary count stated in filing beside Layer-3 derived counts."
+                        "Optional summary count stated in filing beside derived counts."
                     ),
                 },
             },
@@ -1222,7 +1270,7 @@ def build_json_schema() -> dict[str, Any]:
                 "type": "object",
                 "additionalProperties": False,
                 "required": list(CONDITION_ENUM_FIELDS),
-                "description": "Observable condition primitives at communication (Layer 3 derives summary Conditions).",
+                "description": "Observable condition primitives at communication (downstream code derives summary Conditions).",
                 "properties": {
                     "due_diligence": {"type": "string", "enum": list(DUE_DILIGENCE_VALUES)},
                     "financing": {"type": "string", "enum": list(FINANCING_VALUES)},
@@ -1230,7 +1278,7 @@ def build_json_schema() -> dict[str, Any]:
                     "exclusivity": {"type": "string", "enum": list(EXCLUSIVITY_VALUES)},
                     "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
                     "diligence_2wk_plus": _true_flag(
-                        "Set true only when >=2 weeks (or substantial multi-week time) is tied to remaining non-confirmatory diligence."
+                        "Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."
                     ),
                     "reprice_or_walkaway": _true_flag(
                         "Set true only for stated right to reprice or non-standard walkaway condition."
@@ -1296,14 +1344,20 @@ def build_json_schema() -> dict[str, Any]:
                     "page": _nonempty_str("Printed page number/reference for quote."),
                     "also_pages": _str_array("Secondary supporting printed pages."),
                     "note": _nonempty_str("Optional concise factual note (target <=25 words)."),
-                    # Payload 1: Cohort count & single-bidder cohort link
+                    # Payload 1: Cohort count & cohort links
                     "count": {"$ref": "#/$defs/count"},
                     "from_cohort_id": {
                         "type": "string",
                         "pattern": PARTY_ID_PATTERN,
-                        "description": "FK to cohort party this single bidder emerged from.",
+                        "description": "FK to cohort party this single bidder emerged from (single-bidder non-exit events only).",
                     },
-                    "outside_cohorts": _true_flag("Single bidder entered outside all open cohorts."),
+                    "from_cohort_ids": _id_array(
+                        PARTY_ID_PATTERN,
+                        "Cohort-only (bid/bid_reaffirmed/stage_admission): parent cohort party IDs this aggregate cohort draws from.",
+                    ),
+                    "outside_cohorts": _true_flag(
+                        "Single bidder entered outside all open cohorts (single-bidder non-exit events only)."
+                    ),
                     # Payload 2: Stage invitation list
                     "invited_party_ids": _id_array(PARTY_ID_PATTERN, "Parties invited/admitted to this stage."),
                     "explicit_exclusion_ids": _id_array(PARTY_ID_PATTERN, "Parties explicitly told they were excluded."),
@@ -1340,12 +1394,20 @@ def build_json_schema() -> dict[str, Any]:
                     "deadline_outcome": {"type": "string", "enum": list(DEADLINE_OUTCOMES)},
                     "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
                     "exit_reason": {"type": "string", "enum": list(EXIT_REASONS)},
-                    "inferred_basis": {"type": "string", "enum": list(INFERRED_BASES)},
+                    "inferred_basis": {
+                        "type": "string",
+                        "enum": list(INFERRED_BASES),
+                        "description": "Basis for an inferred exit (required with inferred: true on exits).",
+                    },
                     "scope_pivot_partial": _true_flag("withdrew only: whole-company entrant pivoted to partial offer."),
                     "group_change": {"$ref": "#/$defs/groupChange"},
                     "activist_stance": {"type": "string", "enum": list(ACTIVIST_STANCES)},
                     "exclusivity_action": {"type": "string", "enum": list(EXCLUSIVITY_ACTIONS)},
-                    "exclusivity_days": {"type": "integer", "minimum": 1},
+                    "exclusivity_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Stated exclusivity duration in calendar days (integer >= 1).",
+                    },
                     "info_kind": {"type": "string", "enum": list(INFO_KINDS)},
                     "recipient_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: parties receiving information."),
                     "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),
@@ -1437,6 +1499,24 @@ def build_json_schema() -> dict[str, Any]:
                     {
                         "if": {"properties": {"event_type": {"const": "other_material_event"}}, "required": ["event_type"]},
                         "then": {"required": ["material_kind"]},
+                    },
+                    {
+                        "if": {"anyOf": [{"required": ["from_cohort_id"]}, {"required": ["outside_cohorts"]}]},
+                        "then": {
+                            "properties": {"event_type": {"enum": sorted(COHORT_LINK_EVENT_TYPES)}},
+                            "not": {"required": ["from_cohort_ids"]},
+                        },
+                    },
+                    {
+                        "if": {"required": ["from_cohort_id"]},
+                        "then": {"not": {"required": ["outside_cohorts"]}},
+                    },
+                    {
+                        "if": {"required": ["from_cohort_ids"]},
+                        "then": {
+                            "properties": {"event_type": {"enum": sorted(AGGREGATE_COHORT_LINK_EVENT_TYPES)}},
+                            "not": {"anyOf": [{"required": ["from_cohort_id"]}, {"required": ["outside_cohorts"]}]},
+                        },
                     },
                 ],
             },

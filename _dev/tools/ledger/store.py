@@ -1,15 +1,14 @@
-"""Layer 3 Multi-Deal Analysis Store (``deals.sqlite`` + CSV + optional Parquet).
+"""Layer 3 Multi-Deal Analysis Store (``deals.sqlite`` + CSV).
 
-Compiles 1 to 389+ ``ledger-json-v1`` deal files via ``ledger.derive.derive_deal``
-into:
+Compiles 1 to 389+ ``ledger-json-v1`` deal files via ``ledger.validate`` and
+``ledger.derive.derive_deal`` into:
 1. A relational ``deals.sqlite`` database (stdlib ``sqlite3``, ``PRAGMA foreign_keys = ON``,
    standard ``TEXT``/``INTEGER``/``REAL`` affinities for zero-friction DuckDB
    ``ATTACH 'deals.sqlite' (TYPE sqlite)``) with all 13 canonical tables, indexes,
    and 4 prebuilt SQL estimation views.
 2. Canonical flat CSV tables in ``out_dir`` (strict LF ``\\n`` line endings) compatible
-   with ``derive_analysis.py`` and ``compare_alex.py``, plus ``manifest.json``.
-3. Optional typed Parquet exports when ``parquet=True`` (lazy-importing ``pyarrow``
-   or ``duckdb`` only on demand).
+   with ``compare_alex.py``, plus ``manifest.json`` (including deduplicated ``blocked_deals``
+   for any deal rejected by mechanical validation or ``block.*`` hard-block flags).
 """
 
 from __future__ import annotations
@@ -25,9 +24,9 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import derive, spec
+from . import derive, spec, validate
 from .derive import DerivedDeal
-from .project import REPO_ROOT, ensure_safe_output_path
+from .spec import REPO_ROOT, ensure_safe_output_path
 
 
 STORE_VERSION = "ledger-store-v1"
@@ -41,13 +40,8 @@ ESTIMATION_VIEWS: tuple[str, ...] = (
 
 # Non-ledger JSON filenames skipped automatically when scanning a directory.
 _NON_LEDGER_JSON_NAMES: frozenset[str] = frozenset({
-    "arm_comparison.json",
-    "arms_pilot.json",
-    "blind_key.json",
     "catalog.json",
     "check.json",
-    "check_lean.json",
-    "compare.json",
     "manifest.json",
     "mechanical_errors.json",
     "mechanical_report.json",
@@ -59,7 +53,7 @@ _NON_LEDGER_JSON_NAMES: frozenset[str] = frozenset({
     "validation_report.json",
 })
 
-# deal.csv combines per-process rows (derive_analysis.py parity) with deal-level summary columns.
+# deal.csv combines per-process rows with deal-level summary columns.
 DEAL_CSV_COLUMNS: tuple[str, ...] = derive.PROCESS_COLUMNS + tuple(
     col for col in derive.DEAL_COLUMNS if col not in derive.PROCESS_COLUMNS
 )
@@ -662,76 +656,6 @@ def _write_csv_lf(
             writer.writerow({c: derive.cell(row.get(c)) for c in columns})
 
 
-def _export_parquet_files(
-    out_dir: Path,
-    parquet_tables: list[tuple[str, str, tuple[str, ...], list[dict[str, Any]]]],
-    sqlite_path: Path,
-) -> list[str]:
-    """Export Parquet files using ``pyarrow`` (or ``duckdb`` fallback), lazy-imported only on demand."""
-    try:
-        import pyarrow as pa  # type: ignore[import-not-found]
-        import pyarrow.parquet as pq  # type: ignore[import-not-found]
-    except ImportError:
-        pa = None
-        pq = None
-
-    written: list[str] = []
-    if pa is not None and pq is not None:
-        for file_stem, sql_table_name, cols, rows in parquet_tables:
-            fields = []
-            arrays = []
-            for col in cols:
-                st = _col_sql_type(sql_table_name, col)
-                if st == "INTEGER":
-                    pa_type = pa.int64()
-                elif st == "REAL":
-                    pa_type = pa.float64()
-                else:
-                    pa_type = pa.string()
-                fields.append(pa.field(col, pa_type))
-                col_vals = [_coerce_sql_value(sql_table_name, col, r.get(col)) for r in rows]
-                arrays.append(pa.array(col_vals, type=pa_type))
-            table = pa.Table.from_arrays(arrays, schema=pa.schema(fields))
-            pq_path = out_dir / f"{file_stem}.parquet"
-            pq.write_table(table, pq_path)
-            written.append(pq_path.name)
-        return written
-
-    try:
-        import duckdb  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise StoreError(
-            "Parquet export (--parquet) requires either 'pyarrow' or 'duckdb' to be installed."
-        ) from exc
-
-    con = duckdb.connect()
-    try:
-        escaped_db = sqlite_path.resolve().as_posix().replace("'", "''")
-        con.execute(f"ATTACH '{escaped_db}' AS store_db (TYPE sqlite, READ_ONLY);")
-        for file_stem, sql_table_name, _, _ in parquet_tables:
-            pq_path = out_dir / f"{file_stem}.parquet"
-            escaped_pq = pq_path.resolve().as_posix().replace("'", "''")
-            if file_stem == "deal":
-                # deal.parquet mirrors deal.csv (deal_processes enriched with deals metadata)
-                extra_cols = [c for c in derive.DEAL_COLUMNS if c not in derive.PROCESS_COLUMNS]
-                sel_parts = [f'dp."{c}"' for c in derive.PROCESS_COLUMNS] + [
-                    f'd."{c}"' for c in extra_cols
-                ]
-                query = (
-                    f'SELECT {", ".join(sel_parts)} '
-                    f'FROM store_db."deal_processes" dp '
-                    f'JOIN store_db."deals" d ON d."deal" = dp."deal"'
-                )
-            else:
-                query = f'SELECT * FROM store_db."{sql_table_name}"'
-            con.execute(f"COPY ({query}) TO '{escaped_pq}' (FORMAT PARQUET);")
-            written.append(pq_path.name)
-    finally:
-        con.close()
-
-    return written
-
-
 def _code_identity() -> dict[str, Any]:
     commit: str | None = None
     try:
@@ -749,6 +673,7 @@ def _code_identity() -> dict[str, Any]:
     return {
         "git_commit": commit,
         "spec_sha256": _sha256_file(Path(spec.__file__).resolve()),
+        "validate_sha256": _sha256_file(Path(validate.__file__).resolve()),
         "derive_sha256": _sha256_file(Path(derive.__file__).resolve()),
         "store_sha256": _sha256_file(Path(__file__).resolve()),
     }
@@ -785,7 +710,6 @@ def _resolve_filing_provenance(
         f_sha = _sha256_file(fp) if fp.is_file() else ""
         return str(fp), f_sha
 
-    # Check sibling or parent cell receipt.json (e.g., runs/<cell>/extraction/<deal>.json -> runs/<cell>/receipt.json)
     for rec_path in (jpath.parent / "receipt.json", jpath.parent.parent / "receipt.json"):
         if rec_path.is_file():
             try:
@@ -800,24 +724,9 @@ def _resolve_filing_provenance(
                 if fp_str or f_sha:
                     return fp_str, f_sha
 
-    # Check explicit plan.json or ancestor packet plan.json
     if plan_index and slug in plan_index:
         return plan_index[slug]
-    for ancestor in (jpath.parent, jpath.parent.parent, *jpath.parents[2:5]):
-        plan_candidate = ancestor / "plan.json"
-        if plan_candidate.is_file():
-            try:
-                pdoc = json.loads(plan_candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(pdoc, dict):
-                for cell in pdoc.get("cells") or ():
-                    if isinstance(cell, dict) and str(cell.get("deal") or "") == slug:
-                        fp_str, f_sha = _filing_from_cell_record(cell)
-                        if fp_str or f_sha:
-                            return fp_str, f_sha
 
-    # Fallback: search optional filing roots for <root>/<slug>/*.htm* or <root>/<slug>_*.htm*
     for root in filings_roots:
         for pat in (f"{slug}/*.htm", f"{slug}/*.html", f"{slug}_*.htm", f"{slug}_*.html", f"{slug}.htm", f"{slug}.html"):
             matches = sorted(p for p in root.glob(pat) if p.is_file())
@@ -856,12 +765,17 @@ def build_store(
     out_dir: Path | str,
     *,
     sqlite_path: Path | str | None = None,
-    parquet: bool = False,
     filing_map: Mapping[str, Path | str] | None = None,
     plan_path: Path | str | None = None,
     filings_roots: Iterable[Path | str] = (),
 ) -> dict[str, Any]:
-    """Compile 1..N ``ledger-json-v1`` deal files into ``deals.sqlite``, flat CSVs, and optional Parquet."""
+    """Compile 1..N ``ledger-json-v1`` deal files into ``deals.sqlite`` and flat CSVs.
+
+    Every input is validated via ``validate.validate_ledger`` before derivation.
+    Schema-invalid deals, derivation failures, and any deal carrying one or more
+    ``block.*`` hard-block audit flags are excluded from SQLite and CSV tables and
+    recorded once (deduplicated by slug) under ``manifest["blocked_deals"]``.
+    """
     out_root = ensure_safe_output_path(out_dir, option="--out")
     db_path = (
         ensure_safe_output_path(sqlite_path, option="--sqlite")
@@ -873,23 +787,91 @@ def build_store(
     plan_index = _load_plan_filing_index(plan_path)
     resolved_filing_roots = [Path(r) for r in filings_roots if Path(r).is_dir()]
 
-    # Derive all deals & enforce unique deal slugs
+    # Validate, derive, and partition deals into accepted vs blocked (unique slugs enforced).
     derived_by_slug: dict[str, tuple[DerivedDeal, Path, str]] = {}
+    blocked_by_slug: dict[str, dict[str, Any]] = {}
+    seen_slug_paths: dict[str, Path] = {}
+
+    def _register_slug(slug_val: str, jpath_val: Path) -> None:
+        if slug_val in seen_slug_paths:
+            raise StoreError(
+                f"Duplicate deal slug {slug_val!r} across inputs: {seen_slug_paths[slug_val]} and {jpath_val}"
+            )
+        seen_slug_paths[slug_val] = jpath_val
+
     for jpath in json_paths:
         src_sha = _sha256_file(jpath)
         try:
-            derived = derive.derive_file(jpath)
+            doc = json.loads(jpath.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            slug = jpath.stem
+            _register_slug(slug, jpath)
+            blocked_by_slug[slug] = {
+                "slug": slug,
+                "deal": slug,
+                "path": str(jpath),
+                "sha256": src_sha,
+                "reason": "validation_error",
+                "codes": ["json.parse_error"],
+                "flags": [{"code": "json.parse_error", "message": f"{type(exc).__name__}: {exc}"}],
+            }
+            continue
+
+        raw_slug = ""
+        if isinstance(doc, dict) and isinstance(doc.get("deal"), dict):
+            s_val = doc["deal"].get("slug")
+            if isinstance(s_val, str) and s_val.strip():
+                raw_slug = s_val.strip()
+        slug = raw_slug or jpath.stem
+        _register_slug(slug, jpath)
+
+        rep = validate.validate_ledger(doc, input_path=str(jpath))
+        if not rep.ok:
+            err_flags = [issue.to_dict() for issue in rep.mechanical_errors]
+            blocked_by_slug[slug] = {
+                "slug": slug,
+                "deal": slug,
+                "path": str(jpath),
+                "sha256": src_sha,
+                "reason": "validation_error",
+                "codes": sorted({issue.code for issue in rep.mechanical_errors}),
+                "flags": err_flags,
+            }
+            continue
+
+        try:
+            derived = derive.derive_deal(doc, slug=slug, source_path=str(jpath))
         except derive.DeriveError as exc:
-            msg = str(exc)
-            raise derive.DeriveError(msg if str(jpath) in msg else f"{jpath}: {msg}") from exc
-        if derived.slug in derived_by_slug:
-            first_path = derived_by_slug[derived.slug][1]
-            raise StoreError(
-                f"Duplicate deal slug {derived.slug!r} across inputs: {first_path} and {jpath}"
-            )
+            blocked_by_slug[slug] = {
+                "slug": slug,
+                "deal": slug,
+                "path": str(jpath),
+                "sha256": src_sha,
+                "reason": "derive_error",
+                "codes": ["derive.error"],
+                "flags": [{"code": "derive.error", "message": str(exc)}],
+            }
+            continue
+
+        block_flags = [
+            f for f in derived.audit_flags if str(f.get("code") or "").startswith("block.")
+        ]
+        if block_flags:
+            blocked_by_slug[derived.slug] = {
+                "slug": derived.slug,
+                "deal": derived.slug,
+                "path": str(jpath),
+                "sha256": src_sha,
+                "reason": "hard_block",
+                "codes": sorted({str(f["code"]) for f in block_flags}),
+                "flags": block_flags,
+            }
+            continue
+
         derived_by_slug[derived.slug] = (derived, jpath, src_sha)
 
     ordered_slugs = sorted(derived_by_slug)
+    blocked_deals = [blocked_by_slug[s] for s in sorted(blocked_by_slug)]
     generated_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
     stacked: dict[str, list[dict[str, Any]]] = {name: [] for name in derive.TABLE_SCHEMAS}
@@ -1000,26 +982,6 @@ def build_store(
         outputs_counts[csv_name] = len(rows_for_csv)
         output_hashes[csv_name] = _sha256_file(csv_path)
 
-    parquet_files: list[str] = []
-    if parquet:
-        parquet_specs: list[tuple[str, str, tuple[str, ...], list[dict[str, Any]]]] = [
-            ("deal", "deal_processes", DEAL_CSV_COLUMNS, deal_csv_rows),
-            ("deals", "deals", derive.DEAL_COLUMNS, stacked["deals"]),
-            ("parties", "parties", derive.PARTY_COLUMNS, stacked["parties"]),
-            ("rounds", "rounds", derive.ROUND_COLUMNS, stacked["rounds"]),
-            ("deadlines", "deadlines", derive.DEADLINE_COLUMNS, stacked["deadlines"]),
-            ("bids", "bids", derive.BID_COLUMNS, stacked["bids"]),
-            ("other_scope", "other_scope", derive.OTHER_SCOPE_COLUMNS, stacked["other_scope"]),
-            ("participation", "participation", derive.PARTICIPATION_COLUMNS, stacked["participation"]),
-            ("info_access", "info_access", derive.INFO_ACCESS_COLUMNS, stacked["info_access"]),
-            ("events", "events", derive.EVENT_COLUMNS, stacked["events"]),
-            ("questions", "questions", derive.QUESTION_COLUMNS, stacked["questions"]),
-            ("audit_flags", "audit_flags", derive.AUDIT_FLAG_COLUMNS, stacked["audit_flags"]),
-        ]
-        parquet_files = _export_parquet_files(out_root, parquet_specs, db_path)
-        for pq_name in parquet_files:
-            output_hashes[pq_name] = _sha256_file(out_root / pq_name)
-
     sqlite_sha = _sha256_file(db_path)
 
     manifest: dict[str, Any] = {
@@ -1034,11 +996,11 @@ def build_store(
         **({"deal": ordered_slugs[0]} if len(ordered_slugs) == 1 else {}),
         "deals": ordered_slugs,
         "deal_count": len(ordered_slugs),
+        "blocked_deals": blocked_deals,
+        "blocked_deal_count": len(blocked_deals),
         "sqlite_path": str(db_path),
         "sqlite_sha256": sqlite_sha,
         "views": list(ESTIMATION_VIEWS),
-        "parquet_exported": bool(parquet),
-        "parquet_files": parquet_files,
         "readings": dict(derive.READINGS_MANIFEST),
         "switches": derive.SWITCHES,
         "inputs": manifest_inputs,

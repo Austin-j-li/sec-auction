@@ -14,7 +14,6 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-import sys
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,12 +21,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-TOOLS_DIR = Path(__file__).resolve().parents[1]
-if str(TOOLS_DIR) not in sys.path:
-    sys.path.insert(0, str(TOOLS_DIR))
-
-import schema as excel_schema  # noqa: E402
-from . import spec  # noqa: E402
+from . import spec
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +177,7 @@ def _is_nonempty_str(value: Any) -> bool:
 
 
 def _word_count(value: str) -> int:
-    cleaned = excel_schema.normalize_contiguous(value)
+    cleaned = spec.normalize_contiguous(value)
     return len(cleaned.split()) if cleaned else 0
 
 
@@ -194,7 +188,7 @@ def _canonical_value(value: Any) -> Any:
     if isinstance(value, (int, float)):
         return float(value)
     if isinstance(value, str):
-        return excel_schema.normalize_contiguous(value)
+        return spec.normalize_contiguous(value)
     if isinstance(value, dict):
         return {k: _canonical_value(v) for k, v in value.items()}
     if isinstance(value, list):
@@ -209,9 +203,9 @@ def _terms_equal(a: Any, b: Any) -> bool:
 def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
     """Parse an SEC HTML filing with BeautifulSoup into contiguous normalized renderings.
 
-    Matches ``_dev/tools/check_lean.py``'s exact two DOM renderings (``get_text(" ")``
-    and ``get_text("")``, after decomposing ``script``, ``style``, and ``noscript``)
-    so every quote accepted here is guaranteed to pass Layer-2 ``check_lean.py``.
+    Emits both DOM renderings (``get_text(" ")`` and ``get_text("")``, after
+    decomposing ``script``, ``style``, and ``noscript``) matching the cockpit
+    quote locator.
     """
     path = Path(filing_path)
     raw = path.read_bytes()
@@ -219,8 +213,8 @@ def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
     for element in soup(["script", "style", "noscript"]):
         element.decompose()
     renderings = (
-        excel_schema.normalize_contiguous(soup.get_text(" ")),
-        excel_schema.normalize_contiguous(soup.get_text("")),
+        spec.normalize_contiguous(soup.get_text(" ")),
+        spec.normalize_contiguous(soup.get_text("")),
     )
     texts = tuple(dict.fromkeys(t for t in renderings if t))
     if not texts:
@@ -230,7 +224,7 @@ def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
 
 def quote_in_filing(quote: str, filing_texts: tuple[str, ...]) -> bool:
     """Return True iff normalized ``quote`` occurs as one contiguous substring in ``filing_texts``."""
-    norm = excel_schema.normalize_contiguous(quote)
+    norm = spec.normalize_contiguous(quote)
     if not norm:
         return False
     return any(norm in text for text in filing_texts)
@@ -1465,6 +1459,37 @@ class LedgerValidator:
                     elif fc.get("scope_only_partial") is True:
                         self.err("domain.scope_only_partial", f"{path}.from_cohort_id", f"scope_only_partial cohort {ev['from_cohort_id']!r} cannot be referenced in from_cohort_id.", event_id=eid)
 
+            if "from_cohort_ids" in ev:
+                if not is_cohort:
+                    self.err(
+                        "count.aggregate_cohort_link_role",
+                        f"{path}.from_cohort_ids",
+                        f"from_cohort_ids is allowed only on cohort (role=='cohort') events; got role={role or 'target'!r}.",
+                        event_id=eid,
+                    )
+                if "from_cohort_id" in ev or "outside_cohorts" in ev:
+                    self.err(
+                        "count.cohort_link_conflict",
+                        f"{path}.from_cohort_ids",
+                        "from_cohort_ids is mutually exclusive with from_cohort_id and outside_cohorts.",
+                        event_id=eid,
+                    )
+                parent_ids = self._check_party_fk_list(
+                    ev["from_cohort_ids"],
+                    f"{path}.from_cohort_ids",
+                    party_by_id,
+                    allowed_roles=frozenset({"cohort"}),
+                    forbid_partial=True,
+                    event_id=eid,
+                )
+                if isinstance(party_id, str) and party_id in parent_ids:
+                    self.err(
+                        "count.self_reference",
+                        f"{path}.from_cohort_ids",
+                        f"from_cohort_ids cannot reference the event's own party_id {party_id!r}.",
+                        event_id=eid,
+                    )
+
             # Payload 2: stage invitation list
             if valid_etype and etype in {"round_opened", "stage_admission"}:
                 invited: list[str] = []
@@ -1887,7 +1912,7 @@ class LedgerValidator:
             elif target.get("party_id") != ev.get("party_id"):
                 self.warn("bid.alternative_different_party", f"{path}.alternative_to", f"alternative_to {ref!r} belongs to a different party ({target.get('party_id')!r}).", event_id=eid)
 
-        # Duplicate exclusivity request warning (matches check_lean.py:603-622)
+        # Duplicate exclusivity request warning
         for path, proc_id, pid, day, eid in excl_req_events:
             bid_id = bid_excl_requests.get((proc_id, pid, day))
             if bid_id is not None:
@@ -2174,7 +2199,7 @@ def validate_ledger(
     if filing_texts is None and filing_path is not None:
         try:
             filing_texts = load_filing_texts(filing_path)
-        except Exception as exc:
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             return ValidationReport(
                 schema_version=spec.SCHEMA_VERSION,
                 ok=False,
@@ -2216,7 +2241,7 @@ def validate_file(
     fil_str = str(filing_path) if filing_path is not None else None
     try:
         raw_text = path.read_text(encoding="utf-8")
-    except Exception as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         report = ValidationReport(
             schema_version=spec.SCHEMA_VERSION,
             ok=False,

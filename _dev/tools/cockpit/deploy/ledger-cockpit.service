@@ -9,7 +9,7 @@ ExecStart=/usr/bin/python3 %h/work/Projects/ledger-live/_dev/tools/cockpit/serve
 Environment=PYTHONUSERBASE=%h/work/.local
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
-# openpyxl imports numpy; one BLAS thread instead of an idle pool per CPU.
+# openpyxl (used for on-demand read-only Excel audit export) imports numpy; one BLAS thread instead of an idle pool per CPU.
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=TMPDIR=%h/work/tmp
 Environment=COCKPIT_REQUIRE_ACCESS=1

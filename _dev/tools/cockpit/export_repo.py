@@ -12,8 +12,8 @@ deployment folder, so export into the development clone:
 
 An instruction export writes a published version's stored text into
 SEC_Deal_Ledger_Extraction_Instruction.md, after checking the text against its hash.
-A deal export writes a version's workbook (or the working copy, rendered by the same
-code as the cockpit's download) to extraction/<slug>.xlsx; for a deal added in the
+A deal export writes a version's JSON ledger (or the working copy, rendered by the same
+code as the cockpit's JSON download) to extraction/<slug>.json; for a deal added in the
 cockpit it also writes the filing to raw_filing/ and its MANIFEST.csv row. Paths that
 either checkout's catalog.json references as immutable originals are never overwritten.
 
@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fetch_filing  # noqa: E402
 from cockpit import data  # noqa: E402
 from cockpit.instructions import ID_RE, REPOSITORY_INSTRUCTION  # noqa: E402
-from cockpit.workspace import REV_ID, WorkspaceError  # noqa: E402
+from cockpit.workspace import REV_ID, WorkspaceError, render_json  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
 
@@ -78,7 +78,7 @@ def _utc(stamp: str) -> str:
 
 
 def instruction_plan(cockpit: data.Cockpit, ident: str) -> list[tuple[str, bytes]]:
-    conn = cockpit.workspace._connect()
+    conn = cockpit.workspace.readonly_connection()
     if conn is None:
         raise Refused("the cockpit has no workspace database")
     try:
@@ -145,7 +145,7 @@ def deal_plan(
     try:
         item = ws.item(slug)
         if REV_ID.fullmatch(version or ""):
-            conn = ws._connect()
+            conn = ws.readonly_connection()
             try:
                 if conn:
                     conn.execute("BEGIN")
@@ -153,23 +153,23 @@ def deal_plan(
             finally:
                 if conn:
                     conn.close()
-            content = ws._path(base["path"]).read_bytes() if version == "rev:0" else ws._render_xlsx(base, state)
+            content = ws._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
         elif version != "working":
             base = ws.version(item, version)
             content = ws._path(base["path"]).read_bytes()
         else:
-            conn = ws._connect()
+            conn = ws.readonly_connection()
             try:
                 if conn:
                     conn.execute("BEGIN")
                 state, row, base = ws._state(slug, item, conn)
-                content = ws._render_xlsx(base, state) if row else ws._path(base["path"]).read_bytes()
+                content = render_json(state["doc"]) if row else ws._path(base["path"]).read_bytes()
             finally:
                 if conn:
                     conn.close()
     except (data.DealNotFound, WorkspaceError) as exc:
         raise Refused(f"{slug} {version}: {exc}") from exc
-    plan = [(f"extraction/{slug}.xlsx", content)]
+    plan = [(f"extraction/{slug}.json", content)]
     expected_filing_sha = base.get("filing_sha256")
     added = cockpit.deals.added(slug)
     if added and slug not in ws.catalog()["deals"]:
@@ -230,9 +230,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-root", type=Path, help="the checkout written to; required with --write (a dry run defaults to --repo-root)")
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("instruction", help="write a published instruction to " + REPOSITORY_INSTRUCTION)
-    one.add_argument("name", help="published name (e.g. Version 1) or 12-character id")
+    one.add_argument("name", help="published name (e.g. v2.0) or 12-character id")
     one.add_argument("--write", action="store_true")
-    deal = commands.add_parser("deal", help="write a deal's workbook (and an added deal's filing or manifest row) to the repository")
+    deal = commands.add_parser("deal", help="write a deal's JSON ledger (and an added deal's filing or manifest row) to the repository")
     deal.add_argument("slug")
     deal.add_argument("--version", required=True, help="a version id, or 'working' for the working copy")
     deal.add_argument("--manifest-only", action="store_true", help="update raw_filing/MANIFEST.csv without copying raw HTML bytes into Git")

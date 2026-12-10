@@ -1,4 +1,4 @@
-"""Comments, activity and "since your last visit" state for the shared working copies.
+"""Comments, activity and 'since your last visit' state for shared JSON working copies.
 
 Everything lives in the workspace SQLite file beside the revisions. Reads tolerate a
 missing database or missing tables and never create either; writes run in one
@@ -11,15 +11,25 @@ import sqlite3
 import uuid
 from typing import Any
 
-from cockpit.workspace import SHEETS, Conflict, Missing, Workspace, WorkspaceError, _now, add_column, record_label
+from cockpit.workspace import (
+    SECTIONS,
+    SHEETS,
+    Conflict,
+    Missing,
+    Workspace,
+    WorkspaceError,
+    _now,
+    add_column,
+    all_entity_ids,
+    record_label,
+)
 
 SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, slug TEXT NOT NULL, target_kind TEXT NOT NULL CHECK (target_kind IN ('deal','row','finding')), target_sheet TEXT, target_uid TEXT, target_label TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, slug TEXT NOT NULL, target_kind TEXT NOT NULL CHECK (target_kind IN ('deal','row')), target_sheet TEXT, target_uid TEXT, target_label TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT)",
     "CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), parent_id TEXT, actor TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL, edited_at TEXT, deleted_by TEXT, deleted_at TEXT)",
     "CREATE TABLE IF NOT EXISTS comment_edits (comment_id TEXT NOT NULL, at TEXT NOT NULL, previous_body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER, thread_id TEXT, comment_id TEXT, summary TEXT NOT NULL, version_id TEXT)",
     "CREATE TABLE IF NOT EXISTS seen (user TEXT NOT NULL, slug TEXT NOT NULL, activity_id INTEGER NOT NULL, at TEXT NOT NULL, PRIMARY KEY (user, slug))",
-    "CREATE TABLE IF NOT EXISTS migrations (key TEXT PRIMARY KEY)",
     "CREATE TABLE IF NOT EXISTS deal_review (slug TEXT PRIMARY KEY, status TEXT NOT NULL, revision INTEGER NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS activity_slug ON activity (slug, id)",
     "CREATE INDEX IF NOT EXISTS threads_slug ON threads (slug)",
@@ -29,61 +39,28 @@ EDIT_KINDS = ("revision", "restore", "rebase")
 RUN_KINDS = ("extraction", "extraction_failed")
 COMMENT_KINDS = ("comment", "reply")
 INSTRUCTION_KINDS = ("instruction_draft", "instruction_published", "instruction_default")
-KINDS = EDIT_KINDS + COMMENT_KINDS + RUN_KINDS + INSTRUCTION_KINDS + ("resolve", "reopen", "comment_edit", "comment_delete", "hide", "unhide", "deal_added", "hide_deal", "unhide_deal", "deal_review")
+KINDS = (
+    EDIT_KINDS
+    + COMMENT_KINDS
+    + RUN_KINDS
+    + INSTRUCTION_KINDS
+    + ("resolve", "reopen", "comment_edit", "comment_delete", "hide", "unhide", "deal_added", "hide_deal", "unhide_deal", "deal_review")
+)
 MAX_BODY = 20000
-# A deal's review status belongs to its working copy and records the revision it was set at,
-# so a later save shows that the working copy has changed since.
+# Single shared deal review sign-off per deal (PRIMARY KEY (slug)).
 DEAL_STATUSES = {"unreviewed": "Unreviewed", "in_review": "In review", "reviewed": "Reviewed"}
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create the trace tables and migrate legacy notes once. Called on every write connection."""
+    """Create the trace tables if absent. Called on every write connection."""
     for statement in SCHEMA:
         conn.execute(statement)
     add_column(conn, "activity", "version_id", "TEXT")
     conn.commit()
-    if conn.execute("SELECT 1 FROM migrations WHERE key='notes-v1'").fetchone():
-        return
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        if not conn.execute("SELECT 1 FROM migrations WHERE key='notes-v1'").fetchone():
-            _migrate_notes(conn)
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-
-
-def _migrate_notes(conn: sqlite3.Connection) -> None:
-    latest = conn.execute("SELECT r.slug, r.snapshot FROM revisions r JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) m ON r.slug=m.slug AND r.revision=m.revision").fetchall()
-    for row in latest:
-        slug, state = row[0], json.loads(row[1])
-        records = {r["uid"]: (sheet, r) for sheet in SHEETS for r in state["sheets"][sheet]["rows"]}
-        for kind, notes in (("row", state.get("row_review", {})), ("finding", state.get("findings", {}))):
-            for uid, entry in notes.items():
-                note = (entry or {}).get("note") or ""
-                if not note.strip():
-                    continue
-                key = f"note:{slug}:{kind}:{uid}"
-                if conn.execute("SELECT 1 FROM migrations WHERE key=?", (key,)).fetchone():
-                    continue
-                if kind == "row":
-                    sheet, record = records.get(uid, (None, None))
-                    label = record_label(sheet, record, record) if record else f"Row {uid}"
-                else:
-                    sheet, label = None, f"Finding {uid}"
-                actor, at = entry.get("actor") or "unknown", entry.get("at") or _now()
-                thread = _insert_thread(conn, slug, kind, sheet, uid, label, actor, at)
-                comment = _insert_comment(conn, thread, None, actor, at, note)
-                _activity(conn, slug, actor, "comment", summary=_summary(note), thread_id=thread, comment_id=comment, at=at)
-                conn.execute("INSERT INTO migrations VALUES (?)", (key,))
-    conn.execute("INSERT INTO migrations VALUES ('notes-v1')")
 
 
 def record_revision(conn: sqlite3.Connection, slug: str, actor: str, revision: int, reason: str, kind: str, at: str) -> None:
-    """Called by Workspace.edit inside its transaction, with the revision's own timestamp.
-
-    kind is "revision", "restore" or "rebase"."""
+    """Called by Workspace.edit inside its transaction, with the revision's own timestamp."""
     _activity(conn, slug, actor, kind, revision=revision, summary=_summary(reason), at=at)
 
 
@@ -92,20 +69,57 @@ def _summary(text: str) -> str:
     return line if len(line) <= 140 else line[:139] + "…"
 
 
-def _activity(conn: sqlite3.Connection, slug: str, actor: str, kind: str, *, revision: int | None = None, thread_id: str | None = None, comment_id: str | None = None, summary: str = "", at: str | None = None, version_id: str | None = None) -> int:
-    cursor = conn.execute("INSERT INTO activity (slug, at, actor, kind, revision, thread_id, comment_id, summary, version_id) VALUES (?,?,?,?,?,?,?,?,?)", (slug, at or _now(), actor, kind, revision, thread_id, comment_id, summary, version_id))
+def _activity(
+    conn: sqlite3.Connection,
+    slug: str,
+    actor: str,
+    kind: str,
+    *,
+    revision: int | None = None,
+    thread_id: str | None = None,
+    comment_id: str | None = None,
+    summary: str = "",
+    at: str | None = None,
+    version_id: str | None = None,
+) -> int:
+    cursor = conn.execute(
+        "INSERT INTO activity (slug, at, actor, kind, revision, thread_id, comment_id, summary, version_id) VALUES (?,?,?,?,?,?,?,?,?)",
+        (slug, at or _now(), actor, kind, revision, thread_id, comment_id, summary, version_id),
+    )
     return int(cursor.lastrowid)
 
 
-def _insert_thread(conn: sqlite3.Connection, slug: str, kind: str, sheet: str | None, uid: str | None, label: str, actor: str, at: str) -> str:
+def _insert_thread(
+    conn: sqlite3.Connection,
+    slug: str,
+    kind: str,
+    sheet: str | None,
+    uid: str | None,
+    label: str,
+    actor: str,
+    at: str,
+) -> str:
     ident = uuid.uuid4().hex
-    conn.execute("INSERT INTO threads (id, slug, target_kind, target_sheet, target_uid, target_label, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)", (ident, slug, kind, sheet, uid, label, actor, at))
+    conn.execute(
+        "INSERT INTO threads (id, slug, target_kind, target_sheet, target_uid, target_label, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        (ident, slug, kind, sheet, uid, label, actor, at),
+    )
     return ident
 
 
-def _insert_comment(conn: sqlite3.Connection, thread: str, parent: str | None, actor: str, at: str, body: str) -> str:
+def _insert_comment(
+    conn: sqlite3.Connection,
+    thread: str,
+    parent: str | None,
+    actor: str,
+    at: str,
+    body: str,
+) -> str:
     ident = uuid.uuid4().hex
-    conn.execute("INSERT INTO comments (id, thread_id, parent_id, actor, at, body) VALUES (?,?,?,?,?,?)", (ident, thread, parent, actor, at, body))
+    conn.execute(
+        "INSERT INTO comments (id, thread_id, parent_id, actor, at, body) VALUES (?,?,?,?,?,?)",
+        (ident, thread, parent, actor, at, body),
+    )
     return ident
 
 
@@ -128,19 +142,36 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
 
 def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None) -> dict[str, Any]:
     if row is None or row["status"] is None:
-        return {"status": "in_review" if current > last_rebase else "unreviewed", "revision": None, "actor": None, "at": None, "current_revision": current, "edited_since": False}
-    return {"status": row["status"], "revision": row["revision"], "actor": row["actor"], "at": row["at"], "current_revision": current, "edited_since": current != row["revision"]}
+        return {
+            "status": "in_review" if current > last_rebase else "unreviewed",
+            "revision": None,
+            "actor": None,
+            "at": None,
+            "current_revision": current,
+            "edited_since": False,
+        }
+    return {
+        "status": row["status"],
+        "revision": row["revision"],
+        "actor": row["actor"],
+        "at": row["at"],
+        "current_revision": current,
+        "edited_since": current != row["revision"],
+    }
 
 
 def _deal_reviews(conn: sqlite3.Connection | None, slug: str | None = None) -> dict[str, dict[str, Any]]:
-    # MAX(revision) > the latest rebase means someone edited or restored the current base.
     slugs = "SELECT slug FROM revisions UNION SELECT slug FROM deal_review" if slug is None else "SELECT ? AS slug"
-    rows = _rows(conn, f"""
+    rows = _rows(
+        conn,
+        f"""
         SELECT s.slug, d.status, d.revision, d.actor, d.at,
                (SELECT MAX(r.revision) FROM revisions r WHERE r.slug=s.slug) AS current_revision,
                (SELECT MAX(a.revision) FROM activity a WHERE a.slug=s.slug AND a.kind='rebase') AS last_rebase
         FROM ({slugs}) s LEFT JOIN deal_review d ON d.slug=s.slug
-    """, () if slug is None else (slug,))
+        """,
+        () if slug is None else (slug,),
+    )
     return {row["slug"]: _review_status(row["current_revision"] or 0, row["last_rebase"] or 0, row) for row in rows}
 
 
@@ -161,64 +192,85 @@ class Trace:
         if not found:
             return None
         activity_id = found[0]["activity_id"]
-        revision = _rows(conn, "SELECT MAX(revision) AS r FROM activity WHERE slug=? AND id<=? AND revision IS NOT NULL", (slug, activity_id))
+        revision = _rows(
+            conn,
+            "SELECT MAX(revision) AS r FROM activity WHERE slug=? AND id<=? AND revision IS NOT NULL",
+            (slug, activity_id),
+        )
         return {"activity_id": activity_id, "revision": (revision[0]["r"] if revision else None) or 0, "at": found[0]["at"]}
 
     def deal_extras(self, slug: str, user: str, version: str = "working") -> dict[str, Any]:
         """Additions to GET /api/deal: field authors, thread counts and the reader's seen marker."""
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             authors: dict[str, dict[str, Any]] = {}
             if version == "working":
                 for row in _rows(conn, "SELECT revision, at, actor, changes FROM revisions WHERE slug=? ORDER BY revision", (slug,)):
                     for change in json.loads(row["changes"]):
-                        uid, kind = change.get("uid"), change.get("type")
+                        eid = change.get("id") or change.get("uid")
+                        sec = change.get("section") or change.get("sheet")
+                        kind = change.get("type")
                         stamp = {"actor": row["actor"], "at": row["at"], "revision": row["revision"]}
-                        if kind == "update" and change.get("sheet") in SHEETS:
-                            authors.setdefault(uid, {})[change["field"]] = stamp
-                        elif kind == "insert":
-                            authors[uid] = {field: stamp for field in (change.get("after") or {})}
-                        elif kind == "delete":
-                            authors.pop(uid, None)
+                        if kind == "update" and (sec in SECTIONS or sec == "deal") and eid:
+                            authors.setdefault(eid, {})[change["field"]] = stamp
+                        elif kind == "insert" and eid:
+                            authors[eid] = {field: stamp for field in (change.get("after") or {})}
+                        elif kind == "delete" and eid:
+                            authors.pop(eid, None)
             counts: dict[str, dict[str, int]] = {}
             for row in _rows(conn, "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=?", (slug,)):
                 key = row["target_uid"] if row["target_kind"] != "deal" else "deal"
                 entry = counts.setdefault(key, {"open": 0, "resolved": 0})
                 entry["resolved" if row["resolved_at"] else "open"] += 1
-            return {"field_authors": authors, "thread_counts": counts, "seen": self._seen(conn, user, slug), "deal_review": _deal_review(conn, slug)}
+            return {
+                "field_authors": authors,
+                "thread_counts": counts,
+                "seen": self._seen(conn, user, slug),
+                "deal_review": _deal_review(conn, slug),
+            }
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def _unseen(self, user: str, slug: str | None = None) -> dict[str, dict[str, Any]]:
         if user == "unknown":
             return {}
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             slugs = "SELECT slug FROM activity WHERE slug<>'' UNION SELECT slug FROM seen WHERE user=?" if slug is None else "SELECT ? AS slug"
-            rows = _rows(conn, f"""
+            rows = _rows(
+                conn,
+                f"""
                 WITH deals AS ({slugs})
                 SELECT d.slug, a.actor, a.kind, COALESCE(MAX(a.id), 0) AS latest, s.at AS since,
                        SUM(a.actor<>? AND a.id>COALESCE(s.activity_id, 0)) AS n
                 FROM deals d LEFT JOIN seen s ON s.slug=d.slug AND s.user=?
                              LEFT JOIN activity a ON a.slug=d.slug
                 GROUP BY d.slug, a.actor, a.kind
-            """, (user if slug is None else slug, user, user))
-            result = {}
+                """,
+                (user if slug is None else slug, user, user),
+            )
+            result: dict[str, dict[str, Any]] = {}
             for row in rows:
                 entry = result.setdefault(row["slug"], {"since": row["since"], "by": {}, "latest_activity_id": 0})
                 entry["latest_activity_id"] = max(entry["latest_activity_id"], row["latest"])
                 if not row["n"]:
                     continue
                 kind = row["kind"]
-                if kind in EDIT_KINDS: category = "edits"
-                elif kind in COMMENT_KINDS: category = "comments"
-                elif kind in RUN_KINDS: category = "runs"
-                else: continue
+                if kind in EDIT_KINDS:
+                    category = "edits"
+                elif kind in COMMENT_KINDS:
+                    category = "comments"
+                elif kind in RUN_KINDS:
+                    category = "runs"
+                else:
+                    continue
                 counts = entry["by"].setdefault(row["actor"], {"edits": 0, "comments": 0, "runs": 0})
                 counts[category] += row["n"]
             return result
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def unseen_all(self, user: str) -> dict[str, dict[str, Any]]:
         return self._unseen(user)
@@ -229,101 +281,162 @@ class Trace:
         return self._unseen(user, slug).get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
 
     def deal_reviews_all(self) -> dict[str, dict[str, Any]]:
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             return _deal_reviews(conn)
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def deal_review(self, slug: str) -> dict[str, Any]:
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             return _deal_review(conn, slug)
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def comments(self, slug: str) -> dict[str, Any]:
         item = self.workspace.item(slug)
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             return self._threads(conn, slug, item)
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def _threads(self, conn: sqlite3.Connection | None, slug: str, item: dict[str, Any]) -> dict[str, Any]:
         threads = _rows(conn, "SELECT * FROM threads WHERE slug=? ORDER BY created_at, rowid", (slug,))
         if not threads:
             return {"threads": []}
         state, _, _ = self.workspace._state(slug, item, conn)
-        live = {r["uid"] for sheet in SHEETS for r in state["sheets"][sheet]["rows"]}
+        live = all_entity_ids(state["doc"])
         gone = {t["target_uid"] for t in threads if t["target_kind"] == "row" and t["target_uid"] not in live}
         earlier = self.workspace.earlier_bases(slug, item, conn, gone) if gone else {}
         edits = {row["comment_id"]: row["n"] for row in _rows(conn, "SELECT comment_id, COUNT(*) AS n FROM comment_edits GROUP BY comment_id")}
         comments: dict[str, list[dict[str, Any]]] = {}
-        for c in _rows(conn, "SELECT c.* FROM comments c JOIN threads t ON c.thread_id=t.id WHERE t.slug=? ORDER BY c.at, c.rowid", (slug,)):
+        for c in _rows(
+            conn,
+            "SELECT c.* FROM comments c JOIN threads t ON c.thread_id=t.id WHERE t.slug=? ORDER BY c.at, c.rowid",
+            (slug,),
+        ):
             deleted = {"by": c["deleted_by"], "at": c["deleted_at"]} if c["deleted_at"] else None
-            comments.setdefault(c["thread_id"], []).append({"id": c["id"], "parent_id": c["parent_id"], "actor": c["actor"], "at": c["at"], "body": "" if deleted else c["body"], "edited_at": c["edited_at"], "deleted": deleted, "edit_count": edits.get(c["id"], 0)})
+            comments.setdefault(c["thread_id"], []).append({
+                "id": c["id"],
+                "parent_id": c["parent_id"],
+                "actor": c["actor"],
+                "at": c["at"],
+                "body": "" if deleted else c["body"],
+                "edited_at": c["edited_at"],
+                "deleted": deleted,
+                "edit_count": edits.get(c["id"], 0),
+            })
         return {"threads": [self._thread_json(t, comments.get(t["id"], []), live, earlier) for t in threads]}
 
     @staticmethod
     def _target(t: sqlite3.Row) -> dict[str, Any]:
         target: dict[str, Any] = {"kind": t["target_kind"], "label": t["target_label"]}
-        if t["target_kind"] == "row": target["sheet"] = t["target_sheet"]
-        if t["target_kind"] != "deal": target["uid"] = t["target_uid"]
+        if t["target_kind"] == "row":
+            target["sheet"] = t["target_sheet"]
+        if t["target_kind"] != "deal":
+            target["uid"] = t["target_uid"]
         return target
 
-    def _thread_json(self, t: sqlite3.Row, comments: list[dict[str, Any]], live: set[str], earlier: dict[str, int] | None = None) -> dict[str, Any]:
+    def _thread_json(
+        self,
+        t: sqlite3.Row,
+        comments: list[dict[str, Any]],
+        live: set[str],
+        earlier: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
         missing = t["target_kind"] == "row" and t["target_uid"] not in live
-        # A row replaced by a rebase or restore lives on in that earlier revision; a row deleted by an edit is gone.
-        context = (f"on an earlier base (revision {earlier[t['target_uid']]})" if t["target_uid"] in (earlier or {}) else "record removed") if missing else None
-        return {"id": t["id"], "target": self._target(t), "target_missing": missing, "target_context": context,
-                "created_by": t["created_by"], "created_at": t["created_at"],
-                "resolved": {"by": t["resolved_by"], "at": t["resolved_at"]} if t["resolved_at"] else None,
-                "comments": comments}
+        context = (
+            f"on an earlier base (revision {earlier[t['target_uid']]})"
+            if t["target_uid"] in (earlier or {})
+            else "record removed"
+        ) if missing else None
+        return {
+            "id": t["id"],
+            "target": self._target(t),
+            "target_missing": missing,
+            "target_context": context,
+            "created_by": t["created_by"],
+            "created_at": t["created_at"],
+            "resolved": {"by": t["resolved_by"], "at": t["resolved_at"]} if t["resolved_at"] else None,
+            "comments": comments,
+        }
 
-    def activity(self, user: str, slug: str | None = None, *, actor: str | None = None, kind: str | None = None, before: int | None = None, limit: int = 200, account: bool = False) -> dict[str, Any]:
-        """A deal's feed, or with account=True the account-wide feed (optionally filtered to one deal), newest first."""
+    def activity(
+        self,
+        user: str,
+        slug: str | None = None,
+        *,
+        actor: str | None = None,
+        kind: str | None = None,
+        before: int | None = None,
+        limit: int = 200,
+        account: bool = False,
+    ) -> dict[str, Any]:
+        """A deal's feed, or with account=True the account-wide feed, newest first."""
         catalog = self.workspace.catalog()["deals"]
         if slug is not None:
             self.workspace.item(slug)
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             clauses, params = [], []
             for column, value in (("a.slug", slug), ("a.actor", actor), ("a.kind", kind)):
                 if value:
-                    clauses.append(f"{column}=?"); params.append(value)
+                    clauses.append(f"{column}=?")
+                    params.append(value)
             if not slug:
-                # A deal dropped from the catalog (Meredith, 9 October 2026) keeps its rows but leaves the feed.
-                # Instruction events belong to no deal (slug ""), so they stay.
                 listed = [*catalog, *(row["slug"] for row in self.workspace.cockpit.deals.added())]
-                clauses.append(f"(a.slug='' OR a.slug IN ({','.join('?' * len(listed))}))"); params.extend(listed)
+                clauses.append(f"(a.slug='' OR a.slug IN ({','.join('?' * len(listed))}))")
+                params.extend(listed)
             if before is not None:
-                clauses.append("a.id<?"); params.append(before)
+                clauses.append("a.id<?")
+                params.append(before)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = _rows(conn, f"SELECT a.*, t.target_kind, t.target_sheet, t.target_uid, t.target_label FROM activity a LEFT JOIN threads t ON a.thread_id=t.id {where} ORDER BY a.id DESC LIMIT ?", (*params, max(1, min(limit, 500))))
+            rows = _rows(
+                conn,
+                f"SELECT a.*, t.target_kind, t.target_sheet, t.target_uid, t.target_label "
+                f"FROM activity a LEFT JOIN threads t ON a.thread_id=t.id {where} ORDER BY a.id DESC LIMIT ?",
+                (*params, max(1, min(limit, 500))),
+            )
             seen_cache: dict[str, dict[str, Any] | None] = {}
             items = []
             for row in rows:
                 if row["slug"] not in seen_cache:
                     seen_cache[row["slug"]] = self._seen(conn, user, row["slug"])
                 seen = seen_cache[row["slug"]]
-                entry = {"id": row["id"], "at": row["at"], "actor": row["actor"], "kind": row["kind"], "summary": row["summary"], "revision": row["revision"], "thread_id": row["thread_id"], "comment_id": row["comment_id"], "version_id": row["version_id"],
-                         "unseen": user != "unknown" and row["actor"] != user and row["id"] > (seen["activity_id"] if seen else 0)}
+                entry = {
+                    "id": row["id"],
+                    "at": row["at"],
+                    "actor": row["actor"],
+                    "kind": row["kind"],
+                    "summary": row["summary"],
+                    "revision": row["revision"],
+                    "thread_id": row["thread_id"],
+                    "comment_id": row["comment_id"],
+                    "version_id": row["version_id"],
+                    "unseen": user != "unknown" and row["actor"] != user and row["id"] > (seen["activity_id"] if seen else 0),
+                }
                 if row["target_kind"]:
                     entry["target"] = self._target(row)
                 if account:
-                    entry["slug"] = row["slug"]; entry["name"] = catalog.get(row["slug"], {}).get("name", row["slug"])
+                    entry["slug"] = row["slug"]
+                    entry["name"] = catalog.get(row["slug"], {}).get("name", row["slug"])
                 items.append(entry)
             result: dict[str, Any] = {"items": items}
             if not account:
                 result["seen"] = self._seen(conn, user, slug)
             return result
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     # ---- writes --------------------------------------------------------------
 
-    def _write(self):
+    def _write(self) -> sqlite3.Connection:
         conn = self.workspace._connect(write=True)
         assert conn is not None
         conn.execute("BEGIN IMMEDIATE")
@@ -341,17 +454,24 @@ class Trace:
             now = _now()
             if action == "create":
                 target = request.get("target")
-                if not isinstance(target, dict): raise WorkspaceError("target required")
+                if not isinstance(target, dict):
+                    raise WorkspaceError("target required")
                 kind, body = target.get("kind"), _body(request.get("body"))
                 sheet = uid = None
                 if kind == "deal":
                     label = "Whole deal"
                 elif kind == "row":
-                    sheet, uid = target.get("sheet"), target.get("uid")
-                    if sheet not in SHEETS: raise WorkspaceError("unknown sheet")
+                    sheet = target.get("sheet") or target.get("section")
+                    uid = target.get("uid") or target.get("id")
+                    if sheet not in SHEETS:
+                        raise WorkspaceError("unknown section")
                     state, _, _ = self.workspace._state(slug, item, conn)
-                    record = next((r for r in state["sheets"][sheet]["rows"] if r["uid"] == uid), None)
-                    if record is None: raise Missing("unknown row uid")
+                    record = next(
+                        (r for r in (state["doc"].get(sheet) or []) if isinstance(r, dict) and r.get("id") == uid),
+                        None,
+                    )
+                    if record is None:
+                        raise Missing("unknown entity id")
                     label = record_label(sheet, record, record)
                 else:
                     raise WorkspaceError("invalid target kind")
@@ -360,32 +480,46 @@ class Trace:
                 _activity(conn, slug, actor, "comment", thread_id=thread, comment_id=comment, summary=_summary(body), at=now)
             elif action in ("reply", "resolve", "reopen"):
                 thread = conn.execute("SELECT * FROM threads WHERE id=? AND slug=?", (request.get("thread_id"), slug)).fetchone()
-                if thread is None: raise Missing("unknown thread")
+                if thread is None:
+                    raise Missing("unknown thread")
                 if action == "reply":
                     body = _body(request.get("body"))
-                    first = conn.execute("SELECT id FROM comments WHERE thread_id=? AND parent_id IS NULL ORDER BY at, rowid LIMIT 1", (thread["id"],)).fetchone()
+                    first = conn.execute(
+                        "SELECT id FROM comments WHERE thread_id=? AND parent_id IS NULL ORDER BY at, rowid LIMIT 1",
+                        (thread["id"],),
+                    ).fetchone()
                     if thread["resolved_at"]:
                         conn.execute("UPDATE threads SET resolved_by=NULL, resolved_at=NULL WHERE id=?", (thread["id"],))
                         _activity(conn, slug, actor, "reopen", thread_id=thread["id"], summary="Reopened by reply", at=now)
                     comment = _insert_comment(conn, thread["id"], first["id"] if first else None, actor, now, body)
                     _activity(conn, slug, actor, "reply", thread_id=thread["id"], comment_id=comment, summary=_summary(body), at=now)
                 elif action == "resolve":
-                    if thread["resolved_at"]: raise Conflict("thread already resolved")
+                    if thread["resolved_at"]:
+                        raise Conflict("thread already resolved")
                     conn.execute("UPDATE threads SET resolved_by=?, resolved_at=? WHERE id=?", (actor, now, thread["id"]))
                     _activity(conn, slug, actor, "resolve", thread_id=thread["id"], summary="Resolved", at=now)
                 else:
-                    if not thread["resolved_at"]: raise Conflict("thread is open")
+                    if not thread["resolved_at"]:
+                        raise Conflict("thread is open")
                     conn.execute("UPDATE threads SET resolved_by=NULL, resolved_at=NULL WHERE id=?", (thread["id"],))
                     _activity(conn, slug, actor, "reopen", thread_id=thread["id"], summary="Reopened", at=now)
             elif action in ("edit", "delete"):
-                comment = conn.execute("SELECT c.* FROM comments c JOIN threads t ON c.thread_id=t.id WHERE c.id=? AND t.slug=?", (request.get("comment_id"), slug)).fetchone()
-                if comment is None: raise Missing("unknown comment")
+                comment = conn.execute(
+                    "SELECT c.* FROM comments c JOIN threads t ON c.thread_id=t.id WHERE c.id=? AND t.slug=?",
+                    (request.get("comment_id"), slug),
+                ).fetchone()
+                if comment is None:
+                    raise Missing("unknown comment")
                 if comment["actor"] != actor:
-                    error = WorkspaceError("only the author may change a comment"); error.status = 403; raise error
-                if comment["deleted_at"]: raise Conflict("comment already deleted")
+                    error = WorkspaceError("only the author may change a comment")
+                    error.status = 403
+                    raise error
+                if comment["deleted_at"]:
+                    raise Conflict("comment already deleted")
                 if action == "edit":
                     body = _body(request.get("body"))
-                    if body == comment["body"]: raise WorkspaceError("no changes to save")
+                    if body == comment["body"]:
+                        raise WorkspaceError("no changes to save")
                     conn.execute("INSERT INTO comment_edits VALUES (?,?,?)", (comment["id"], now, comment["body"]))
                     conn.execute("UPDATE comments SET body=?, edited_at=? WHERE id=?", (body, now, comment["id"]))
                     _activity(conn, slug, actor, "comment_edit", thread_id=comment["thread_id"], comment_id=comment["id"], summary=_summary(body), at=now)
@@ -410,15 +544,22 @@ class Trace:
             raise Conflict("this deal has no extraction yet")
         status = request.get("status") if isinstance(request, dict) else None
         revision = request.get("revision") if isinstance(request, dict) else None
-        if status not in DEAL_STATUSES: raise WorkspaceError("invalid review status")
-        if type(revision) is not int or revision < 0: raise WorkspaceError("revision required")
+        if status not in DEAL_STATUSES:
+            raise WorkspaceError("invalid review status")
+        if type(revision) is not int or revision < 0:
+            raise WorkspaceError("revision required")
         conn = self._write()
         try:
             before = _deal_review(conn, slug)
-            if revision != before["current_revision"]: raise Conflict("the working copy has changed; reload before setting its review status")
-            if before["actor"] and before["status"] == status and before["revision"] == revision: raise WorkspaceError("no change to save")
+            if revision != before["current_revision"]:
+                raise Conflict("the working copy has changed; reload before setting its review status")
+            if before["actor"] and before["status"] == status and before["revision"] == revision:
+                raise WorkspaceError("no change to save")
             now = _now()
-            conn.execute("INSERT INTO deal_review VALUES (?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET status=excluded.status, revision=excluded.revision, actor=excluded.actor, at=excluded.at", (slug, status, revision, actor, now))
+            conn.execute(
+                "INSERT INTO deal_review VALUES (?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET status=excluded.status, revision=excluded.revision, actor=excluded.actor, at=excluded.at",
+                (slug, status, revision, actor, now),
+            )
             _activity(conn, slug, actor, "deal_review", summary=f"Marked {DEAL_STATUSES[status].lower()} at revision {revision}", at=now)
             result = _deal_review(conn, slug)
             conn.commit()
@@ -432,12 +573,16 @@ class Trace:
     def mark_seen(self, slug: str, request: dict[str, Any], user: str) -> dict[str, Any]:
         self.workspace.item(slug)
         activity_id = request.get("activity_id") if isinstance(request, dict) else None
-        if type(activity_id) is not int or not 0 <= activity_id < 2**63: raise WorkspaceError("activity_id required")
+        if type(activity_id) is not int or not 0 <= activity_id < 2**63:
+            raise WorkspaceError("activity_id required")
         conn = self._write()
         try:
             if activity_id and not conn.execute("SELECT 1 FROM activity WHERE id=? AND slug=?", (activity_id, slug)).fetchone():
                 raise Missing("unknown activity id")
-            conn.execute("INSERT INTO seen VALUES (?,?,?,?) ON CONFLICT(user, slug) DO UPDATE SET activity_id=excluded.activity_id, at=excluded.at", (user, slug, activity_id, _now()))
+            conn.execute(
+                "INSERT INTO seen VALUES (?,?,?,?) ON CONFLICT(user, slug) DO UPDATE SET activity_id=excluded.activity_id, at=excluded.at",
+                (user, slug, activity_id, _now()),
+            )
             seen = self._seen(conn, user, slug)
             conn.commit()
             return {"seen": seen}

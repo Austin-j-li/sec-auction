@@ -32,7 +32,7 @@ jobs:
         run: python3 _dev/tools/repo_check.py
 
       - name: Run offline contract tests
-        run: pytest -q _dev/tools/verify_contracts.py
+        run: pytest -q _dev/tools/verify_contracts.py _dev/tools/test_ledger_contracts.py
 
       - name: Verify release script syntax
         run: bash -n _dev/tools/cockpit/deploy/release.sh

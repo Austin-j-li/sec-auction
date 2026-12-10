@@ -1,9 +1,6 @@
-"""End Result C ``ledger`` package (Layer 1 schema & validation, Layers 2-3 pipeline)."""
+"""Native JSON ``ledger`` package (Layer 1 schema & validation, Layers 2-3 pipeline)."""
 
 from __future__ import annotations
-
-import importlib
-from typing import Any
 
 from .derive import (
     DERIVE_VERSION,
@@ -14,23 +11,32 @@ from .derive import (
     derive_file,
 )
 from .project import (
-    FORBIDDEN_OUT,
-    UnsafeOutputPathError,
-    ensure_safe_output_path,
-    project_deal,
-    project_html,
     project_xlsx,
+    project_xlsx_bytes,
 )
 from .spec import (
+    AGGREGATE_COHORT_LINK_EVENT_TYPES,
+    COHORT_LINK_EVENT_TYPES,
+    FORBIDDEN_FILES,
+    FORBIDDEN_OUT,
+    NO_DEADLINE_EXCEL,
+    REPO_ROOT,
     SCHEMA_VERSION,
+    UnsafeOutputPathError,
     build_json_schema,
+    ensure_safe_output_path,
     export_schema,
+    fold_punctuation,
+    is_blank,
+    normalize_contiguous,
     parse_iso_date,
     render_schema_json,
     resolve_bid_terms,
     resolve_event_dates,
     schema_sha256,
-    verify_excel_schema_parity,
+    strip_invisible,
+    text,
+    unit_key,
     write_schema_file,
 )
 from .store import (
@@ -52,34 +58,20 @@ from .validate import (
     validate_ledger,
 )
 
-_LAZY_COMPARE_EXPORTS = frozenset({
-    "compare",
-    "compare_packet",
-    "compare_sources",
-    "cohens_kappa",
-    "evaluate_gates",
-    "match_bids",
-})
-
-
-def __getattr__(name: str) -> Any:
-    if name in _LAZY_COMPARE_EXPORTS:
-        mod = importlib.import_module(".compare", __name__)
-        if name == "compare":
-            return mod
-        return getattr(mod, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 __all__ = [
+    "AGGREGATE_COHORT_LINK_EVENT_TYPES",
+    "COHORT_LINK_EVENT_TYPES",
     "DEAL_CSV_COLUMNS",
     "DERIVE_VERSION",
     "DerivedDeal",
     "DeriveError",
     "ESTIMATION_VIEWS",
+    "FORBIDDEN_FILES",
     "FORBIDDEN_OUT",
     "LedgerValidator",
+    "NO_DEADLINE_EXCEL",
     "QuoteStats",
+    "REPO_ROOT",
     "SCHEMA_VERSION",
     "STORE_VERSION",
     "StoreError",
@@ -93,19 +85,23 @@ __all__ = [
     "derive_file",
     "ensure_safe_output_path",
     "export_schema",
+    "fold_punctuation",
+    "is_blank",
     "load_filing_texts",
+    "normalize_contiguous",
     "parse_iso_date",
-    "project_deal",
-    "project_html",
     "project_xlsx",
+    "project_xlsx_bytes",
     "quote_in_filing",
     "render_schema_json",
     "resolve_bid_terms",
     "resolve_deal_json_inputs",
     "resolve_event_dates",
     "schema_sha256",
+    "strip_invisible",
+    "text",
+    "unit_key",
     "validate_file",
     "validate_ledger",
-    "verify_excel_schema_parity",
     "write_schema_file",
 ]

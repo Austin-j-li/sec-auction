@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Plan, run and summarise an effort sweep: the same filings extracted by several arms.
+"""Plan, run, and summarise batch JSON extractions (``ledger-json-v1``).
 
-An arm is either a declarative arm definition from ``--arm-config`` (such as
-``_dev/exp/arms_pilot.json``) or a ``provider:model:effort`` specification on ``--arms``.
-Every cell is an isolated blind run prepared and launched through ``sandbox/run_model.py``
-with one instruction (plus optional ``schema.json``) and one filing. Provider binaries,
-instructions, schemas, and the runner are pinned by SHA-256 across the sweep. Validation
-runs outside the sandbox (``check_lean.py`` for ``xlsx`` arms, ``ledger/validate.py`` for
-``json`` arms, with optional 1-pass mechanical auto-repair via ``--auto-repair-once``).
+Defaults to the canonical engine from ``models.py`` (``neon4`` / Gemini 4 Neon at ``xhigh``)
+and the root ``SEC_Deal_Ledger_Extraction_Instruction.md`` alongside ``schema.json``.
+Every cell is an isolated blind run prepared and launched through ``sandbox/run_model.py``,
+pinned by SHA-256 across the batch, with budget caps, usage-limit cooldowns, external
+validation via ``ledger/validate.py``, and 1-pass bounded mechanical auto-repair
+(``--repair-from``).
 """
 
 from __future__ import annotations
@@ -30,13 +29,10 @@ import sys
 import time
 from typing import Any
 
-from openpyxl import load_workbook
-
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import check_lean  # noqa: E402
 from ledger import spec as ledger_spec  # noqa: E402
 from ledger import validate as ledger_validate  # noqa: E402
 import models  # noqa: E402
@@ -46,6 +42,10 @@ from sandbox.run_model import TERMINAL_STATES, count_agy_subagents  # noqa: E402
 PROJECT = TOOLS_DIR.parents[1]
 RUNNER = Path(run_model.__file__).resolve()
 INSTRUCTION = PROJECT / run_model.INSTRUCTION_NAME
+DEFAULT_ENGINE_SPEC = models.ENGINES[models.DEFAULT_ENGINE]
+DEFAULT_ARM_SPEC = (
+    f"{DEFAULT_ENGINE_SPEC['provider']}:{DEFAULT_ENGINE_SPEC['model']}:{DEFAULT_ENGINE_SPEC['default_effort']}"
+)
 FORBIDDEN_PACKET_DIRS = ("extraction", "raw_filing", "ref")
 BINARY_ENV = {"opus": "SEC_CLAUDE_BIN", "sol": "SEC_CODEX_BIN", "agy": "SEC_AGY_BIN"}
 RECEIPT_FILES = (
@@ -63,7 +63,7 @@ RECEIPT_FILES = (
 # Single source of truth imported directly from sandbox.run_model.
 FINISHED = TERMINAL_STATES
 # Failures of the provider, quota, or worker rather than of the extraction; they can be retried,
-# and a run of them stops the sweep.
+# and a run of them stops the batch.
 RETRYABLE = ("provider_exit", "provider_error", "worker_error", "usage_limit")
 MAX_CONSECUTIVE_RETRYABLE = 3
 MAX_USAGE_LIMIT_RETRIES = 2
@@ -71,9 +71,8 @@ USAGE_LIMIT_RESET_BUFFER_SECONDS = 30.0
 USAGE_LIMIT_FALLBACK_COOLDOWN_SECONDS = 300.0
 USAGE_LIMIT_MAX_FALLBACK_SECONDS = 3600.0
 
-# List prices per million tokens, used to estimate and reprice Claude cells with published API rates.
-# Retired Claude rows stay here only so older sweep receipts can still be summarized.
-# Codex and Antigravity report no per-token API cost, and models without published rates stay None.
+# List prices per million tokens for USD-priced Claude API models.
+# Subscription/unpriced providers (Codex, Antigravity) stay None and use --allow-unpriced-provider + --max-cells.
 PRICES: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_1h": 8.0, "cache_write_5m": 5.0},
     "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_write_1h": 10.0, "cache_write_5m": 6.25},
@@ -129,13 +128,7 @@ def _split_csv_tokens(raw: str | list[str] | tuple[str, ...] | None) -> list[str
     if raw is None:
         return []
     items = [raw] if isinstance(raw, str) else list(raw)
-    tokens: list[str] = []
-    for item in items:
-        for part in str(item).split(","):
-            cleaned = part.strip()
-            if cleaned:
-                tokens.append(cleaned)
-    return tokens
+    return [part.strip() for item in items for part in str(item).split(",") if part.strip()]
 
 
 # ---------------------------------------------------------------------------
@@ -178,12 +171,7 @@ def usage_limit_cooldown_until(
     buffer_seconds: float = USAGE_LIMIT_RESET_BUFFER_SECONDS,
     fallback_seconds: float = USAGE_LIMIT_FALLBACK_COOLDOWN_SECONDS,
 ) -> dt.datetime:
-    """Compute UTC datetime until which a usage-limited provider must cool down.
-
-    When ``usage_limit_resets_at`` is a valid ISO-8601 timestamp, enforces cooldown until
-    ``usage_limit_resets_at + buffer_seconds`` (default ``+30s``). When absent or unparseable,
-    returns ``now + bounded_fallback_seconds`` (default ``+300s``, capped at 3600s).
-    """
+    """Compute UTC datetime until which a usage-limited provider must cool down."""
     now_dt = parse_iso_utc(now) or now_utc()
     resets_dt = parse_iso_utc(_extract_resets_at(resets_at_or_record))
     if resets_dt is not None:
@@ -221,26 +209,20 @@ def _register_deal(catalog: dict[str, dict[str, Any]], deal: str, entry: dict[st
     catalog[deal] = {**entry, "source": source}
 
 
-def _ingest_manifest_file(
-    manifest_path: Path,
-    base_dir: Path,
-    catalog: dict[str, dict[str, Any]],
-) -> None:
+def _ingest_manifest_file(manifest_path: Path, base_dir: Path, catalog: dict[str, dict[str, Any]]) -> None:
     _check_not_in_ref(manifest_path, "--manifest")
     _check_not_in_ref(base_dir, "--filings-root")
     if not manifest_path.is_file():
         raise SystemExit(f"manifest file is missing: {manifest_path}")
     with manifest_path.open(newline="", encoding="utf-8") as stream:
-        reader = csv.DictReader(stream)
-        for idx, row in enumerate(reader, 2):
+        for idx, row in enumerate(csv.DictReader(stream), 2):
             deal = (row.get("deal") or "").strip()
             raw_file = (row.get("file") or "").strip()
             if not deal or not raw_file:
                 raise SystemExit(f"malformed row {idx} in {manifest_path}: expected 'deal' and 'file'")
             bare_name = Path(raw_file).name
-            candidates = [base_dir / raw_file, base_dir / deal / bare_name, base_dir / bare_name]
             resolved_file: Path | None = None
-            for cand in candidates:
+            for cand in (base_dir / raw_file, base_dir / deal / bare_name, base_dir / bare_name):
                 if cand.is_file():
                     resolved_file = _check_not_in_ref(cand, "filing")
                     break
@@ -251,12 +233,13 @@ def _ingest_manifest_file(
                 except ValueError as exc:
                     raise SystemExit(f"invalid byte count for {deal!r} in {manifest_path}: {row.get('bytes')!r}") from exc
             manifest_sha = (row.get("sha256") or "").strip().lower() or None
+            fallback_dir = (base_dir / deal) if (base_dir / deal).is_dir() else base_dir
             _register_deal(
                 catalog,
                 deal,
                 {
                     "filing": resolved_file.name if resolved_file else bare_name,
-                    "filing_dir": str(resolved_file.parent) if resolved_file else str((base_dir / deal) if (base_dir / deal).is_dir() else base_dir),
+                    "filing_dir": str(resolved_file.parent) if resolved_file else str(fallback_dir),
                     "resolved_path": resolved_file,
                     "manifest_sha256": manifest_sha,
                     "manifest_bytes": manifest_bytes,
@@ -364,7 +347,7 @@ def resolve_filings_catalog(
 
 
 def filings(extra_dirs=(), *, filings_roots=(), manifests=()) -> dict[str, dict[str, Any]]:
-    """Backward-compatible wrapper returning deal -> filing metadata dict."""
+    """Return deal -> filing metadata dict across configured filing sources."""
     catalog, _, _ = resolve_filings_catalog(
         filings_roots=filings_roots,
         manifests=manifests,
@@ -423,7 +406,7 @@ def instruction_path(sweep: dict[str, Any]) -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Arm configuration & sweep planning
+# Arm configuration & batch planning (JSON-only)
 # ---------------------------------------------------------------------------
 def _resolve_config_instruction(raw_path: str, config_path: Path) -> Path:
     candidate = Path(raw_path)
@@ -443,6 +426,31 @@ def _validate_arm_id(arm_id: object) -> str:
     if not isinstance(arm_id, str) or not ARM_ID_RE.fullmatch(arm_id):
         raise SystemExit(f"invalid arm id {arm_id!r}; expected alphanumeric/._- identifier")
     return arm_id
+
+
+def _parse_arm_spec(spec: str) -> tuple[str, str, str] | None:
+    """Parse ``engine_id``, ``engine_id:effort``, or ``provider:model:effort``."""
+    if spec in models.ENGINES:
+        eng = models.ENGINES[spec]
+        return eng["provider"], eng["model"], eng["default_effort"]
+    if spec.count(":") == 1:
+        eng_id, effort = spec.split(":", 1)
+        if eng_id in models.ENGINES:
+            eng = models.ENGINES[eng_id]
+            if effort in models.allowed_efforts(eng["provider"], eng["model"]):
+                return eng["provider"], eng["model"], effort
+        return None
+    provider, sep1, rest = spec.partition(":")
+    model, sep2, effort = rest.rpartition(":")
+    if (
+        not sep1
+        or not sep2
+        or provider not in BINARY_ENV
+        or model not in models.MODELS[provider]
+        or effort not in models.allowed_efforts(provider, model)
+    ):
+        return None
+    return provider, model, effort
 
 
 def _load_arms_from_config(
@@ -492,9 +500,9 @@ def _load_arms_from_config(
     for entry in chosen_entries:
         arm_id = entry["id"]
         arm_label = str(entry.get("label") or arm_id)
-        provider = str(entry.get("provider") or defaults.get("provider") or "")
-        model = str(entry.get("model") or defaults.get("model") or "")
-        effort = str(entry.get("effort") or defaults.get("effort") or "")
+        provider = str(entry.get("provider") or defaults.get("provider") or DEFAULT_ENGINE_SPEC["provider"])
+        model = str(entry.get("model") or defaults.get("model") or models.default_model(provider))
+        effort = str(entry.get("effort") or defaults.get("effort") or models.default_effort(provider, model))
         if (
             provider not in BINARY_ENV
             or model not in models.MODELS[provider]
@@ -502,24 +510,20 @@ def _load_arms_from_config(
         ):
             raise SystemExit(f"invalid provider/model/effort on arm {arm_id!r}: {provider}:{model}:{effort}")
 
-        output_format = str(entry.get("output_format") or "xlsx")
+        output_format = str(entry.get("output_format") or "json")
         if output_format not in run_model.OUTPUT_FORMATS:
-            raise SystemExit(f"invalid output_format {output_format!r} on arm {arm_id!r}")
+            raise SystemExit(f"invalid output_format {output_format!r} on arm {arm_id!r}; only 'json' is supported")
 
         raw_inst = entry.get("instruction_path")
-        if not isinstance(raw_inst, str) or not raw_inst.strip():
-            raise SystemExit(f"arm {arm_id!r} is missing instruction_path")
-        inst_path = _resolve_config_instruction(raw_inst.strip(), config_path)
-        inst_name = str(entry.get("instruction_name") or run_model.default_instruction_name(output_format))
+        inst_path = _resolve_config_instruction(raw_inst.strip(), config_path) if isinstance(raw_inst, str) and raw_inst.strip() else INSTRUCTION.resolve()
+        if not inst_path.is_file():
+            raise SystemExit(f"arm {arm_id!r} instruction file is missing: {inst_path}")
+        inst_name = str(entry.get("instruction_name") or run_model.INSTRUCTION_NAME)
         run_model._validate_bare_filename(
             inst_name,
             f"arm {arm_id} instruction_name",
             reserved=run_model.RESERVED_WORK_NAMES,
         )
-
-        needs_schema = bool(entry.get("needs_schema_file", output_format == "json"))
-        if needs_schema and output_format != "json":
-            raise SystemExit(f"arm {arm_id!r} sets needs_schema_file=true with output_format={output_format!r}")
 
         arm_tier = entry.get("service_tier")
         if arm_tier is not None and provider != "sol":
@@ -542,16 +546,16 @@ def _load_arms_from_config(
             "arm": arm_id,
             "arm_id": arm_id,
             "arm_label": arm_label,
-            "role": entry.get("role"),
+            "role": entry.get("role") or "primary",
             "provider": provider,
             "model": model,
             "effort": effort,
             "service_tier": service_tier,
-            "output_format": output_format,
+            "output_format": "json",
             "instruction_path": str(inst_path),
             "instruction_name": inst_name,
             "instruction_sha256": run_model.sha256(inst_path),
-            "needs_schema_file": needs_schema,
+            "needs_schema_file": True,
             "timeout_minutes": timeout_minutes,
         })
 
@@ -575,22 +579,29 @@ def plan(args: argparse.Namespace) -> None:
     if arm_config_arg and instruction_arg:
         raise SystemExit("--arm-config and --instruction are mutually exclusive")
 
-    deals = _split_csv_tokens(args.deals)
-    if not deals:
-        raise SystemExit("--deals must name at least one deal")
-    seen_deals: set[str] = set()
-    for d in deals:
-        if d in seen_deals:
-            raise SystemExit(f"duplicate deal in --deals: {d}")
-        seen_deals.add(d)
-
     catalog, filings_roots, manifests = resolve_filings_catalog(
         filings_roots=getattr(args, "filings_root", None) or (),
         manifests=getattr(args, "manifest", None) or (),
         extra_dirs=getattr(args, "filing_dir", None) or (),
     )
-    missing_deals = [deal for deal in deals if deal not in catalog]
 
+    if getattr(args, "all_deals", False):
+        if getattr(args, "deals", None):
+            raise SystemExit("--all-deals and --deals are mutually exclusive")
+        deals = sorted(catalog)
+        if not deals:
+            raise SystemExit("no deals discovered under configured filings roots/manifests")
+    else:
+        deals = _split_csv_tokens(getattr(args, "deals", None))
+        if not deals:
+            raise SystemExit("pass --deals SLUG ... or --all-deals")
+        seen_deals: set[str] = set()
+        for d in deals:
+            if d in seen_deals:
+                raise SystemExit(f"duplicate deal in --deals: {d}")
+            seen_deals.add(d)
+
+    missing_deals = [deal for deal in deals if deal not in catalog]
     raw_arms = _split_csv_tokens(getattr(args, "arms", None))
     cli_timeout = getattr(args, "timeout_minutes", None)
     cli_tier = getattr(args, "service_tier", None)
@@ -605,30 +616,16 @@ def plan(args: argparse.Namespace) -> None:
             cli_service_tier=cli_tier,
             cli_timeout_minutes=cli_timeout,
         )
-        legacy_instruction_field = None
+        explicit_instruction_field = None
     else:
         if not raw_arms:
-            raise SystemExit("pass --arms (provider:model:effort) or --arm-config")
+            raw_arms = [DEFAULT_ARM_SPEC]
         explicit_inst = _check_not_in_ref(Path(instruction_arg), "--instruction") if instruction_arg else None
-        if explicit_inst and not explicit_inst.is_file():
-            raise SystemExit(f"instruction is missing: {explicit_inst}")
-        output_format = getattr(args, "output_format", None) or "xlsx"
-        if output_format not in run_model.OUTPUT_FORMATS:
-            raise SystemExit(f"--output-format must be one of {', '.join(run_model.OUTPUT_FORMATS)}")
-        needs_schema = bool(getattr(args, "needs_schema_file", False))
-        if needs_schema and output_format != "json":
-            raise SystemExit("--needs-schema-file requires --output-format json")
-        default_inst = (
-            explicit_inst
-            if explicit_inst
-            else (PROJECT / "_dev/exp/brief_arm_c.md").resolve()
-            if output_format == "json" and (PROJECT / "_dev/exp/brief_arm_c.md").is_file()
-            else INSTRUCTION.resolve()
-        )
-        if not default_inst.is_file():
-            raise SystemExit(f"instruction is missing: {default_inst}")
-        inst_name = run_model.default_instruction_name(output_format)
-        inst_sha = run_model.sha256(default_inst)
+        inst_path = explicit_inst if explicit_inst else INSTRUCTION.resolve()
+        if not inst_path.is_file():
+            raise SystemExit(f"instruction is missing: {inst_path}")
+        inst_name = run_model.INSTRUCTION_NAME
+        inst_sha = run_model.sha256(inst_path)
 
         timeout_minutes = cli_timeout if cli_timeout is not None else models.TIMEOUT_MINUTES_DEFAULT
         min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
@@ -639,16 +636,15 @@ def plan(args: argparse.Namespace) -> None:
         arms = []
         seen_arm_ids: set[str] = set()
         for spec in raw_arms:
-            provider, _, rest = spec.partition(":")
-            model, _, effort = rest.rpartition(":")
-            if (
-                provider not in BINARY_ENV
-                or model not in models.MODELS[provider]
-                or effort not in models.allowed_efforts(provider, model)
-            ):
+            parsed = _parse_arm_spec(spec)
+            if parsed is None:
                 unknown.append(spec)
                 continue
-            service_tier = models.normalize_service_tier(provider, cli_tier) if provider == "sol" else None
+            provider, model, effort = parsed
+            try:
+                service_tier = models.normalize_service_tier(provider, cli_tier) if provider == "sol" else None
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             arm_id = f"{model.removeprefix('claude-')}-{effort}"
             if arm_id in seen_arm_ids:
                 raise SystemExit(f"duplicate arm in --arms: {spec}")
@@ -662,16 +658,19 @@ def plan(args: argparse.Namespace) -> None:
                 "model": model,
                 "effort": effort,
                 "service_tier": service_tier,
-                "output_format": output_format,
-                "instruction_path": str(default_inst),
+                "output_format": "json",
+                "instruction_path": str(inst_path),
                 "instruction_name": inst_name,
                 "instruction_sha256": inst_sha,
-                "needs_schema_file": needs_schema,
+                "needs_schema_file": True,
                 "timeout_minutes": timeout_minutes,
             })
         if unknown or not arms:
-            raise SystemExit(f"not an available deal or arm (provider:model:effort): {', '.join(unknown) or 'no arms'}")
-        legacy_instruction_field = (
+            raise SystemExit(
+                f"not an available deal or arm (engine, engine:effort, or provider:model:effort): "
+                f"{', '.join(unknown) or 'no arms'}"
+            )
+        explicit_instruction_field = (
             {"path": str(explicit_inst), "sha256": run_model.sha256(explicit_inst)} if explicit_inst else None
         )
 
@@ -707,27 +706,17 @@ def plan(args: argparse.Namespace) -> None:
         verified_deals[deal] = deal_entry
 
     packet.mkdir(parents=True, exist_ok=True)
-    any_schema = any(arm["needs_schema_file"] for arm in arms)
-    schema_path_str: str | None = None
-    schema_sha: str | None = None
-    if any_schema:
-        schema_file = (packet / run_model.SCHEMA_NAME).resolve()
-        ledger_spec.write_schema_file(schema_file)
-        schema_path_str = str(schema_file)
-        schema_sha = run_model.sha256(schema_file)
+    schema_file = (packet / run_model.SCHEMA_NAME).resolve()
+    ledger_spec.write_schema_file(schema_file)
+    schema_path_str = str(schema_file)
+    schema_sha = run_model.sha256(schema_file)
 
     for arm in arms:
-        if arm["needs_schema_file"]:
-            arm["schema_path"] = schema_path_str
-            arm["schema_sha256"] = schema_sha
-        else:
-            arm["schema_path"] = None
-            arm["schema_sha256"] = None
+        arm["schema_path"] = schema_path_str
+        arm["schema_sha256"] = schema_sha
 
     cells: list[dict[str, Any]] = []
     for replicate in range(1, args.replicates + 1):
-        # Every replicate block covers all deal-arm pairs in its own seeded random order, so the
-        # arms are interleaved over the same period instead of run one after another.
         block = [(deal, arm) for deal in deals for arm in arms]
         random.Random(f"{args.seed}-{replicate}").shuffle(block)
         for deal, arm in block:
@@ -747,9 +736,8 @@ def plan(args: argparse.Namespace) -> None:
         }
         for arm in arms
     }
-    any_json = any(arm["output_format"] == "json" for arm in arms)
     write_json(packet / "plan.json", {
-        "plan_version": "sweep-plan-v2",
+        "plan_version": "sweep-plan-v3",
         "created_at": now_iso(),
         "deals": deals,
         "arms": arms,
@@ -758,9 +746,9 @@ def plan(args: argparse.Namespace) -> None:
         "filings_roots": filings_roots,
         "manifests": manifests,
         "arm_config": arm_config_meta,
-        "instruction": legacy_instruction_field,
+        "instruction": explicit_instruction_field,
         "instructions": instructions_by_arm,
-        "schema_version": ledger_spec.SCHEMA_VERSION if any_json else None,
+        "schema_version": ledger_spec.SCHEMA_VERSION,
         "schema_path": schema_path_str,
         "schema_sha256": schema_sha,
         "cells": cells,
@@ -772,7 +760,7 @@ def plan(args: argparse.Namespace) -> None:
 # Pinning, integrity validation, and budget estimation
 # ---------------------------------------------------------------------------
 def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
-    """Verify all planned instructions, schema file (if any), and cell filings exist and match SHA-256."""
+    """Verify all planned instructions, schema file, and cell filings exist and match SHA-256."""
     instruction_path(sweep)
     schema_path_raw = sweep.get("schema_path")
     schema_sha_expected = sweep.get("schema_sha256")
@@ -788,6 +776,8 @@ def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
 
     verified_filings: dict[str, dict[str, Any]] = {}
     for cell in sweep.get("cells") or []:
+        if cell.get("output_format", "json") != "json":
+            raise SystemExit(f"unsupported output_format {cell.get('output_format')!r} for cell {cell['id']}")
         inst = cell_instruction_path(cell, sweep)
         if not inst.is_file():
             raise SystemExit(f"instruction missing for cell {cell['id']}: {inst}")
@@ -831,8 +821,7 @@ def _sweep_instructions_pin(sweep: dict[str, Any] | None, fallback_instruction: 
         unique_shas = sorted(set(shas))
         top_sha = unique_shas[0] if len(unique_shas) == 1 else "multi:" + ",".join(f"{k}={v['sha256'][:12]}" for k, v in sorted(by_arm.items()))
         return top_sha, by_arm
-    sha = run_model.sha256(fallback_instruction)
-    return sha, {}
+    return run_model.sha256(fallback_instruction), {}
 
 
 def current_pin(providers, instruction: Path = INSTRUCTION, *, sweep: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -908,6 +897,7 @@ def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *,
     )
     expected: dict[str, Any] = {
         "mode": expected_mode,
+        "output_format": "json",
         "provider": cell["provider"],
         "deal": cell["deal"],
         "filing_name": cell["filing"],
@@ -919,18 +909,13 @@ def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *,
     }
     if "service_tier" in cell:
         expected["service_tier"] = cell["service_tier"]
-    if "output_format" in cell and "output_format" in metadata:
-        expected["output_format"] = cell["output_format"]
     if "instruction_name" in cell and "instruction_name" in metadata:
         expected["instruction_name"] = cell["instruction_name"]
     if "filing_sha256" in cell and "filing_sha256" in metadata:
         expected["filing_sha256"] = cell["filing_sha256"]
-    if "needs_schema_file" in cell and "schema_sha256" in metadata:
-        expected["schema_sha256"] = (
-            (pin.get("schema_sha256") or cell.get("schema_sha256"))
-            if cell.get("needs_schema_file")
-            else None
-        )
+    expected_schema_sha = pin.get("schema_sha256") or cell.get("schema_sha256")
+    if expected_schema_sha and "schema_sha256" in metadata:
+        expected["schema_sha256"] = expected_schema_sha
     if expected_mode == "repair":
         expected["repair_depth"] = 1
 
@@ -950,7 +935,6 @@ def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *,
 # Cost estimation & budget cap enforcement
 # ---------------------------------------------------------------------------
 def is_usd_priced_model(provider: str, model: str) -> bool:
-    """True iff the provider/model has published per-token USD API pricing in ``PRICES``."""
     return provider == "opus" and model in PRICES
 
 
@@ -1002,7 +986,7 @@ def repriced_cost(model: str, tokens: dict[str, Any], write_1h: int, write_5m: i
 
 
 def estimate_cell_cost_usd(cell: dict[str, Any], *, is_repair: bool = False) -> float | None:
-    """Pre-launch conservative USD cost estimate for one priced cell; ``None`` if unpriced."""
+    """Pre-launch conservative USD cost estimate for one priced JSON cell; ``None`` if unpriced."""
     if not is_usd_priced_cell(cell):
         return None
     prices = PRICES[cell["model"]]
@@ -1010,30 +994,18 @@ def estimate_cell_cost_usd(cell: dict[str, Any], *, is_repair: bool = False) -> 
     filing_bytes = cell.get("filing_bytes") or (fpath.stat().st_size if fpath.is_file() else 1_300_000)
     inst_path = Path(cell["instruction_path"]) if cell.get("instruction_path") else INSTRUCTION
     inst_bytes = inst_path.stat().st_size if inst_path.is_file() else 35_000
-    schema_bytes = 0
-    if cell.get("needs_schema_file"):
-        spath = Path(cell["schema_path"]) if cell.get("schema_path") else None
-        schema_bytes = spath.stat().st_size if (spath and spath.is_file()) else 48_000
+    spath = Path(cell["schema_path"]) if cell.get("schema_path") else None
+    schema_bytes = spath.stat().st_size if (spath and spath.is_file()) else 48_000
 
-    inst_tokens = (inst_bytes + schema_bytes) / 4.0
-    filing_context_tokens = max(15_000.0, min(float(filing_bytes) * 0.25, 400_000.0) / 4.0)
-    prompt_tokens = inst_tokens + filing_context_tokens
-
-    output_format = cell.get("output_format", "xlsx")
-    base_output = 22_000.0 if output_format == "json" else 30_000.0
+    prompt_tokens = (inst_bytes + schema_bytes) / 4.0 + max(15_000.0, min(float(filing_bytes) * 0.25, 400_000.0) / 4.0)
     effort_mult = EFFORT_OUTPUT_MULTIPLIER.get(str(cell.get("effort", "high")), 1.0)
     repair_mult = 0.55 if is_repair else 1.0
 
-    est_input = 8_000.0 * repair_mult
-    est_cache_write_1h = prompt_tokens * (0.6 if is_repair else 1.0)
-    est_cache_read = prompt_tokens * (7.0 if is_repair else 12.0)
-    est_output = base_output * effort_mult * repair_mult
-
     usd = (
-        est_input * prices["input"]
-        + est_output * prices["output"]
-        + est_cache_read * prices["cache_read"]
-        + est_cache_write_1h * prices["cache_write_1h"]
+        (8_000.0 * repair_mult) * prices["input"]
+        + (22_000.0 * effort_mult * repair_mult) * prices["output"]
+        + (prompt_tokens * (7.0 if is_repair else 12.0)) * prices["cache_read"]
+        + (prompt_tokens * (0.6 if is_repair else 1.0)) * prices["cache_write_1h"]
     ) / 1e6
     return round(usd, 4)
 
@@ -1050,9 +1022,7 @@ def _single_attempt_cost(folder: Path, cell: dict[str, Any], status: dict[str, A
         status.get("state") in ("timed_out", "cancelled") or not tokens
     )
     if partial:
-        ev_gz = folder / "events.jsonl.gz"
-        ev_raw = folder / "events.jsonl"
-        ev_src = ev_gz if ev_gz.is_file() else (ev_raw if ev_raw.is_file() else None)
+        ev_src = next((p for p in (folder / "events.jsonl.gz", folder / "events.jsonl") if p.is_file()), None)
         if ev_src is not None:
             recovered = assistant_usage(ev_src)
             if recovered:
@@ -1077,16 +1047,18 @@ def _single_attempt_cost(folder: Path, cell: dict[str, Any], status: dict[str, A
 
 def actual_cell_cost_usd(folder: Path, cell: dict[str, Any], status: dict[str, Any] | None = None) -> float:
     """Actual USD spend incurred by ``folder`` (including ``folder/pass1`` if auto-repaired)."""
-    main = _single_attempt_cost(folder, cell, status)
-    total = float(main["cost_usd"] or 0.0)
+    total = float(_single_attempt_cost(folder, cell, status)["cost_usd"] or 0.0)
     pass1_dir = folder / "pass1"
     if (pass1_dir / "status.json").is_file():
-        p1 = _single_attempt_cost(pass1_dir, cell)
-        total += float(p1["cost_usd"] or 0.0)
+        total += float(_single_attempt_cost(pass1_dir, cell)["cost_usd"] or 0.0)
     return round(total, 4)
 
 
-def packet_incurred_spend_usd(packet: Path, runs_dir: Path | None = None, cells_by_id: dict[str, dict[str, Any]] | None = None) -> float:
+def packet_incurred_spend_usd(
+    packet: Path,
+    runs_dir: Path | None = None,
+    cells_by_id: dict[str, dict[str, Any]] | None = None,
+) -> float:
     """Cumulative actual USD spend across recorded runs, archived retries, and unrecorded run folders."""
     total = 0.0
     recorded_ids: set[str] = set()
@@ -1104,12 +1076,10 @@ def packet_incurred_spend_usd(packet: Path, runs_dir: Path | None = None, cells_
         for cid, cell in cells_by_id.items():
             if cid in recorded_ids:
                 continue
-            rdir = runs_dir / cid
-            if (rdir / "status.json").is_file():
-                total += actual_cell_cost_usd(rdir, cell)
-            rep_dir = runs_dir / f"{cid}-repair"
-            if (rep_dir / "status.json").is_file():
-                total += actual_cell_cost_usd(rep_dir, cell)
+            for suffix in ("", "-repair"):
+                rdir = runs_dir / f"{cid}{suffix}"
+                if (rdir / "status.json").is_file():
+                    total += actual_cell_cost_usd(rdir, cell)
     return round(total, 4)
 
 
@@ -1124,9 +1094,8 @@ def validate_budget(
     already_recorded_cells: int = 0,
 ) -> dict[str, Any]:
     """Enforce pre-launch spend ceiling, unpriced-provider guard, and ``--max-cells`` cap."""
-    if max_cost_usd is not None:
-        if not math.isfinite(max_cost_usd) or max_cost_usd <= 0:
-            raise SystemExit("--max-cost-usd must be a positive finite number")
+    if max_cost_usd is not None and (not math.isfinite(max_cost_usd) or max_cost_usd <= 0):
+        raise SystemExit("--max-cost-usd must be a positive finite number")
     if max_cells is not None and max_cells < 1:
         raise SystemExit("--max-cells must be >= 1")
 
@@ -1135,13 +1104,12 @@ def validate_budget(
     priced_cells = [c for c in in_scope if is_usd_priced_cell(c)]
     unpriced_providers = sorted({c["provider"] for c in unpriced_cells})
 
-    if max_cost_usd is not None and unpriced_cells:
-        if not allow_unpriced_provider or max_cells is None:
-            raise SystemExit(
-                f"unpriced provider(s) ({', '.join(unpriced_providers)}) lack USD cost telemetry under "
-                f"--max-cost-usd {max_cost_usd:.2f}; pass both --allow-unpriced-provider and --max-cells N "
-                f"to explicitly bound unpriced cell launches"
-            )
+    if max_cost_usd is not None and unpriced_cells and (not allow_unpriced_provider or max_cells is None):
+        raise SystemExit(
+            f"unpriced provider(s) ({', '.join(unpriced_providers)}) lack USD cost telemetry under "
+            f"--max-cost-usd {max_cost_usd:.2f}; pass both --allow-unpriced-provider and --max-cells N "
+            f"to explicitly bound unpriced cell launches"
+        )
 
     total_cells_required = already_recorded_cells + len(in_scope)
     if max_cells is not None and total_cells_required > max_cells:
@@ -1150,13 +1118,8 @@ def validate_budget(
             f"(recorded={already_recorded_cells}, pending={len(in_scope)}), exceeding --max-cells {max_cells}"
         )
 
-    per_cell_estimates = {
-        c["id"]: estimate_cell_cost_usd(c) for c in in_scope
-    }
-    estimated_pending_usd = round(
-        sum(est for est in per_cell_estimates.values() if est is not None),
-        4,
-    )
+    per_cell_estimates = {c["id"]: estimate_cell_cost_usd(c) for c in in_scope}
+    estimated_pending_usd = round(sum(est for est in per_cell_estimates.values() if est is not None), 4)
     projected_total_usd = round(incurred_usd + estimated_pending_usd, 4)
 
     if max_cost_usd is not None:
@@ -1191,12 +1154,7 @@ def validate_budget(
 # Event auditing, command building, recording, and 1-pass auto-repair
 # ---------------------------------------------------------------------------
 def audit_events(events_path: Path) -> dict[str, list[str]]:
-    """Shell commands that look able to reach the network, and any web or delegation tool use.
-
-    Claude reports tool calls as assistant tool_use blocks; Codex as completed items; Antigravity
-    as step_update events (checked via shared ``run_model.count_agy_subagents`` so empty
-    ``{"subagents": []}`` payloads never trigger false positives).
-    """
+    """Shell commands that look able to reach the network, and any web or delegation tool use."""
     found: dict[str, list[str]] = {"network_commands": [], "web_or_delegation": []}
     for event in run_model.events(events_path):
         blocks = (event.get("message") or {}).get("content") or []
@@ -1239,36 +1197,28 @@ def build_prepare_argv(
     repair_from: Path | None = None,
     report_path: Path | None = None,
 ) -> list[str]:
-    """Build exact ``run_model.py prepare`` arguments for a cell (extract or 1-pass repair)."""
-    output_format = cell.get("output_format", "xlsx")
+    """Build exact ``run_model.py prepare`` arguments for a JSON cell (extract or 1-pass repair)."""
     inst = cell_instruction_path(cell, sweep)
-    inst_name = cell.get("instruction_name") or run_model.default_instruction_name(output_format)
-
+    inst_name = cell.get("instruction_name") or run_model.INSTRUCTION_NAME
     argv = [
         "prepare",
         "--provider", cell["provider"],
         "--run-dir", str(run_dir),
         "--deal", cell["deal"],
         "--filing", cell["filing"],
-        "--output-format", output_format,
+        "--output-format", "json",
         "--model", cell["model"],
         "--effort", cell["effort"],
         "--timeout-minutes", str(cell["timeout_minutes"]),
+        "--instruction", str(inst),
     ]
-    if (
-        output_format == "json"
-        or sweep.get("instruction")
-        or sweep.get("arm_config")
-        or inst.resolve() != INSTRUCTION.resolve()
-    ):
-        argv += ["--instruction", str(inst)]
-    if output_format == "json" or inst_name != run_model.INSTRUCTION_NAME:
+    if inst_name != run_model.INSTRUCTION_NAME:
         argv += ["--instruction-name", inst_name]
-    if cell.get("needs_schema_file"):
-        schema_src = cell.get("schema_path") or sweep.get("schema_path")
-        if not schema_src:
-            raise SystemExit(f"cell {cell['id']} requires schema_path but none is recorded in plan")
+    schema_src = cell.get("schema_path") or sweep.get("schema_path")
+    if schema_src:
         argv += ["--schema-file", str(Path(schema_src).resolve())]
+    elif cell.get("needs_schema_file"):
+        raise SystemExit(f"cell {cell['id']} requires schema_path but none is recorded in plan")
     if cell["provider"] == "sol" and "service_tier" in cell:
         argv += ["--service-tier", cell["service_tier"] or "standard"]
     if cell_needs_filing_dir(cell):
@@ -1288,11 +1238,7 @@ def build_launch_argv(
     dry_run: bool = False,
 ) -> list[str]:
     """Build exact ``run_model.py launch`` arguments for a cell."""
-    argv = [
-        "launch",
-        "--provider", cell["provider"],
-        "--run-dir", str(run_dir),
-    ]
+    argv = ["launch", "--provider", cell["provider"], "--run-dir", str(run_dir)]
     if dry_run:
         argv.append("--dry-run")
     if approve_paid:
@@ -1323,17 +1269,13 @@ def needs_auto_repair(
     """True iff a Pass 1 JSON cell completed with mechanical errors and is eligible for 1 repair pass."""
     if not auto_repair_once or repair_attempted:
         return False
-    if cell.get("output_format", "xlsx") != "json":
-        return False
     if status.get("state") != "completed" or not status.get("json_valid"):
         return False
     if validation_report is None or validation_report.error_count == 0:
         return False
     deal = cell["deal"]
     json_src = run_dir / "extraction" / f"{deal}.json"
-    if not json_src.is_file():
-        return False
-    if (run_dir / "extraction" / f"{deal}.pre_repair.json").exists():
+    if not json_src.is_file() or (run_dir / "extraction" / f"{deal}.pre_repair.json").exists():
         return False
     try:
         run_model.check_repair_source(json_src, deal)
@@ -1351,10 +1293,9 @@ def record(
     pass1_run_dir: Path | None = None,
     pass1_report: ledger_validate.ValidationReport | None = None,
 ) -> dict[str, Any]:
-    """Copy a finished run into the packet and validate its ``xlsx`` or ``json`` output outside the sandbox."""
+    """Copy a finished run into the packet and validate its JSON ledger outside the sandbox."""
     dest = packet / "runs" / cell["id"]
     dest.mkdir(parents=True, exist_ok=True)
-    output_format = cell.get("output_format", "xlsx")
     deal = cell["deal"]
     is_repaired_run = pass1_run_dir is not None
 
@@ -1368,7 +1309,6 @@ def record(
         if pass1_report is not None:
             pass1_report.write_report(pass1_dest / "validation_report.json")
             pass1_report.write_mechanical_errors(pass1_dest / "mechanical_errors.json")
-        # Preserve untouched Pass 1 JSON at dest/<deal>.pre_repair.json (outside extraction/*.json globs).
         pre_repair_src = run_dir / "extraction" / f"{deal}.pre_repair.json"
         if not pre_repair_src.is_file() and pass1_json.is_file():
             pre_repair_src = pass1_json
@@ -1394,16 +1334,16 @@ def record(
             *mismatches,
         ]
 
+    pre_repair_dest = dest / f"{deal}.pre_repair.json"
     receipt: dict[str, Any] = {
         "cell": cell,
-        "output_format": output_format,
+        "output_format": "json",
         "state": status.get("state"),
         "failure_reason": status.get("failure_reason"),
         "usage_limit_resets_at": status.get("usage_limit_resets_at"),
         "usage_limit_message": status.get("usage_limit_message"),
         "mismatches": mismatches,
         **audited,
-        "workbook_sha256": None,
         "json_sha256": None,
         "output_path": None,
         "check_summary": None,
@@ -1416,8 +1356,8 @@ def record(
             "repair_depth": 1 if is_repaired_run else 0,
             "pass1_mechanical_errors": pass1_report.error_count if pass1_report is not None else None,
             "final_mechanical_errors": None,
-            "pre_repair_path": str(dest / f"{deal}.pre_repair.json") if (dest / f"{deal}.pre_repair.json").is_file() else None,
-            "pre_repair_sha256": run_model.sha256(dest / f"{deal}.pre_repair.json") if (dest / f"{deal}.pre_repair.json").is_file() else None,
+            "pre_repair_path": str(pre_repair_dest) if pre_repair_dest.is_file() else None,
+            "pre_repair_sha256": run_model.sha256(pre_repair_dest) if pre_repair_dest.is_file() else None,
             "repair_state": status.get("state") if is_repaired_run else None,
             "repair_failure_reason": status.get("failure_reason") if is_repaired_run else None,
         },
@@ -1426,55 +1366,37 @@ def record(
     }
 
     ext_dest = dest / "extraction"
-    if output_format == "json":
-        json_candidate = run_dir / "extraction" / f"{deal}.json"
-        use_json: Path | None = None
-        if status.get("json_valid") and json_candidate.is_file():
-            use_json = json_candidate
-            if is_repaired_run:
-                receipt["repair"]["repaired"] = True
-        elif is_repaired_run and pass1_run_dir is not None:
-            # Repair pass failed/cancelled/timed_out: preserve Pass 1 JSON as fallback so Pass 1 work is never lost.
-            p1_candidate = pass1_run_dir / "extraction" / f"{deal}.json"
-            if p1_candidate.is_file():
-                use_json = p1_candidate
+    json_candidate = run_dir / "extraction" / f"{deal}.json"
+    use_json: Path | None = None
+    if status.get("json_valid") and json_candidate.is_file():
+        use_json = json_candidate
+        if is_repaired_run:
+            receipt["repair"]["repaired"] = True
+    elif is_repaired_run and pass1_run_dir is not None:
+        # Repair pass failed/cancelled/timed_out: preserve Pass 1 JSON as fallback so Pass 1 work is never lost.
+        p1_candidate = pass1_run_dir / "extraction" / f"{deal}.json"
+        if p1_candidate.is_file():
+            use_json = p1_candidate
 
-        if use_json is not None:
-            ext_dest.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(use_json, ext_dest / f"{deal}.json")
-            shutil.copy2(use_json, dest / f"{deal}.json")
-            receipt["json_sha256"] = run_model.sha256(use_json)
-            receipt["output_path"] = str(ext_dest / f"{deal}.json")
-            val_report = ledger_validate.validate_file(
-                use_json,
-                filing_path=filing_path(cell),
-                out_dir=dest,
-            )
-            receipt["check_summary"] = {
-                "errors": val_report.error_count,
-                "warnings": val_report.warning_count,
-                "mechanical_errors": val_report.error_count,
-                "semantic_warnings": val_report.warning_count,
-                "ok": val_report.ok,
-                "quote_match_rate": val_report.quote_stats.match_rate,
-            }
-            receipt["checker_version"] = "ledger.validate.v1"
-            receipt["ledger_schema"] = val_report.schema_version
-            receipt["quote_stats"] = val_report.quote_stats.to_dict()
-            receipt["repair"]["final_mechanical_errors"] = val_report.error_count
-    else:
-        workbook = run_dir / "extraction" / f"{deal}.xlsx"
-        if status.get("workbook_valid_xlsx") and workbook.is_file():
-            ext_dest.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(workbook, dest / workbook.name)
-            shutil.copy2(workbook, ext_dest / workbook.name)
-            receipt["workbook_sha256"] = run_model.sha256(workbook)
-            receipt["output_path"] = str(ext_dest / workbook.name)
-            report = check_lean.LeanChecker(workbook, filing_path(cell)).run()
-            write_json(dest / "check.json", report)
-            receipt["check_summary"] = report["summary"]
-            receipt["checker_version"] = report.get("checker_version")
-            receipt["ledger_schema"] = report.get("ledger_schema")
+    if use_json is not None:
+        ext_dest.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(use_json, ext_dest / f"{deal}.json")
+        shutil.copy2(use_json, dest / f"{deal}.json")
+        receipt["json_sha256"] = run_model.sha256(use_json)
+        receipt["output_path"] = str(ext_dest / f"{deal}.json")
+        val_report = ledger_validate.validate_file(use_json, filing_path=filing_path(cell), out_dir=dest)
+        receipt["check_summary"] = {
+            "errors": val_report.error_count,
+            "warnings": val_report.warning_count,
+            "mechanical_errors": val_report.error_count,
+            "semantic_warnings": val_report.warning_count,
+            "ok": val_report.ok,
+            "quote_match_rate": val_report.quote_stats.match_rate,
+        }
+        receipt["checker_version"] = "ledger.validate.v1"
+        receipt["ledger_schema"] = val_report.schema_version
+        receipt["quote_stats"] = val_report.quote_stats.to_dict()
+        receipt["repair"]["final_mechanical_errors"] = val_report.error_count
 
     receipt["cost_usd"] = actual_cell_cost_usd(dest, cell, status) if is_usd_priced_cell(cell) else None
     write_json(dest / "receipt.json", receipt)
@@ -1517,7 +1439,6 @@ def retry_failed(packet: Path, runs_dir: Path) -> dict[str, dt.datetime]:
 
 
 def run_command(pin: dict[str, Any], *argv: str) -> None:
-    # Every prepare, launch and worker resolves the pinned binaries, not whatever PATH holds now.
     env = {**os.environ, **{BINARY_ENV[provider]: binary["path"] for provider, binary in pin["binaries"].items()}}
     subprocess.run([sys.executable, str(RUNNER), *argv], check=True, stdout=subprocess.DEVNULL, env=env)
 
@@ -1572,16 +1493,16 @@ def _dry_run_summary(
             "id": cell["id"],
             "deal": cell["deal"],
             "arm_id": cell.get("arm_id") or cell["arm"],
-            "output_format": cell.get("output_format", "xlsx"),
+            "output_format": "json",
             "provider": cell["provider"],
             "model": cell["model"],
             "effort": cell["effort"],
             "filing": str(filing_path(cell)),
             "filing_sha256": cell.get("filing_sha256") or run_model.sha256(filing_path(cell)),
             "instruction": str(cell_instruction_path(cell, sweep)),
-            "instruction_name": cell.get("instruction_name") or run_model.default_instruction_name(cell.get("output_format", "xlsx")),
+            "instruction_name": cell.get("instruction_name") or run_model.INSTRUCTION_NAME,
             "instruction_sha256": cell.get("instruction_sha256") or run_model.sha256(cell_instruction_path(cell, sweep)),
-            "needs_schema_file": bool(cell.get("needs_schema_file")),
+            "needs_schema_file": True,
             "schema_sha256": cell.get("schema_sha256") or sweep.get("schema_sha256"),
             "estimated_cost_usd": budget["per_cell_estimates_usd"].get(cell["id"]),
             "prepare_command": [sys.executable, str(RUNNER), *prep_argv],
@@ -1609,7 +1530,7 @@ def _dry_run_summary(
 def run(args: argparse.Namespace) -> None:
     dry_run = bool(getattr(args, "dry_run", False))
     approve_paid = bool(getattr(args, "approve_paid", False))
-    auto_repair_once = bool(getattr(args, "auto_repair_once", False))
+    auto_repair_once = bool(getattr(args, "auto_repair_once", True))
     max_cost_usd = getattr(args, "max_cost_usd", None)
     allow_unpriced = bool(getattr(args, "allow_unpriced_provider", False))
     max_cells = getattr(args, "max_cells", None)
@@ -1634,24 +1555,18 @@ def run(args: argparse.Namespace) -> None:
     def _matches_filter(cell: dict[str, Any]) -> bool:
         if wanted is None:
             return True
-        tags = {
-            cell["id"],
-            cell["arm"],
-            cell.get("arm_id"),
-            cell["deal"],
-            cell["provider"],
-            cell.get("output_format"),
-        }
+        tags = {cell["id"], cell["arm"], cell.get("arm_id"), cell["deal"], cell["provider"]}
         return bool(wanted & {t for t in tags if t})
 
-    if dry_run and args.retry_failed:
-        retried_eligible = {
+    retried_eligible = (
+        {
             read_json(rp)["cell"]["id"]
             for rp in sorted((packet / "runs").glob("*/receipt.json"))
             if read_json(rp).get("failure_reason") in RETRYABLE
         }
-    else:
-        retried_eligible = set()
+        if dry_run and args.retry_failed
+        else set()
+    )
 
     already_recorded = sum(
         1 for c in sweep["cells"]
@@ -1694,12 +1609,10 @@ def run(args: argparse.Namespace) -> None:
     providers = {cell["provider"] for cell in sweep["cells"]}
     pin = pin_sweep(packet, providers, inst, sweep=sweep)
 
-    # Cells already launched by an interrupted driver attach first before any new cell starts.
     pending.sort(key=lambda cell: not (runs_dir / cell["id"] / "status.json").exists())
     versions = ", ".join(binary.get("version", provider) for provider, binary in pin["binaries"].items())
     print(f"{len(pending)} cells to run with concurrency {args.concurrency}; binaries {versions}", flush=True)
 
-    # active maps cell_id -> {cell, run_dir, is_repair, pass1_run_dir, pass1_report}
     active: dict[str, dict[str, Any]] = {}
     repair_attempted_ids: set[str] = set()
     usage_limit_retries: Counter[str] = Counter()
@@ -1723,10 +1636,7 @@ def run(args: argparse.Namespace) -> None:
 
             if not already_started:
                 if max_cells is not None and launched_cells >= max_cells:
-                    print(
-                        f"reached --max-cells {max_cells}; starting no more cells.",
-                        flush=True,
-                    )
+                    print(f"reached --max-cells {max_cells}; starting no more cells.", flush=True)
                     pending.clear()
                     budget_stopped = True
                     break
@@ -1752,20 +1662,17 @@ def run(args: argparse.Namespace) -> None:
                 if changed:
                     raise SystemExit(f"{', '.join(changed)} changed during the sweep; stopping before {cell['id']}")
                 if not (run_dir / "metadata.json").exists():
-                    prep_argv = build_prepare_argv(cell, run_dir, sweep)
-                    run_command(pin, *prep_argv)
+                    run_command(pin, *build_prepare_argv(cell, run_dir, sweep))
                 problems = cell_mismatches(cell, run_dir, pin, expected_mode="extract")
                 if problems:
                     raise SystemExit(
                         f"{run_dir} does not match its planned cell ({', '.join(problems)}); "
                         f"move it aside and run again"
                     )
-                launch_argv = build_launch_argv(cell, run_dir, approve_paid=True)
-                run_command(pin, *launch_argv)
+                run_command(pin, *build_launch_argv(cell, run_dir, approve_paid=True))
                 launched_cells += 1
 
             pending.pop(idx)
-            # Check if an interrupted repair pass already exists for this cell.
             repair_dir = runs_dir / f"{cell['id']}-repair"
             if (repair_dir / "status.json").exists():
                 repair_attempted_ids.add(cell["id"])
@@ -1787,14 +1694,12 @@ def run(args: argparse.Namespace) -> None:
             print(f"{now_iso()} started {cell['id']}", flush=True)
 
         if not active and pending:
-            # All remaining pending cells are waiting on a provider usage_limit cooldown.
             waits = [
                 compute_usage_limit_wait(provider_cooldowns[c["provider"]], now=now_utc())
                 for c in pending
                 if c["provider"] in provider_cooldowns
             ]
-            sleep_for = min(args.poll, max(0.1, min(waits))) if waits else args.poll
-            time.sleep(sleep_for)
+            time.sleep(min(args.poll, max(0.1, min(waits))) if waits else args.poll)
             continue
 
         if active:
@@ -1809,14 +1714,13 @@ def run(args: argparse.Namespace) -> None:
             if state not in TERMINAL_STATES:
                 if worker_alive(run_dir):
                     continue
-                time.sleep(5)  # the worker writes its final status just before it exits
+                time.sleep(5)
                 status_doc = read_json(status_path) if status_path.exists() else {}
                 state = status_doc.get("state")
                 if state not in TERMINAL_STATES:
                     raise SystemExit(f"worker for {cell_id} exited without a final status; inspect {run_dir}")
 
-            # Before recording, check if Pass 1 JSON completed with mechanical errors and qualifies for 1-pass auto-repair.
-            if not entry["is_repair"] and cell.get("output_format") == "json" and state == "completed" and status_doc.get("json_valid"):
+            if not entry["is_repair"] and state == "completed" and status_doc.get("json_valid"):
                 pass1_json = run_dir / "extraction" / f"{cell['deal']}.json"
                 val_report = ledger_validate.validate_file(pass1_json, filing_path=filing_path(cell)) if pass1_json.is_file() else None
                 if needs_auto_repair(
@@ -1848,19 +1752,19 @@ def run(args: argparse.Namespace) -> None:
                         mech_path = run_dir / run_model.REPAIR_REPORT_NAME
                         val_report.write_mechanical_errors(mech_path)
                         repair_dir = runs_dir / f"{cell_id}-repair"
-                        prep_repair_argv = build_prepare_argv(
-                            cell,
-                            repair_dir,
-                            sweep,
-                            repair_from=pass1_json,
-                            report_path=mech_path,
+                        run_command(
+                            pin,
+                            *build_prepare_argv(
+                                cell,
+                                repair_dir,
+                                sweep,
+                                repair_from=pass1_json,
+                                report_path=mech_path,
+                            ),
                         )
-                        run_command(pin, *prep_repair_argv)
                         problems = cell_mismatches(cell, repair_dir, pin, expected_mode="repair")
                         if problems:
-                            raise SystemExit(
-                                f"{repair_dir} does not match repair contract ({', '.join(problems)})"
-                            )
+                            raise SystemExit(f"{repair_dir} does not match repair contract ({', '.join(problems)})")
                         run_command(pin, *build_launch_argv(cell, repair_dir, approve_paid=True))
                         active[cell_id] = {
                             "cell": cell,
@@ -1915,14 +1819,13 @@ def run(args: argparse.Namespace) -> None:
                 attempt = _archive_cell_attempt(cell_id, packet, runs_dir)
                 pending.append(cell)
                 print(
-                    f"{now_iso()} queued {cell_id} for post-cooldown retry "
-                    f"(attempt {attempt} archived)",
+                    f"{now_iso()} queued {cell_id} for post-cooldown retry (attempt {attempt} archived)",
                     flush=True,
                 )
                 continue
 
             if consecutive_retryable >= MAX_CONSECUTIVE_RETRYABLE:
-                pending.clear()  # let running cells finish, start no more
+                pending.clear()
                 print(
                     f"{consecutive_retryable} provider or worker failures in a row: starting no more cells. "
                     f"Fix the cause, then run again with --retry-failed.",
@@ -1934,66 +1837,14 @@ def run(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Summary & status reporting
+# Summary & status reporting (JSON-only)
 # ---------------------------------------------------------------------------
 def words(value: object) -> int:
     return len(str(value).split()) if value not in (None, "") else 0
 
 
-def ledger_stats(path: Path) -> dict[str, Any]:
-    """Size and bid keys of a workbook with the four required sheets; empty if it lacks them."""
-    book = load_workbook(path, read_only=True, data_only=True)
-    try:
-        if book.sheetnames != run_model.SHEETS:
-            return {}
-        rows = {name: list(book[name].iter_rows(values_only=True)) for name in run_model.SHEETS}
-    finally:
-        book.close()
-
-    def filled(sheet: str):
-        return [row for row in rows[sheet][1:] if any(cell not in (None, "") for cell in row)]
-
-    header = rows["Deal ledger"][0] if rows["Deal ledger"] else ()
-    ledger = [dict(zip(header, row)) for row in filled("Deal ledger")]
-    bids = [row for row in ledger if row.get("Event") in check_lean.BID_EVENTS - {"Other-scope bid"}]
-    other_scope = [row for row in ledger if row.get("Event") == "Other-scope bid"]
-    notes = [words(row.get("Note")) for row in ledger]
-    markers = {
-        row.get("#")
-        for row in ledger
-        if row.get("Event") in check_lean.PROCESS_MARKERS and isinstance(row.get("#"), int)
-    }
-    question_header = rows["Questions"][0] if rows["Questions"] else ()
-    questions = [dict(zip(question_header, row)) for row in filled("Questions")]
-    process = next(
-        (
-            i for i, q in enumerate(questions)
-            if check_lean.is_process_question(q.get("Question"), q.get("Rows affected"), markers)
-        ),
-        None,
-    )
-
-    def keys(items):
-        return sorted(f"{row.get('Event')}|{row.get('Price low')}|{row.get('Price high')}|{row.get('Date from')}" for row in items)
-
-    return {
-        "events": len(ledger),
-        "bids": len(bids),
-        "other_scope_bids": len(other_scope),
-        "rounds": len(filled("Rounds")),
-        "questions": len(questions),
-        "process_question": process is not None,
-        "questions_counted": len(questions) - (process is not None),
-        "note_words_mean": round(statistics.mean(notes), 1) if notes else 0,
-        "note_words_max": max(notes, default=0),
-        "notes_over_40": sum(count > 40 for count in notes),
-        "bid_keys": keys(bids),
-        "other_scope_keys": keys(other_scope),
-    }
-
-
 def json_ledger_stats(path: Path) -> dict[str, Any]:
-    """Size and bid keys of a ``ledger-json-v1`` JSON file; empty if malformed."""
+    """Basic counts and note-length stats of a ``ledger-json-v1`` JSON file; empty if malformed."""
     try:
         doc = read_json(path)
     except (OSError, ValueError):
@@ -2008,27 +1859,6 @@ def json_ledger_stats(path: Path) -> dict[str, Any]:
     notes = [words(ev.get("note")) for ev in events]
     has_proc_q = any(q.get("kind") == "process" for q in questions)
     substantive_qs = sum(1 for q in questions if q.get("kind") != "process")
-
-    resolved_terms = ledger_spec.resolve_bid_terms(events)
-    bid_keys: list[str] = []
-    for ev in bids:
-        terms = resolved_terms.get(ev.get("id", ""), {})
-        upfront = terms.get("upfront") if isinstance(terms.get("upfront"), dict) else {}
-        kind = upfront.get("kind")
-        if kind == "point":
-            lo = hi = upfront.get("val")
-        else:
-            lo, hi = upfront.get("lo"), upfront.get("hi")
-        _, d_from, _ = ledger_spec.resolve_event_dates(ev)
-        excel_ev = ledger_spec.EVENT_TYPE_TO_EXCEL.get(ev.get("event_type", ""), ev.get("event_type"))
-        bid_keys.append(f"{excel_ev}|{lo}|{hi}|{d_from.isoformat() if d_from else None}")
-
-    other_keys: list[str] = []
-    for ev in other_scope:
-        _, d_from, _ = ledger_spec.resolve_event_dates(ev)
-        scope_obj = ev.get("other_scope") if isinstance(ev.get("other_scope"), dict) else {}
-        other_keys.append(f"Other-scope bid|{scope_obj.get('scope')}|{d_from.isoformat() if d_from else None}")
-
     return {
         "events": len(events),
         "bids": len(bids),
@@ -2040,15 +1870,7 @@ def json_ledger_stats(path: Path) -> dict[str, Any]:
         "note_words_mean": round(statistics.mean(notes), 1) if notes else 0,
         "note_words_max": max(notes, default=0),
         "notes_over_40": sum(count > 40 for count in notes),
-        "bid_keys": sorted(bid_keys),
-        "other_scope_keys": sorted(other_keys),
     }
-
-
-def multiset_jaccard(a: list[Any], b: list[Any]) -> float:
-    first, second = Counter(a), Counter(b)
-    union = sum((first | second).values())
-    return round(sum((first & second).values()) / union, 3) if union else 1.0
 
 
 def packet_status(packet: Path, runs_dir: Path | None = None) -> dict[str, Any]:
@@ -2077,7 +1899,7 @@ def packet_status(packet: Path, runs_dir: Path | None = None) -> dict[str, Any]:
             "id": cid,
             "deal": cell["deal"],
             "arm_id": cell.get("arm_id") or cell["arm"],
-            "output_format": cell.get("output_format", "xlsx"),
+            "output_format": "json",
             "state": st,
             "failure_reason": reason,
         })
@@ -2101,13 +1923,11 @@ def status_cmd(args: argparse.Namespace) -> None:
 
 def summarize(args: argparse.Namespace) -> None:
     packet = Path(args.packet)
-    grades = read_json(packet / "grades.json") if (packet / "grades.json").exists() else {}
     retried = Counter(read_json(path)["cell"]["arm"] for path in (packet / "retried").glob("*/receipt.json"))
     rows = []
     for receipt_path in sorted((packet / "runs").glob("*/receipt.json")):
         receipt, folder = read_json(receipt_path), receipt_path.parent
         cell, status = receipt["cell"], read_json(folder / "status.json")
-        output_format = receipt.get("output_format") or cell.get("output_format", "xlsx")
         provider = status.get("provider") or {}
 
         main_cost = _single_attempt_cost(folder, cell, status)
@@ -2148,7 +1968,7 @@ def summarize(args: argparse.Namespace) -> None:
             "arm": cell["arm"],
             "arm_id": cell.get("arm_id") or cell["arm"],
             "arm_label": cell.get("arm_label") or cell["arm"],
-            "output_format": output_format,
+            "output_format": "json",
             "provider": cell["provider"],
             "deal": cell["deal"],
             "replicate": cell["replicate"],
@@ -2173,59 +1993,29 @@ def summarize(args: argparse.Namespace) -> None:
             "checker_errors": (receipt["check_summary"] or {}).get("errors"),
             "checker_warnings": (receipt["check_summary"] or {}).get("warnings"),
             "repair": receipt.get("repair"),
-            "score": (grades.get(cell["id"]) or {}).get("score"),
         }
-        if output_format == "json":
-            json_file = (
-                (folder / "extraction" / f"{cell['deal']}.json")
-                if (folder / "extraction" / f"{cell['deal']}.json").is_file()
-                else (folder / f"{cell['deal']}.json")
+        json_file = next(
+            (p for p in (folder / "extraction" / f"{cell['deal']}.json", folder / f"{cell['deal']}.json") if p.is_file()),
+            None,
+        )
+        if receipt["state"] == "completed" and json_file is not None:
+            row.update(json_ledger_stats(json_file))
+        if (folder / "validation_report.json").is_file():
+            vdoc = read_json(folder / "validation_report.json")
+            row["checker_error_codes"] = dict(
+                Counter(issue["code"] for issue in (vdoc.get("mechanical_errors") or []))
             )
-            if receipt["state"] == "completed" and json_file.is_file():
-                row.update(json_ledger_stats(json_file))
-            if (folder / "validation_report.json").is_file():
-                vdoc = read_json(folder / "validation_report.json")
-                row["checker_error_codes"] = dict(
-                    Counter(issue["code"] for issue in (vdoc.get("mechanical_errors") or []))
-                )
-        else:
-            xlsx_file = (
-                (folder / f"{cell['deal']}.xlsx")
-                if (folder / f"{cell['deal']}.xlsx").is_file()
-                else (folder / "extraction" / f"{cell['deal']}.xlsx")
-            )
-            if receipt["state"] == "completed" and xlsx_file.is_file():
-                row.update(ledger_stats(xlsx_file))
-            if (folder / "check.json").is_file():
-                row["checker_error_codes"] = dict(
-                    Counter(issue["code"] for issue in read_json(folder / "check.json")["issues"] if issue["severity"] == "error")
-                )
         rows.append(row)
 
     by_arm: dict[str, dict[str, Any]] = {}
     for arm in dict.fromkeys(row["arm"] for row in rows):
-        # A run that does not match its planned cell or the pin is reported but never averaged.
         cells = [row for row in rows if row["arm"] == arm and not row["mismatches"]]
         done = [row for row in cells if row["state"] == "completed"]
-        per_deal: dict[str, list[dict[str, Any]]] = {}
-        for row in done:
-            per_deal.setdefault(row["deal"], []).append(row)
 
         def mean(key: str):
             values = [row[key] for row in done if isinstance(row.get(key), (int, float))]
             return round(statistics.mean(values), 3) if values else None
 
-        pairs = [
-            (first, second)
-            for deal_rows in per_deal.values()
-            for i, first in enumerate(deal_rows)
-            for second in deal_rows[i + 1:]
-        ]
-        scoped = [
-            (a.get("other_scope_keys"), b.get("other_scope_keys"))
-            for a, b in pairs
-            if a.get("other_scope_keys") or b.get("other_scope_keys")
-        ]
         priced = [row["cost_repriced"] for row in cells if row["cost_repriced"] is not None]
         by_arm[arm] = {
             "cells": len(cells),
@@ -2248,7 +2038,6 @@ def summarize(args: argparse.Namespace) -> None:
             **{
                 f"mean_{key}": mean(key)
                 for key in (
-                    "score",
                     "cost_repriced",
                     "cost_reported",
                     "output_tokens",
@@ -2265,40 +2054,14 @@ def summarize(args: argparse.Namespace) -> None:
                 )
             },
             "max_note_words": max((row.get("note_words_max") or 0 for row in done), default=None) if done else None,
-            "replicate_pairs": len(pairs),
-            "mean_bid_jaccard": (
-                round(statistics.mean(multiset_jaccard(a.get("bid_keys", []), b.get("bid_keys", [])) for a, b in pairs), 3)
-                if pairs
-                else None
-            ),
-            "mean_bid_count_gap": (
-                round(statistics.mean(abs((a.get("bids") or 0) - (b.get("bids") or 0)) for a, b in pairs), 2)
-                if pairs
-                else None
-            ),
-            "other_scope_pairs": len(scoped),
-            "mean_other_scope_jaccard": (
-                round(statistics.mean(multiset_jaccard(a or [], b or []) for a, b in scoped), 3)
-                if scoped
-                else None
-            ),
-            "same_round_count_share": (
-                round(sum(a.get("rounds") == b.get("rounds") for a, b in pairs) / len(pairs), 3)
-                if pairs
-                else None
-            ),
-            "mean_event_gap": (
-                round(statistics.mean(abs((a.get("events") or 0) - (b.get("events") or 0)) for a, b in pairs), 2)
-                if pairs
-                else None
-            ),
         }
-    summary = {"generated_at": now_iso(), "runs": rows, "by_arm": by_arm}
-    write_json(packet / "summary.json", summary)
+
+    write_json(packet / "summary.json", {"generated_at": now_iso(), "runs": rows, "by_arm": by_arm})
     columns = [
         "completed",
+        "failed",
         "cancelled",
-        "mean_score",
+        "repaired_cells",
         "spend_per_completed",
         "mean_output_tokens",
         "mean_thinking_tokens",
@@ -2309,8 +2072,6 @@ def summarize(args: argparse.Namespace) -> None:
         "mean_note_words_mean",
         "max_note_words",
         "mean_questions_counted",
-        "mean_bid_jaccard",
-        "same_round_count_share",
         "continuations",
     ]
     lines = ["| arm | " + " | ".join(columns) + " |", "|---" * (len(columns) + 1) + "|"]
@@ -2323,67 +2084,54 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     sub = root.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("plan", help="write a seeded, interleaved run order")
-    p.add_argument("--packet", required=True, help="review packet directory for the sweep")
+    p = sub.add_parser("plan", help="write a seeded batch plan for JSON extractions")
+    p.add_argument("--packet", required=True, help="packet directory for the batch")
     p.add_argument(
         "--deals",
         nargs="+",
         action="extend",
-        required=True,
         help="comma-separated and/or space-separated deal slugs across the configured filings roots/manifests",
+    )
+    p.add_argument(
+        "--all-deals",
+        action="store_true",
+        help="plan all deals discovered across the configured filings roots/manifests",
     )
     p.add_argument(
         "--filings-root",
         action="append",
         help="filings root directory (repeatable, e.g. raw_filing and $SEC_FILINGS_DIR)",
     )
-    p.add_argument(
-        "--manifest",
-        action="append",
-        help="explicit MANIFEST.csv file path (repeatable)",
-    )
-    p.add_argument(
-        "--filing-dir",
-        action="append",
-        help="added single-deal filing folder (repeatable; backward-compatible)",
-    )
-    p.add_argument(
-        "--arm-config",
-        help="declarative arm configuration JSON (e.g. _dev/exp/arms_pilot.json)",
-    )
+    p.add_argument("--manifest", action="append", help="explicit MANIFEST.csv file path (repeatable)")
+    p.add_argument("--filing-dir", action="append", help="added single-deal filing folder (repeatable)")
+    p.add_argument("--arm-config", help="optional declarative JSON arm configuration file")
     p.add_argument(
         "--arms",
         nargs="+",
         action="extend",
-        help="arm ids (with --arm-config; default: default_enabled=true) or provider:model:effort specs",
+        help=f"arm ids (with --arm-config) or engine / engine:effort / provider:model:effort specs (default: {DEFAULT_ARM_SPEC})",
     )
     p.add_argument("--instruction", help="instruction file override when --arm-config is not used; pinned by hash")
-    p.add_argument(
-        "--output-format",
-        choices=list(run_model.OUTPUT_FORMATS),
-        default="xlsx",
-        help="output format when --arm-config is not used (default: xlsx)",
-    )
-    p.add_argument(
-        "--needs-schema-file",
-        action="store_true",
-        help="generate and mount canonical schema.json when --arm-config is not used (--output-format json)",
-    )
     p.add_argument(
         "--service-tier",
         choices=["priority", "standard"],
         help="service tier for every Codex arm ('priority' for Fast, 'standard' for normal speed)",
     )
-    p.add_argument("--replicates", type=int, default=2)
-    p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--timeout-minutes", type=int, default=None, help="wall-clock timeout per cell (10-360; default: arm config or 90)")
+    p.add_argument("--replicates", type=int, default=1, help="passes per deal-arm pair (default: 1)")
+    p.add_argument("--seed", type=int, default=42, help="shuffle seed for cell ordering (default: 42)")
+    p.add_argument(
+        "--timeout-minutes",
+        type=int,
+        default=None,
+        help=f"wall-clock timeout per cell (10-360; default: arm config or {models.TIMEOUT_MINUTES_DEFAULT})",
+    )
     p.set_defaults(func=plan)
 
-    p = sub.add_parser("run", help="prepare, launch and record the planned cells (authorized runs only)")
+    p = sub.add_parser("run", help="prepare, launch, and record planned JSON cells (authorized runs only)")
     p.add_argument("--packet", required=True)
     p.add_argument("--runs-dir", help="run root (default: _dev/runs/<packet name>)")
     p.add_argument("--concurrency", type=int, default=3)
-    p.add_argument("--only", help="comma-separated cell ids, arm ids, deals, providers, or output formats to run now")
+    p.add_argument("--only", help="comma-separated cell ids, arm ids, deals, or providers to run now")
     p.add_argument("--retry-failed", action="store_true", help="run provider, usage-limit, and worker failures again")
     p.add_argument("--poll", type=float, default=30)
     p.add_argument("--max-cost-usd", type=float, default=None, help="pre-launch and runtime USD spend ceiling")
@@ -2395,8 +2143,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-cells", type=int, default=None, help="maximum cells permitted to launch in this packet")
     p.add_argument(
         "--auto-repair-once",
+        dest="auto_repair_once",
         action="store_true",
-        help="automatically run at most 1 bounded mechanical repair pass on completed Pass-1 json cells with mechanical errors",
+        default=True,
+        help="automatically run at most 1 bounded mechanical repair pass on completed Pass-1 cells with mechanical errors (default: enabled)",
+    )
+    p.add_argument(
+        "--no-auto-repair",
+        dest="auto_repair_once",
+        action="store_false",
+        help="disable automatic 1-pass mechanical repair",
     )
     p.add_argument(
         "--dry-run",
@@ -2415,7 +2171,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--runs-dir", help="run root (default: _dev/runs/<packet name>)")
     p.set_defaults(func=status_cmd)
 
-    p = sub.add_parser("summarize", help="per-run and per-arm metrics from recorded receipts")
+    p = sub.add_parser("summarize", help="per-run and per-arm metrics from recorded JSON receipts")
     p.add_argument("--packet", required=True)
     p.set_defaults(func=summarize)
     return root

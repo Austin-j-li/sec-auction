@@ -4,7 +4,7 @@ import { ArrowDownIcon, ArrowUpIcon, MagnifyingGlassIcon, WarningCircleIcon, War
 import { filingRanges, segments, text } from './api';
 import { Message } from './ui';
 
-export default function Filing({ filing, loading, error, deal, selectedUid, scrollRequest, searchRequest, onSelectRow, onQuoteSelection }) {
+export default function Filing({ filing, loading, error, deal, selectedId, scrollRequest, searchRequest, onSelectEvent, onQuoteSelection }) {
   const pane = useRef(null);
   const [query, setQuery] = useState('');
   const [activeMatch, setActiveMatch] = useState(0);
@@ -12,9 +12,10 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
   const [pageError, setPageError] = useState('');
   const [selection, setSelection] = useState(null);
   const blocks = filing?.blocks || [];
-  const rows = deal?.ledger?.rows || [];
-  const selectedIndex = rows.findIndex(row => row.uid === selectedUid);
-  const ranges = useMemo(() => filingRanges(rows, blocks), [rows, blocks]);
+  const events = deal?.doc?.events || [];
+  const eventQuotes = deal?.event_quotes || {};
+  const selectedIndex = events.findIndex(ev => ev.id === selectedId);
+  const ranges = useMemo(() => filingRanges(events, eventQuotes, blocks), [events, eventQuotes, blocks]);
   const pageMap = useMemo(() => new Map((filing?.pages || []).map(item => [item.block, text(item.page)])), [filing]);
   const needle = query.trim();
   const matches = useMemo(() => {
@@ -43,6 +44,7 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
     return grouped;
   }, [matches, needle]);
 
+  const selectedQuote = selectedIndex >= 0 ? eventQuotes[events[selectedIndex].id] : null;
   useEffect(() => setActiveMatch(0), [query]);
   useEffect(() => {
     if (!searchRequest) return;
@@ -64,7 +66,7 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
     if (selectedIndex < 0 || !pane.current) return;
     const mark = pane.current.querySelector(`[data-row-index~="${selectedIndex}"]`);
     mark?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-  }, [selectedUid, selectedIndex, scrollRequest, rows[selectedIndex]?.quote?.start?.block, rows[selectedIndex]?.quote?.start?.offset, filing]);
+  }, [selectedId, selectedIndex, scrollRequest, selectedQuote?.start?.block, selectedQuote?.start?.offset, filing]);
 
   function captureSelection() {
     const chosen = window.getSelection();
@@ -83,8 +85,9 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
     const startIndex = Number(startBlock.dataset.block), endIndex = Number(endBlock.dataset.block);
     const startPage = [...pageMap].filter(([index]) => index <= startIndex).at(-1)?.[1] || text(blocks[startIndex]?.page);
     const endPage = [...pageMap].filter(([index]) => index <= endIndex).at(-1)?.[1] || text(blocks[endIndex]?.page);
+    const pageValue = startPage && endPage && startPage !== endPage ? `${startPage}-${endPage}` : startPage || '';
     const pageLabel = startPage && endPage && startPage !== endPage ? `pp. ${startPage}–${endPage}` : startPage ? `p. ${startPage}` : '';
-    setSelection({ quote, pageLabel });
+    setSelection({ quote, page: pageValue, pageLabel });
   }
 
   function jumpPage(event) {
@@ -106,8 +109,8 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
         piece.search && searchIndex === Math.min(activeMatch, matches.length - 1) && 'current',
       ].filter(Boolean).join(' ');
       return <mark key={pieceIndex} className={classes} data-row-index={piece.rows.join(' ')} data-search-index={searchIndex}
-        onClick={() => piece.rows.length && onSelectRow(rows[piece.rows[0]].uid, true)}
-        title={piece.rows.length ? piece.rows.map(i => `#${text(rows[i]?.id)}`).join(', ') : undefined}>{piece.text}</mark>;
+        onClick={() => piece.rows.length && onSelectEvent?.(events[piece.rows[0]].id, true)}
+        title={piece.rows.length ? piece.rows.map(i => text(events[i]?.id)).join(', ') : undefined}>{piece.text}</mark>;
     });
   }
 
@@ -129,7 +132,7 @@ export default function Filing({ filing, loading, error, deal, selectedUid, scro
     </div>
     {pageError && <div className="page-error" role="alert"><WarningCircleIcon size={16} aria-hidden="true"/>{pageError}</div>}
     {selection && onQuoteSelection && <div className="selection-action">
-      <span>{selection.quote}</span>
+      <span>{selection.quote}{selection.pageLabel ? ` (${selection.pageLabel})` : ''}</span>
       <Button appearance="primary" onClick={() => { onQuoteSelection(selection); setSelection(null); }}>Use selected text for quote</Button>
     </div>}
     {loading && <div className="pane-state"><Spinner size="tiny" label="Loading filing"/></div>}

@@ -191,6 +191,9 @@ def _check_data_manifests(root: Path, errors: list[str]) -> dict[str, Any]:
             for slug, entry in cat_deals.items():
                 if slug in by_deal and entry.get("filing") != by_deal[slug]:
                     errors.append(f"data.catalog: filing metadata mismatch for {slug}")
+                for dead_key in ("findings", "documents"):
+                    if dead_key in entry:
+                        errors.append(f"data.catalog: retired key {dead_key!r} still present in deal {slug!r}")
 
     seed_path = root / "ref/seed.csv"
     seed_count = 0
@@ -218,120 +221,75 @@ def _check_data_manifests(root: Path, errors: list[str]) -> dict[str, Any]:
     return {"manifest_filings": len(manifest_rows), "seed_deals": seed_count}
 
 
-def _check_exp_pilot(root: Path, errors: list[str]) -> None:
-    import models
-    from sandbox import run_model
+def _collect_schema_const_booleans(schema_obj: Any) -> tuple[set[str], set[str]]:
+    true_flags: set[str] = set()
+    false_flags: set[str] = set()
 
-    exp_dir = root / "_dev/exp"
-    if not exp_dir.is_dir():
-        errors.append("ssot.exp: _dev/exp directory is missing")
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            props = node.get("properties")
+            if isinstance(props, dict):
+                for key, sub in props.items():
+                    if isinstance(sub, dict) and "const" in sub:
+                        if sub["const"] is True:
+                            true_flags.add(key)
+                        elif sub["const"] is False:
+                            false_flags.add(key)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(schema_obj)
+    return true_flags, false_flags
+
+
+def _check_instruction_doc(root: Path, errors: list[str]) -> None:
+    from cockpit import instructions
+
+    inst_path = root / "SEC_Deal_Ledger_Extraction_Instruction.md"
+    if not inst_path.is_file():
+        errors.append("ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md is missing")
         return
 
-    for exp_file in sorted(p for p in exp_dir.rglob("*") if p.is_file()):
-        if b"\r" in exp_file.read_bytes():
-            errors.append(f"ssot.exp: {exp_file.relative_to(root).as_posix()} contains CR/CRLF bytes (must be LF)")
+    raw = inst_path.read_bytes()
+    if b"\r" in raw:
+        errors.append("ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md contains CR/CRLF bytes (must be LF)")
+    text = raw.decode("utf-8")
+    if "\u2014" in text:
+        errors.append(
+            "ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md contains em dash (U+2014); v2.0 must be em-dash-free"
+        )
+    if "Version 1" in text[:600]:
+        errors.append(
+            "ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md must not mention 'Version 1' in first 600 chars"
+        )
+    detected = instructions.header_version(text)
+    if detected != "v2.0":
+        errors.append(
+            f"ssot.instruction: header_version() returned {detected!r}, expected 'v2.0'"
+        )
 
-    for brief_name in ("brief_arm_b.md", "brief_arm_c.md"):
-        brief_path = exp_dir / brief_name
-        if not brief_path.is_file():
-            errors.append(f"ssot.exp: _dev/exp/{brief_name} is missing")
-        else:
-            brief_text = brief_path.read_text(encoding="utf-8")
-            if "\u2014" in brief_text:
-                errors.append(
-                    f"ssot.exp: _dev/exp/{brief_name} contains em dash (U+2014); v1.4 briefs must be em-dash-free"
-                )
-
-    arms_pilot_path = exp_dir / "arms_pilot.json"
-    if not arms_pilot_path.is_file():
-        errors.append("ssot.exp: _dev/exp/arms_pilot.json is missing")
-        return
-
-    try:
-        pilot_cfg = json.loads(arms_pilot_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        errors.append(f"ssot.exp: _dev/exp/arms_pilot.json failed to parse: {exc}")
-        return
-    if not isinstance(pilot_cfg, dict):
-        errors.append("ssot.exp: _dev/exp/arms_pilot.json root must be a JSON object")
-        return
-
-    defaults = pilot_cfg.get("defaults")
-    if isinstance(defaults, dict):
-        eng = defaults.get("engine")
-        if eng is not None and eng not in models.ENGINES:
-            errors.append(f"ssot.exp: arms_pilot.json defaults.engine {eng!r} not in models.ENGINES")
-        d_prov = defaults.get("provider")
-        d_mod = defaults.get("model")
-        d_eff = defaults.get("effort")
-        if d_prov is not None:
-            if d_prov not in models.MODELS:
-                errors.append(f"ssot.exp: arms_pilot.json defaults.provider {d_prov!r} invalid")
-            elif d_mod is not None and d_mod not in models.MODELS[d_prov]:
-                errors.append(f"ssot.exp: arms_pilot.json defaults.model {d_mod!r} invalid for {d_prov!r}")
-            elif d_mod is not None and d_eff is not None and d_eff not in models.allowed_efforts(d_prov, d_mod):
-                errors.append(f"ssot.exp: arms_pilot.json defaults.effort {d_eff!r} invalid for {d_prov}:{d_mod}")
-
-    arms = pilot_cfg.get("arms")
-    if not isinstance(arms, list) or not arms:
-        errors.append("ssot.exp: arms_pilot.json must define a non-empty 'arms' list")
-        return
-
-    seen_arm_ids: set[str] = set()
-    for idx, arm in enumerate(arms):
-        if not isinstance(arm, dict):
-            errors.append(f"ssot.exp: arms_pilot.json arms[{idx}] must be a JSON object")
-            continue
-        arm_id = arm.get("id")
-        if not isinstance(arm_id, str) or not arm_id.strip():
-            errors.append(f"ssot.exp: arms_pilot.json arms[{idx}] missing valid 'id'")
-        elif arm_id in seen_arm_ids:
-            errors.append(f"ssot.exp: arms_pilot.json duplicate arm id {arm_id!r}")
-        else:
-            seen_arm_ids.add(arm_id)
-        prov = arm.get("provider") or (defaults.get("provider") if isinstance(defaults, dict) else None)
-        mod = arm.get("model") or (defaults.get("model") if isinstance(defaults, dict) else None)
-        eff = arm.get("effort") or (defaults.get("effort") if isinstance(defaults, dict) else None)
-        if prov not in models.MODELS:
-            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid provider {prov!r}")
-        elif mod not in models.MODELS[prov]:
-            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid model {mod!r} for {prov!r}")
-        elif eff not in models.allowed_efforts(prov, mod):
-            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid effort {eff!r} for {prov}:{mod}")
-        out_fmt = arm.get("output_format")
-        if out_fmt not in run_model.OUTPUT_FORMATS:
-            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid output_format {out_fmt!r}")
-        inst_raw = arm.get("instruction_path")
-        if not isinstance(inst_raw, str) or not inst_raw.strip():
-            errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} missing instruction_path")
-        else:
-            inst_path = Path(inst_raw)
-            resolved_inst = inst_path if inst_path.is_absolute() else (root / inst_path)
-            if not resolved_inst.is_file():
-                errors.append(
-                    f"ssot.exp: arms_pilot.json arm {arm_id!r} instruction_path does not exist: {inst_raw}"
-                )
-        schema_raw = arm.get("schema_path")
-        if schema_raw is not None:
-            if not isinstance(schema_raw, str) or not schema_raw.strip():
-                errors.append(f"ssot.exp: arms_pilot.json arm {arm_id!r} has invalid schema_path {schema_raw!r}")
-            else:
-                schema_path = Path(schema_raw)
-                resolved_schema = schema_path if schema_path.is_absolute() else (root / schema_path)
-                if not resolved_schema.is_file():
-                    errors.append(
-                        f"ssot.exp: arms_pilot.json arm {arm_id!r} schema_path does not exist: {schema_raw}"
-                    )
+    decisions_path = root / "_dev/alignment_sprint/DECISIONS.md"
+    if decisions_path.is_file():
+        decisions_text = decisions_path.read_text(encoding="utf-8")
+        sha_matches = re.findall(r"Instruction SHA-256 `([0-9a-f]{64})`", decisions_text)
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if not sha_matches:
+            errors.append("ssot.instruction: DECISIONS.md missing 'Instruction SHA-256 `<sha>`' record")
+        elif sha_matches[-1] != actual_sha:
+            errors.append(
+                f"ssot.instruction: DECISIONS.md latest Instruction SHA-256 ({sha_matches[-1]}) "
+                f"!= SEC_Deal_Ledger_Extraction_Instruction.md ({actual_sha})"
+            )
 
 
 def _check_ssot(root: Path, errors: list[str]) -> None:
     import compare_alex
-    import derive_analysis
     import effort_sweep
     import models
-    import review_list
-    import schema
-    from cockpit import data, deals, instructions, runs, trace, worker
+    from cockpit import data, deals, instructions, runs, trace, worker, workspace
     from ledger import derive as ledger_derive, spec as ledger_spec
     from sandbox import run_model
 
@@ -347,6 +305,14 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         if "ultra" in efforts:
             errors.append(f"ssot.models: provider {prov!r} must never offer 'ultra' effort")
 
+    default_engine_spec = models.ENGINES.get(models.DEFAULT_ENGINE)
+    if default_engine_spec and run_model.DEFAULT_PROVIDER != default_engine_spec["provider"]:
+        errors.append(
+            f"ssot.models: run_model.DEFAULT_PROVIDER {run_model.DEFAULT_PROVIDER!r} "
+            f"!= DEFAULT_ENGINE provider {default_engine_spec['provider']!r}"
+        )
+    if run_model.OUTPUT_FORMATS != ("json",):
+        errors.append(f"ssot.models: run_model.OUTPUT_FORMATS must be ('json',), got {run_model.OUTPUT_FORMATS!r}")
     if run_model.TIMEOUT_SECONDS != models.TIMEOUT_MINUTES_DEFAULT * 60:
         errors.append("ssot.models: run_model.TIMEOUT_SECONDS disagrees with models.TIMEOUT_MINUTES_DEFAULT")
     expected_bounds = (models.TIMEOUT_MINUTES_BOUNDS[0] * 60, models.TIMEOUT_MINUTES_BOUNDS[1] * 60)
@@ -361,31 +327,38 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
     if effort_sweep.count_agy_subagents is not run_model.count_agy_subagents:
         errors.append("ssot.sweep: effort_sweep.count_agy_subagents must be identical function to run_model.count_agy_subagents")
 
-    # 2. Schema / ledger / compare_alex parity
+    # 2. Schema / ledger / workspace / compare_alex parity
+    canonical_events = set(ledger_spec.EVENT_TYPE_TO_EXCEL.values())
     for code, (events, _) in compare_alex.CODES.items():
-        unknown = events - schema.EVENTS
+        unknown = events - canonical_events
         if unknown:
-            errors.append(f"ssot.schema: compare_alex.CODES[{code!r}] has unknown events {sorted(unknown)}")
-    try:
-        ledger_spec.verify_excel_schema_parity()
-    except AssertionError as exc:
-        errors.append(f"ssot.ledger: {exc}")
+            errors.append(f"ssot.ledger: compare_alex.CODES[{code!r}] has unknown events {sorted(unknown)}")
 
     readings_alex = tuple(compare_alex.READINGS)
-    readings_da = tuple(derive_analysis.FORMALITY_READINGS)
     readings_spec = tuple(ledger_spec.FORMALITY_READINGS)
     readings_derive = tuple(ledger_derive.FORMALITY_READINGS)
-    if not (readings_alex == readings_da == readings_spec == readings_derive):
+    if not (readings_alex == readings_spec == readings_derive):
         errors.append(
             f"ssot.readings: formality readings diverged "
-            f"(compare_alex={readings_alex}, derive_analysis={readings_da}, "
-            f"ledger.spec={readings_spec}, ledger.derive={readings_derive})"
+            f"(compare_alex={readings_alex}, ledger.spec={readings_spec}, ledger.derive={readings_derive})"
         )
     elif "T1_T2" not in readings_alex:
         errors.append("ssot.readings: 'T1_T2' missing from canonical formality readings")
 
-    # 2b. Experimental pilot config & _dev/exp/* LF line-ending hygiene
-    _check_exp_pilot(root, errors)
+    schema_true_flags, schema_false_flags = _collect_schema_const_booleans(ledger_spec.build_json_schema())
+    if set(workspace.TRUE_ONLY_FLAGS) != schema_true_flags:
+        errors.append(
+            f"ssot.workspace: TRUE_ONLY_FLAGS {sorted(workspace.TRUE_ONLY_FLAGS)} "
+            f"!= schema const:true flags {sorted(schema_true_flags)}"
+        )
+    if set(workspace.FALSE_ONLY_FLAGS) != schema_false_flags:
+        errors.append(
+            f"ssot.workspace: FALSE_ONLY_FLAGS {sorted(workspace.FALSE_ONLY_FLAGS)} "
+            f"!= schema const:false flags {sorted(schema_false_flags)}"
+        )
+
+    # 2b. Root Instruction v2.0 hygiene & DECISIONS.md SHA-256 parity
+    _check_instruction_doc(root, errors)
 
     # 3. Trace activity kinds across cockpit Python modules
     emitted: set[str] = set()
@@ -408,21 +381,35 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         if sh_terminal != set(worker.TERMINAL):
             errors.append(f"ssot.deploy: release.sh terminal states {sorted(sh_terminal)} != worker.TERMINAL {sorted(worker.TERMINAL)}")
 
-    # 5. Python <-> Frontend JS contracts
+    # 5. Python <-> Frontend JS contracts (ledger.spec, workspace, models, runs, trace, instructions, deals)
     fe_src = cockpit_dir / "frontend/src"
     if not fe_src.is_dir():
         errors.append("ssot.frontend: frontend/src directory missing")
         return
 
-    review_jsx = (fe_src / "Review.jsx").read_text(encoding="utf-8")
-    m_flags = re.search(r"const\s+FLAG_CATEGORIES\s*=\s*\{(.*?)\n\};", review_jsx, re.S)
-    fe_cats = re.findall(r"^\s+([a-z_]+):", m_flags.group(1), re.M) if m_flags else []
-    if fe_cats != list(review_list.CATEGORIES):
-        errors.append(f"ssot.frontend: Review.jsx FLAG_CATEGORIES {fe_cats} != review_list.CATEGORIES {list(review_list.CATEGORIES)}")
+    api_js = (fe_src / "api.js").read_text(encoding="utf-8")
+    if _extract_js_string_list(api_js, "SECTIONS") != list(workspace.SECTIONS):
+        errors.append("ssot.frontend: api.js SECTIONS != workspace.SECTIONS")
+
+    records_jsx = (fe_src / "Records.jsx").read_text(encoding="utf-8")
+    if _extract_js_string_set(records_jsx, "EXIT_TYPES") != set(ledger_spec.EXIT_EVENT_TYPES):
+        errors.append("ssot.frontend: Records.jsx EXIT_TYPES != ledger.spec.EXIT_EVENT_TYPES")
+    if _extract_js_string_set(records_jsx, "WHOLE_BID_TYPES") != set(ledger_spec.WHOLE_BID_EVENT_TYPES):
+        errors.append("ssot.frontend: Records.jsx WHOLE_BID_TYPES != ledger.spec.WHOLE_BID_EVENT_TYPES")
+    if _extract_js_string_set(records_jsx, "BID_TYPES") != set(ledger_spec.BID_EVENT_TYPES):
+        errors.append("ssot.frontend: Records.jsx BID_TYPES != ledger.spec.BID_EVENT_TYPES")
+    if _extract_js_string_set(records_jsx, "INFERRED_TYPES") != set(ledger_spec.INFERRED_EVENT_TYPES):
+        errors.append("ssot.frontend: Records.jsx INFERRED_TYPES != ledger.spec.INFERRED_EVENT_TYPES")
 
     runs_js = (fe_src / "runs.js").read_text(encoding="utf-8")
     if _extract_js_string_list(runs_js, "EFFORTS") != list(models.EFFORTS):
         errors.append("ssot.frontend: runs.js EFFORTS != models.EFFORTS")
+    m_def_effort = re.search(r"\bDEFAULT_EFFORT\s*=\s*['\"]([^'\"]+)['\"]", runs_js)
+    if default_engine_spec and (not m_def_effort or m_def_effort.group(1) != default_engine_spec["default_effort"]):
+        errors.append("ssot.frontend: runs.js DEFAULT_EFFORT != models.ENGINES[DEFAULT_ENGINE]['default_effort']")
+    m_def_engine = re.search(r"\bDEFAULT_ENGINE\s*=\s*\{[^}]*?\bid\s*:\s*['\"]([^'\"]+)['\"]", runs_js, re.S)
+    if not m_def_engine or m_def_engine.group(1) != models.DEFAULT_ENGINE:
+        errors.append("ssot.frontend: runs.js DEFAULT_ENGINE.id != models.DEFAULT_ENGINE")
     m_def_timeout = re.search(r"\bDEFAULT_TIMEOUT\s*=\s*(\d+)", runs_js)
     m_range = re.search(r"\bTIMEOUT_RANGE\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]", runs_js)
     if not m_def_timeout or int(m_def_timeout.group(1)) != models.TIMEOUT_MINUTES_DEFAULT:
@@ -468,26 +455,16 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
     if not m_slug or m_slug.group(1) != data.SLUG_RE.pattern:
         errors.append("ssot.frontend: deals.js SLUG_PATTERN != data.SLUG_RE")
 
-    api_js = (fe_src / "api.js").read_text(encoding="utf-8")
-    for sheet in schema.SHEETS:
-        if sheet not in api_js:
-            errors.append(f"ssot.frontend: api.js missing sheet name {sheet!r}")
-
 
 PRIVATE_STORAGE_ATTRS = frozenset({"_connect", "_tables", "_rows"})
 # Existing internal cross-module private SQLite/storage helper call counts.
 # New endpoints/helpers must use public APIs (Workspace.readonly_connection, instructions.default_readonly).
 ALLOWED_PRIVATE_STORAGE_CALLS: dict[tuple[str, str], int] = {
-    ("backup.py", "_connect"): 2,
-    ("data.py", "_rows"): 4,
     ("deals.py", "_connect"): 7,
-    ("export_repo.py", "_connect"): 3,
     ("instructions.py", "_connect"): 1,
-    ("provenance.py", "_connect"): 1,
-    ("runs.py", "_connect"): 6,
-    ("trace.py", "_connect"): 7,
+    ("runs.py", "_connect"): 1,
+    ("trace.py", "_connect"): 1,
     ("worker.py", "_connect"): 1,
-    ("workspace.py", "_rows"): 2,
 }
 
 
@@ -580,7 +557,7 @@ def _check_hygiene(root: Path, errors: list[str]) -> dict[str, Any]:
 def _check_dist(root: Path, errors: list[str]) -> None:
     fe_dir = root / "_dev/tools/cockpit/frontend"
     dist_dir = root / "_dev/tools/cockpit/dist"
-    vite_bin = fe_dir / "node_modules/.bin/vite"
+    vite_bin = fe_dir / ("node_modules/.bin/vite.cmd" if os.name == "nt" else "node_modules/.bin/vite")
     if not vite_bin.is_file():
         errors.append("frontend.dist: vite binary missing (run npm ci in _dev/tools/cockpit/frontend)")
         return

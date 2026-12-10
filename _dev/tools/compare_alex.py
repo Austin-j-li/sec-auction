@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Set a ledger beside Alex's hand coding of the same deal: a review aid, never a target.
 
-    python3 _dev/tools/compare_alex.py LEDGER_OR_LAYER3_DIR --out DIR [--deal SLUG] [--alex XLSX] [--seed CSV]
+    python3 _dev/tools/compare_alex.py LEDGER_JSON_OR_LAYER3_DIR --out DIR [--deal SLUG] [--alex XLSX] [--seed CSV]
 
 The deal is joined to `ref/deal_details_Alex_2026.xlsx` through `ref/seed.csv`'s deal_number. Each
 of Alex's labelled bids (bid_type Formal or Informal) is aligned to one whole-company Bid or Bid
 reaffirmed row by bidder, price (upfront, or upfront + CVR/earnout value) and nearest date. For
 aligned bids the output reports agreement of bid_type with each Formality reading of
-derive_analysis.py (T0, T1, T1u, T2, T1_T2, T3), of all_cash and of the per-share value. Input may
-be either a Version 1 workbook (.xlsx) or a Layer 3 derived CSV folder (containing bids.csv,
+ledger.derive (T0, T1, T1u, T2, T1_T2, T3), of all_cash and of the per-share value. Input may
+be either a `ledger-json-v1` deal file (.json) or a Layer 3 derived CSV folder (containing bids.csv,
 deal.csv, participation.csv, rounds.csv, and optional deadlines.csv). Every other coded row
 (bid_note) is checked against the ledger's Event and Exit reason through the code map below. Each
 Alex row is marked as carrying his red-font correction or the earlier Chicago coding, detected
@@ -35,14 +35,30 @@ from typing import Any
 
 import openpyxl
 
-import derive_analysis as derive
-from derive_analysis import cell
-import schema
-from schema import EXIT_EVENTS, WHOLE_BIDS, text, unit_key
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
-ALEX = derive.PROJECT / "ref/deal_details_Alex_2026.xlsx"
-SEED = derive.PROJECT / "ref/seed.csv"
-READINGS = derive.FORMALITY_READINGS
+from ledger import derive, spec  # noqa: E402
+from ledger.derive import DeriveError, FORMALITY_READINGS, cell  # noqa: E402
+from ledger.spec import (  # noqa: E402
+    REPO_ROOT,
+    UnsafeOutputPathError,
+    ensure_safe_output_path,
+    is_blank,
+    text,
+    unit_key,
+)
+
+ALEX = REPO_ROOT / "ref/deal_details_Alex_2026.xlsx"
+SEED = REPO_ROOT / "ref/seed.csv"
+READINGS = FORMALITY_READINGS
+EXIT_EVENTS = frozenset(spec.EVENT_TYPE_TO_EXCEL[et] for et in spec.EXIT_EVENT_TYPES)
+WHOLE_BIDS = frozenset(spec.EVENT_TYPE_TO_EXCEL[et] for et in spec.WHOLE_BID_EVENT_TYPES)
+EVENTS = frozenset(spec.EVENT_TYPE_TO_EXCEL.values())
+EXIT_REASONS = frozenset(spec.EXIT_REASON_TO_EXCEL.values())
+FINALITY = frozenset(spec.FINALITY_TO_EXCEL.values())
+FINAL = frozenset(spec.FINALITY_TO_EXCEL[f] for f in derive.FINAL_ROUND_FINALITIES)
 TOLERANCE = 0.005
 RED = {"FFFF0000", "FF9C0006"}
 WHOLE_ROW_RED = 30
@@ -90,8 +106,94 @@ def na(value: Any) -> Any:
     return None if value is None or (isinstance(value, str) and value.strip() in ("", "NA")) else value
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    raw = text(value)
+    if re.fullmatch(r"-?\d+", raw):
+        return int(raw)
+    return None
+
+
+def _number(value: Any) -> float | None:
+    cleaned = na(value)
+    if cleaned is None or isinstance(cleaned, bool):
+        return None
+    if isinstance(cleaned, (int, float)):
+        return float(cleaned)
+    raw = text(cleaned).replace("$", "").replace(",", "").replace("%", "").strip()
+    if not raw:
+        return None
+    with contextlib.suppress(ValueError):
+        return float(raw)
+    return None
+
+
+def _leading_integer(value: Any) -> int | None:
+    m = re.match(r"^\s*(\d+)\b", text(value))
+    return int(m.group(1)) if m else None
+
+
 def as_date(value: Any) -> dt.date | None:
-    return schema.as_date(na(value), parse_iso=True)
+    cleaned = na(value)
+    if cleaned is None:
+        return None
+    if isinstance(cleaned, dt.datetime):
+        return cleaned.date()
+    if isinstance(cleaned, dt.date):
+        return cleaned
+    raw = text(cleaned)
+    if not raw:
+        return None
+    iso = spec.parse_iso_date(raw[:10]) if len(raw) >= 10 else spec.parse_iso_date(raw)
+    if iso is not None and (len(raw) == 10 or raw[10] in ("T", " ")):
+        return iso
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d", "%b %d, %Y", "%B %d, %Y"):
+        with contextlib.suppress(ValueError):
+            return dt.datetime.strptime(raw, fmt).date()
+    return None
+
+
+def _known_deals(seed: Path) -> set[str]:
+    if not seed.is_file():
+        return set()
+    with seed.open(newline="", encoding="utf-8") as handle:
+        return {str(row.get("deal") or "").strip() for row in csv.DictReader(handle) if row.get("deal")}
+
+
+def _deal_from_name(path: Path, known: set[str]) -> tuple[str, str | None]:
+    stem = path.stem if path.is_file() or path.suffix else path.name
+    if stem in known:
+        return stem, None
+    matches = sorted((slug for slug in known if slug in stem), key=len, reverse=True)
+    if matches:
+        return matches[0], None
+    return stem, f"deal slug {stem!r} inferred from path name"
+
+
+def _check_out(out_dir: Path) -> None:
+    ensure_safe_output_path(out_dir, option="--out")
+    if out_dir.exists():
+        if not out_dir.is_dir():
+            raise DeriveError(f"{out_dir}: --out must be a directory")
+        if any(out_dir.iterdir()):
+            raise DeriveError(f"{out_dir}: --out directory must be empty")
+
+
+def _write_csv(path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({c: cell(row.get(c)) for c in columns})
 
 
 def names(value: Any) -> list[str]:
@@ -112,8 +214,8 @@ def name_strength(alex: Any, who: Any, count: int | None = None) -> int:
     if set(a) & set(b) or any(len(x) >= 3 and re.search(rf"(?<!\w){re.escape(x)}(?!\w)", b[0]) for x in a) \
             or any(len(x) >= 3 and re.search(rf"(?<!\w){re.escape(x)}(?!\w)", a[0]) for x in b):
         return 2
-    size = derive.leading_integer(a[0])
-    return 1 if size is not None and size > 1 and size in (derive.leading_integer(b[0]), count) else 0
+    size = _leading_integer(a[0])
+    return 1 if size is not None and size > 1 and size in (_leading_integer(b[0]), count) else 0
 
 
 def close(a: float | None, b: float | None) -> bool:
@@ -136,7 +238,7 @@ def price_basis(alex: tuple[float | None, float | None], bid: dict[str, Any]) ->
 
 def gap(day: dt.date | None, row: dict[str, Any]) -> int | None:
     """Days from Alex's date to the ledger row's window (0 inside it)."""
-    ends = [derive.as_date(row.get(k)) for k in ("date_from", "sort_date", "date_to")]
+    ends = [as_date(row.get(k)) for k in ("date_from", "sort_date", "date_to")]
     ends = [d for d in ends if d]
     if day is None or not ends:
         return None
@@ -149,7 +251,7 @@ def seed_number(seed: Path, deal: str) -> str:
         for row in csv.DictReader(handle):
             if row.get("deal") == deal:
                 return str(row["deal_number"]).strip()
-    raise derive.DeriveError(f"{deal}: not in {seed}")
+    raise DeriveError(f"{deal}: not in {seed}")
 
 
 def alex_rows(path: Path, number: str) -> list[dict[str, Any]]:
@@ -190,9 +292,9 @@ def bid_type(value: Any) -> str | None:
 
 
 def alex_price(row: dict[str, Any]) -> tuple[float | None, float | None]:
-    lo, hi = derive.number(na(row.get("bid_value_lower"))), derive.number(na(row.get("bid_value_upper")))
+    lo, hi = _number(na(row.get("bid_value_lower"))), _number(na(row.get("bid_value_upper")))
     if lo is None and hi is None:
-        per = derive.number(na(row.get("bid_value_pershare")))
+        per = _number(na(row.get("bid_value_pershare")))
         return per, per
     return lo, hi
 
@@ -227,7 +329,7 @@ def code_mapping(code: str) -> tuple[set[str], bool | None] | None:
 
 
 def _row_sort_key(value: Any) -> tuple[int, int, str]:
-    num = schema.as_integer_or_text(value)
+    num = _as_int(value)
     return (0, num, "") if num is not None else (1, 0, str(value or ""))
 
 
@@ -267,7 +369,7 @@ def match_code(row: dict[str, Any], code: str, ledger: list[dict[str, Any]], fin
         r=matched[0]
         if required_final is not None:
             recorded_finality = finality.get((r["process"], r["round"]), "")
-            is_final = recorded_finality in derive.FINAL
+            is_final = recorded_finality in FINAL
             if is_final != required_final:
                 return describe(r, "event agrees, round finality differs")
         reason = r["exit_reason"]
@@ -285,58 +387,16 @@ def match_code(row: dict[str, Any], code: str, ledger: list[dict[str, Any]], fin
 
 
 _EVENT_TYPE_MAP = {
-    **{ev.casefold(): ev for ev in schema.EVENTS},
-    "target_sale_decision": "Target sale decision",
-    "activist": "Activist",
-    "adviser_engaged": "Adviser",
-    "adviser_ended": "Adviser ended",
-    "sale_process_announced": "Sale process announced",
-    "bid_announced": "Bid announced",
-    "merger_announced": "Merger announced",
-    "merger_agreement_signed": "Merger agreement signed",
-    "go_shop_changed": "Go-shop changed",
-    "process_terminated": "Process terminated",
-    "process_restarted": "Process restarted",
-    "target_interest": "Target interest",
-    "bidder_interest": "Bidder interest",
-    "contact": "Contact",
-    "nda_signed": "NDA signed",
-    "stage_admission": "Other material event",
-    "re_entered": "Re-entered",
-    "round_opened": "Round opened",
-    "deadline_set": "Deadline set",
-    "deadline_revised": "Deadline revised",
-    "deadline": "Deadline",
-    "bid": "Bid",
-    "bid_reaffirmed": "Bid reaffirmed",
-    "other_scope_bid": "Other-scope bid",
-    "dropped_by_target": "Dropped by target",
-    "withdrew": "Withdrew",
-    "did_not_submit": "Did not submit",
-    "not_selected_at_signing": "Not selected at signing",
-    "bidding_group_changed": "Bidding group changed",
-    "exclusivity_changed": "Exclusivity changed",
-    "differential_info": "Other material event",
-    "merger_of_equals": "Other material event",
-    "other_material_event": "Other material event",
+    **{ev.casefold(): ev for ev in EVENTS},
+    **{k: v for k, v in spec.EVENT_TYPE_TO_EXCEL.items()},
 }
 _EXIT_REASON_MAP = {
-    **{er.casefold(): er for er in schema.EXIT_REASONS},
-    "value_below_market": "Value below market price",
-    "value_at_or_below_market": "Value at or below market price",
-    "value_below_earlier_offer": "Value below earlier offer",
-    "value_at_earlier_offer": "Value at earlier offer",
-    "would_not_improve": "Would not improve earlier offer",
-    "lower_than_rivals": "Lower offer than rivals",
-    "terms_or_process": "Terms or process",
-    "other_stated": "Other stated reason",
-    "not_stated": "Not stated",
+    **{er.casefold(): er for er in EXIT_REASONS},
+    **{k: v for k, v in spec.EXIT_REASON_TO_EXCEL.items()},
 }
 _FINALITY_MAP = {
-    **{fin.casefold(): fin for fin in schema.FINALITY},
-    "announced_final": "Announced as final",
-    "inferred_final": "Inferred final",
-    "not_final": "Not final",
+    **{fin.casefold(): fin for fin in FINALITY},
+    **{k: v for k, v in spec.FINALITY_TO_EXCEL.items()},
 }
 _LAYER3_HASH_FILES = (
     "bids.csv", "deal.csv", "participation.csv", "rounds.csv", "deadlines.csv",
@@ -365,7 +425,7 @@ def _canonical_formality(value: Any) -> str:
 
 
 def _parse_id_int(value: Any, prefix: str) -> int | None:
-    num = schema.as_integer_or_text(value)
+    num = _as_int(value)
     if num is not None:
         return num
     cleaned = text(value)
@@ -374,17 +434,7 @@ def _parse_id_int(value: Any, prefix: str) -> int | None:
 
 
 def _parse_any_date(value: Any) -> dt.date | None:
-    cleaned = na(value)
-    if cleaned is None:
-        return None
-    parsed = derive.as_date(cleaned)
-    if parsed is not None:
-        return parsed
-    raw = text(cleaned)
-    for fmt in ("%m/%d/%Y", "%m/%d/%y"):
-        with contextlib.suppress(ValueError):
-            return dt.datetime.strptime(raw, fmt).date()
-    return None
+    return as_date(value)
 
 
 def _layer3_dir_sha256(folder: Path) -> str:
@@ -392,11 +442,11 @@ def _layer3_dir_sha256(folder: Path) -> str:
     for name in _LAYER3_HASH_FILES:
         path = folder / name
         if path.is_file():
-            digest.update(f"{name}:{derive.sha256(path)}\n".encode("utf-8"))
+            digest.update(f"{name}:{_sha256(path)}\n".encode("utf-8"))
     return digest.hexdigest()
 
 
-def _infer_deal_from_layer3(folder: Path) -> tuple[str, str | None]:
+def _infer_deal_from_layer3(folder: Path, seed: Path) -> tuple[str, str | None]:
     manifest_path = folder / "manifest.json"
     deals_found: set[str] = set()
     if manifest_path.is_file():
@@ -423,16 +473,16 @@ def _infer_deal_from_layer3(folder: Path) -> tuple[str, str | None]:
     if len(deals_found) == 1:
         return next(iter(deals_found)), None
     if len(deals_found) > 1:
-        raise derive.DeriveError(
+        raise DeriveError(
             f"{folder}: Layer 3 folder contains multiple deals ({', '.join(sorted(deals_found))}); pass --deal SLUG"
         )
-    return derive.deal_from_name(folder, None, derive.known_deals())
+    return _deal_from_name(folder, _known_deals(seed))
 
 
 def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     bids_path = folder / "bids.csv"
     if not bids_path.is_file():
-        raise derive.DeriveError(f"{folder}: Layer 3 CSV directory is missing bids.csv")
+        raise DeriveError(f"{folder}: Layer 3 CSV directory is missing bids.csv")
 
     other_deals_seen: set[str] = set()
     deal_seen = False
@@ -468,7 +518,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     events_rows = read_table("events.csv")
 
     if not deal_seen and other_deals_seen:
-        raise derive.DeriveError(f"{deal}: no rows found in Layer 3 directory {folder}")
+        raise DeriveError(f"{deal}: no rows found in Layer 3 directory {folder}")
 
     target_label = (
         text(deal_rows[0].get("target_short_name") or deal_rows[0].get("target") or deal_rows[0].get("target_name"))
@@ -485,8 +535,8 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     finality: dict[tuple[Any, Any], str] = {}
     for r in rounds_rows:
         proc = _parse_id_int(r.get("process") or r.get("process_num") or r.get("process_id"), "p") or 1
-        rnd_raw = r.get("round") if "round" in r and not schema.is_blank(r.get("round")) else r.get("round_num")
-        rnd = _parse_id_int(rnd_raw if not schema.is_blank(rnd_raw) else r.get("round_id"), "r")
+        rnd_raw = r.get("round") if "round" in r and not is_blank(r.get("round")) else r.get("round_num")
+        rnd = _parse_id_int(rnd_raw if not is_blank(rnd_raw) else r.get("round_id"), "r")
         if rnd is None:
             continue
         fin = _canonical_finality(r.get("finality"))
@@ -501,9 +551,9 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
             return round_by_id[rid]
         proc = _parse_id_int(r.get("process") or r.get("process_num") or r.get("process_id"), "p") or 1
         raw_rnd = (
-            r.get("round") if not schema.is_blank(r.get("round"))
-            else r.get("round_num") if not schema.is_blank(r.get("round_num"))
-            else r.get("stage") if not schema.is_blank(r.get("stage"))
+            r.get("round") if not is_blank(r.get("round"))
+            else r.get("round_num") if not is_blank(r.get("round_num"))
+            else r.get("stage") if not is_blank(r.get("stage"))
             else r.get("round_id")
         )
         cleaned = text(raw_rnd)
@@ -517,7 +567,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     def row_id(r: dict[str, Any]) -> Any:
         for key in ("row", "event_num", "event_row", "event_id", "id"):
             val = r.get(key)
-            if not schema.is_blank(val):
+            if not is_blank(val):
                 parsed = _parse_id_int(val, "e")
                 return parsed if parsed is not None else text(val)
         return ""
@@ -548,21 +598,21 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
         if ev not in WHOLE_BIDS:
             continue
         proc, rnd = proc_round(r)
-        p_lo = derive.number(na(r.get("price_low") if "price_low" in r else r.get("upfront_low")))
-        p_hi = derive.number(na(r.get("price_high") if "price_high" in r else r.get("upfront_high")))
-        cvr_val = derive.number(na(r.get("cvr_value") if "cvr_value" in r else r.get("cvr_max")))
+        p_lo = _number(na(r.get("price_low") if "price_low" in r else r.get("upfront_low")))
+        p_hi = _number(na(r.get("price_high") if "price_high" in r else r.get("upfront_high")))
+        cvr_val = _number(na(r.get("cvr_value") if "cvr_value" in r else r.get("cvr_max")))
         cvr_flag = text(r.get("cvr_earnout"))
         cvr_unq = text(r.get("cvr_unquantified")).casefold() in ("1", "true", "y", "yes") or (
             cvr_flag.casefold() in ("y", "1", "true", "yes") and cvr_val is None
         )
-        pkg_lo = derive.number(na(r.get("package_low")))
-        pkg_hi = derive.number(na(r.get("package_high")))
+        pkg_lo = _number(na(r.get("package_low")))
+        pkg_hi = _number(na(r.get("package_high")))
         if pkg_lo is None and pkg_hi is None and not cvr_unq and (p_lo is not None or p_hi is not None):
             pkg_lo = None if p_lo is None else p_lo + (cvr_val or 0.0)
             pkg_hi = None if p_hi is None else p_hi + (cvr_val or 0.0)
-        ac = schema.as_integer_or_text(na(r.get("all_cash")))
-        if ac is None and not schema.is_blank(r.get("stock_pct")):
-            sp = derive.number(na(r.get("stock_pct")))
+        ac = _as_int(na(r.get("all_cash")))
+        if ac is None and not is_blank(r.get("stock_pct")):
+            sp = _number(na(r.get("stock_pct")))
             if sp is not None:
                 ac = 1 if sp == 0 else 0 if 0 < sp <= 100 else None
             elif text(r.get("stock_pct")) in ("Part stock", "part_unquantified", "range"):
@@ -582,7 +632,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
             "package_basis": text(r.get("package_basis")),
             "all_cash": ac,
             "round_finality": finality.get((proc, rnd), _canonical_finality(r.get("round_finality"))),
-            "count_point": schema.as_integer_or_text(na(r.get("count_point") or r.get("count"))),
+            "count_point": _as_int(na(r.get("count_point") or r.get("count"))),
         }
         for reading in READINGS:
             raw_rd = r.get(reading) if reading in r else r.get(reading.lower(), "")
@@ -596,7 +646,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
         proc: Any, rnd: Any, r_id: Any, who: str, ev: str, dates: dict[str, str],
         exit_reason: str = "", count_point: int | None = None,
     ) -> None:
-        if ev not in schema.EVENTS:
+        if ev not in EVENTS:
             return
         if isinstance(r_id, int):
             key = (proc, r_id, ev)
@@ -640,7 +690,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
             _canonical_event(r.get("event") or r.get("event_type")),
             date_fields(r),
             _canonical_exit_reason(r.get("exit_reason")),
-            schema.as_integer_or_text(na(r.get("count_point") or r.get("count"))),
+            _as_int(na(r.get("count_point") or r.get("count"))),
         )
 
     for b in bids:
@@ -657,7 +707,7 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
             proc, rnd, row_id(r), who_of(r, target_label), ev,
             date_fields(r),
             _canonical_exit_reason(r.get("exit_reason")),
-            schema.as_integer_or_text(na(r.get("count_point") or r.get("count"))),
+            _as_int(na(r.get("count_point") or r.get("count"))),
         )
 
     rounds_with_deadlines: set[tuple[Any, Any]] = set()
@@ -747,21 +797,23 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         ledger_schema = loaded["ledger_schema"]
         input_sha256 = loaded["input_sha256"]
         input_kind = loaded["input_kind"]
+    elif workbook.suffix.lower() == ".json":
+        derived = derive.derive_file(workbook, slug=deal)
+        bids = derived.bids
+        finality = {(r["process"], r["round"]): r["finality"] for r in derived.rounds}
+        all_rows = derived.events
+        ledger_schema = derived.schema_version
+        input_sha256 = _sha256(workbook)
+        input_kind = "json"
     else:
-        ledger = derive.load(workbook)
-        result = derive.derive(ledger, deal)
-        bids = result["bids"]
-        finality = {(r["process"], r["round"]): r["finality"] for r in result["rounds"]}
-        all_rows = [{**derive.base_cols(deal, r, *derive.row_round(r)), "exit_reason": text(r.get("Exit reason")),
-                     "count_point": derive.count_bounds(r.get("Count"), r.get("Note"))[2]} for r in ledger["ledger"]]
-        ledger_schema = ledger["schema"]
-        input_sha256 = derive.sha256(workbook)
-        input_kind = "workbook"
+        raise DeriveError(
+            f"{workbook}: compare_alex expects a <deal>.json file or Layer 3 CSV directory"
+        )
 
     number = seed_number(seed, deal)
     rows = alex_rows(alex, number)
     if not rows:
-        raise derive.DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+        raise DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
     has_corrections = any(r["red"] for r in rows)
     labelled = [r for r in rows if bid_type(r.get("bid_type"))]
     aligned = align(bids, labelled)
@@ -773,8 +825,8 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
                   "bidder_name": text(na(row.get("BidderName"))),
                   "alex_date": cell(as_date(row.get("bid_date_precise")) or as_date(row.get("bid_date_rough"))),
                   "bid_type": bid_type(row.get("bid_type")), "bid_value_lower": lo, "bid_value_upper": hi,
-                  "bid_value_pershare": derive.number(na(row.get("bid_value_pershare"))),
-                  "all_cash_alex": derive.number(na(row.get("all_cash"))), "bid_note": text(na(row.get("bid_note"))) or "NA",
+                  "bid_value_pershare": _number(na(row.get("bid_value_pershare"))),
+                  "all_cash_alex": _number(na(row.get("all_cash"))), "bid_note": text(na(row.get("bid_note"))) or "NA",
                   "provenance": provenance(has_corrections, row["red"]), "red_cells": "; ".join(row["red"]), "alignment": "unaligned"}
         if i in aligned:
             bid, how, basis, days = aligned[i]
@@ -826,7 +878,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         "note": "Review aid only: never a target for the instruction, and never shown to an extraction run.",
         "deal": deal, "deal_number": number, "input_kind": input_kind,
         "workbook": str(workbook), "workbook_sha256": input_sha256,
-        "ledger_schema": ledger_schema, "alex_file": str(alex), "alex_sha256": derive.sha256(alex),
+        "ledger_schema": ledger_schema, "alex_file": str(alex), "alex_sha256": _sha256(alex),
         "deal_has_alex_corrections": has_corrections,
         "alex_rows": len(rows), "alex_labelled_bids": len(labelled),
         "aligned": sum(1 for r in bid_out if r["alignment"] != "unaligned"),
@@ -841,10 +893,21 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
     return {"bids": bid_out, "events": event_out, "summary": summary}
 
 
+def _infer_deal_from_json(path: Path, seed: Path) -> tuple[str, str | None]:
+    if path.is_file() and path.suffix.lower() == ".json":
+        with contextlib.suppress(OSError, ValueError):
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("deal"), dict):
+                slug = text(payload["deal"].get("slug"))
+                if slug:
+                    return slug, None
+    return _deal_from_name(path, _known_deals(seed))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("workbook", type=Path, help="Version 1 workbook (.xlsx) or Layer 3 derived CSV folder")
-    parser.add_argument("--deal", help="deal slug (default: from the Layer 3 folder or file name)")
+    parser.add_argument("workbook", type=Path, help="Deal ledger (.json) or Layer 3 derived CSV folder")
+    parser.add_argument("--deal", help="deal slug (default: from the JSON, Layer 3 folder, or file name)")
     parser.add_argument("--out", type=Path, required=True, help="new or empty output folder")
     parser.add_argument("--alex", type=Path, default=ALEX)
     parser.add_argument("--seed", type=Path, default=SEED)
@@ -854,18 +917,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.deal:
             deal, guessed = args.deal, None
         elif target.is_dir():
-            deal, guessed = _infer_deal_from_layer3(target)
+            deal, guessed = _infer_deal_from_layer3(target, args.seed)
         else:
-            deal, guessed = derive.deal_from_name(args.workbook, None, derive.known_deals())
-        derive.check_out(args.out)
+            deal, guessed = _infer_deal_from_json(target, args.seed)
+        _check_out(args.out)
         result = compare(target, deal, args.alex, args.seed)
         if guessed:
             result["summary"]["warning"] = guessed
         args.out.mkdir(parents=True, exist_ok=True)
-        derive.write_csv(args.out / "alex_bids.csv", BID_COLUMNS, result["bids"])
-        derive.write_csv(args.out / "alex_events.csv", EVENT_COLUMNS, result["events"])
+        _write_csv(args.out / "alex_bids.csv", BID_COLUMNS, result["bids"])
+        _write_csv(args.out / "alex_events.csv", EVENT_COLUMNS, result["events"])
         (args.out / "summary.json").write_text(json.dumps(result["summary"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except (derive.DeriveError, OSError, KeyError, ValueError) as exc:
+    except (DeriveError, UnsafeOutputPathError, OSError, KeyError, ValueError) as exc:
         print(f"compare_alex: {exc}", file=sys.stderr)
         return 2
     s = result["summary"]

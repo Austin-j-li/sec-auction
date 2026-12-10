@@ -146,8 +146,8 @@ def codex_login(auth: Path) -> dict[str, Any] | None:
 
 
 def job_account(params: dict[str, Any] | None) -> str:
-    """Whose plan a job uses; jobs from before phase 4 are Opus 5.5 on Claude."""
-    return ENGINES.get((params or {}).get("engine"), ENGINES[LEGACY_ENGINE])["account"]
+    """Whose plan a job uses; falls back to the default engine when absent."""
+    return ENGINES.get((params or {}).get("engine"), ENGINES[DEFAULT_ENGINE])["account"]
 
 
 def active_jobs_on(conn: sqlite3.Connection, user: str, account: str) -> bool:
@@ -179,7 +179,7 @@ def version_json(row: sqlite3.Row) -> dict[str, Any]:
 
 def imported_versions(workspace: Workspace, slug: str) -> list[dict[str, Any]]:
     """Versions imported from cockpit runs, oldest first. Reads never create the database."""
-    conn = workspace._connect()
+    conn = workspace.readonly_connection()
     try:
         return [version_json(row) for row in _rows(conn, "SELECT * FROM versions WHERE slug=? ORDER BY started_at, id", (slug,))]
     finally:
@@ -218,7 +218,7 @@ class Runs:
     # ---- accounts --------------------------------------------------------------
 
     def account(self, user: str) -> dict[str, Any]:
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             found = _rows(conn, "SELECT * FROM accounts WHERE user=? AND provider='claude'", (user,))
             connected = bool(found) and token_path(user).is_file() if user in USERS else False
@@ -358,25 +358,24 @@ class Runs:
 
     def jobs(self, slug: str) -> dict[str, Any]:
         self.workspace.item(slug)
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             jobs = [job_json(row) for row in _rows(conn, "SELECT * FROM jobs WHERE slug=? AND kind='extract' ORDER BY created_at DESC, rowid DESC LIMIT 30", (slug,))]
         finally:
             if conn: conn.close()
-        # Runs imported before the checker version was stored: read it from the version's receipt, never rewriting either.
         versions = None
         for job in jobs:
             checker = (job["result"] or {}).get("checker")
-            if isinstance(checker, dict) and not checker.get("checker_version") and job["version_id"]:
+            if isinstance(checker, dict) and not checker.get("schema_version") and job["version_id"]:
                 if versions is None:
                     versions = {version["id"]: version for version in imported_versions(self.workspace, slug)}
                 recorded = self.workspace.import_check(slug, versions[job["version_id"]]) if job["version_id"] in versions else None
                 if recorded:
-                    job["result"]["checker"] = {**checker, "checker_version": recorded["checker_version"], "ledger_schema": recorded["ledger_schema"]}
+                    job["result"]["checker"] = {**checker, **recorded}
         return {"jobs": jobs}
 
     def active_jobs(self, slug: str) -> int:
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             found = _rows(conn, f"SELECT COUNT(*) AS n FROM jobs WHERE slug=? AND kind='extract' AND state IN ({','.join('?' * len(ACTIVE))})", (slug, *ACTIVE))
             return found[0]["n"] if found else 0
@@ -385,7 +384,7 @@ class Runs:
 
     def active_jobs_all(self) -> dict[str, int]:
         """Active extraction count per deal slug in one query, for GET /api/deals."""
-        conn = self.workspace._connect()
+        conn = self.workspace.readonly_connection()
         try:
             rows = _rows(conn, f"SELECT slug, COUNT(*) AS n FROM jobs WHERE kind='extract' AND slug IS NOT NULL AND state IN ({','.join('?' * len(ACTIVE))}) GROUP BY slug", ACTIVE)
             return {row["slug"]: row["n"] for row in rows}
