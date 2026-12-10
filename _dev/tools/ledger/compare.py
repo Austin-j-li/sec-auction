@@ -521,12 +521,52 @@ def _date_window_gap(
     return min(abs((win_a[0] - win_b[1]).days), abs((win_b[0] - win_a[1]).days)), False
 
 
+def _is_unpriced_term_revision(bid: dict[str, Any]) -> bool:
+    """True iff ``bid`` is an unpriced condition-only / non-price terms bid."""
+    lo, hi = _bid_prices(bid)
+    if lo is not None or hi is not None:
+        return False
+    if (_to_int(bid.get("price_obs__same_price_as_terms")) or 0) != 0:
+        return False
+    # Never swallow a CVR bid that omitted its upfront price (Decision D violation).
+    if bid.get("has_cvr") or bid.get("cvr_unquantified"):
+        return False
+    basis = excel_schema.text(bid.get("unpriced_basis")).casefold()
+    if basis and basis != "condition_only":
+        return False
+    return True
+
+
+def _is_non_new_price_reaffirmation(bid: dict[str, Any]) -> bool:
+    """True iff ``bid`` carries an inherited/repeated price with ``price_obs__same_price_as_terms == 0``."""
+    lo, hi = _bid_prices(bid)
+    if lo is None and hi is None:
+        return False
+    if excel_schema.text(bid.get("upfront_price_kind")).casefold() == "invalid":
+        return False
+    if _to_int(bid.get("price_obs__same_price_as_terms")) != 0:
+        return False
+    if (_to_int(bid.get("formal_upgrade")) or 0) != 0:
+        return False
+    if bid.get("has_cvr") or bid.get("cvr_unquantified"):
+        return False
+    ev_lbl = excel_schema.text(bid.get("event") or bid.get("event_type")).casefold()
+    if ev_lbl in ("bid reaffirmed", "bid_reaffirmed"):
+        return True
+    if bid.get("same_offer_of") is not None or bool(excel_schema.text(bid.get("same_offer_as"))):
+        return True
+    if excel_schema.text(bid.get("same_price_revision")).casefold() in ("y", "1", "true"):
+        return True
+    return False
+
+
 def match_bids(
     left_bids: list[dict[str, Any]],
     right_bids: list[dict[str, Any]],
     *,
     price_tol: float = DEFAULT_PRICE_TOL,
     date_window_days: int = DEFAULT_DATE_WINDOW_DAYS,
+    align_term_revisions: bool = False,
 ) -> dict[str, Any]:
     """Semantic 1-to-1 greedy optimal bid matching by ``(canonical_bidder_unit, price, date_window)``.
 
@@ -534,6 +574,10 @@ def match_bids(
       handling point prices, ranges, and one-sided bounds cleanly.
     - Unpriced bids (``price_low is None and price_high is None`` on both sides) match cleanly
       via canonical bidder unit + ``date_gap <= date_window_days``.
+    - When ``align_term_revisions=True`` (used for ``all_whole_company_bids`` only), a second
+      pass aligns remaining non-new-price reaffirmations (``price_obs__same_price_as_terms == 0``)
+      with remaining unpriced condition-only bids from the same canonical bidder within
+      ``date_window_days`` as ``match_kind="term_revision"``.
     - Returns ``matched``, ``unmatched_left``, ``unmatched_right``, index lists, and
       ``recall`` / ``precision`` / ``f1``.
     """
@@ -638,6 +682,68 @@ def match_bids(
             "price_diff": price_diff,
             "date_gap_days": gap_days,
         })
+
+    if align_term_revisions:
+        term_candidates: list[tuple[Any, ...]] = []
+        for i, lb in enumerate(left_list):
+            if i in used_left:
+                continue
+            l_unp = _is_unpriced_term_revision(lb)
+            l_reaf = _is_non_new_price_reaffirmation(lb)
+            if not (l_unp or l_reaf):
+                continue
+            l_win = _bid_date_window(lb)
+            l_proc = _to_int(lb.get("process"))
+            l_t1 = _normalize_formality_reading(lb.get("T1") or lb.get("formality"))
+
+            for j, rb in enumerate(right_list):
+                if j in used_right:
+                    continue
+                if not (
+                    (l_unp and _is_non_new_price_reaffirmation(rb))
+                    or (l_reaf and _is_unpriced_term_revision(rb))
+                ):
+                    continue
+                unit_tier, unit_label = _bid_unit_match_tier(lb, rb)
+                if unit_tier == 0:
+                    continue
+                r_win = _bid_date_window(rb)
+                gap_days, both_undated = _date_window_gap(l_win, r_win)
+                if gap_days is None or (not both_undated and gap_days > max_days):
+                    continue
+                r_proc = _to_int(rb.get("process"))
+                proc_mismatch = 1 if (l_proc is not None and r_proc is not None and l_proc != r_proc) else 0
+                r_t1 = _normalize_formality_reading(rb.get("T1") or rb.get("formality"))
+                t1_mismatch = 1 if (l_t1 and r_t1 and l_t1 != r_t1) else 0
+                sort_key = (
+                    -unit_tier,
+                    proc_mismatch,
+                    gap_days,
+                    t1_mismatch,
+                    abs(i - j),
+                    i,
+                    j,
+                )
+                term_candidates.append((sort_key, i, j, unit_label, "term_revision", unit_tier, None, gap_days))
+
+        for _, i, j, unit_label, match_kind, unit_tier, price_diff, gap_days in sorted(
+            term_candidates, key=lambda x: x[0]
+        ):
+            if i in used_left or j in used_right:
+                continue
+            used_left.add(i)
+            used_right.add(j)
+            matched_pairs.append({
+                "left_index": i,
+                "right_index": j,
+                "left": left_list[i],
+                "right": right_list[j],
+                "unit": unit_label,
+                "match_kind": match_kind,
+                "unit_tier": unit_tier,
+                "price_diff": price_diff,
+                "date_gap_days": gap_days,
+            })
 
     matched_pairs.sort(key=lambda m: (m["left_index"], m["right_index"]))
     unmatched_left_idx = [i for i in range(len(left_list)) if i not in used_left]
@@ -868,6 +974,10 @@ def _normalize_from_json_derived(
             "price_low": _to_float(b.get("price_low")),
             "price_high": _to_float(b.get("price_high")),
             "upfront_price_kind": excel_schema.text(b.get("upfront_price_kind")) or "not_available",
+            "unpriced_basis": excel_schema.text(b.get("unpriced_basis")),
+            "same_offer_as": excel_schema.text(b.get("same_offer_as")),
+            "same_offer_of": _to_int(b.get("same_offer_of")),
+            "same_price_revision": excel_schema.text(b.get("same_price_revision")),
             "has_cvr": has_cvr,
             "cvr_earnout": "Y" if has_cvr else "",
             "cvr_unquantified": cvr_unq,
@@ -1162,6 +1272,10 @@ def _normalize_from_xlsx(
             "price_low": _to_float(b.get("price_low")),
             "price_high": _to_float(b.get("price_high")),
             "upfront_price_kind": excel_schema.text(b.get("upfront_price_kind")) or "not_available",
+            "unpriced_basis": excel_schema.text(b.get("unpriced_basis")),
+            "same_offer_as": excel_schema.text(b.get("same_offer_as")),
+            "same_offer_of": _to_int(b.get("same_offer_of")),
+            "same_price_revision": excel_schema.text(b.get("same_price_revision")),
             "has_cvr": has_cvr,
             "cvr_earnout": "Y" if has_cvr else "",
             "cvr_unquantified": cvr_unq,
@@ -1484,6 +1598,10 @@ def _normalize_from_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
             "price_low": _to_float(b.get("price_low")),
             "price_high": _to_float(b.get("price_high")),
             "upfront_price_kind": excel_schema.text(b.get("upfront_price_kind")) or "not_available",
+            "unpriced_basis": excel_schema.text(b.get("unpriced_basis")),
+            "same_offer_as": excel_schema.text(b.get("same_offer_as")),
+            "same_offer_of": _to_int(b.get("same_offer_of")),
+            "same_price_revision": excel_schema.text(b.get("same_price_revision")),
             "has_cvr": has_cvr,
             "cvr_earnout": "Y" if has_cvr else "",
             "cvr_unquantified": cvr_unq,
@@ -1890,7 +2008,7 @@ def _compare_deal_pair(
     left_distinct = [b for b in left["bids"] if b["price_obs__same_price_as_terms"] == 1]
     right_distinct = [b for b in right["bids"] if b["price_obs__same_price_as_terms"] == 1]
     distinct_match = match_bids(left_distinct, right_distinct)
-    all_match = match_bids(left["bids"], right["bids"])
+    all_match = match_bids(left["bids"], right["bids"], align_term_revisions=True)
 
     cross_d = _detect_cross_arm_decision_d_violations(
         all_match["unmatched_left"],
@@ -2032,17 +2150,25 @@ def _compare_deal_pair(
             )
 
         # Consideration: all_cash & stock_pct
-        all_cash_total += 1
-        if lb["all_cash"] == rb["all_cash"]:
-            all_cash_agree += 1
-        else:
-            add_disc("consideration_cash", subj, "all_cash", str(lb["all_cash"]), l_cite, str(rb["all_cash"]), r_cite)
+        # On a matched non-price term revision (unpriced condition-only vs. same-offer reaffirmation),
+        # the reaffirmation inherits Stock % from its root offer while the unpriced side often leaves
+        # Stock % as Not stated; only score a mismatch when both sides state consideration or both are silent.
+        skip_inherited_stock = (
+            m.get("match_kind") == "term_revision"
+            and (lb["stock_canonical"][0] == "not_stated") != (rb["stock_canonical"][0] == "not_stated")
+        )
+        if not skip_inherited_stock:
+            all_cash_total += 1
+            if lb["all_cash"] == rb["all_cash"]:
+                all_cash_agree += 1
+            else:
+                add_disc("consideration_cash", subj, "all_cash", str(lb["all_cash"]), l_cite, str(rb["all_cash"]), r_cite)
 
-        stock_total += 1
-        if _stocks_agree(lb["stock_canonical"], rb["stock_canonical"]):
-            stock_agree += 1
-        elif lb["all_cash"] == rb["all_cash"]:
-            add_disc("consideration_stock", subj, "Stock %", str(lb["stock_canonical"]), l_cite, str(rb["stock_canonical"]), r_cite)
+            stock_total += 1
+            if _stocks_agree(lb["stock_canonical"], rb["stock_canonical"]):
+                stock_agree += 1
+            elif lb["all_cash"] == rb["all_cash"]:
+                add_disc("consideration_stock", subj, "Stock %", str(lb["stock_canonical"]), l_cite, str(rb["stock_canonical"]), r_cite)
 
         # CVR mismatch on matched bid
         if lb["has_cvr"] != rb["has_cvr"] or (

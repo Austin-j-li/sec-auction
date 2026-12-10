@@ -117,6 +117,7 @@ _REAL_COLUMNS: frozenset[str] = frozenset({
 _INTEGER_COLUMNS: frozenset[str] = frozenset({
     "admitted_hi",
     "all_cash",
+    "all_cash_persistent",
     "alternative_to_row",
     "any_process_auction_met",
     "auction_count_hi",
@@ -405,6 +406,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             b."stock_lo",
             b."stock_hi",
             b."all_cash",
+            b."all_cash_persistent",
             b."T1" AS "formality_reading",
             b."formal_upgrade__T1" AS "formal_upgrade_reading",
             b."price_obs_terms__T1",
@@ -486,6 +488,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             b."stock_lo",
             b."stock_hi",
             b."all_cash",
+            b."all_cash_persistent",
             b."T1_T2" AS "formality_reading",
             b."formal_upgrade__T1_T2" AS "formal_upgrade_reading",
             b."price_obs_terms__T1_T2",

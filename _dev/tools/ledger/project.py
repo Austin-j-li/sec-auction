@@ -170,11 +170,113 @@ def _format_quote_and_page(quote: Any, page: Any) -> str:
     return f'"{q_text}" ({prefix} {raw_page})'
 
 
+_COHORT_ACTIVE_EVENT_TYPES: frozenset[str] = (
+    spec.WHOLE_BID_EVENT_TYPES
+    | frozenset({"nda_signed", "stage_admission", "bidding_group_changed"})
+)
+
+
 def _excel_who(ev: dict[str, Any]) -> str:
     who = str(ev.get("who") or "").strip()
     if ev.get("party_role") == "cohort" and not excel_schema.COHORT_WHO_RE.search(who):
         return f"{who} (cohort)"
     return who
+
+
+def _partial_cohort_exit_rows(events: list[dict[str, Any]]) -> set[int]:
+    """Return ledger row numbers of non-closing cohort exit events.
+
+    Within a single spell of a cohort unit (delimited by process closure or
+    ``re_entered``), any cohort exit followed by another exit or active
+    participation event for the same cohort unit is a partial exit and must not
+    close the parent cohort's ``unit_key`` in the Excel projection.
+    """
+    partial_rows: set[int] = set()
+    spells: dict[tuple[int, str], list[tuple[bool, int]]] = {}
+    proc_has_multi_cohort: set[int] = set()
+
+    def _flush_spell(key: tuple[int, str]) -> None:
+        items = spells.pop(key, None)
+        if not items:
+            return
+        has_later_event = False
+        for is_exit, row_num in reversed(items):
+            if is_exit:
+                if has_later_event:
+                    partial_rows.add(row_num)
+                has_later_event = True
+            else:
+                has_later_event = True
+
+    def _flush_process(proc_num: int) -> None:
+        for key in [k for k in spells if k[0] == proc_num]:
+            _flush_spell(key)
+        proc_has_multi_cohort.discard(proc_num)
+
+    for ev in events:
+        proc_num = int(ev["process"])
+        et = str(ev.get("event_type") or "")
+        if et == "process_terminated":
+            _flush_process(proc_num)
+            continue
+        if et == "process_restarted":
+            _flush_process(proc_num - 1)
+            continue
+        if ev.get("party_role") != "cohort":
+            continue
+
+        ukey = excel_schema.unit_key(_excel_who(ev))
+        if not ukey:
+            continue
+        skey = (proc_num, ukey)
+        row_num = int(ev["row"])
+
+        if et == "re_entered":
+            _flush_spell(skey)
+            if (ev.get("count_lo"), ev.get("count_hi")) != (1, 1):
+                proc_has_multi_cohort.add(proc_num)
+            spells[skey] = [(False, row_num)]
+        elif et in _COHORT_ACTIVE_EVENT_TYPES:
+            if (ev.get("count_lo"), ev.get("count_hi")) != (1, 1):
+                proc_has_multi_cohort.add(proc_num)
+            spells.setdefault(skey, []).append((False, row_num))
+        elif et in spec.EXIT_EVENT_TYPES:
+            if proc_num in proc_has_multi_cohort:
+                spells.setdefault(skey, []).append((True, row_num))
+
+    for key in list(spells):
+        _flush_spell(key)
+
+    return partial_rows
+
+
+def _partial_cohort_exit_who(
+    ev: dict[str, Any],
+    count_cell: int | None,
+    used_keys: set[str],
+) -> str:
+    """Build a distinct, cohort-recognisable Excel ``Who`` label for a partial cohort exit.
+
+    ``derive_analysis.py`` marks each Excel ``unit_key(Who)`` as ``exited`` on its first
+    exit row and ignores subsequent exits for that same ``unit_key``. Giving non-closing
+    partial cohort exits a distinct non-parenthetical subset label keeps the parent cohort
+    live until its closing exit while allowing every partial exit to subtract cleanly.
+    """
+    base = str(ev.get("who") or "").strip()
+    if count_cell == 1:
+        suffix = "1 exiting member"
+    elif count_cell is not None and count_cell > 1:
+        suffix = f"{count_cell} exiting members"
+    else:
+        suffix = "exiting members"
+
+    candidate = f"{base} - {suffix}"
+    seq = 2
+    while excel_schema.unit_key(candidate) in used_keys:
+        candidate = f"{base} - {suffix} {seq}"
+        seq += 1
+    used_keys.add(excel_schema.unit_key(candidate))
+    return candidate
 
 
 def _excel_count_and_clause(ev: dict[str, Any]) -> tuple[int | None, str]:
@@ -439,6 +541,13 @@ def build_workbook_dict(
     proc_by_num: dict[int, dict[str, Any]] = {
         int(pr["process"]): pr for pr in derived.processes
     }
+    partial_exit_rows = _partial_cohort_exit_rows(derived.events)
+    used_who_keys_by_proc: dict[int, set[str]] = {}
+    if partial_exit_rows:
+        for ev in derived.events:
+            uk = excel_schema.unit_key(_excel_who(ev))
+            if uk:
+                used_who_keys_by_proc.setdefault(int(ev["process"]), set()).add(uk)
 
     ledger_rows: list[dict[str, Any]] = []
     for ev in derived.events:
@@ -454,6 +563,13 @@ def build_workbook_dict(
             proc_by_num=proc_by_num,
         )
         count_cell, _ = _excel_count_and_clause(ev)
+        row_num = int(ev["row"])
+        proc_num = int(ev["process"])
+        who_cell = (
+            _partial_cohort_exit_who(ev, count_cell, used_who_keys_by_proc.setdefault(proc_num, set()))
+            if row_num in partial_exit_rows
+            else _excel_who(ev)
+        )
 
         rnd_raw = ev.get("round")
         if rnd_raw == "post":
@@ -479,12 +595,12 @@ def build_workbook_dict(
         price_high = ev.get("price_high") if is_whole_bid else None
 
         ledger_rows.append({
-            "#": int(ev["row"]),
+            "#": row_num,
             "When": str(ev.get("when") or "") or None,
-            "Who": _excel_who(ev),
+            "Who": who_cell,
             "Type": str(ev.get("type") or "") or None,
             "Event": excel_event,
-            "Process": int(ev["process"]),
+            "Process": proc_num,
             "Round": rnd_cell,
             "Price low": price_low,
             "Price high": price_high,

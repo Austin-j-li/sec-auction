@@ -171,6 +171,16 @@ SWITCHES: list[dict[str, Any]] = [
             "persistent_contingent": "financing_persistent, conditions_fin_persist, T1_fin_persist (robustness: carries Contingent forward across Not stated revisions until Committed/Not needed or exit/re-entry)",
         },
     },
+    {
+        "id": "all_cash_persistence",
+        "source": "Decision 3 / Policy 1B robustness",
+        "default": "contemporaneous",
+        "question": "Whether an earlier explicit cash/stock consideration disclosure persists across later silent revisions within an unbroken participation spell.",
+        "variants": {
+            "contemporaneous": "all_cash (baseline Policy 1A: strictly per-communication disclosure from stock; Not stated stays missing)",
+            "persistent_spell": "all_cash_persistent (robustness Policy 1B: carries the most recent explicit all_cash 1/0 forward across Not stated whole-company bids within an unbroken spell until revised or exit/re-entry)",
+        },
+    },
 ]
 
 
@@ -386,6 +396,7 @@ BID_COLUMNS: tuple[str, ...] = (
     "stock_lo",
     "stock_hi",
     "all_cash",
+    "all_cash_persistent",
     "formality",
     "basis_documents",
     "basis_final_round",
@@ -3040,6 +3051,7 @@ def derive_deal(
     active_markup: dict[tuple[str, str], bool] = {}
     in_def_neg_state: dict[tuple[str, str], bool] = {}
     active_fin_contingent: dict[tuple[str, str], bool] = {}
+    active_all_cash: dict[tuple[str, str], int] = {}
     price_streak: dict[tuple[str, str], tuple[tuple[Any, ...], set[str]]] = {}
     previous_price_key: dict[tuple[str, str], tuple[Any, ...]] = {}
     seen_price_keys: dict[tuple[str, str], set[tuple[Any, ...]]] = defaultdict(set)
@@ -3069,6 +3081,7 @@ def derive_deal(
         active_markup.pop(key, None)
         in_def_neg_state.pop(key, None)
         active_fin_contingent.pop(key, None)
+        active_all_cash.pop(key, None)
         price_streak.pop(key, None)
         previous_price_key.pop(key, None)
         seen_price_keys.pop(key, None)
@@ -3081,6 +3094,7 @@ def derive_deal(
             active_markup,
             in_def_neg_state,
             active_fin_contingent,
+            active_all_cash,
             price_streak,
             previous_price_key,
             seen_price_keys,
@@ -3136,6 +3150,12 @@ def derive_deal(
                 had_markup = any(active_markup.get((proc_id, f), False) for f in from_ids)
                 had_def_neg = any(in_def_neg_state.get((proc_id, f), False) for f in from_ids)
                 had_fin_cont = any(active_fin_contingent.get((proc_id, f), False) for f in from_ids)
+                prior_cash_vals = {
+                    active_all_cash[(proc_id, f)]
+                    for f in from_ids
+                    if (proc_id, f) in active_all_cash
+                }
+                inherited_cash = next(iter(prior_cash_vals)) if len(prior_cash_vals) == 1 else None
                 for tid in to_ids:
                     if had_markup:
                         active_markup[(proc_id, tid)] = True
@@ -3143,6 +3163,10 @@ def derive_deal(
                         in_def_neg_state[(proc_id, tid)] = True
                     if had_fin_cont:
                         active_fin_contingent[(proc_id, tid)] = True
+                    if inherited_cash is not None:
+                        active_all_cash[(proc_id, tid)] = inherited_cash
+                    elif len(prior_cash_vals) > 1:
+                        active_all_cash.pop((proc_id, tid), None)
                 if action == "rename" and len(from_ids) == 1 and len(to_ids) == 1:
                     src_k, dst_k = (proc_id, from_ids[0]), (proc_id, to_ids[0])
                     if src_k in price_streak:
@@ -3350,6 +3374,17 @@ def derive_deal(
         usable = price_kind in USABLE_PRICE_KINDS
         unpriced_basis = str(terms.get("unpriced_basis") or "")
         stock_pct, stock_kind, stock_lo, stock_hi, ac = unpack_stock(terms.get("stock"))
+        # Policy 1B robustness switch: carry most recent explicit all_cash (1/0) across silent revisions in an unbroken spell
+        if ac in (0, 1):
+            active_all_cash[(proc_id, pid)] = ac
+            ac_persist: int | None = ac
+        elif stock_kind == "varies":
+            active_all_cash.pop((proc_id, pid), None)
+            ac_persist = None
+        elif ac is None and stock_kind in {"not_stated", "blank"}:
+            ac_persist = active_all_cash.get((proc_id, pid))
+        else:
+            ac_persist = ac
         (
             cvr_earnout,
             cvr_unq,
@@ -3694,6 +3729,7 @@ def derive_deal(
             "stock_lo": stock_lo,
             "stock_hi": stock_hi,
             "all_cash": ac,
+            "all_cash_persistent": ac_persist,
             "formality": formality_excel,
             "basis_documents": int(basis_documents),
             "basis_final_round": int(basis_final_round),

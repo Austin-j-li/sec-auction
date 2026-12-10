@@ -2818,6 +2818,191 @@ class TestSuite4RunnerSweepComparatorFetcherAndCheckerRegressions(unittest.TestC
         self.assertEqual(by_eid["e8"]["conditions_fin_persist"], "None")
         self.assertEqual(by_eid["e8"]["T1_fin_persist"], "Formal")
 
+    def test_step2b_guardrails_cash_persistence_projection_and_term_revision(self) -> None:
+        # 1. Strictly zero em dashes across ALL instruction and brief files; Step 2b guardrails in Arm C
+        for rel in (
+            Path("SEC_Deal_Ledger_Extraction_Instruction.md"),
+            Path("_dev") / "exp" / "brief_arm_b.md",
+            Path("_dev") / "exp" / "brief_arm_c.md",
+        ):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("\u2014", txt, f"Forbidden em dash found in {rel}")
+        brief_c = (REPO_ROOT / "_dev" / "exp" / "brief_arm_c.md").read_text(encoding="utf-8")
+        self.assertNotIn("\u2013", brief_c)
+        self.assertIn("with no final round yet", brief_c.lower())
+        self.assertIn("exclusivity_changed", brief_c)
+        self.assertIn("cash-carryover robustness", brief_c.lower())
+
+        # 2. Policy 1B (all_cash_persistent) in derive.py + store.py (SQLite + both SQL views + manifest switches)
+        doc_cash = _base_ledger(
+            slug="cash-persist-switch",
+            acquirer_id="b1",
+            signed_date="2016-07-13",
+            parties=[{"id": "b1", "name": "Sponsor One", "role": "bidder", "bidder_type": "financial"}],
+            rounds=[{
+                "id": "r1",
+                "process_id": "p1",
+                "round_num": 1,
+                "opening_trigger": "single_bidder_launch",
+                "finality": "announced_final",
+                "how_opened_note": "Single-bidder launch.",
+                "how_ended_note": "Signed.",
+            }],
+            events=[
+                _ev("e1", "round_opened", "target", "2016-07-01", round_id="r1"),
+                _ev(
+                    "e2", "bid", "b1", "2016-07-08", round_id="r1",
+                    upfront={"kind": "point", "val": 19.00},
+                    stock={"kind": "exact", "pct": 0},
+                    has_agreement_markup=True,
+                    conditions={"due_diligence": "complete", "financing": "committed", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                ),
+                _ev(
+                    "e3", "bid", "b1", "2016-07-09", round_id="r1",
+                    upfront={"kind": "point", "val": 19.25},
+                    stock={"kind": "not_stated"},
+                    has_agreement_markup=True,
+                    conditions={"due_diligence": "not_stated", "financing": "committed", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                ),
+                _ev("e4", "withdrew", "b1", "2016-07-10", round_id="r1", exit_reason="other_stated"),
+                _ev("e5", "re_entered", "b1", "2016-07-11", round_id="r1"),
+                _ev(
+                    "e6", "bid", "b1", "2016-07-12", round_id="r1",
+                    upfront={"kind": "point", "val": 19.50},
+                    stock={"kind": "not_stated"},
+                    has_agreement_markup=True,
+                    conditions={"due_diligence": "complete", "financing": "committed", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                ),
+                _ev("e7", "merger_agreement_signed", "b1", "2016-07-13", round_id="r1"),
+            ],
+        )
+        d_cash = ledger_derive.derive_deal(doc_cash, slug="cash-persist-switch")
+        by_eid = {b["event_id"]: b for b in d_cash.bids}
+        self.assertEqual((by_eid["e2"]["all_cash"], by_eid["e2"]["all_cash_persistent"]), (1, 1))
+        self.assertEqual((by_eid["e3"]["all_cash"], by_eid["e3"]["all_cash_persistent"]), (None, 1))
+        self.assertEqual((by_eid["e6"]["all_cash"], by_eid["e6"]["all_cash_persistent"]), (None, None))
+        with tempfile.TemporaryDirectory(prefix="sec-step2b-cash-") as tmp:
+            root = Path(tmp)
+            jp = _write_json_lf(root / "cash.json", doc_cash)
+            manifest = ledger_store.build_store([jp], root / "store")
+            self.assertIn("all_cash_persistence", {s["id"] for s in manifest["switches"]})
+            con = sqlite3.connect(root / "store" / "deals.sqlite")
+            try:
+                for view in ("v_estimation_bids_t1", "v_estimation_bids_t1_t2"):
+                    rows = con.execute(
+                        f"SELECT event_id, all_cash, all_cash_persistent FROM {view} ORDER BY event_id"
+                    ).fetchall()
+                    self.assertEqual(rows, [("e2", 1, 1), ("e3", None, 1), ("e6", None, None)])
+            finally:
+                con.close()
+
+        # 3. Partial cohort-exit Who projection avoids phantom participation_reconciliation review flags
+        doc_coh = _base_ledger(
+            slug="cohort-partial-exit",
+            acquirer_id="b1",
+            signed_date="2015-04-07",
+            parties=[
+                {"id": "b1", "name": "Winner PE", "role": "bidder", "bidder_type": "financial"},
+                {"id": "c2", "name": "24 other NDA signers", "role": "cohort", "bidder_type": "mixed"},
+            ],
+            rounds=[{
+                "id": "r1",
+                "process_id": "p1",
+                "round_num": 1,
+                "opening_trigger": "competitive_outreach",
+                "finality": "not_final",
+                "how_opened_note": "Broad outreach.",
+                "how_ended_note": "Terminated.",
+            }],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1"),
+                _ev("e2", "nda_signed", "c2", "2014-03-10", round_id="r1", count={"kind": "exact", "n": 24}),
+                _ev(
+                    "e3", "bid", "c2", "2014-04-14", round_id="r1",
+                    count={"kind": "exact", "n": 5},
+                    upfront={"kind": "range", "low": 20.0, "high": 22.0},
+                    stock={"kind": "not_stated"},
+                    conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                ),
+                _ev(
+                    "e4", "did_not_submit", "c2", "2014-04-14", round_id="r1",
+                    count={"kind": "exact", "n": 19},
+                    exit_reason="not_stated",
+                    inferred=True,
+                ),
+                _ev(
+                    "e5", "withdrew", "c2", "2014-06-15", round_id="r1",
+                    count={"kind": "exact", "n": 5},
+                    exit_reason="price_too_low",
+                ),
+                _ev("e6", "process_terminated", "target", "2014-06-26", round_id="r1"),
+            ],
+        )
+        d_coh = ledger_derive.derive_deal(doc_coh, slug="cohort-partial-exit")
+        self.assertEqual(d_coh.audit_flags, [])
+        wb_coh = ledger_project.build_workbook_dict(d_coh)
+        import review_list as review_list_mod
+
+        reconcil_flags = [
+            it for it in review_list_mod.build_review_list(wb_coh, high_only=True)
+            if it.get("category") == "participation_reconciliation"
+        ]
+        self.assertEqual(reconcil_flags, [])
+
+        # 4. Decision 4: non-price term concession (unpriced condition_only Bid vs. inherited-price Bid reaffirmed)
+        def _term_rev_doc(use_reaffirmed: bool) -> dict[str, Any]:
+            if use_reaffirmed:
+                rev_ev = _ev(
+                    "e4", "bid_reaffirmed", "b1", "2015-04-07", round_id="r1",
+                    same_offer_as="e2",
+                    in_definitive_negotiation=True,
+                    conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                )
+            else:
+                rev_ev = _ev(
+                    "e4", "bid", "b1", "2015-04-06", round_id="r1",
+                    unpriced_basis="condition_only",
+                    in_definitive_negotiation=True,
+                    conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                )
+            return _base_ledger(
+                slug="term-rev-align",
+                acquirer_id="b1",
+                signed_date="2015-04-07",
+                parties=[{"id": "b1", "name": "Buyer One", "role": "bidder", "bidder_type": "financial"}],
+                rounds=[{
+                    "id": "r1",
+                    "process_id": "p1",
+                    "round_num": 1,
+                    "opening_trigger": "definitive_negotiation",
+                    "finality": "inferred_final",
+                    "how_opened_note": "Exclusivity granted.",
+                    "how_ended_note": "Signed.",
+                }],
+                events=[
+                    _ev("e1", "round_opened", "target", "2015-02-27", round_id="r1"),
+                    _ev(
+                        "e2", "bid", "b1", "2015-02-27", round_id="r1",
+                        upfront={"kind": "point", "val": 20.05},
+                        stock={"kind": "not_stated"},
+                        in_definitive_negotiation=True,
+                        conditions={"due_diligence": "not_stated", "financing": "not_stated", "regulatory": "not_stated", "exclusivity": "not_stated"},
+                    ),
+                    rev_ev,
+                    _ev("e5", "merger_agreement_signed", "b1", "2015-04-07", round_id="r1"),
+                ],
+            )
+
+        with tempfile.TemporaryDirectory(prefix="sec-step2b-d4-") as tmp:
+            root = Path(tmp)
+            j_left = _write_json_lf(root / "left.json", _term_rev_doc(use_reaffirmed=False))
+            j_right = _write_json_lf(root / "right.json", _term_rev_doc(use_reaffirmed=True))
+            rep = ledger_compare.compare_sources(j_left, j_right, root / "cmp", deal="term-rev-align", blind_adjudication=False)
+            self.assertEqual(rep["discrepancies_count"], 0)
+            ovr = rep["cohorts"]["overall"]
+            self.assertEqual(ovr["distinct_upfront_bids"]["matched"], 1)
+            self.assertEqual(ovr["all_whole_company_bids"]["matched"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
