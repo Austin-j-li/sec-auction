@@ -84,7 +84,7 @@ Every coding rule measures one or more of five structural objects:
 | `adviser_engaged`; `adviser_ended` | First sale/review appearance (or end) of a target financial/legal adviser | Adviser (`adv*`) | None |
 | `contact` | First contact at or after Round 1 opens, including opening outreach | Bidder / cohort | `count` on `cohort` only |
 | `nda_signed` | Executed (or expressly reused) whole-company confidentiality agreement | Bidder / cohort | opt `reused_nda: true`; `count` on `cohort` only |
-| `stage_admission` | Target admits named or counted bidder(s) to diligence, presentations, or stage | Bidder / cohort (or `"target"` w/ `invited_party_ids`) | opt `invited_party_ids`, `explicit_exclusion_ids` |
+| `stage_admission` | Target admits named or counted bidder(s) to diligence, presentations, or stage | Bidder / cohort | opt `invited_party_ids`, `explicit_exclusion_ids` |
 | `round_opened` | Opening marker of Round 1+ (always first event of its round) | `"target"` | req `round_id`; opt `inferred: true`, `invited_party_ids`, `explicit_exclusion_ids`, `sets_due_date` / `sets_due_date_text`, `due_date_status` |
 | `deadline_set`; `deadline_revised` | Bid due date set (when separate from `round_opened`) or changed/extended | `"target"` | req `due_date` or `due_date_text`; opt `prior_due_date`, `due_date_status` |
 | `deadline` | Bid due date reached while in force | `"target"` | req `deadline_outcome`; opt `last_late_bid_date` |
@@ -240,7 +240,7 @@ Code the `conditions` fields **at communication**, using text from communication
 
 ### Closing priority and "never left" undo
 
-Close each continuous participation once. Keep reported exits as reported; never move a reported exit back to an earlier missed due date (Priority 3). One exception preserves stage-opening exclusions: if a bidder not invited into a new stage (Priority 1) later reports that it will not continue, its exit stays at stage opening (`"dropped_by_target"`) with the later report supplying `exit_reason` and `quote`, and no second exit. For **silent** bidders with no reported exit, close at the earliest trigger below (same-day tie-break 1 to 5) with `inferred: true`, `when: "by <date>"`, `date_to` and `sort_date` = that date, `inferred_basis`, and `exit_reason: "not_stated"` (downstream code deterministically closes any remaining silent open participations under the same rules):
+Close each continuous participation once. Keep reported exits as reported; never move a reported exit back to an earlier missed due date (Priority 3). Two target-side lockouts take precedence over a later report: if a bidder not invited into a new stage (Priority 1), or shut out when the target executes exclusivity with a rival (Priority 2), later reports that it will not continue, its exit stays at the lockout date (`"dropped_by_target"`) with the later report supplying `exit_reason` and `quote`, and no second exit. For **silent** bidders with no reported exit, close at the earliest trigger below (same-day tie-break 1 to 5) with `inferred: true`, `when: "by <date>"`, `date_to` and `sort_date` = that date, `inferred_basis`, and `exit_reason: "not_stated"` (downstream code deterministically closes any remaining silent open participations under the same rules):
 
 | Priority | Inferred closing event (`inferred_basis`) | Actor, `event_type`, and date | "Never left" undo |
 |---:|---|---|---|

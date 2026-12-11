@@ -164,6 +164,15 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _str_or_none(value: Any) -> str | None:
+    """A field's value if it is a string, else None.
+
+    Wrong-typed fields are reported where they are checked; reading them through this
+    keeps a list or dict from ever reaching a set or dict lookup and raising TypeError.
+    """
+    return value if isinstance(value, str) else None
+
+
 def _is_number(value: Any) -> bool:
     return (
         isinstance(value, (int, float))
@@ -704,7 +713,7 @@ class LedgerValidator:
             if party is None:
                 self.err("fk.party_id", item_path, f"Unknown party_id {pid!r}.", event_id=event_id)
                 continue
-            role = party.get("role")
+            role = _str_or_none(party.get("role"))
             if role not in allowed_roles:
                 self.err(
                     "fk.party_role",
@@ -770,7 +779,7 @@ class LedgerValidator:
                 for bad in ("n", "lo", "hi"):
                     if bad in count:
                         self.err("count.field_forbidden", f"{path}.{bad}", f"count.{bad} is forbidden for kind {kind!r}.", event_id=event_id)
-                if kind == "cohort_remainder" and event_type not in spec.EXIT_EVENT_TYPES:
+                if kind == "cohort_remainder" and _str_or_none(event_type) not in spec.EXIT_EVENT_TYPES:
                     self.err(
                         "count.cohort_remainder_non_exit",
                         f"{path}.kind",
@@ -948,7 +957,7 @@ class LedgerValidator:
                 f"conditions.antitrust == true requires conditions.regulatory == 'concern'; found {cond.get('regulatory')!r}.",
                 event_id=event_id,
             )
-        if cond.get("diligence_2wk_plus") is True and cond.get("due_diligence") in {"complete", "confirmatory"}:
+        if cond.get("diligence_2wk_plus") is True and _str_or_none(cond.get("due_diligence")) in {"complete", "confirmatory"}:
             self.err(
                 "domain.diligence_2wk_conflict",
                 f"{path}.diligence_2wk_plus",
@@ -1277,7 +1286,7 @@ class LedgerValidator:
                     if party is None:
                         self.err("fk.party_id", f"{path}.party_id", f"Unknown party_id {party_id!r}.", event_id=eid)
                     else:
-                        role = party.get("role")
+                        role = _str_or_none(party.get("role"))
                         if valid_etype:
                             party_events[party_id].add(etype)
                             if etype == "withdrew" and ev.get("scope_pivot_partial") is True:
@@ -1534,7 +1543,7 @@ class LedgerValidator:
                         and isinstance(party_id, str)
                         and eff_sort is not None
                         and isinstance(ev["conditions"], dict)
-                        and ev["conditions"].get("exclusivity") in {"requested", "required"}
+                        and _str_or_none(ev["conditions"].get("exclusivity")) in {"requested", "required"}
                     ):
                         bid_excl_requests.setdefault((proc_id, party_id, eff_sort), eid or f"#{idx + 1}")
 
@@ -1572,7 +1581,7 @@ class LedgerValidator:
                                     f"same_offer_as {same_ref!r} must point to an earlier event in events[].",
                                     event_id=eid,
                                 )
-                            elif target_ev.get("event_type") not in spec.WHOLE_BID_EVENT_TYPES:
+                            elif _str_or_none(target_ev.get("event_type")) not in spec.WHOLE_BID_EVENT_TYPES:
                                 self.err(
                                     "fk.same_offer_as_type",
                                     f"{path}.same_offer_as",
@@ -1587,7 +1596,7 @@ class LedgerValidator:
                                     event_id=eid,
                                 )
                             else:
-                                target_pid = target_ev.get("party_id")
+                                target_pid = _str_or_none(target_ev.get("party_id"))
                                 ancestors = group_ancestors.get((proc_id, party_id), set()) if valid_proc and isinstance(party_id, str) else set()
                                 if target_pid != party_id and target_pid not in ancestors:
                                     self.err(
@@ -1905,7 +1914,7 @@ class LedgerValidator:
                 self.err("fk.alternative_to_self", f"{path}.alternative_to", "alternative_to cannot reference the same event.", event_id=eid)
             elif target is None:
                 self.err("fk.alternative_to", f"{path}.alternative_to", f"Unknown alternative_to event_id {ref!r}.", event_id=eid)
-            elif target.get("event_type") not in spec.BID_EVENT_TYPES:
+            elif _str_or_none(target.get("event_type")) not in spec.BID_EVENT_TYPES:
                 self.err("fk.alternative_to_type", f"{path}.alternative_to", f"alternative_to {ref!r} points to non-bid {target.get('event_type')!r}.", event_id=eid)
             elif target.get("process_id") != ev.get("process_id"):
                 self.err("fk.alternative_to_process", f"{path}.alternative_to", f"alternative_to {ref!r} must be in the same process.", event_id=eid)
@@ -2012,7 +2021,7 @@ class LedgerValidator:
         if process_count > 1:
             self.warn("questions.multiple_process", "questions", f"Found {process_count} process questions; expected at most 1.")
 
-        trigger5 = any(r.get("opening_trigger") in spec.PROCESS_QUESTION_TRIGGERS for r in round_by_id.values())
+        trigger5 = any(_str_or_none(r.get("opening_trigger")) in spec.PROCESS_QUESTION_TRIGGERS for r in round_by_id.values())
         if (len(process_by_id) > 1 or trigger5 or inferred_round_openings) and process_count == 0:
             self.warn(
                 "questions.process_missing",

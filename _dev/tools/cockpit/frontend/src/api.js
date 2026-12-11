@@ -55,13 +55,6 @@ export const text = value => value == null ? '' : String(value);
 export const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
 export const sectionItems = (deal, section) => (Array.isArray(deal?.doc?.[section]) ? deal.doc[section] : []);
 
-export function nextEntityId(items, prefix) {
-  const used = new Set((items || []).map(item => text(item?.id)));
-  let n = 1;
-  while (used.has(`${prefix}${n}`)) n++;
-  return `${prefix}${n}`;
-}
-
 export function filingRanges(events, eventQuotes, blocks) {
   const ranges = new Map();
   (events || []).forEach((ev, rowIndex) => {

@@ -22,7 +22,7 @@ jobs:
           cache-dependency-path: _dev/tools/cockpit/frontend/package-lock.json
 
       - name: Install Python dependencies
-        run: python3 -m pip install -r _dev/tools/requirements.txt pytest
+        run: python3 -m pip install -r _dev/tools/requirements.txt pytest duckdb
 
       - name: Install frontend dependencies
         working-directory: _dev/tools/cockpit/frontend

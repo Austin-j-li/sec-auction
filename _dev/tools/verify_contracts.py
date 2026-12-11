@@ -11,6 +11,7 @@ Run with either:
 from __future__ import annotations
 
 import contextlib
+import copy
 import csv
 import hashlib
 import http.client
@@ -38,7 +39,7 @@ import effort_sweep  # noqa: E402
 import fetch_filing  # noqa: E402
 import models  # noqa: E402
 import repo_check  # noqa: E402
-from cockpit import backup, data, export_repo, instructions, server, workspace  # noqa: E402
+from cockpit import backup, data, export_repo, instructions, server, worker, workspace  # noqa: E402
 from cockpit.workspace import WorkspaceError  # noqa: E402
 from ledger import spec, validate  # noqa: E402
 from sandbox import run_model  # noqa: E402
@@ -943,6 +944,182 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
         finally:
             if prev is not None:
                 os.environ["COCKPIT_REQUIRE_ACCESS"] = prev
+
+
+def _fake_run(run_dir: Path, status: dict[str, Any], ledger: bytes | None) -> None:
+    """A finished run folder as run_model.py leaves it: metadata, frozen filing, status and the JSON ledger."""
+    (run_dir / "input/raw_filing").mkdir(parents=True)
+    shutil.copy2(STEC_FILING, run_dir / "input/raw_filing" / STEC_FILING.name)
+    metadata = {
+        "filing_name": STEC_FILING.name,
+        "filing_sha256": _sha256_bytes(STEC_FILING.read_bytes()),
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+        "instruction_sha256": "0" * 64,
+    }
+    (run_dir / "metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (run_dir / "status.json").write_text(json.dumps(status), encoding="utf-8")
+    if ledger is not None:
+        (run_dir / "extraction").mkdir()
+        (run_dir / "extraction/stec.json").write_bytes(ledger)
+
+
+class RepairFallbackContracts(unittest.TestCase):
+    def test_worker_imports_pass1_when_repair_pass_fails(self) -> None:
+        pass1_bytes = workspace.render_json(_build_stec_json_ledger())
+        cases = {
+            "failed_run": ({"state": "failed", "failure_reason": "provider_error", "error": "boom", "usage": {"cost_usd": 0.5}}, None, 0),
+            "unreadable_json": ({"state": "completed", "json_valid": True}, b"{not json", 0),
+            "cancelled": ({"state": "cancelled"}, None, 1),
+        }
+        with tempfile.TemporaryDirectory(prefix="sec-repair-") as tmp:
+            repo = _make_temp_repo_copy(Path(tmp))
+            w = worker.Worker(repo)
+            for n, (case, (repair_status, repair_ledger, cancel)) in enumerate(cases.items()):
+                job_id = f"{n:08d}" + "f" * 24
+                pass1_dir = repo / "_dev/runs" / f"cockpit-{job_id}"
+                repair_dir = repo / "_dev/runs" / f"cockpit-{job_id}-repair"
+                started = "2026-12-01T10:00:00+00:00"
+                _fake_run(pass1_dir, {"state": "completed", "json_valid": True, "started_at": started, "usage": {"cost_usd": 1.0}}, pass1_bytes)
+                _fake_run(repair_dir, repair_status, repair_ledger)
+                params = {
+                    "effort": "xhigh",
+                    "repaired": True,
+                    "repair_pass1": {"run_dir": str(pass1_dir), "usage": {"cost_usd": 1.0}, "pass1_errors": 2, "started_at": started},
+                }
+                conn = w.connect()
+                conn.execute(
+                    "INSERT INTO jobs (id, kind, slug, actor, created_at, state, params, cancel_requested, run_dir, started_at) "
+                    "VALUES (?, 'extract', 'stec', 'austin', ?, 'running', ?, ?, ?, ?)",
+                    (job_id, started, json.dumps(params), cancel, str(repair_dir), started),
+                )
+                conn.commit()
+                conn.close()
+
+                w.finish(w.job(job_id))
+                job = w.job(job_id)
+                self.assertFalse(pass1_dir.exists() or repair_dir.exists(), case)
+                if case == "cancelled":
+                    self.assertEqual((job["state"], job["version_id"]), ("cancelled", None))
+                    continue
+                self.assertEqual(job["state"], "completed", case)
+                result = json.loads(job["result"])
+                self.assertEqual(result["repair_failed"]["reason"], "provider_error" if case == "failed_run" else "invalid_output")
+                version_dir = repo / "_dev/cockpit/state/versions/stec" / job["version_id"]
+                self.assertEqual((version_dir / "stec.json").read_bytes(), pass1_bytes, case)
+                check = json.loads((version_dir / "check.json").read_text(encoding="utf-8"))
+                self.assertEqual(check["repair_failed"], result["repair_failed"])
+                self.assertFalse(check["repaired"])
+                self.assertEqual(check["pass1_errors"], check["errors"])
+                if case == "failed_run":
+                    self.assertEqual(result["usage"]["cost_usd"], 1.5)
+            conn = w.connect()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM versions").fetchone()[0], 2)
+            conn.close()
+
+    def test_sweep_keeps_staged_pass1_when_repair_hits_usage_limit(self) -> None:
+        pass1_bytes = workspace.render_json(_build_stec_json_ledger())
+        cell = {"id": "stec-neon", "arm": "a", "deal": "stec", "filing": STEC_FILING.name, "provider": "agy",
+                "model": "gemini-4-neon", "effort": "xhigh", "timeout_minutes": 30}
+        with tempfile.TemporaryDirectory(prefix="sec-sweep-repair-") as tmp:
+            packet, runs_dir = Path(tmp) / "packet", Path(tmp) / "runs"
+            pass1_dir, repair_dir = runs_dir / cell["id"], runs_dir / f"{cell['id']}-repair"
+            _fake_run(pass1_dir, {"state": "completed", "json_valid": True}, pass1_bytes)
+            _fake_run(repair_dir, {"state": "failed", "failure_reason": "usage_limit",
+                                   "usage_limit_resets_at": "2099-01-01T00:00:00+00:00"}, None)
+            receipt = effort_sweep.record(cell, repair_dir, packet, {"runner_sha256": "x"}, pass1_run_dir=pass1_dir)
+            self.assertEqual((receipt["state"], receipt["failure_reason"]), ("completed", None))
+            self.assertTrue(receipt["repair"]["fallback_to_pass1"])
+            self.assertFalse(receipt["repair"]["repaired"])
+            self.assertEqual(receipt["repair"]["repair_failure_reason"], "usage_limit")
+            staged = packet / "runs" / cell["id"] / "extraction/stec.json"
+            self.assertEqual(staged.read_bytes(), pass1_bytes)
+
+            self.assertEqual(effort_sweep.retry_failed(packet, runs_dir), {})
+            self.assertTrue(staged.is_file())
+            self.assertFalse((packet / "retried").exists() or (runs_dir / "retried").exists())
+
+
+class BaseScopedTraceContracts(unittest.TestCase):
+    """Comments, edit credit and new ids stay with the base they were made on."""
+
+    def _two_bases(self, tmp: Path) -> data.Cockpit:
+        doc_a = _build_stec_json_ledger()
+        repo = _make_temp_repo_copy(tmp, stec_doc=doc_a)
+        doc_b = copy.deepcopy(doc_a)
+        doc_b["parties"][0].update(name="Another Buyer", bidder_type="financial", ownership="private")
+        doc_b["deal"]["acquirer_id"] = "b2"
+        seed_b = workspace.render_json(doc_b)
+        (repo / "_dev/seed_versions/stec-v2.json").write_bytes(seed_b)
+        catalog = json.loads((repo / "_dev/cockpit/catalog.json").read_text(encoding="utf-8"))
+        versions = catalog["deals"]["stec"]["versions"]
+        versions.append({**versions[0], "id": "v2", "label": "Second run", "path": "_dev/seed_versions/stec-v2.json",
+                         "sha256": _sha256_bytes(seed_b)})
+        (repo / "_dev/cockpit/catalog.json").write_text(json.dumps(catalog), encoding="utf-8", newline="\n")
+        return data.Cockpit(repo)
+
+    @staticmethod
+    def _save(ck: data.Cockpit, operations: list[dict[str, Any]]) -> dict[str, Any]:
+        ws = ck.workspace
+        conn = ws.readonly_connection()
+        try:
+            _, row, base = ws._state("stec", ws.item("stec"), conn)
+        finally:
+            if conn:
+                conn.close()
+        request = {"revision": row["revision"] if row else 0, "base_sha256": base["sha256"], "reason": "test", "operations": operations}
+        return ws.edit("stec", request, "austin")
+
+    def test_row_threads_and_counts_stay_on_their_base(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sec-threads-") as tmp:
+            ck = self._two_bases(Path(tmp))
+            for target in ({"kind": "row", "sheet": "parties", "uid": "b1"}, {"kind": "deal"}):
+                ck.trace.comment("stec", {"action": "create", "target": target, "body": "Check this."}, "austin")
+            self._save(ck, [{"type": "update", "section": "parties", "id": "b2", "values": {"note": "Edited on base A."}}])
+            self.assertEqual(ck.workspace.rebase_preview("stec", "v2")["stops_applying"]["row_threads"]["total"], 1)
+            self._save(ck, [{"type": "rebase", "target_version": "v2"}])
+
+            threads = {t["target"]["kind"]: t for t in ck.trace.comments("stec")["threads"]}
+            self.assertTrue(threads["row"]["target_missing"])
+            self.assertEqual(threads["row"]["target_context"], "on an earlier base (revision 1)")
+            self.assertFalse(threads["deal"]["target_missing"])
+            counts = ck.trace.deal_extras("stec", "austin")["thread_counts"]
+            self.assertEqual(counts.get("b1", {"open": 0, "resolved": 0}), {"open": 0, "resolved": 0})
+            self.assertEqual(counts["deal"], {"open": 1, "resolved": 0})
+            self.assertEqual(ck.workspace.rebase_preview("stec", "v1")["stops_applying"]["row_threads"]["total"], 0)
+
+    def test_field_authors_reset_at_rebase(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sec-authors-") as tmp:
+            ck = self._two_bases(Path(tmp))
+            self._save(ck, [{"type": "update", "section": "events", "id": "e3", "values": {"note": "Edited on base A."}}])
+            self.assertIn("note", ck.trace.deal_extras("stec", "austin")["field_authors"]["e3"])
+            self._save(ck, [{"type": "rebase", "target_version": "v2"}])
+            self.assertNotIn("e3", ck.trace.deal_extras("stec", "austin")["field_authors"])
+
+    def test_new_ids_are_never_reused_on_a_base(self) -> None:
+        event = {"process_id": "p1", "stage": "pre", "party_id": "target", "event_type": "target_sale_decision", "date": "2013-01-02"}
+
+        def ids(payload: dict[str, Any], section: str) -> list[str]:
+            return [record["id"] for record in payload["doc"][section]]
+
+        with tempfile.TemporaryDirectory(prefix="sec-ids-") as tmp:
+            ck = self._two_bases(Path(tmp))
+            self._save(ck, [{"type": "delete", "section": "events", "id": "e7"}])
+            saved = self._save(ck, [{"type": "insert", "section": "events", "client_id": "new-a", "values": event}])
+            self.assertIn("e8", ids(saved, "events"))
+            self.assertNotIn("e7", ids(saved, "events"))
+            saved = self._save(ck, [
+                {"type": "delete", "section": "events", "id": "e8"},
+                {"type": "insert", "section": "events", "client_id": "new-b", "values": event},
+            ])
+            self.assertEqual(ids(saved, "events")[-1], "e9")
+            saved = self._save(ck, [
+                {"type": "insert", "section": "parties", "client_id": "new-x", "values": {"name": "Goldman", "role": "financial_adviser"}},
+                {"type": "insert", "section": "events", "client_id": "new-y", "values": {**event, "party_id": "new-x"}},
+            ])
+            prefix = spec.PARTY_ROLE_PREFIXES["financial_adviser"]
+            self.assertEqual(ids(saved, "parties")[-1], f"{prefix}1")
+            self.assertEqual(saved["doc"]["events"][-1], {**event, "id": "e10", "party_id": f"{prefix}1"})
 
 
 if __name__ == "__main__":

@@ -25,7 +25,7 @@ from cockpit.workspace import (
 )
 
 SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, slug TEXT NOT NULL, target_kind TEXT NOT NULL CHECK (target_kind IN ('deal','row')), target_sheet TEXT, target_uid TEXT, target_label TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, slug TEXT NOT NULL, target_kind TEXT NOT NULL CHECK (target_kind IN ('deal','row')), target_sheet TEXT, target_uid TEXT, base_id TEXT, target_label TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT)",
     "CREATE TABLE IF NOT EXISTS comments (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id), parent_id TEXT, actor TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL, edited_at TEXT, deleted_by TEXT, deleted_at TEXT)",
     "CREATE TABLE IF NOT EXISTS comment_edits (comment_id TEXT NOT NULL, at TEXT NOT NULL, previous_body TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS activity (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER, thread_id TEXT, comment_id TEXT, summary TEXT NOT NULL, version_id TEXT)",
@@ -95,14 +95,15 @@ def _insert_thread(
     kind: str,
     sheet: str | None,
     uid: str | None,
+    base_id: str | None,
     label: str,
     actor: str,
     at: str,
 ) -> str:
     ident = uuid.uuid4().hex
     conn.execute(
-        "INSERT INTO threads (id, slug, target_kind, target_sheet, target_uid, target_label, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)",
-        (ident, slug, kind, sheet, uid, label, actor, at),
+        "INSERT INTO threads (id, slug, target_kind, target_sheet, target_uid, base_id, target_label, created_by, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        (ident, slug, kind, sheet, uid, base_id, label, actor, at),
     )
     return ident
 
@@ -203,9 +204,17 @@ class Trace:
         """Additions to GET /api/deal: field authors, thread counts and the reader's seen marker."""
         conn = self.workspace.readonly_connection()
         try:
+            # Credit and row threads belong to the working copy's current base; credit restarts after a rebase.
+            latest = self.workspace._latest(conn, slug)
+            base_id = latest["base_id"] if latest else self.workspace.item(slug).get("default_base")
             authors: dict[str, dict[str, Any]] = {}
             if version == "working":
-                for row in _rows(conn, "SELECT revision, at, actor, changes FROM revisions WHERE slug=? ORDER BY revision", (slug,)):
+                for row in _rows(
+                    conn,
+                    "SELECT revision, at, actor, changes FROM revisions WHERE slug=? AND base_id=? AND revision > "
+                    "COALESCE((SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'), 0) ORDER BY revision",
+                    (slug, base_id, slug),
+                ):
                     for change in json.loads(row["changes"]):
                         eid = change.get("id") or change.get("uid")
                         sec = change.get("section") or change.get("sheet")
@@ -218,7 +227,9 @@ class Trace:
                         elif kind == "delete" and eid:
                             authors.pop(eid, None)
             counts: dict[str, dict[str, int]] = {}
-            for row in _rows(conn, "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=?", (slug,)):
+            for row in _rows(
+                conn, "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=? AND (target_kind='deal' OR base_id=?)", (slug, base_id)
+            ):
                 key = row["target_uid"] if row["target_kind"] != "deal" else "deal"
                 entry = counts.setdefault(key, {"open": 0, "resolved": 0})
                 entry["resolved" if row["resolved_at"] else "open"] += 1
@@ -309,10 +320,12 @@ class Trace:
         threads = _rows(conn, "SELECT * FROM threads WHERE slug=? ORDER BY created_at, rowid", (slug,))
         if not threads:
             return {"threads": []}
-        state, _, _ = self.workspace._state(slug, item, conn)
+        state, _, base = self.workspace._state(slug, item, conn)
         live = all_entity_ids(state["doc"])
-        gone = {t["target_uid"] for t in threads if t["target_kind"] == "row" and t["target_uid"] not in live}
-        earlier = self.workspace.earlier_bases(slug, item, conn, gone) if gone else {}
+        last_on_base = {
+            row["base_id"]: row["revision"]
+            for row in _rows(conn, "SELECT base_id, MAX(revision) AS revision FROM revisions WHERE slug=? GROUP BY base_id", (slug,))
+        }
         edits = {row["comment_id"]: row["n"] for row in _rows(conn, "SELECT comment_id, COUNT(*) AS n FROM comment_edits GROUP BY comment_id")}
         comments: dict[str, list[dict[str, Any]]] = {}
         for c in _rows(
@@ -331,7 +344,7 @@ class Trace:
                 "deleted": deleted,
                 "edit_count": edits.get(c["id"], 0),
             })
-        return {"threads": [self._thread_json(t, comments.get(t["id"], []), live, earlier) for t in threads]}
+        return {"threads": [self._thread_json(t, comments.get(t["id"], []), live, base["id"], last_on_base) for t in threads]}
 
     @staticmethod
     def _target(t: sqlite3.Row) -> dict[str, Any]:
@@ -347,13 +360,14 @@ class Trace:
         t: sqlite3.Row,
         comments: list[dict[str, Any]],
         live: set[str],
-        earlier: dict[str, int] | None = None,
+        base_id: str,
+        last_on_base: dict[str, int],
     ) -> dict[str, Any]:
-        missing = t["target_kind"] == "row" and t["target_uid"] not in live
+        """A row thread belongs to the record on the base it was written on; on another base it is not attached."""
+        other_base = t["target_kind"] == "row" and t["base_id"] != base_id
+        missing = other_base or (t["target_kind"] == "row" and t["target_uid"] not in live)
         context = (
-            f"on an earlier base (revision {earlier[t['target_uid']]})"
-            if t["target_uid"] in (earlier or {})
-            else "record removed"
+            f"on an earlier base (revision {last_on_base.get(t['base_id'], 0)})" if other_base else "record removed"
         ) if missing else None
         return {
             "id": t["id"],
@@ -457,7 +471,7 @@ class Trace:
                 if not isinstance(target, dict):
                     raise WorkspaceError("target required")
                 kind, body = target.get("kind"), _body(request.get("body"))
-                sheet = uid = None
+                sheet = uid = base_id = None
                 if kind == "deal":
                     label = "Whole deal"
                 elif kind == "row":
@@ -465,7 +479,8 @@ class Trace:
                     uid = target.get("uid") or target.get("id")
                     if sheet not in SHEETS:
                         raise WorkspaceError("unknown section")
-                    state, _, _ = self.workspace._state(slug, item, conn)
+                    state, _, base = self.workspace._state(slug, item, conn)
+                    base_id = base["id"]
                     record = next(
                         (r for r in (state["doc"].get(sheet) or []) if isinstance(r, dict) and r.get("id") == uid),
                         None,
@@ -475,7 +490,7 @@ class Trace:
                     label = record_label(sheet, record, record)
                 else:
                     raise WorkspaceError("invalid target kind")
-                thread = _insert_thread(conn, slug, kind, sheet, uid, label, actor, now)
+                thread = _insert_thread(conn, slug, kind, sheet, uid, base_id, label, actor, now)
                 comment = _insert_comment(conn, thread, None, actor, now, body)
                 _activity(conn, slug, actor, "comment", thread_id=thread, comment_id=comment, summary=_summary(body), at=now)
             elif action in ("reply", "resolve", "reopen"):

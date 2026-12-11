@@ -1334,14 +1334,28 @@ def record(
             *mismatches,
         ]
 
+    json_candidate = run_dir / "extraction" / f"{deal}.json"
+    use_json: Path | None = None
+    fallback_to_pass1 = False
+    if status.get("json_valid") and json_candidate.is_file():
+        use_json = json_candidate
+    elif is_repaired_run and pass1_run_dir is not None:
+        # Repair pass failed/cancelled/timed_out: preserve Pass 1 JSON as fallback so Pass 1 work is never lost.
+        p1_candidate = pass1_run_dir / "extraction" / f"{deal}.json"
+        if p1_candidate.is_file():
+            use_json = p1_candidate
+            fallback_to_pass1 = True
+    # The receipt's outcome is that of the run whose ledger is staged; a failed repair stays under "repair".
+    outcome = read_json(pass1_run_dir / "status.json") if fallback_to_pass1 else status
+
     pre_repair_dest = dest / f"{deal}.pre_repair.json"
     receipt: dict[str, Any] = {
         "cell": cell,
         "output_format": "json",
-        "state": status.get("state"),
-        "failure_reason": status.get("failure_reason"),
-        "usage_limit_resets_at": status.get("usage_limit_resets_at"),
-        "usage_limit_message": status.get("usage_limit_message"),
+        "state": outcome.get("state"),
+        "failure_reason": outcome.get("failure_reason"),
+        "usage_limit_resets_at": outcome.get("usage_limit_resets_at"),
+        "usage_limit_message": outcome.get("usage_limit_message"),
         "mismatches": mismatches,
         **audited,
         "json_sha256": None,
@@ -1352,7 +1366,8 @@ def record(
         "quote_stats": None,
         "repair": {
             "attempted": bool(is_repaired_run),
-            "repaired": False,
+            "repaired": bool(is_repaired_run and use_json == json_candidate),
+            "fallback_to_pass1": fallback_to_pass1,
             "repair_depth": 1 if is_repaired_run else 0,
             "pass1_mechanical_errors": pass1_report.error_count if pass1_report is not None else None,
             "final_mechanical_errors": None,
@@ -1366,18 +1381,6 @@ def record(
     }
 
     ext_dest = dest / "extraction"
-    json_candidate = run_dir / "extraction" / f"{deal}.json"
-    use_json: Path | None = None
-    if status.get("json_valid") and json_candidate.is_file():
-        use_json = json_candidate
-        if is_repaired_run:
-            receipt["repair"]["repaired"] = True
-    elif is_repaired_run and pass1_run_dir is not None:
-        # Repair pass failed/cancelled/timed_out: preserve Pass 1 JSON as fallback so Pass 1 work is never lost.
-        p1_candidate = pass1_run_dir / "extraction" / f"{deal}.json"
-        if p1_candidate.is_file():
-            use_json = p1_candidate
-
     if use_json is not None:
         ext_dest.mkdir(parents=True, exist_ok=True)
         shutil.copy2(use_json, ext_dest / f"{deal}.json")
@@ -1798,7 +1801,9 @@ def run(args: argparse.Namespace) -> None:
             if receipt["state"] == "cancelled":
                 continue
 
-            if receipt["failure_reason"] == "usage_limit":
+            # The run that just ended; a failed repair can still leave a staged Pass 1 ledger, which is not rerun.
+            run_failure = status_doc.get("failure_reason")
+            if run_failure == "usage_limit":
                 until_dt = usage_limit_cooldown_until(status_doc)
                 prev_cd = provider_cooldowns.get(cell["provider"])
                 provider_cooldowns[cell["provider"]] = max(prev_cd, until_dt) if prev_cd else until_dt
@@ -1809,7 +1814,7 @@ def run(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
-            consecutive_retryable = consecutive_retryable + 1 if receipt["failure_reason"] in RETRYABLE else 0
+            consecutive_retryable = consecutive_retryable + 1 if run_failure in RETRYABLE else 0
             if (
                 receipt["failure_reason"] == "usage_limit"
                 and consecutive_retryable < MAX_CONSECUTIVE_RETRYABLE

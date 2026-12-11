@@ -305,20 +305,15 @@ def schema_choices() -> dict[str, Any]:
     }
 
 
-def _next_id(doc: dict[str, Any], section: str, values: dict[str, Any]) -> str:
+def _next_id(used: set[str], section: str, values: dict[str, Any]) -> str:
+    """One past the highest number ever used with the prefix, so a deleted record's id is never handed out again."""
     if section == "parties":
         prefix = spec.PARTY_ROLE_PREFIXES.get(str(values.get("role") or ""), "b")
     else:
         prefix = {"processes": "p", "rounds": "r", "events": "e", "questions": "q"}[section]
-    used = {
-        item.get("id")
-        for item in (doc.get(section) or [])
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-    }
-    n = 1
-    while f"{prefix}{n}" in used:
-        n += 1
-    return f"{prefix}{n}"
+    number = re.compile(re.escape(prefix) + r"([0-9]+)\Z")
+    top = max((int(found.group(1)) for found in map(number.match, used) if found), default=0)
+    return f"{prefix}{top + 1}"
 
 
 def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[str]:
@@ -903,7 +898,9 @@ class Workspace:
             live = all_entity_ids(state["doc"])
             threads = {"total": 0, "open": 0, "resolved": 0}
             for thread in _query_rows(
-                conn, "SELECT target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='row'", (slug,)
+                conn,
+                "SELECT target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='row' AND base_id=?",
+                (slug, base["id"]),
             ):
                 if thread["target_uid"] in live:
                     threads["total"] += 1
@@ -942,37 +939,6 @@ class Workspace:
             "deal_review": review,
             "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads},
         }
-
-    def earlier_bases(
-        self,
-        slug: str,
-        item: dict[str, Any],
-        conn: sqlite3.Connection | None,
-        uids: set[str],
-    ) -> dict[str, int]:
-        """For entity IDs gone from the working copy: the last revision holding each on an earlier base."""
-        found: dict[str, int] = {}
-        remaining = set(uids)
-        later = None
-        if conn is not None and remaining:
-            for row in _query_rows(
-                conn, "SELECT revision, base_id, snapshot FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)
-            ):
-                if later is not None and any(uid in row["snapshot"] for uid in remaining):
-                    snapshot = json.loads(row["snapshot"])
-                    held = remaining & all_entity_ids(snapshot.get("doc"))
-                    remaining -= held
-                    if row["base_id"] != later:
-                        found.update(dict.fromkeys(held, row["revision"]))
-                later = row["base_id"]
-                if not remaining:
-                    break
-        if remaining and later is not None:
-            start = self.base(item)
-            if start["id"] != later:
-                initial = self._base_state(slug, item, start)
-                found.update(dict.fromkeys(remaining & all_entity_ids(initial["doc"]), 0))
-        return found
 
     def instruction_hash(self, version: dict[str, Any]) -> str | None:
         """A version's instruction SHA-256; falls back to looking up published name."""
@@ -1081,7 +1047,7 @@ class Workspace:
         if before != after and state.get("row_review", {}).get(entity_id, {}).get("status") == "reviewed":
             state["row_review"].pop(entity_id, None)
 
-    def _apply(self, state: dict[str, Any], op: dict[str, Any], actor: str) -> str | None:
+    def _apply(self, state: dict[str, Any], op: dict[str, Any], actor: str, used: set[str]) -> str | None:
         typ = op.get("type")
         doc = state["doc"]
         if typ == "update_deal":
@@ -1147,11 +1113,12 @@ class Workspace:
                 record = copy.deepcopy(values)
                 eid = record.get("id")
                 if eid is None or (isinstance(eid, str) and not eid.strip()):
-                    eid = _next_id(doc, section, record)
+                    eid = _next_id(used, section, record)
                 elif not isinstance(eid, str):
                     raise WorkspaceError("entity id must be a string")
                 if any(isinstance(item, dict) and item.get("id") == eid for item in items):
                     raise WorkspaceError(f"duplicate {section} id {eid!r}")
+                used.add(eid)
                 record["id"] = eid
                 cleaned = _prune_sparse(record, is_event=(section == "events"))
                 if "after_id" not in op:
@@ -1274,6 +1241,10 @@ class Workspace:
                         return {k: remap(v) for k, v in val.items()}
                     return val
 
+                # Every id ever held on this base: its document plus each record a revision on it inserted.
+                used = all_entity_ids(self._base_state(slug, item, base)["doc"])
+                for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
+                    used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
                 for source_op in ops:
                     op = dict(source_op)
                     for field in ("id", "uid", "after_id"):
@@ -1289,7 +1260,7 @@ class Workspace:
                             or client_id in client_ids
                         ):
                             raise WorkspaceError("invalid or duplicate client_id")
-                    created = self._apply(current, op, actor)
+                    created = self._apply(current, op, actor, used)
                     if created is not None and client_id is not None:
                         client_ids[client_id] = created
                 current["doc"] = _prune_sparse(current["doc"], is_root=True)

@@ -548,25 +548,29 @@ class Worker:
         repaired = bool(params.get("repaired"))
         pass1 = params.get("repair_pass1") if isinstance(params.get("repair_pass1"), dict) else None
         pass1_dir = Path(pass1["run_dir"]) if pass1 and pass1.get("run_dir") else None
+        repair_failed = params.get("repair_failed")
         run_dir = Path(job["run_dir"]) if job["run_dir"] else None
         status_path = run_dir / "status.json" if run_dir else None
         status = json.loads(status_path.read_text()) if status_path and status_path.is_file() else {}
-        if status.get("plan_usage") and engine_of(params)[1]["account"] == "claude":
+        if status.get("plan_usage") and engine_of(params)[1]["account"] == "claude" and not repair_failed:
             self.plan_usage(job["actor"], status["plan_usage"])
         result = {
             key: status.get(key)
             for key in ("usage", "plan_usage", "continuations", "elapsed_seconds", "usage_limit_resets_at", "usage_limit_message")
             if status.get(key) is not None
         }
-        if pass1:
-            if isinstance(pass1.get("elapsed_seconds"), (int, float)) and isinstance(result.get("elapsed_seconds"), (int, float)):
-                result["elapsed_seconds"] = round(float(pass1["elapsed_seconds"]) + float(result["elapsed_seconds"]), 3)
-            elif isinstance(pass1.get("elapsed_seconds"), (int, float)):
-                result["elapsed_seconds"] = pass1["elapsed_seconds"]
-            merged_usage = _merge_usage(pass1.get("usage"), result.get("usage"))
+        other = pass1 or repair_failed  # the job's other pass, whose time and usage count toward this result
+        if other:
+            if isinstance(other.get("elapsed_seconds"), (int, float)) and isinstance(result.get("elapsed_seconds"), (int, float)):
+                result["elapsed_seconds"] = round(float(other["elapsed_seconds"]) + float(result["elapsed_seconds"]), 3)
+            elif isinstance(other.get("elapsed_seconds"), (int, float)):
+                result["elapsed_seconds"] = other["elapsed_seconds"]
+            merged_usage = _merge_usage(other.get("usage"), result.get("usage"))
             if merged_usage is not None:
                 result["usage"] = merged_usage
-            result["continuations"] = int(pass1.get("continuations") or 0) + int(result.get("continuations") or 0)
+            result["continuations"] = int(other.get("continuations") or 0) + int(result.get("continuations") or 0)
+        if repair_failed:
+            result["repair_failed"] = repair_failed
         state = status.get("state")
         if state != "completed":
             reason = status.get("failure_reason") or ("worker_restart" if state in (None, "running") else state)
@@ -576,6 +580,8 @@ class Worker:
                 error = status.get("error")
             final = "cancelled" if job["cancel_requested"] else state if state in ("timed_out", "cancelled") else "failed"
             reason = "cancelled" if final == "cancelled" else reason
+            if final != "cancelled" and self._import_pass1(job, params, status, run_dir, pass1_dir, reason, error):
+                return
             self.keep_receipts(job, run_dir)
             if pass1_dir:
                 shutil.rmtree(pass1_dir, ignore_errors=True)
@@ -604,6 +610,9 @@ class Worker:
         assert run_dir is not None
         ledger_json = run_dir / "extraction" / f"{job['slug']}.json"
         if not self._is_regular_inside(run_dir, ledger_json):
+            error = "The JSON ledger output is missing or is a symbolic link."
+            if self._import_pass1(job, params, status, run_dir, pass1_dir, "invalid_output", error):
+                return
             self.keep_receipts(job, run_dir)
             if pass1_dir:
                 shutil.rmtree(pass1_dir, ignore_errors=True)
@@ -611,7 +620,7 @@ class Worker:
                 job["id"],
                 state="failed",
                 failure_reason="invalid_output",
-                error="The JSON ledger output is missing or is a symbolic link.",
+                error=error,
                 result=json.dumps(result),
                 ended_at=_now(),
             )
@@ -630,13 +639,16 @@ class Worker:
             report_path=report_path,
             mechanical_errors_path=mech_errors_path,
         )
-        if report.error_count > 0 and not repaired and not job["cancel_requested"]:
+        if report.error_count > 0 and not repaired and not repair_failed and not job["cancel_requested"]:
             if self._start_repair(job, params, run_dir, ledger_json, mech_errors_path, result, status, report.error_count):
                 return
 
         try:
             doc = json.loads(ledger_json.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
+            error = f"The JSON ledger output could not be parsed: {exc}"[:500]
+            if self._import_pass1(job, params, status, run_dir, pass1_dir, "invalid_output", error):
+                return
             self.keep_receipts(job, run_dir)
             if pass1_dir:
                 shutil.rmtree(pass1_dir, ignore_errors=True)
@@ -644,7 +656,7 @@ class Worker:
                 job["id"],
                 state="failed",
                 failure_reason="invalid_output",
-                error=f"The JSON ledger output could not be parsed: {exc}"[:500],
+                error=error,
                 result=json.dumps(result),
                 ended_at=_now(),
             )
@@ -680,6 +692,7 @@ class Worker:
         check_receipt = {
             **checker,
             "derive_error": derive_error,
+            "repair_failed": repair_failed,
             "summary": report.to_dict()["summary"],
             "quote_stats": report.quote_stats.to_dict(),
         }
@@ -703,6 +716,35 @@ class Worker:
         if pass1_dir:
             shutil.rmtree(pass1_dir, ignore_errors=True)
         log(f"extraction {job['id']} imported as {version_id}")
+
+    def _import_pass1(
+        self,
+        job: sqlite3.Row,
+        params: dict[str, Any],
+        status: dict[str, Any],
+        run_dir: Path | None,
+        pass1_dir: Path | None,
+        reason: str,
+        error: str | None,
+    ) -> bool:
+        """When a repair pass fails, import the kept Pass 1 ledger as an unrepaired result, noting why the repair failed."""
+        if pass1_dir is None or job["cancel_requested"]:
+            return False
+        ledger_json = pass1_dir / "extraction" / f"{job['slug']}.json"
+        if not self._is_regular_inside(pass1_dir, ledger_json):
+            return False
+        try:
+            json.loads(ledger_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        self.keep_receipts(job, run_dir)
+        note = {"reason": reason, "error": error}
+        note.update({key: status[key] for key in ("usage", "elapsed_seconds", "continuations") if status.get(key) is not None})
+        pass1_params = {key: value for key, value in params.items() if key not in ("repaired", "repair_pass1")}
+        self.update(job["id"], state="checking", pid=None, run_dir=str(pass1_dir), params=json.dumps({**pass1_params, "repair_failed": note}))
+        log(f"extraction {job['id']}: repair pass failed ({reason}); importing the Pass 1 ledger")
+        self.finish(self.job(job["id"]))
+        return True
 
     def describe(self, job: sqlite3.Row, what: str) -> str:
         params = json.loads(job["params"])

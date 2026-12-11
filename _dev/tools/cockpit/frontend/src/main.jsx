@@ -16,7 +16,7 @@ import { compact, DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from
 import { ChangesTab, friendlyDate, HistoryTab, ReviewTab } from './Review';
 import { Dot, Loading, Message } from './ui';
 import { cockpitTheme } from './theme';
-import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, nextEntityId, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
+import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
 import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs.js';
 import { hiddenLine, REVIEW_STATUSES, reviewByline } from './deals';
@@ -50,11 +50,24 @@ function clone(value) { return structuredClone(value); }
 function confirmLoss() { return window.confirm('You have unsaved edits. Discard them and leave this view?'); }
 function failure(title, err) { return { title, detail: err?.message || text(err) }; }
 
-function findUpdateToExtend(ops, section, id) {
+let unsavedSerial = 0;
+// Temporary id for an unsaved record; the server assigns the real id and remaps references to it on save.
+function unsavedId() { return `new-${Date.now().toString(36)}-${++unsavedSerial}`; }
+
+function mentions(value, id) {
+  return value === id || (value !== null && typeof value === 'object' && Object.values(value).some(v => mentions(v, id)));
+}
+// The server remaps a temporary id only in operations after its insert, so a patch that references a
+// record inserted after ops[index] cannot be merged into ops[index].
+function refersToLaterInsert(ops, index, patch) {
+  return ops.slice(index + 1).some(op => op.type === 'insert' && mentions(patch, op.client_id));
+}
+
+function findUpdateToExtend(ops, section, id, patch) {
   for (let i = ops.length - 1; i >= 0; i--) {
     const op = ops[i];
     if (op.type === 'review' && op.id === id) return null;
-    if (op.type === 'update' && op.section === section && op.id === id) return op;
+    if (op.type === 'update' && op.section === section && op.id === id) return refersToLaterInsert(ops, i, patch) ? null : op;
   }
   return null;
 }
@@ -184,7 +197,7 @@ function App() {
     for (const op of ops) {
       if (op.type === 'update_deal') add('deal', Object.keys(op.values || {}));
       if (op.type === 'update') add(`${op.section}|${op.id}`, Object.keys(op.values || {}));
-      if (op.type === 'insert') add(`${op.section}|${op.client_id || op.values?.id}`, Object.keys(op.values || {}));
+      if (op.type === 'insert') add(`${op.section}|${op.client_id}`, Object.keys(op.values || {}));
     }
     return map;
   }, [ops]);
@@ -550,13 +563,13 @@ function App() {
       return { ...current, doc: { ...current.doc, [section]: list }, row_review: clearReviewedLocal(current.row_review, [id]) };
     });
     setOps(previous => {
-      const insertIdx = previous.findIndex(op => op.type === 'insert' && op.section === section && (op.client_id === id || op.values?.id === id));
-      if (insertIdx >= 0) {
+      const insertIdx = previous.findIndex(op => op.type === 'insert' && op.section === section && op.client_id === id);
+      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)) {
         const next = previous.slice();
         next[insertIdx] = { ...previous[insertIdx], values: { ...previous[insertIdx].values, ...patch } };
         return next.filter(op => !(op.type === 'review' && op.id === id && op.status === 'reviewed'));
       }
-      const existing = findUpdateToExtend(previous, section, id);
+      const existing = findUpdateToExtend(previous, section, id, patch);
       if (existing) {
         return previous.map(op => op === existing ? { ...op, values: { ...op.values, ...patch } } : op);
       }
@@ -570,36 +583,36 @@ function App() {
     const list = sectionItems(deal, section);
     const selected = list.find(item => item.id === (cloneId || (section === 'events' ? selectedEventId : selectedBySection[section])));
     const afterId = selected?.id || list.at(-1)?.id || null;
-    const prefix = { events: 'e', parties: 'b', rounds: 'r', processes: 'p', questions: 'q' }[section];
-    const newId = nextEntityId(list, prefix);
+    const newId = unsavedId();
     let values;
     if (cloneId && selected) {
-      values = { ...clone(selected), id: newId };
+      values = clone(selected);
+      delete values.id;
       if (section === 'events') delete values.count;
     } else if (section === 'events') {
       const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
-      values = { id: newId, process_id: selected?.process_id || defaultProc, stage: 'pre', party_id: 'target', event_type: 'other_material_event', material_kind: 'other', date: '', quote: '', page: '' };
+      values = { process_id: selected?.process_id || defaultProc, stage: 'pre', party_id: 'target', event_type: 'other_material_event', material_kind: 'other', date: '', quote: '', page: '' };
     } else if (section === 'parties') {
-      values = { id: newId, name: '', role: 'bidder', bidder_type: 'unknown' };
+      values = { name: '', role: 'bidder', bidder_type: 'unknown' };
     } else if (section === 'rounds') {
       const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
       const maxNum = list.filter(r => r.process_id === defaultProc).reduce((m, r) => Math.max(m, Number(r.round_num) || 0), 0);
-      values = { id: newId, process_id: defaultProc, round_num: maxNum + 1, opening_trigger: 'competitive_outreach', finality: 'not_final', how_opened_note: '', how_ended_note: '' };
+      values = { process_id: defaultProc, round_num: maxNum + 1, opening_trigger: 'competitive_outreach', finality: 'not_final', how_opened_note: '', how_ended_note: '' };
     } else if (section === 'processes') {
       const maxNum = list.reduce((m, p) => Math.max(m, Number(p.process_num) || 0), 0);
-      values = { id: newId, process_num: maxNum + 1, ...(maxNum >= 1 ? { restart_basis: 'reported_termination' } : {}) };
+      values = { process_num: maxNum + 1, ...(maxNum >= 1 ? { restart_basis: 'reported_termination' } : {}) };
     } else {
-      values = { id: newId, kind: 'substantive', question: '', recommended_answer: '', rationale: '', pages: [], impact: '' };
+      values = { kind: 'substantive', question: '', recommended_answer: '', rationale: '', pages: [], impact: '' };
     }
     setDeal(current => {
       const next = clone(current);
       if (!Array.isArray(next.doc[section])) next.doc[section] = [];
       const arr = next.doc[section];
       const idx = arr.findIndex(item => item.id === afterId);
-      arr.splice(idx >= 0 ? idx + 1 : arr.length, 0, values);
+      arr.splice(idx >= 0 ? idx + 1 : arr.length, 0, { id: newId, ...values });
       return next;
     });
-    setOps(previous => [...previous, { type: 'insert', section, after_id: afterId, values: clone(values) }]);
+    setOps(previous => [...previous, { type: 'insert', section, after_id: afterId, client_id: newId, values: clone(values) }]);
     selectSection(section, newId);
     if (section === 'events') setSelectedEventId(newId);
     setSaveState('');
@@ -645,11 +658,11 @@ function App() {
       return next;
     });
     setOps(previous => {
-      const wasInserted = previous.some(op => op.type === 'insert' && op.section === section && op.values?.id === id);
+      const inserted = previous.find(op => op.type === 'insert' && op.section === section && op.client_id === id);
       const filtered = previous.filter(op => !((op.section === section && op.id === id && ['update', 'move'].includes(op.type)) || (op.type === 'review' && op.id === id)));
-      if (wasInserted) {
-        const pred = previous.find(op => op.type === 'insert' && op.section === section && op.values?.id === id)?.after_id || null;
-        return filtered.filter(op => !(op.type === 'insert' && op.section === section && op.values?.id === id))
+      if (inserted) {
+        const pred = inserted.after_id;
+        return filtered.filter(op => op !== inserted)
           .map(op => op.section === section && op.after_id === id ? { ...op, after_id: pred } : op);
       }
       return [...filtered, { type: 'delete', section, id }];
@@ -690,10 +703,14 @@ function App() {
         operations,
       });
       setDeal(result); setOps([]); setReason(''); setSaveState('saved'); setConflict(false); setChangesData(null); setHistoryData(null);
+      // The response does not return the client_id mapping; ops replay in order, so a saved insert keeps its list position.
+      const savedId = (section, id) => text(id).startsWith('new-')
+        ? sectionItems(result, section)[sectionItems(deal, section).findIndex(item => item.id === id)]?.id ?? null
+        : id;
+      setSelectedBySection(current => Object.fromEntries(Object.entries(current).map(([section, id]) => [section, savedId(section, id)])));
       const events = result.doc?.events || [];
-      if (selectedEventId && !events.some(ev => ev.id === selectedEventId)) {
-        setSelectedEventId(events[0]?.id || null);
-      }
+      const eventId = savedId('events', selectedEventId);
+      if (selectedEventId) setSelectedEventId(events.some(ev => ev.id === eventId) ? eventId : events[0]?.id || null);
     } catch (err) {
       setError(err.status === 409 ? failure('Another editor saved a newer revision. Your unsaved edits remain in this browser.', err) : failure('Your changes could not be saved.', err));
       setConflict(err.status === 409); setSaveState('error');
