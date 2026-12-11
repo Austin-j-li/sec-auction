@@ -3267,8 +3267,9 @@ class TestSuite6Phase1EngineAndLints(unittest.TestCase):
                 _ev("e3", "deadline", "target", "2016-05-10", round_id="r1", deadline_outcome="extended"),
                 _ev("e4", "deadline", "target", "2016-05-19", round_id="r1", deadline_outcome="extended_late_bid", last_late_bid_date="2016-06-01"),
                 _ev("e5", "bid", "c4", "2016-06-01", round_id="r1", count={"kind": "exact", "n": 9}, **BID_KW),
-                _ev("e6", "round_opened", "target", "2016-06-01", round_id="r2"),
-                _ev("e7", "dropped_by_target", "c4", "2016-06-01", round_id="r2", count={"kind": "exact", "n": 2}, exit_reason="lower_than_rivals"),
+                # Same-day dropped_by_target cutting 2 of the 9 SUBMITTERS in r1 BEFORE round_opened r2 must NOT reduce the 25-9=16 non-submitter remainder!
+                _ev("e6", "dropped_by_target", "c4", "2016-06-01", round_id="r1", count={"kind": "exact", "n": 2}, exit_reason="lower_than_rivals"),
+                _ev("e7", "round_opened", "target", "2016-06-01", round_id="r2"),
                 _ev("e8", "bid", "b1", "2016-07-19", round_id="r2", from_cohort_id="c4", upfront={"kind": "point", "val": 25.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
                 _ev("e9", "merger_agreement_signed", "b1", "2016-08-12", round_id="r2"),
             ],
@@ -3278,12 +3279,12 @@ class TestSuite6Phase1EngineAndLints(unittest.TestCase):
         self.assertEqual(_block_codes(dpwc), [])
         # Quiet on formal extended deadline e3
         self.assertFalse(any(f["code"] == "auto_exit.undo_cohort_non_submitter" and f["event_id"] == "e3" for f in dpwc.audit_flags))
-        # Exact -16 synthesized right after e5 on 2016-06-01 with dense auto_1, auto_2 IDs
+        # Exact -16 synthesized right after e5 on 2016-06-01 (BEFORE e6 -2 cut of submitters!), dense auto_1, auto_2 IDs
         synth_evs = [e for e in dpwc.events if e["is_synthetic"] == 1]
         self.assertEqual([e["event_id"] for e in synth_evs], ["auto_1", "auto_2"])
         self.assertEqual((synth_evs[0]["event_type"], synth_evs[0]["party_id"], synth_evs[0]["sort_date"], synth_evs[0]["count_lo"], synth_evs[0]["count_hi"]), ("did_not_submit", "c4", "2016-06-01", 16, 16))
         ev_live = {e["event_id"]: (e["live_lo"], e["live_hi"]) for e in dpwc.events}
-        self.assertEqual((ev_live["auto_1"], ev_live["e6"], ev_live["e7"], ev_live["e9"]), ((9, 9), (9, 9), (7, 7), (0, 0)))
+        self.assertEqual((ev_live["auto_1"], ev_live["e6"], ev_live["e7"], ev_live["e9"]), ((9, 9), (7, 7), (7, 7), (0, 0)))
 
         # Legacy compatibility: if boilerplate e16 (-16) IS present in an unmodified pilot JSON, derive_deal emits no duplicate!
         doc_pwc_legacy = copy.deepcopy(doc_pwc)
@@ -3295,7 +3296,7 @@ class TestSuite6Phase1EngineAndLints(unittest.TestCase):
         self.assertEqual(_block_codes(dpwc_leg), [])
         self.assertEqual([e["event_id"] for e in dpwc_leg.events if e["is_synthetic"] == 1], ["auto_1"])
         ev_live_leg = {e["event_id"]: (e["live_lo"], e["live_hi"]) for e in dpwc_leg.events}
-        self.assertEqual((ev_live_leg["e16"], ev_live_leg["e7"], ev_live_leg["e9"]), ((9, 9), (7, 7), (0, 0)))
+        self.assertEqual((ev_live_leg["e16"], ev_live_leg["e6"], ev_live_leg["e7"], ev_live_leg["e9"]), ((9, 9), (7, 7), (7, 7), (0, 0)))
 
 
 if __name__ == "__main__":

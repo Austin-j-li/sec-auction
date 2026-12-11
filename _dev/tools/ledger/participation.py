@@ -1189,7 +1189,7 @@ def _subtract_same_date_exits(
         if j >= end_idx:
             break
         ev_j = events[j]
-        if ev_j["party_id"] != pid or ev_j["event_type"] not in spec.EXIT_EVENT_TYPES or spec.resolve_event_dates(ev_j)[0] != target_date:
+        if ev_j["party_id"] != pid or ev_j["event_type"] not in {"did_not_submit", "withdrew"} or spec.resolve_event_dates(ev_j)[0] != target_date:
             continue
         e_lo, e_hi, e_pt, e_kind = count_bounds(ev_j.get("count"))
         if e_kind == "cohort_remainder":
