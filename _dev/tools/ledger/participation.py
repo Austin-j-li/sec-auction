@@ -91,6 +91,28 @@ def count_bounds(count_obj: dict[str, Any] | None) -> tuple[int | None, int | No
     return 1, None, None, kind
 
 
+def _subtract_named_count(
+    lo: int | None, hi: int | None, pt: int | None, kind: str, n_sub: int,
+) -> tuple[int | None, int | None, int | None]:
+    if n_sub <= 0 or kind == "cohort_remainder":
+        return lo, hi, pt
+    n_lo = max(0, (lo or 0) - n_sub)
+    n_hi = None if hi is None else max(0, hi - n_sub)
+    n_pt = None if pt is None else max(0, pt - n_sub)
+    if kind == "exact":
+        n_hi = n_pt = n_lo
+    return n_lo, n_hi, n_pt
+
+
+def _exit_count_bounds(count_obj: dict[str, Any] | None) -> tuple[int | None, int | None, int | None, str, int]:
+    """Net cohort-exit bounds ``(lo, hi, pt, kind, n_named)`` subtracting ``count.named_ids``."""
+    lo, hi, pt, kind = count_bounds(count_obj)
+    n_named = len(set((count_obj or {}).get("named_ids") or ()))
+    if kind != "cohort_remainder" and n_named > 0:
+        lo, hi, pt = _subtract_named_count(lo, hi, pt, kind, n_named)
+    return lo, hi, pt, kind, n_named
+
+
 def exact_count_cell(count_obj: dict[str, Any] | None, lo: int | None, hi: int | None) -> int | None:
     if count_obj is None:
         return 1
@@ -946,30 +968,40 @@ class ParticipationState:
                     lo, hi, pt = c_state.remaining_bounds()
                     change, cohort_closed = "exit (cohort remainder)", True
                     pending_activations = self._close_cohort(proc_id, pid)
-                elif len(c_state.emerged) == 0 and (lo, hi, pt) == c_state.added and (lo != hi or pt is None):
-                    change, cohort_closed = "exit (takes back its entry)", True
-                    pending_activations = self._close_cohort(proc_id, pid)
                 else:
-                    change = "exit"
-                    delta = (None if hi is None else -hi, -(lo or 0), None if pt is None else -pt)
-                    if live_before[1] is not None and (lo or 0) > live_before[1]:
-                        self._flag("high", "block.participation_underflow", f"{change} for {self._who(pid)} underflows live count below zero in process {pnum} (before: {live_before}); clamped to 0.", ev=ev, row_num=row_num)
-                    c_state.partial_exits_lo += lo or 0
-                    if hi is None:
-                        c_state.partial_hi_open = True
-                    else:
-                        c_state.partial_exits_hi += hi
-                    if pt is None:
-                        c_state.partial_point_open = True
-                    else:
-                        c_state.partial_exits_point += pt
-                    over_exited = c_state.added[1] is not None and len(c_state.emerged) + c_state.partial_exits_lo > c_state.added[1]
-                    if over_exited:
-                        self._flag("high", "block.cohort_overcount", f"Cohort {self._who(pid)} exits/emergences ({len(c_state.emerged) + c_state.partial_exits_lo}) exceed entered upper bound {c_state.added[1]} in process {pnum}.", ev=ev, row_num=row_num)
-                    if not c_state.has_remaining():
+                    n_named_ex = len(set((count_obj or {}).get("named_ids") or ()))
+                    if n_named_ex > 0:
+                        if hi is not None and hi < n_named_ex:
+                            self._flag(
+                                "high", "block.cohort_overcount",
+                                f"Cohort {self._who(pid)} exit has upper count {hi} smaller than {n_named_ex} named_ids party(ies) in process {pnum}.",
+                                ev=ev, row_num=row_num,
+                            )
+                        lo, hi, pt = _subtract_named_count(lo, hi, pt, c_kind, n_named_ex)
+                    if len(c_state.emerged) == 0 and (lo, hi, pt) == c_state.added and (lo != hi or pt is None):
+                        change, cohort_closed = "exit (takes back its entry)", True
                         pending_activations = self._close_cohort(proc_id, pid)
-                        if not over_exited:
-                            cohort_closed = True
+                    else:
+                        change = "exit"
+                        delta = (None if hi is None else -hi, -(lo or 0), None if pt is None else -pt)
+                        if live_before[1] is not None and (lo or 0) > live_before[1]:
+                            self._flag("high", "block.participation_underflow", f"{change} for {self._who(pid)} underflows live count below zero in process {pnum} (before: {live_before}); clamped to 0.", ev=ev, row_num=row_num)
+                        c_state.partial_exits_lo += lo or 0
+                        if hi is None:
+                            c_state.partial_hi_open = True
+                        else:
+                            c_state.partial_exits_hi += hi
+                        if pt is None:
+                            c_state.partial_point_open = True
+                        else:
+                            c_state.partial_exits_point += pt
+                        over_exited = c_state.added[1] is not None and len(c_state.emerged) + c_state.partial_exits_lo > c_state.added[1]
+                        if over_exited:
+                            self._flag("high", "block.cohort_overcount", f"Cohort {self._who(pid)} exits/emergences ({len(c_state.emerged) + c_state.partial_exits_lo}) exceed entered upper bound {c_state.added[1]} in process {pnum}.", ev=ev, row_num=row_num)
+                        if not c_state.has_remaining():
+                            pending_activations = self._close_cohort(proc_id, pid)
+                            if not over_exited:
+                                cohort_closed = True
             else:
                 if pool_cohort is not None and not signing and pid not in pool_cohort.named_ids:
                     self._flag("medium", "participation.exit_from_cohort_pool", f"Exit of {self._who(pid)} with no individual entry (treated as exiting from open cohort pool).", ev=ev, row_num=row_num)
@@ -1152,15 +1184,18 @@ def _is_bid_considered_by_target(
         et, opid = other.get("event_type"), other.get("party_id")
         if opid == pid and et == "other_material_event" and other.get("material_kind") == "admission_refused":
             return False
-        if j < window_end and (
-            (et == "differential_info" and pid in (other.get("recipient_party_ids") or ()))
-            or (
-                opid == pid
-                and (
-                    et in {"stage_admission", "contact", "target_interest", "merger_agreement_signed", "deadline_revised", "deadline_set"}
-                    or (et in spec.WHOLE_BID_EVENT_TYPES and other.get("uninvited") is not True)
-                    or (et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"})
-                    or (et == "other_material_event" and other.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"})
+        if (j <= window_end and opid == pid and et == "merger_agreement_signed") or (
+            j < window_end
+            and (
+                (et == "differential_info" and pid in (other.get("recipient_party_ids") or ()))
+                or (
+                    opid == pid
+                    and (
+                        et in {"stage_admission", "contact", "target_interest", "deadline_revised", "deadline_set"}
+                        or (et in spec.WHOLE_BID_EVENT_TYPES and other.get("uninvited") is not True)
+                        or (et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"})
+                        or (et == "other_material_event" and other.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"})
+                    )
                 )
             )
         ):
@@ -1225,7 +1260,7 @@ def _subtract_same_date_exits(
         ev_j = events[j]
         if ev_j["party_id"] != pid or ev_j["event_type"] not in {"did_not_submit", "withdrew"} or ev_sort_dates[j] != target_date:
             continue
-        e_lo, e_hi, e_pt, e_kind = count_bounds(ev_j.get("count"))
+        e_lo, e_hi, e_pt, e_kind, _ = _exit_count_bounds(ev_j.get("count"))
         if e_kind == "cohort_remainder":
             return 0, 0, 0
         r_lo = max(0, r_lo - (e_hi if e_hi is not None else r_lo))
@@ -1331,7 +1366,7 @@ def synthesize_exits(
             if et_j in spec.EXIT_EVENT_TYPES and p_j == pid:
                 is_full = True
                 if is_cohort:
-                    e_lo, e_hi, e_pt, e_kind = count_bounds(ev_j.get("count"))
+                    e_lo, e_hi, e_pt, e_kind, _ = _exit_count_bounds(ev_j.get("count"))
                     c_st = state.open_cohorts[proc_id].get(pid)
                     if e_kind == "cohort_remainder" or (c_st is not None and len(c_st.emerged) == 0 and (e_lo, e_hi, e_pt) == c_st.added):
                         is_full = True
@@ -1527,7 +1562,7 @@ def synthesize_exits(
         is_cohort = party["role"] == "cohort"
         if is_cohort:
             c_st = state.open_cohorts[proc_id].get(pid)
-            e_lo, e_hi, e_pt, e_kind = count_bounds(ev.get("count"))
+            e_lo, e_hi, e_pt, e_kind, _ = _exit_count_bounds(ev.get("count"))
             if not (e_kind == "cohort_remainder" or (c_st is not None and len(c_st.emerged) == 0 and (e_lo, e_hi, e_pt) == c_st.added)):
                 return False
 
@@ -1738,9 +1773,18 @@ def synthesize_exits(
                         if anc_submitted:
                             continue
                         if own_bids:
+                            c_u = state.open_cohorts[proc_id][u]
                             sub_lo, sub_hi, sub_pt, hi_open, pt_open = 0, 0, 0, False, False
                             for _, ob in own_bids:
-                                b_lo, b_hi, b_pt, _ = count_bounds(ob.get("count"))
+                                b_lo, b_hi, b_pt, b_kind = count_bounds(ob.get("count"))
+                                ob_named = set((ob.get("count") or {}).get("named_ids") or ())
+                                n_ob_al = sum(
+                                    1 for x in ob_named
+                                    if state.status.get((proc_id, x)) is not None
+                                    and not (x in c_u.named_ids and x not in c_u.emerged)
+                                )
+                                if n_ob_al > 0:
+                                    b_lo, b_hi, b_pt = _subtract_named_count(b_lo, b_hi, b_pt, b_kind, n_ob_al)
                                 sub_lo = max(sub_lo, b_lo or 0)
                                 hi_open = hi_open or (b_hi is None)
                                 pt_open = pt_open or (b_pt is None)

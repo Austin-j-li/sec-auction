@@ -3257,6 +3257,94 @@ class TestSuite7Phase2SchemaAndDerivation(unittest.TestCase):
                 mutate(bad)
                 self.assertFalse(ledger_validate.validate_ledger(bad).ok, f"Deleted Phase 1 field {label} must be rejected")
 
+    def test_phase2_cohort_exit_with_named_ids_zep_pattern(self) -> None:
+        """Cohort exit with count.named_ids subtracts named_ids in both exit orders (zep e26+e27)."""
+        for reversed_order in (False, True):
+            with self.subTest(reversed_order=reversed_order):
+                exit_b3 = _ev("e6", "withdrew", "b3", "2014-05-23", round_id="r1", exit_reason="other_stated")
+                exit_c3 = _ev(
+                    "e7", "withdrew", "c3", "2014-05-23", round_id="r1",
+                    exit_reason="other_stated",
+                    count={"kind": "exact", "n": 6, "named_ids": ["b3"], "raw_phrase": "remaining six interested parties"},
+                )
+                exits_pair = [exit_c3, exit_b3] if reversed_order else [exit_b3, exit_c3]
+                doc = _base_ledger(
+                    slug="p2-zep-exit-named",
+                    parties=[
+                        {"id": "b1", "name": "Acquirer", "role": "bidder", "bidder_type": "financial"},
+                        {"id": "b3", "name": "Party Y", "role": "bidder", "bidder_type": "financial"},
+                        {"id": "c3", "name": "Interested Cohort", "role": "cohort", "bidder_type": "financial"},
+                    ],
+                    events=[
+                        _ro("e1", "2014-03-01", "r1", 1, "competitive_outreach"),
+                        _ev("e2", "nda_signed", "b1", "2014-03-05", round_id="r1"),
+                        _ev("e3", "nda_signed", "c3", "2014-03-06", round_id="r1", count={"kind": "exact", "n": 25, "named_ids": ["b3"]}),
+                        _ev("e4", "bid", "b3", "2014-04-14", round_id="r1", from_cohorts=["c3"], **BID_KW),
+                        _ev("e5", "bid", "c3", "2014-04-14", round_id="r1", count={"kind": "exact", "n": 5}, **BID_KW),
+                        _ev("e8", "bid", "b1", "2014-04-14", round_id="r1", **BID_KW),
+                        _ev("e9", "deadline", "target", "2014-04-14", round_id="r1", deadline_outcome="enforced"),
+                        *exits_pair,
+                        _ro("e10", "2014-06-01", "r2", 2, "first_final_request", finality="announced_final", invited_ids=["b1"]),
+                        _ev("e11", "bid", "b1", "2014-06-15", round_id="r2", **BID_KW),
+                        _ev("e12", "merger_agreement_signed", "b1", "2014-06-20", round_id="r2"),
+                    ],
+                )
+                rep = ledger_validate.validate_ledger(doc)
+                self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+                derived = ledger_derive.derive_deal(doc, slug="p2-zep-exit-named")
+                self.assertEqual(_block_codes(derived), [])
+                ev_by_id = {e["event_id"]: e for e in derived.events}
+                # c3 entered 25 -> b3 emerged (24 rem) -> c3 partial bid 5 -> auto_1 exits 19 (5 rem)
+                # e6 (b3 -1) + e7 (c3 net 6-1 = -5) close cleanly leaving only b1 live (1) before r2!
+                self.assertEqual(ev_by_id["e7"]["count"], 5)
+                self.assertEqual(ev_by_id["e7"]["count_lo"], 5)
+                self.assertEqual(ev_by_id["e10"]["live_lo"], 1)
+                self.assertEqual(ev_by_id["e10"]["live_hi"], 1)
+
+    def test_phase2_partial_cohort_bid_named_ids_already_live_vs_pending(self) -> None:
+        """Partial-cohort bid own_bids subtracts named_ids only when already outside cohort remaining."""
+        for b3_emerged_before_deadline in (True, False):
+            with self.subTest(b3_emerged_before_deadline=b3_emerged_before_deadline):
+                evs = [
+                    _ro("e1", "2020-03-01", "r1", 1, "competitive_outreach"),
+                    _ev("e2", "nda_signed", "c1", "2020-03-05", round_id="r1", count={"kind": "exact", "n": 24, "named_ids": ["b3"]}),
+                ]
+                if b3_emerged_before_deadline:
+                    evs.append(_ev("e3", "bid", "b3", "2020-03-14", round_id="r1", from_cohorts=["c1"], **BID_KW))
+                evs.extend([
+                    _ev("e4", "bid", "c1", "2020-03-14", round_id="r1", count={"kind": "exact", "n": 5, "named_ids": ["b3"]}, **BID_KW),
+                    _ev("e5", "deadline", "target", "2020-03-14", round_id="r1", deadline_outcome="enforced"),
+                    _ro("e6", "2020-04-01", "r2", 2, "first_final_request", finality="announced_final", invited_ids=["b3"]),
+                    _ev("e7", "bid", "b3", "2020-04-10", round_id="r2", **({} if b3_emerged_before_deadline else {"from_cohorts": ["c1"]}), **BID_KW),
+                    _ev("e8", "merger_agreement_signed", "b3", "2020-04-15", round_id="r2"),
+                ])
+                doc = _base_ledger(
+                    slug="p2-partial-bid-named",
+                    parties=[
+                        {"id": "b3", "name": "Party Y", "role": "bidder", "bidder_type": "financial"},
+                        {"id": "c1", "name": "NDA Cohort", "role": "cohort", "bidder_type": "financial"},
+                    ],
+                    events=evs,
+                )
+                rep = ledger_validate.validate_ledger(doc)
+                self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+                derived = ledger_derive.derive_deal(doc, slug="p2-partial-bid-named")
+                self.assertEqual(_block_codes(derived), [])
+                ev_by_id = {e["event_id"]: e for e in derived.events}
+                # In BOTH cases, 24 - 5 = 19 non-submitters exit at e5, leaving exactly 5 live!
+                auto_exits = [e for e in derived.events if e["event_id"].startswith("auto_") and e["event_type"] == "did_not_submit"]
+                self.assertEqual(len(auto_exits), 1)
+                self.assertEqual(auto_exits[0]["count"], 19)
+                self.assertEqual((auto_exits[0]["live_lo"], auto_exits[0]["live_hi"]), (5, 5))
+                if b3_emerged_before_deadline:
+                    # P1 at r2 drops the 4 unnamed non-invited submitters, leaving only b3 (1)
+                    self.assertEqual(ev_by_id["e6"]["live_lo"], 5)
+                    self.assertEqual(ev_by_id["e7"]["live_lo"], 1)
+                else:
+                    # c1 stays open through e6 so un-emerged b3 can emerge at e7; P5 closes remainder at e8
+                    self.assertEqual(ev_by_id["e7"]["live_lo"], 5)
+                self.assertEqual(ev_by_id["e8"]["live_lo"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
