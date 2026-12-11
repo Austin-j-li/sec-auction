@@ -16,6 +16,7 @@ without mutating the caller's object:
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any
 
 from . import spec
@@ -23,16 +24,25 @@ from . import spec
 _TRIVIAL_SINGLE_COUNT_KEYS = frozenset({"kind", "n", "raw_phrase"})
 
 
+def _as_integral_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val) and val.is_integer():
+        return int(val)
+    return None
+
+
 def _is_trivial_single_count(val: Any) -> bool:
     """Return True iff ``val`` is a trivial count-of-1 payload on a single bidder."""
-    if type(val) is int and val == 1:
+    if _as_integral_int(val) == 1:
         return True
     if not isinstance(val, dict):
         return False
     return (
         val.get("kind") == "exact"
-        and type(val.get("n")) is int
-        and val.get("n") == 1
+        and _as_integral_int(val.get("n")) == 1
         and set(val).issubset(_TRIVIAL_SINGLE_COUNT_KEYS)
     )
 
@@ -42,7 +52,9 @@ def _clean_node(
     *,
     is_root: bool = False,
     is_deal: bool = False,
+    is_process: bool = False,
     is_event: bool = False,
+    is_count: bool = False,
     single_bidder_ids: frozenset[str] = frozenset(),
 ) -> Any:
     if isinstance(node, dict):
@@ -70,16 +82,30 @@ def _clean_node(
                     continue
                 out[key] = value
                 continue
+            if isinstance(value, float):
+                if (
+                    (is_process and key == "process_num")
+                    or (is_event and key in {"round_num", "exclusivity_days"})
+                    or (is_count and key in {"n", "lo", "hi"})
+                ):
+                    int_v = _as_integral_int(value)
+                    if int_v is not None:
+                        out[key] = int_v
+                        continue
+                out[key] = value
+                continue
             if isinstance(value, dict):
                 sub = _clean_node(
                     value,
                     is_deal=(is_root and key == "deal"),
+                    is_count=(is_event and key == "count"),
                     single_bidder_ids=single_bidder_ids,
                 )
                 if sub:
                     out[key] = sub
                 continue
             if isinstance(value, list):
+                child_is_process = is_root and key == "processes"
                 child_is_event = is_root and key == "events"
                 cleaned_items: list[Any] = []
                 for item in value:
@@ -92,6 +118,7 @@ def _clean_node(
                     elif isinstance(item, dict):
                         sub = _clean_node(
                             item,
+                            is_process=child_is_process,
                             is_event=child_is_event,
                             single_bidder_ids=single_bidder_ids,
                         )

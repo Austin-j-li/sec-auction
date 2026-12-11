@@ -143,7 +143,7 @@ def _str(v: Any) -> str | None:
 
 
 def _is_int(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool)
+    return (isinstance(v, int) and not isinstance(v, bool)) or (isinstance(v, float) and math.isfinite(v) and v.is_integer())
 
 
 def _is_num(v: Any) -> bool:
@@ -368,7 +368,7 @@ class LedgerValidator:
                 else:
                     proc_by_id[pid] = p
             if _is_int(p.get("process_num")):
-                proc_nums.append(p["process_num"])
+                proc_nums.append(int(p["process_num"]))
         if proc_nums and sorted(proc_nums) != list(range(1, len(proc_nums) + 1)):
             self.err("process.num_sequence", "processes", f"process_num must be consecutive 1..{len(proc_nums)}; got {sorted(proc_nums)}.")
 
@@ -396,11 +396,15 @@ class LedgerValidator:
         used_procs, used_parties, party_pivoted = set(), set(), set()
         party_events: dict[str, set[str]] = defaultdict(set)
         alt_refs: list[tuple[str, str | None, dict[str, Any]]] = []
+        bare_reaffs: list[tuple[str, str | None, str]] = []
         excl_reqs: list[tuple[str, str, str, dt.date | None, str | None]] = []
         bid_excl_reqs: dict[tuple[str, str, dt.date | None], str] = {}
         standing_bid: dict[tuple[str, str], str] = {}
         spell_reset_idx: dict[tuple[str, str], int] = {}
         ancestors: dict[tuple[str, str], set[str]] = defaultdict(set)
+        cohort_entry_cnt: dict[tuple[str, str], tuple[Any, ...]] = {}
+        cohort_exact_rem: dict[tuple[str, str], int] = {}
+        seen_party_proc: set[tuple[str, str]] = set()
 
         prev_sort: dt.date | None = None
         proc_r1_opened, proc_signed, proc_has_bidder_ev = set(), set(), set()
@@ -497,6 +501,8 @@ class LedgerValidator:
             when_s = _str(ev.get("when"))
             if when_s and spec.EXACT_WHEN_DAY_RE.fullmatch(when_s.strip()):
                 self.err("date.exact_in_when", f"{path}.when", f"Exact date {when_s!r} must use 'date' shorthand.", event_id=eid)
+            if when_s and d_from is None and d_to is None:
+                self.warn("date.unbounded_when", f"{path}.when", f"Imprecise timing {when_s!r} has neither date_from nor date_to.", event_id=eid)
             if sort_d is not None:
                 if prev_sort is not None and sort_d < prev_sort:
                     self.err("chronology.order", path, f"Event sort_date ({sort_d}) precedes earlier event ({prev_sort}).", event_id=eid)
@@ -529,12 +535,12 @@ class LedgerValidator:
                 rnum = ev.get("round_num")
                 if rid:
                     if rid in round_by_id:
-                        self.err("rounds.opening_count", f"{path}.round_id", f"Duplicate round_opened for round {rid!r}.", event_id=eid)
+                        self.err("rounds.opening_count", f"{path}.round_id", f"Duplicate round_opened for round {rid!r} (already defined in process {round_by_id[rid]['process_id']!r}; round_id must be deal-unique).", event_id=eid)
                     else:
-                        round_by_id[rid] = {"id": rid, "process_id": proc_id, "round_num": rnum, "opening_trigger": _str(ev.get("opening_trigger")), "finality": _str(ev.get("finality"))}
+                        round_by_id[rid] = {"id": rid, "process_id": proc_id, "round_num": int(rnum) if _is_int(rnum) else rnum, "opening_trigger": _str(ev.get("opening_trigger")), "finality": _str(ev.get("finality"))}
                         if proc_id and _is_int(rnum):
-                            rounds_by_proc[proc_id].append(rnum)
-                            if rnum == 1:
+                            rounds_by_proc[proc_id].append(int(rnum))
+                            if int(rnum) == 1:
                                 proc_r1_opened.add(proc_id)
                 inv = set(check_party_fks(ev.get("invited_ids"), f"{path}.invited_ids", eid))
                 exc = set(check_party_fks(ev.get("excluded_ids"), f"{path}.excluded_ids", eid))
@@ -578,6 +584,23 @@ class LedgerValidator:
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
 
+            if valid_et and proc_id and pid and et in {"nda_signed", "bid", "stage_admission"}:
+                cnt_en = ev.get("count")
+                if is_cohort and isinstance(cnt_en, dict):
+                    if (proc_id, pid) not in cohort_entry_cnt:
+                        cohort_entry_cnt[(proc_id, pid)] = spec._count_sig(cnt_en)
+                        n_en = spec._as_integral_int(cnt_en.get("n")) if _str(cnt_en.get("kind")) == "exact" else None
+                        if n_en is not None:
+                            raw_en = cnt_en.get("named_ids")
+                            named_en = {x for x in raw_en if isinstance(x, str)} if isinstance(raw_en, list) else set()
+                            al_en = sum(1 for x in named_en if (proc_id, x) in seen_party_proc)
+                            cohort_exact_rem[(proc_id, pid)] = max(0, n_en - al_en)
+                elif not is_cohort and (proc_id, pid) not in seen_party_proc:
+                    fcs_en = ev.get("from_cohorts")
+                    if isinstance(fcs_en, list) and len(fcs_en) == 1 and isinstance(fcs_en[0], str) and (proc_id, fcs_en[0]) in cohort_exact_rem:
+                        cohort_exact_rem[(proc_id, fcs_en[0])] = max(0, cohort_exact_rem[(proc_id, fcs_en[0])] - 1)
+                seen_party_proc.add((proc_id, pid))
+
             if valid_et and et in spec.BID_EVENT_TYPES:
                 if et == "bid":
                     whole_bids += 1
@@ -590,7 +613,7 @@ class LedgerValidator:
                     soa, reaff = _str(ev.get("same_offer_as")), ev.get("reaffirms_prior") is True
                     if soa:
                         ref_ev = event_by_id.get(soa)
-                        if ref_ev is None or _str(ref_ev.get("event_type")) != "bid" or _str(ref_ev.get("process_id")) != proc_id:
+                        if ref_ev is None or soa == eid or event_idx_by_id.get(soa, idx) >= idx or _str(ref_ev.get("event_type")) != "bid" or _str(ref_ev.get("process_id")) != proc_id:
                             self.err("fk.same_offer_as", f"{path}.same_offer_as", f"same_offer_as {soa!r} must reference an earlier bid in the same process.", event_id=eid)
                         elif proc_id and pid:
                             ref_pid = _str(ref_ev.get("party_id"))
@@ -601,16 +624,17 @@ class LedgerValidator:
                                 self.err("bid.same_offer_across_reentry", f"{path}.same_offer_as", f"same_offer_as {soa!r} precedes exit/re-entry spell reset.", event_id=eid)
                             ref_t = resolved_terms.get(soa, {})
                             for fld in ("upfront", "unpriced_basis", "stock", "cvr"):
-                                if fld in ev and fld in ref_t and ref_t[fld] is not None and _canon(ev[fld]) != _canon(ref_t[fld]):
+                                if fld in ev and (ref_t.get(fld) is None or _canon(ev[fld]) != _canon(ref_t[fld])):
                                     self.err("bid.same_offer_mismatch", f"{path}.{fld}", f"{fld} differs from root offer {soa!r}.", event_id=eid)
                     elif reaff and proc_id and pid:
                         if (proc_id, pid) not in standing_bid:
                             self.err("bid.reaffirms_without_standing_offer", f"{path}.reaffirms_prior", f"reaffirms_prior requires a prior standing bid by {pid!r} in the same spell.", event_id=eid)
                         else:
                             ref_id = standing_bid[(proc_id, pid)]
+                            bare_reaffs.append((path, eid, ref_id))
                             ref_t = resolved_terms.get(ref_id, {})
                             for fld in ("upfront", "unpriced_basis", "stock", "cvr"):
-                                if fld in ev and fld in ref_t and ref_t[fld] is not None and _canon(ev[fld]) != _canon(ref_t[fld]):
+                                if fld in ev and (ref_t.get(fld) is None or _canon(ev[fld]) != _canon(ref_t[fld])):
                                     self.err("bid.same_offer_mismatch", f"{path}.{fld}", f"{fld} differs from reaffirmed standing offer {ref_id!r}.", event_id=eid)
                     if not soa and not reaff and "upfront" not in ev and "unpriced_basis" not in ev:
                         self.err("bid.price_or_basis_required", path, "New bid requires upfront or unpriced_basis.", event_id=eid)
@@ -648,11 +672,38 @@ class LedgerValidator:
                 if ib and not inf:
                     self.err("exit.inferred_basis_requires_inferred", f"{path}.inferred_basis", "inferred_basis requires inferred: true.", event_id=eid)
                 if proc_id and pid:
-                    standing_bid.pop((proc_id, pid), None)
-                    spell_reset_idx[(proc_id, pid)] = idx
+                    if not is_cohort:
+                        exit_closes = True
+                    elif isinstance(ev.get("count"), dict):
+                        cnt_ex = ev["count"]
+                        if _str(cnt_ex.get("kind")) == "cohort_remainder":
+                            exit_closes = True
+                        else:
+                            ex_n = spec._exit_net_exact(cnt_ex)
+                            if ex_n is not None and (proc_id, pid) in cohort_exact_rem:
+                                cohort_exact_rem[(proc_id, pid)] -= ex_n
+                                exit_closes = cohort_exact_rem[(proc_id, pid)] <= 0
+                            else:
+                                exit_closes = (proc_id, pid) in cohort_entry_cnt and spec._count_sig(cnt_ex) == cohort_entry_cnt[(proc_id, pid)]
+                    else:
+                        exit_closes = True
+                    if exit_closes:
+                        standing_bid.pop((proc_id, pid), None)
+                        spell_reset_idx[(proc_id, pid)] = idx
+                        cohort_entry_cnt.pop((proc_id, pid), None)
+                        cohort_exact_rem.pop((proc_id, pid), None)
             elif valid_et and et == "re_entered" and proc_id and pid:
                 standing_bid.pop((proc_id, pid), None)
                 spell_reset_idx[(proc_id, pid)] = idx
+                seen_party_proc.add((proc_id, pid))
+                cnt_re = ev.get("count")
+                if is_cohort and isinstance(cnt_re, dict):
+                    cohort_entry_cnt[(proc_id, pid)] = spec._count_sig(cnt_re)
+                    n_re = spec._as_integral_int(cnt_re.get("n")) if _str(cnt_re.get("kind")) == "exact" else None
+                    if n_re is not None:
+                        cohort_exact_rem[(proc_id, pid)] = n_re
+                    else:
+                        cohort_exact_rem.pop((proc_id, pid), None)
             elif valid_et and et == "bidding_group_changed" and isinstance(ev.get("group_change"), dict):
                 gc = ev["group_change"]
                 f_ids = check_party_fks(gc.get("from_party_ids"), f"{path}.group_change.from_party_ids", eid)
@@ -660,18 +711,28 @@ class LedgerValidator:
                 if t_ids and pid and pid != t_ids[0]:
                     self.err("group_change.party_id_mismatch", f"{path}.party_id", f"party_id ({pid!r}) must equal to_party_ids[0] ({t_ids[0]!r}).", event_id=eid)
                 if proc_id:
-                    inh_bid = None
-                    for fid in f_ids:
-                        if gc.get("action") != "split" and (proc_id, fid) in standing_bid:
-                            inh_bid = standing_bid[(proc_id, fid)]
-                        if fid not in t_ids:
-                            standing_bid.pop((proc_id, fid), None)
+                    prior_refs = (
+                        {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
+                        if gc.get("action") != "split" else set()
+                    )
+                    if len(prior_refs) == 1:
+                        inh_bid = next(iter(prior_refs))
+                        for fid in f_ids:
+                            if fid not in t_ids:
+                                standing_bid.pop((proc_id, fid), None)
+                        for tid in t_ids:
+                            standing_bid[(proc_id, tid)] = inh_bid
+                    else:
+                        for fid in f_ids:
+                            if fid not in t_ids or len(prior_refs) > 1:
+                                standing_bid.pop((proc_id, fid), None)
+                        if len(prior_refs) > 1:
+                            for tid in t_ids:
+                                standing_bid.pop((proc_id, tid), None)
                     for tid in t_ids:
                         for fid in f_ids:
                             ancestors[(proc_id, tid)].add(fid)
                             ancestors[(proc_id, tid)] |= ancestors.get((proc_id, fid), set())
-                        if inh_bid is not None:
-                            standing_bid[(proc_id, tid)] = inh_bid
             elif valid_et and et == "differential_info":
                 rec_s = set(check_party_fks(ev.get("recipient_party_ids"), f"{path}.recipient_party_ids", eid))
                 exc_s = set(check_party_fks(ev.get("excluded_party_ids"), f"{path}.excluded_party_ids", eid))
@@ -686,10 +747,11 @@ class LedgerValidator:
                 self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
 
             if valid_proc and proc_id and valid_et and et is not None:
-                if sort_d is not None:
-                    proc_first_date.setdefault(proc_id, (sort_d, eid or f"#{idx + 1}"))
+                lapse_d = d_to if d_to is not None else sort_d
+                if lapse_d is not None:
+                    proc_first_date.setdefault(proc_id, (lapse_d, eid or f"#{idx + 1}"))
                     if et == "process_restarted" and proc_id not in proc_restart_ev:
-                        proc_restart_ev[proc_id] = (sort_d, eid or f"#{idx + 1}")
+                        proc_restart_ev[proc_id] = (lapse_d, eid or f"#{idx + 1}")
                 if et == "deadline_set" and sort_d is not None:
                     prev_d = round_last_date.get((proc_id, rid)) if rid else proc_last_date_any.get(proc_id)
                     if prev_d is not None and (sort_d - prev_d).days >= 30:
@@ -753,6 +815,7 @@ class LedgerValidator:
                     if rid:
                         round_last_date[(proc_id, rid)] = sort_d
 
+        same_party_alt_bids: set[str] = set()
         for path, eid, ev in alt_refs:
             ref = _str(ev.get("alternative_to"))
             tgt = event_by_id.get(ref) if ref else None
@@ -760,6 +823,14 @@ class LedgerValidator:
                 self.err("fk.alternative_to_self", f"{path}.alternative_to", "alternative_to cannot self-reference.", event_id=eid)
             elif tgt is None or _str(tgt.get("event_type")) not in spec.BID_EVENT_TYPES or tgt.get("process_id") != ev.get("process_id"):
                 self.err("fk.alternative_to", f"{path}.alternative_to", f"alternative_to {ref!r} must point to another bid in the same process.", event_id=eid)
+            elif _str(ev.get("event_type")) == "bid" and _str(tgt.get("event_type")) == "bid" and _str(tgt.get("party_id")) == _str(ev.get("party_id")):
+                if eid:
+                    same_party_alt_bids.add(eid)
+                if ref:
+                    same_party_alt_bids.add(ref)
+        for path, eid, ref_id in bare_reaffs:
+            if ref_id in same_party_alt_bids:
+                self.err("bid.reaffirms_ambiguous_alternative", f"{path}.reaffirms_prior", f"Bare reaffirms_prior is ambiguous because standing bid {ref_id!r} belongs to a same-party alternative_to pair; specify same_offer_as.", event_id=eid)
         for path, proc_id, pid, day, eid in excl_reqs:
             if (proc_id, pid, day) in bid_excl_reqs:
                 self.warn("exclusivity.duplicate_request", path, f"exclusivity_changed(requested) duplicates bid {bid_excl_reqs[(proc_id, pid, day)]!r}.", event_id=eid)

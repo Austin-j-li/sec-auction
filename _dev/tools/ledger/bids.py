@@ -226,10 +226,11 @@ def derive_bids(
     audit: AuditCollector,
     flag_fn: Callable[[str], str],
     round_val_fn: Callable[[dict[str, Any]], Any],
+    ancestors_at: dict[str, frozenset[str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Run Pass 3 over ``unified_events`` and return ``(bids, other_scope, event_bid_meta)``."""
     ev_dates = spec.resolve_events_dates(unified_events)
-    resolved_terms = spec.resolve_bid_terms(unified_events)
+    resolved_terms = spec.resolve_bid_terms(unified_events, status_at=status_at)
 
     def _who(pid: str) -> str:
         return party_names.get(pid, pid)
@@ -251,13 +252,17 @@ def derive_bids(
 
     round_has_explicit_invite: dict[str, bool] = {}
     round_invited_or_admitted: dict[str, set[str]] = defaultdict(set)
+    round_excluded: dict[str, set[str]] = defaultdict(set)
     for ev in unified_events:
         if ev["event_type"] == "round_opened" and ev.get("round_id"):
             rid = ev["round_id"]
             inv = list(ev.get("invited_ids") or ())
+            exc = list(ev.get("excluded_ids") or ())
             round_has_explicit_invite[rid] = bool(inv)
             if inv:
                 round_invited_or_admitted[rid].update(inv)
+            if exc:
+                round_excluded[rid].update(exc)
 
     def _clear_party_bid_state(proc_id: str, pid: str, *, reset_row: int | None = None) -> None:
         key = (proc_id, pid)
@@ -313,8 +318,10 @@ def derive_bids(
                 _clear_process_bid_state(target_proc)
             continue
 
-        if et in spec.EXIT_EVENT_TYPES or et == "re_entered":
+        if et == "re_entered" or (et in spec.EXIT_EVENT_TYPES and status_at.get(eid) != "live"):
             _clear_party_bid_state(proc_id, pid, reset_row=row_num)
+            continue
+        if et in spec.EXIT_EVENT_TYPES:
             continue
 
         if et == "bidding_group_changed":
@@ -381,6 +388,7 @@ def derive_bids(
         if et == "stage_admission":
             if rid and pid != spec.TARGET_PARTY_ID:
                 round_invited_or_admitted[rid].add(pid)
+                round_excluded[rid].discard(pid)
             if rid in round_by_id and round_by_id[rid].get("opening_trigger") == "definitive_negotiation":
                 if pid != spec.TARGET_PARTY_ID:
                     in_def_neg_state[(proc_id, pid)] = True
@@ -575,15 +583,25 @@ def derive_bids(
         if has_markup:
             active_markup[(proc_id, pid)] = True
 
-        # Route 2: basis_final_round (uses unified ancestors DAG from Stage 2!)
+        # Route 2: basis_final_round (uses time-scoped ancestors_at from Stage 2!)
         rnd_obj = round_by_id.get(rid) if rid else None
         rnd_finality_code = str(rnd_obj.get("finality", "")) if rnd_obj else ""
         rnd_finality_excel = spec.FINALITY_TO_EXCEL.get(rnd_finality_code, "")
-        unit_anc = ancestors.get((proc_id, pid), set())
+        unit_anc = ancestors_at.get(eid, frozenset()) if ancestors_at is not None else ancestors.get((proc_id, pid), set())
         invited_ok = True
-        if rid and round_has_explicit_invite.get(rid, False):
+        if rid:
             inv_set = round_invited_or_admitted[rid]
-            invited_ok = (pid in inv_set) or bool(unit_anc & inv_set)
+            excl_set = round_excluded[rid]
+            if pid in excl_set:
+                invited_ok = False
+            elif pid in inv_set:
+                invited_ok = True
+            elif bool(unit_anc & excl_set):
+                invited_ok = False
+            elif bool(unit_anc & inv_set):
+                invited_ok = True
+            elif round_has_explicit_invite.get(rid, False):
+                invited_ok = False
         basis_final_round = (
             bool(rid)
             and rnd_finality_code == "announced_final"
@@ -592,7 +610,9 @@ def derive_bids(
         )
 
         # Route 3: basis_definitive_neg (persists within unbroken spell until exit; pure structural triggers)
-        basis_definitive_neg = in_def_neg_state.get((proc_id, pid), False)
+        basis_definitive_neg = in_def_neg_state.get((proc_id, pid), False) or any(
+            in_def_neg_state.get((proc_id, a), False) for a in unit_anc
+        )
 
         if is_cohort and ev.get("mixed_cohort_formality") is True:
             t0 = ""

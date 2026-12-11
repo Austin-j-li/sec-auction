@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from pathlib import Path
@@ -774,17 +775,73 @@ def resolve_event_dates(
     return clamp_sort_date(prev_sort, d_from, d_to), d_from, d_to
 
 
+def _as_integral_int(v: Any) -> int | None:
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+        return int(v)
+    return None
+
+
+def _count_sig(cnt: dict[str, Any]) -> tuple[Any, ...]:
+    n_named = len(set(x for x in (cnt.get("named_ids") or ()) if isinstance(x, str))) if isinstance(cnt.get("named_ids"), list) else 0
+    return (
+        cnt.get("kind"),
+        _as_integral_int(cnt.get("n")),
+        _as_integral_int(cnt.get("lo")),
+        _as_integral_int(cnt.get("hi")),
+        n_named,
+    )
+
+
+def _exit_net_exact(cnt: dict[str, Any]) -> int | None:
+    if cnt.get("kind") != "exact":
+        return None
+    n_val = _as_integral_int(cnt.get("n"))
+    if n_val is None:
+        return None
+    raw_named = cnt.get("named_ids")
+    n_named = len({x for x in raw_named if isinstance(x, str)}) if isinstance(raw_named, list) else 0
+    return max(0, n_val - n_named)
+
+
 def resolve_events_dates(
     events: list[dict[str, Any]],
 ) -> list[tuple[dt.date | None, dt.date | None, dt.date | None]]:
     """Deterministically compute ``(sort_date, date_from, date_to)`` for every event in stream order."""
-    out: list[tuple[dt.date | None, dt.date | None, dt.date | None]] = []
-    prev_sort: dt.date | None = None
+    raw_dates: list[tuple[dt.date | None, dt.date | None, dt.date | None]] = []
     for ev in events:
         if not isinstance(ev, dict):
-            out.append((None, None, None))
+            raw_dates.append((None, None, None))
             continue
-        sort_d, d_from, d_to = resolve_event_dates(ev, prev_sort=prev_sort)
+        exact = parse_iso_date(ev.get("date"))
+        if exact is not None:
+            raw_dates.append((exact, exact, exact))
+        else:
+            raw_dates.append((None, parse_iso_date(ev.get("date_from")), parse_iso_date(ev.get("date_to"))))
+
+    n = len(raw_dates)
+    suffix_min_upper: list[dt.date | None] = [None] * n
+    cur_min: dt.date | None = None
+    for i in range(n - 1, -1, -1):
+        ex, _, d_to = raw_dates[i]
+        ub = ex if ex is not None else d_to
+        if ub is not None:
+            cur_min = ub if cur_min is None else min(cur_min, ub)
+        suffix_min_upper[i] = cur_min
+
+    out: list[tuple[dt.date | None, dt.date | None, dt.date | None]] = []
+    prev_sort: dt.date | None = None
+    for i, (ex, d_from, d_to) in enumerate(raw_dates):
+        if ex is not None:
+            sort_d = ex
+        elif prev_sort is None and d_from is None and d_to is not None:
+            smu = suffix_min_upper[i]
+            sort_d = min(d_to, smu) if smu is not None else d_to
+        else:
+            sort_d = clamp_sort_date(prev_sort, d_from, d_to)
         out.append((sort_d, d_from, d_to))
         if sort_d is not None:
             prev_sort = sort_d
@@ -799,13 +856,13 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
             continue
         rid = ev.get("round_id")
         pid = ev.get("process_id")
-        rnum = ev.get("round_num")
-        if not isinstance(rid, str) or not isinstance(pid, str) or type(rnum) is not int:
+        rnum_int = _as_integral_int(ev.get("round_num"))
+        if not isinstance(rid, str) or not isinstance(pid, str) or rnum_int is None:
             continue
         rounds.append({
             "id": rid,
             "process_id": pid,
-            "round_num": rnum,
+            "round_num": rnum_int,
             "opening_trigger": str(ev.get("opening_trigger") or ""),
             "finality": str(ev.get("finality") or "not_final"),
             "how_opened_note": str(ev.get("note") or ""),
@@ -817,6 +874,8 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
 
 def resolve_bid_terms(
     events: list[dict[str, Any]],
+    *,
+    status_at: dict[str, str | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Resolve ``reaffirms_prior`` and ``same_offer_as`` inheritance chains across ``events[]``.
 
@@ -831,6 +890,9 @@ def resolve_bid_terms(
     standing_bid: dict[tuple[str, str], str] = {}
     parent_ref: dict[str, str] = {}
     resolved: dict[str, dict[str, Any]] = {}
+    cohort_entry_cnt: dict[tuple[str, str], tuple[Any, ...]] = {}
+    cohort_exact_rem: dict[tuple[str, str], int] = {}
+    seen_parties: set[tuple[str, str]] = set()
 
     for ev in events:
         if not isinstance(ev, dict):
@@ -844,32 +906,91 @@ def resolve_bid_terms(
 
         if et in PROCESS_MARKER_EVENT_TYPES:
             if et == "process_terminated":
-                for k in [k for k in standing_bid if k[0] == proc_id]:
-                    standing_bid.pop(k, None)
+                for d_map in (standing_bid, cohort_entry_cnt, cohort_exact_rem):
+                    for k in [k for k in d_map if k[0] == proc_id]:
+                        d_map.pop(k, None)
             continue
 
-        if et in EXIT_EVENT_TYPES or et == "re_entered":
+        if et == "re_entered":
             if isinstance(pid, str):
                 standing_bid.pop((proc_id, pid), None)
+                seen_parties.add((proc_id, pid))
+                cnt = ev.get("count")
+                if isinstance(cnt, dict):
+                    cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
+                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    if n_val is not None:
+                        cohort_exact_rem[(proc_id, pid)] = n_val
+                    else:
+                        cohort_exact_rem.pop((proc_id, pid), None)
+            continue
+
+        if et in EXIT_EVENT_TYPES:
+            if isinstance(pid, str):
+                if status_at is not None and isinstance(eid, str) and eid in status_at:
+                    should_pop = status_at.get(eid) != "live"
+                elif isinstance(ev.get("count"), dict):
+                    cnt = ev["count"]
+                    if cnt.get("kind") == "cohort_remainder":
+                        should_pop = True
+                    else:
+                        ex_n = _exit_net_exact(cnt)
+                        if ex_n is not None and (proc_id, pid) in cohort_exact_rem:
+                            cohort_exact_rem[(proc_id, pid)] -= ex_n
+                            should_pop = cohort_exact_rem[(proc_id, pid)] <= 0
+                        else:
+                            should_pop = (proc_id, pid) in cohort_entry_cnt and _count_sig(cnt) == cohort_entry_cnt[(proc_id, pid)]
+                else:
+                    should_pop = True
+                if should_pop:
+                    standing_bid.pop((proc_id, pid), None)
+                    cohort_entry_cnt.pop((proc_id, pid), None)
+                    cohort_exact_rem.pop((proc_id, pid), None)
             continue
 
         if et == "bidding_group_changed":
             gc = ev.get("group_change")
             if isinstance(gc, dict):
-                f_ids = [x for x in (gc.get("from_party_ids") or ()) if isinstance(x, str)]
-                t_ids = [x for x in (gc.get("to_party_ids") or ()) if isinstance(x, str)]
-                inherited_ref: str | None = None
-                if gc.get("action") != "split":
+                raw_f = gc.get("from_party_ids")
+                raw_t = gc.get("to_party_ids")
+                f_ids = [x for x in raw_f if isinstance(x, str)] if isinstance(raw_f, list) else []
+                t_ids = [x for x in raw_t if isinstance(x, str)] if isinstance(raw_t, list) else []
+                prior_refs = (
+                    {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
+                    if gc.get("action") != "split" else set()
+                )
+                if len(prior_refs) == 1:
+                    inherited_ref = next(iter(prior_refs))
                     for fid in f_ids:
-                        if (proc_id, fid) in standing_bid:
-                            inherited_ref = standing_bid[(proc_id, fid)]
-                for fid in f_ids:
-                    if fid not in t_ids:
-                        standing_bid.pop((proc_id, fid), None)
-                if inherited_ref is not None:
+                        if fid not in t_ids:
+                            standing_bid.pop((proc_id, fid), None)
                     for tid in t_ids:
                         standing_bid[(proc_id, tid)] = inherited_ref
+                else:
+                    for fid in f_ids:
+                        if fid not in t_ids or len(prior_refs) > 1:
+                            standing_bid.pop((proc_id, fid), None)
+                    if len(prior_refs) > 1:
+                        for tid in t_ids:
+                            standing_bid.pop((proc_id, tid), None)
             continue
+
+        if isinstance(pid, str) and et in {"nda_signed", "bid", "stage_admission"}:
+            cnt = ev.get("count")
+            if isinstance(cnt, dict):
+                if (proc_id, pid) not in cohort_entry_cnt:
+                    cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
+                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    if n_val is not None:
+                        raw_n = cnt.get("named_ids")
+                        named_strs = {x for x in raw_n if isinstance(x, str)} if isinstance(raw_n, list) else set()
+                        al_n = sum(1 for x in named_strs if (proc_id, x) in seen_parties)
+                        cohort_exact_rem[(proc_id, pid)] = max(0, n_val - al_n)
+            elif (proc_id, pid) not in seen_parties:
+                fcs = ev.get("from_cohorts")
+                if isinstance(fcs, list) and len(fcs) == 1 and isinstance(fcs[0], str) and (proc_id, fcs[0]) in cohort_exact_rem:
+                    cohort_exact_rem[(proc_id, fcs[0])] = max(0, cohort_exact_rem[(proc_id, fcs[0])] - 1)
+            seen_parties.add((proc_id, pid))
 
         if not isinstance(eid, str) or et not in WHOLE_BID_EVENT_TYPES or not isinstance(pid, str):
             continue
@@ -1157,7 +1278,11 @@ def build_json_schema() -> dict[str, Any]:
                 "required": ["kind"],
                 "description": "Cohort count object (cohorts only; forbidden on single bidders and target).",
                 "properties": {
-                    "kind": {"type": "string", "enum": list(COUNT_KINDS)},
+                    "kind": {
+                        "type": "string",
+                        "enum": list(COUNT_KINDS),
+                        "description": "Count precision kind; use 'cohort_remainder' on cohort exits to close all remaining members of an imprecise or partially-emerged cohort.",
+                    },
                     "n": {"type": "integer", "minimum": 1},
                     "lo": {"type": "integer", "minimum": 1},
                     "hi": {"type": "integer", "minimum": 1},
@@ -1280,7 +1405,7 @@ def build_json_schema() -> dict[str, Any]:
                 "properties": {
                     "id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Unique event ID (e1, e2, ...)."},
                     "process_id": {"type": "string", "pattern": PROCESS_ID_PATTERN, "description": "FK to processes.id."},
-                    "round_id": {"type": "string", "pattern": ROUND_ID_PATTERN, "description": "Round identifier (r1, r2, ...); mutually exclusive with stage."},
+                    "round_id": {"type": "string", "pattern": ROUND_ID_PATTERN, "description": "Deal-unique round identifier (r1, r2, ...; never reuse across processes); mutually exclusive with stage."},
                     "stage": {"type": "string", "enum": list(EVENT_STAGES), "description": "'pre' (before round 1) or 'post' (post-signing); mutually exclusive with round_id."},
                     "date": _iso_date_ref("Exact-day shorthand (omit when/date_from/date_to)."),
                     "when": _nonempty_str("Imprecise/ranged timing expression from filing (omit when exact 'date' is used)."),
@@ -1292,7 +1417,7 @@ def build_json_schema() -> dict[str, Any]:
                     "quote": _nonempty_str("Exact contiguous verbatim substring from filing (1-30 words)."),
                     "page": _nonempty_str("Printed page number/reference for quote."),
                     "also_pages": _str_array("Secondary supporting printed pages."),
-                    "note": _nonempty_str("Optional concise factual note (on round_opened, summarizes opening/ending/admitted counts)."),
+                    "note": _nonempty_str("Optional concise factual note (on round_opened, summarizes how the round opened and any stated admitted count)."),
                     # Payload 1: Cohort count & cohort links
                     "count": {"$ref": "#/$defs/count"},
                     "from_cohorts": _id_array(
@@ -1366,6 +1491,16 @@ def build_json_schema() -> dict[str, Any]:
                     {
                         "if": {"properties": {"event_type": {"const": "round_opened"}}, "required": ["event_type"]},
                         "then": {"required": ["round_id", "round_num", "opening_trigger", "finality"]},
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "event_type": {"const": "round_opened"},
+                                "opening_trigger": {"const": "definitive_negotiation"},
+                            },
+                            "required": ["event_type", "opening_trigger"],
+                        },
+                        "then": {"required": ["invited_ids"]},
                     },
                     {
                         "if": {"properties": {"event_type": {"const": "bid"}}, "required": ["event_type"]},

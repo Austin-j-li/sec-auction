@@ -1002,8 +1002,8 @@ def build_deadlines_and_rounds(
                     due_date_parts.append(part)
                 if d_iso:
                     due_date_seen_iso.add(d_iso)
-                if st in ("superseded", "future_at_filing"):
-                    unreached_statuses.append((d_iso or d_txt or "", st))
+                if d_iso or d_txt:
+                    unreached_statuses.append((d_iso or d_txt or "", st or "not_reached"))
             elif et == "deadline":
                 reached_evs.append(ev)
                 d_sort = ev_sort_by_id.get(ev["id"])
@@ -1106,22 +1106,36 @@ def build_deadlines_and_rounds(
             deadline_values_str = deadline_outcome_excel
             deadline_classes_str = "; ".join(outcome_classes)
 
+        ev_by_id = {ev_i["id"]: ev_i for ev_i in unified_events}
+        round_bids = [b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid]
+        round_single_pids = {
+            b["party_id"] for b in round_bids
+            if not isinstance((ev_by_id.get(b["event_id"]) or {}).get("count"), dict)
+        }
         bid_units: dict[str, tuple[int, int | None]] = {}
         bid_unit_names: dict[str, str] = {}
-        for b in bids:
-            if b["process_id"] == proc_id and b["round_id"] == rid:
-                u = b["unit"]
-                prev_lo, prev_hi = bid_units.get(u, (0, 0))
-                b_lo = b["count_lo"] or 0
-                b_hi = b["count_hi"]
-                bid_units[u] = (
-                    max(prev_lo, b_lo),
-                    None if (b_hi is None or prev_hi is None) else max(prev_hi, b_hi),
-                )
-                bid_unit_names[u] = b["who"]
+        for b in round_bids:
+            u = b["unit"]
+            prev_lo, prev_hi = bid_units.get(u, (0, 0))
+            b_lo = b["count_lo"] or 0
+            b_hi = b["count_hi"]
+            cnt_obj = (ev_by_id.get(b["event_id"]) or {}).get("count")
+            if isinstance(cnt_obj, dict):
+                raw_named = set(cnt_obj.get("named_ids") or ())
+                gross_lo = max(b_lo, len(raw_named))
+                if b_hi is not None:
+                    gross_lo = min(b_hi, gross_lo)
+                n_overlap = len(raw_named & round_single_pids)
+                b_lo = max(0, gross_lo - n_overlap)
+                b_hi = None if b_hi is None else max(0, b_hi - n_overlap)
+            bid_units[u] = (
+                max(prev_lo, b_lo),
+                None if (b_hi is None or prev_hi is None) else max(prev_hi, b_hi),
+            )
+            bid_unit_names[u] = b["who"]
         bid_lo = sum(lo for lo, _ in bid_units.values())
         bid_hi = None if any(hi is None for _, hi in bid_units.values()) else sum(hi for _, hi in bid_units.values())
-        sorted_bidders = [bid_unit_names[u] for u in sorted(bid_units)]
+        sorted_bidders = [bid_unit_names[u] for u in sorted(bid_units) if bid_units[u][1] != 0]
         if bid_hi is not None and bid_lo == bid_hi:
             bids_rec_count: int | None = bid_lo
             if bid_lo == 0:

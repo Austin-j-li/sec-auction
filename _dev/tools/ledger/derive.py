@@ -258,9 +258,11 @@ def derive_deal(
     # Replay-idempotence invariant: Stage 1(unified_events) must produce the exact same stream
     replayed_events, _, _ = synthesize_exits(unified_events, **stage1_kw)
     if [ev["id"] for ev in replayed_events] != [ev["id"] for ev in unified_events]:
-        raise DeriveError(
-            f"Stage 1 replay-idempotence violation on deal {deal_slug!r}: "
-            f"len(unified)={len(unified_events)} vs len(replayed)={len(replayed_events)}."
+        audit.add(
+            "high",
+            "block.stage1_replay_mismatch",
+            f"Stage 1 replay-idempotence mismatch on deal {deal_slug!r}: "
+            f"len(unified)={len(unified_events)} vs len(replayed)={len(replayed_events)}.",
         )
 
     # Final unified sequential row numbers 1..M
@@ -305,10 +307,11 @@ def derive_deal(
                     who=_who(pid),
                 )
             else:
+                basis_lbl = ev.get("inferred_basis") or "named_cohort_exit"
                 audit.add(
                     "low",
-                    f"auto_exit.{ev['inferred_basis']}",
-                    f"Synthesized {ev['event_type']} ({ev['inferred_basis']}) for {_who(pid)} "
+                    f"auto_exit.{basis_lbl}",
+                    f"Synthesized {ev['event_type']} ({basis_lbl}) for {_who(pid)} "
                     f"anchored on {ev['_source_event_id']} (#{eid_to_row.get(ev['_source_event_id'])}).",
                     process_id=proc_id,
                     process=process_num_by_id.get(proc_id),
@@ -379,6 +382,7 @@ def derive_deal(
         audit=audit,
         flag_fn=_flag_str,
         round_val_fn=_round_val,
+        ancestors_at=part.ancestors_at,
     )
 
     # Pass 4: Canonical Layer-3 table builders
@@ -414,19 +418,39 @@ def derive_deal(
         round_val_fn=_round_val,
         due_status_by_eid=due_status_by_eid,
     )
-    # Derive acquirer_id, signed_date, announced_date from the LAST whole-company signing / announcement
+    # Derive acquirer_id, signed_date, announced_date from LAST whole-company signing & first announcement in its process
+    def _exact_iso(ev_item: dict[str, Any], d_from: dt.date | None, d_to: dt.date | None) -> str:
+        ex = spec.parse_iso_date(ev_item.get("date"))
+        if ex is not None:
+            return ex.isoformat()
+        if d_from is not None and d_to is not None and d_from == d_to:
+            return d_from.isoformat()
+        return ""
+
     ev_dates = spec.resolve_events_dates(unified_events)
     acquirer_id = ""
     signed_date = ""
     announced_date = ""
+    last_sign_idx: int | None = None
+    last_sign_proc = ""
     for ev_i, ev in enumerate(unified_events):
-        et = ev["event_type"]
-        sd = ev_dates[ev_i][0]
-        if et == "merger_agreement_signed" and ev.get("partial_signing") is not True:
+        if ev["event_type"] == "merger_agreement_signed" and ev.get("partial_signing") is not True:
+            last_sign_idx = ev_i
+            last_sign_proc = str(ev["process_id"])
             acquirer_id = str(ev["party_id"])
-            signed_date = sd.isoformat() if sd is not None else ""
-        elif et == "merger_announced":
-            announced_date = sd.isoformat() if sd is not None else ""
+            _, d_f, d_t = ev_dates[ev_i]
+            signed_date = _exact_iso(ev, d_f, d_t)
+    if last_sign_idx is not None:
+        for ev_i in range(last_sign_idx + 1, len(unified_events)):
+            ev = unified_events[ev_i]
+            if ev["process_id"] != last_sign_proc:
+                continue
+            if ev["event_type"] == "process_terminated":
+                break
+            if ev["event_type"] == "merger_announced":
+                _, d_f, d_t = ev_dates[ev_i]
+                announced_date = _exact_iso(ev, d_f, d_t)
+                break
 
     parties_out = build_parties(
         raw_parties,

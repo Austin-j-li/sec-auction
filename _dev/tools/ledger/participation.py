@@ -233,6 +233,14 @@ class CohortState:
 
 
 @dataclass
+class PooledDebit:
+    parents: set[str]
+    lo: int
+    hi: int | None
+    point: int | None
+
+
+@dataclass
 class ParticipationResult:
     participation: list[dict[str, Any]]
     live_at: dict[str, tuple[int, int | None, int | None]]
@@ -244,6 +252,7 @@ class ParticipationResult:
     opening_reentries: set[tuple[str, str, int]]
     member_of_cohort: dict[tuple[str, str], str]
     ancestors: dict[tuple[str, str], set[str]]
+    ancestors_at: dict[str, frozenset[str]]
     nda_singles: dict[str, set[str]]
     nda_cohorts: dict[str, dict[str, tuple[int, int | None, int | None]]]
     uncertain_nda_singles: dict[str, set[str]]
@@ -283,9 +292,11 @@ class ParticipationState:
         self.live_single: dict[str, set[str]] = defaultdict(set)
         self.open_units: dict[str, set[str]] = defaultdict(set)
         self.open_cohorts: dict[str, dict[str, CohortState]] = defaultdict(dict)
+        self.pooled_debits: dict[str, list[PooledDebit]] = defaultdict(list)
         self.uncertain_cohort_hi: dict[str, dict[str, int | None]] = defaultdict(dict)
         self.member_of_cohort: dict[tuple[str, str], str] = {}
         self.ancestors: dict[tuple[str, str], set[str]] = defaultdict(set)
+        self.ancestors_at: dict[str, frozenset[str]] = {}
         self.entered: dict[tuple[str, str], tuple[int, int | None, int | None]] = {}
         self.closed_procs: set[str] = set()
         self.proc_has_prior_nda_or_bid: set[str] = set()
@@ -379,6 +390,12 @@ class ParticipationState:
     def ancestors_of(self, proc_id: str, pid: str) -> set[str]:
         return self.ancestors.get((proc_id, pid), set())
 
+    def _cohort_ancestors(self, proc_id: str, pid: str) -> list[str]:
+        return sorted(
+            a for a in self.ancestors_of(proc_id, pid)
+            if self.party_by_id.get(a, {}).get("role") == "cohort"
+        )
+
     def is_live(self, proc_id: str, pid: str) -> bool:
         if self.status.get((proc_id, pid)) != "live":
             return False
@@ -403,19 +420,39 @@ class ParticipationState:
         named = self.live_single[proc_id]
         certain = sum(1 for k in named if (proc_id, k) not in self.scope_uncertain)
         s: dict[str, Any] = {"lo": certain, "hi": len(named), "point": certain, "hi_open": set(), "point_open": set()}
+        coh_lo, coh_hi, coh_pt = 0, 0, 0
+        coh_hi_open: set[str] = set()
+        coh_pt_open: set[str] = set()
         for cid, c in self.open_cohorts[proc_id].items():
             if c.remainder_closed or c.pending_activation:
                 continue
             r_lo, r_hi, r_pt = c.remaining_bounds()
-            s["lo"] += r_lo
+            coh_lo += r_lo
             if r_hi is None:
-                s["hi_open"].add(cid)
+                coh_hi_open.add(cid)
             else:
-                s["hi"] += r_hi
+                coh_hi += r_hi
             if r_pt is None:
-                s["point_open"].add(cid)
+                coh_pt_open.add(cid)
             else:
-                s["point"] += r_pt
+                coh_pt += r_pt
+        for deb in self.pooled_debits[proc_id]:
+            coh_lo = 0 if deb.hi is None else max(0, coh_lo - deb.hi)
+            if not coh_hi_open:
+                coh_hi = max(0, coh_hi - deb.lo)
+            if deb.point is None:
+                coh_pt_open.add("_pooled")
+            elif not coh_pt_open:
+                coh_pt = max(0, coh_pt - deb.point)
+        s["lo"] += coh_lo
+        if coh_hi_open:
+            s["hi_open"].update(coh_hi_open)
+        else:
+            s["hi"] += coh_hi
+        if coh_pt_open:
+            s["point_open"].update(coh_pt_open)
+        else:
+            s["point"] += coh_pt
         for cid, u_hi in self.uncertain_cohort_hi[proc_id].items():
             if u_hi is None:
                 s["hi_open"].add(cid)
@@ -472,16 +509,19 @@ class ParticipationState:
             x for x in raw_named
             if (self.status.get((proc_id, x)) == "live" if live_only else self.status.get((proc_id, x)) is not None)
         }
-        n_al = len(already)
-        if hi is not None and hi < n_al:
+        n_raw, n_al = len(raw_named), len(already)
+        if hi is not None and hi < n_raw:
             pnum = self.process_num_by_id[proc_id]
             self._flag(
                 "high", "block.cohort_overcount",
-                f"Cohort {self._who(pid)} has upper count {hi} smaller than {n_al} already-counted named party(ies) in process {pnum}.",
+                f"Cohort {self._who(pid)} has upper count {hi} smaller than {n_raw} named party(ies) in process {pnum}.",
                 ev=ev, row_num=row_num,
             )
+        gross_lo = max(lo or 0, n_raw)
+        if hi is not None:
+            gross_lo = min(hi, gross_lo)
         net = (
-            max(0, (lo or 0) - n_al),
+            max(0, gross_lo - n_al),
             None if hi is None else max(0, hi - n_al),
             None if pt is None else max(0, pt - n_al),
         )
@@ -536,6 +576,11 @@ class ParticipationState:
             matched = self._match_from_cohorts_single(proc_id, pid, bidder_type, list(from_cohorts))
             if matched is not None:
                 return matched
+        mem_fc = self._cohort_ancestors(proc_id, pid)
+        if mem_fc:
+            matched_mem = self._match_from_cohorts_single(proc_id, pid, bidder_type, mem_fc)
+            if matched_mem is not None:
+                return matched_mem
         direct = next(
             (c for c in self.open_cohorts[proc_id].values() if not c.remainder_closed and not c.pending_activation and pid in c.named_ids),
             None,
@@ -563,6 +608,13 @@ class ParticipationState:
                 return "entry (cohort member)", matched.cohort_id
             all_contact_only = all((proc_id, fc) in self.contact_only_cohorts for fc in from_cohorts)
             return ("entry", None) if all_contact_only else ("entry (from_cohort_closed)", None)
+
+        if ev.get("outside_cohorts") is not True:
+            mem_fc = self._cohort_ancestors(proc_id, pid)
+            if mem_fc:
+                matched_mem = self._match_from_cohorts_single(proc_id, pid, bidder_type, mem_fc)
+                if matched_mem is not None:
+                    return "entry (cohort member)", matched_mem.cohort_id
 
         for cid, c in self.open_cohorts[proc_id].items():
             if not c.remainder_closed and not c.pending_activation and pid in c.named_ids:
@@ -610,7 +662,7 @@ class ParticipationState:
         return ready
 
     def _close_cohort(
-        self, proc_id: str, cid: str, *, _enqueue: list[str] | None = None,
+        self, proc_id: str, cid: str, *, _enqueue: list[str] | None = None, unknown_closed_hi: int | None = 0,
     ) -> list[tuple[CohortState, tuple[int, int | None, int | None]]]:
         proc_cohorts = self.open_cohorts[proc_id]
         c_state = proc_cohorts.get(cid)
@@ -620,6 +672,38 @@ class ParticipationState:
         self.status[(proc_id, cid)] = "exited"
         self.open_units[proc_id].discard(cid)
         self.entered.pop((proc_id, cid), None)
+
+        if self.pooled_debits[proc_id]:
+            kept_debits: list[PooledDebit] = []
+            for deb in self.pooled_debits[proc_id]:
+                if cid not in deb.parents:
+                    kept_debits.append(deb)
+                    continue
+                deb.parents.discard(cid)
+                if not deb.parents:
+                    continue
+                if unknown_closed_hi is None or unknown_closed_hi > 0:
+                    deb.lo = 0 if unknown_closed_hi is None else max(0, deb.lo - unknown_closed_hi)
+                    deb.point = None
+                rem_parents = [
+                    proc_cohorts[p_id] for p_id in deb.parents
+                    if p_id in proc_cohorts and not proc_cohorts[p_id].remainder_closed
+                ]
+                if not rem_parents:
+                    continue
+                rem_cap_hi = (
+                    None
+                    if any(p.remaining_bounds()[1] is None for p in rem_parents)
+                    else sum(p.remaining_bounds()[1] or 0 for p in rem_parents)
+                )
+                if rem_cap_hi is not None:
+                    deb.lo = min(deb.lo, rem_cap_hi)
+                    deb.hi = rem_cap_hi if deb.hi is None else min(deb.hi, rem_cap_hi)
+                    if deb.point is not None:
+                        deb.point = min(deb.point, rem_cap_hi)
+                if deb.hi is None or deb.hi > 0:
+                    kept_debits.append(deb)
+            self.pooled_debits[proc_id] = kept_debits
 
         child_cohorts = [dc for dc in proc_cohorts.values() if not dc.remainder_closed and cid in dc.parent_cohort_ids]
         for named_id in c_state.named_ids:
@@ -679,9 +763,13 @@ class ParticipationState:
                 )
                 return
             raw_named = set((count_obj or {}).get("named_ids") or ())
+            confirmed_named = {x for x in raw_named if (proc_id, x) not in self.scope_uncertain}
             already_nda = raw_named & self.nda_singles[proc_id]
             n_an = len(already_nda)
-            n_lo = max(0, (lo or 0) - n_an)
+            gross_lo = max(lo or 0, len(confirmed_named))
+            if hi is not None:
+                gross_lo = min(hi, gross_lo)
+            n_lo = max(0, gross_lo - n_an)
             n_hi = None if hi is None else max(0, hi - n_an)
             n_pt = None if pt is None else max(0, pt - n_an)
             self.nda_cohort_members[proc_id].update(raw_named)
@@ -748,6 +836,7 @@ class ParticipationState:
                 elif role == "bidder":
                     self.event_count_meta[eid] = (1, 1, 1, 1, "exact")
                 self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
+                self.ancestors_at[eid] = frozenset(self.ancestors.get((proc_id, pid), ()))
             return
 
         # Process markers close the target process cleanly.
@@ -757,6 +846,7 @@ class ParticipationState:
                 self.closed_procs.add(target_proc)
                 before = self.live(target_proc)
                 self.uncertain_cohort_hi[target_proc].clear()
+                self.pooled_debits[target_proc].clear()
                 for c_obj in list(self.open_cohorts[target_proc].values()):
                     if not c_obj.remainder_closed:
                         for named_id in c_obj.named_ids:
@@ -835,14 +925,21 @@ class ParticipationState:
                     change, delta = "re-entry", net
                     self._open_cohort(proc_id, pid, btype_raw, pos, net, pend_named, already_live)
                 else:
-                    re_coh = (
-                        self._match_from_cohorts_single(proc_id, pid, btype_raw or "unknown", from_cohorts)
-                        if from_cohorts
-                        else next(
-                            (c for c in self.open_cohorts[proc_id].values() if not c.remainder_closed and not c.pending_activation and pid in c.named_ids),
-                            None,
-                        )
-                    )
+                    if from_cohorts:
+                        re_coh = self._match_from_cohorts_single(proc_id, pid, btype_raw or "unknown", from_cohorts)
+                    else:
+                        re_coh = None
+                        if ev.get("outside_cohorts") is not True:
+                            mem_fc = self._cohort_ancestors(proc_id, pid)
+                            if mem_fc:
+                                cand_coh = self._match_from_cohorts_single(proc_id, pid, btype_raw or "unknown", mem_fc)
+                                if cand_coh is not None and pid not in cand_coh.emerged:
+                                    re_coh = cand_coh
+                        if re_coh is None:
+                            re_coh = next(
+                                (c for c in self.open_cohorts[proc_id].values() if not c.remainder_closed and not c.pending_activation and pid in c.named_ids),
+                                None,
+                            )
                     if re_coh is not None:
                         self._emerge_from_cohort(proc_id, pid, re_coh, pos, exiting=False, ev=ev, row_num=row_num)
                         change, delta = "re-entry (cohort member)", (0, 0, 0)
@@ -957,17 +1054,96 @@ class ParticipationState:
 
             if prior in ("exited", "won"):
                 self._flag("high", "block.duplicate_exit", f"Second exit/signing for {self._who(pid)} (already {prior}) with no re_entered in process {pnum}; not subtracted again.", ev=ev, row_num=row_num)
-            elif prior is None and pool_cohort is None:
-                if not signing:
-                    self._flag("high", "block.exit_no_entry", f"Exit of {self._who(pid)} with no recorded entry and no open cohort it could belong to in process {pnum}; not subtracted.", ev=ev, row_num=row_num)
-                change = "win (no recorded entry)" if signing else "exit (no recorded entry)"
-                self.status[(proc_id, pid)] = "won" if signing else "exited"
-            elif is_cohort and pid in self.open_cohorts[proc_id]:
-                c_state = self.open_cohorts[proc_id][pid]
-                if c_kind == "cohort_remainder":
-                    lo, hi, pt = c_state.remaining_bounds()
+            elif is_cohort and (pid in self.open_cohorts[proc_id] or (prior is None and from_cohorts)):
+                direct_cohort: CohortState | None = self.open_cohorts[proc_id].get(pid)
+                open_parents: list[CohortState] = []
+                if direct_cohort is None:
+                    open_parents = [
+                        self.open_cohorts[proc_id][p_id] for p_id in from_cohorts
+                        if p_id in self.open_cohorts[proc_id] and not self.open_cohorts[proc_id][p_id].remainder_closed
+                    ]
+                    if len(open_parents) == 1:
+                        direct_cohort = open_parents[0]
+
+                if direct_cohort is not None:
+                    c_state = direct_cohort
+                    target_cid = c_state.cohort_id
+                    if c_kind == "cohort_remainder":
+                        lo, hi, pt = c_state.remaining_bounds()
+                        change, cohort_closed = "exit (cohort remainder)", True
+                        pending_activations = self._close_cohort(proc_id, target_cid, unknown_closed_hi=hi)
+                    else:
+                        n_named_ex = len(set((count_obj or {}).get("named_ids") or ()))
+                        if n_named_ex > 0:
+                            if hi is not None and hi < n_named_ex:
+                                self._flag(
+                                    "high", "block.cohort_overcount",
+                                    f"Cohort {self._who(pid)} exit has upper count {hi} smaller than {n_named_ex} named_ids party(ies) in process {pnum}.",
+                                    ev=ev, row_num=row_num,
+                                )
+                            lo, hi, pt = _subtract_named_count(lo, hi, pt, c_kind, n_named_ex)
+                        surv_bounds = ev.get("_survivor_bounds")
+                        if surv_bounds is not None:
+                            s_lo, s_hi, s_pt = surv_bounds
+                            change, cohort_closed = "exit", True
+                            k_em = len(c_state.emerged)
+                            c_state.added = (
+                                k_em + s_lo,
+                                None if s_hi is None else k_em + s_hi,
+                                None if s_pt is None else k_em + s_pt,
+                            )
+                            c_state.partial_exits_lo = c_state.partial_exits_hi = c_state.partial_exits_point = 0
+                            c_state.partial_hi_open = c_state.partial_point_open = False
+                            if not c_state.has_remaining():
+                                pending_activations = self._close_cohort(proc_id, target_cid)
+                        elif len(c_state.emerged) == 0 and (lo, hi, pt) == c_state.added and (lo != hi or pt is None):
+                            change, cohort_closed = "exit (takes back its entry)", True
+                            pending_activations = self._close_cohort(proc_id, target_cid)
+                        else:
+                            change = "exit"
+                            delta = (None if hi is None else -hi, -(lo or 0), None if pt is None else -pt)
+                            if live_before[1] is not None and (lo or 0) > live_before[1]:
+                                self._flag("high", "block.participation_underflow", f"{change} for {self._who(pid)} underflows live count below zero in process {pnum} (before: {live_before}); clamped to 0.", ev=ev, row_num=row_num)
+                            c_state.partial_exits_lo += lo or 0
+                            if hi is None:
+                                c_state.partial_hi_open = True
+                            else:
+                                c_state.partial_exits_hi += hi
+                            if pt is None:
+                                c_state.partial_point_open = True
+                            else:
+                                c_state.partial_exits_point += pt
+                            over_exited = c_state.added[1] is not None and len(c_state.emerged) + c_state.partial_exits_lo > c_state.added[1]
+                            if over_exited:
+                                self._flag("high", "block.cohort_overcount", f"Cohort {self._who(pid)} exits/emergences ({len(c_state.emerged) + c_state.partial_exits_lo}) exceed entered upper bound {c_state.added[1]} in process {pnum}.", ev=ev, row_num=row_num)
+                            if not c_state.has_remaining():
+                                pending_activations = self._close_cohort(proc_id, target_cid)
+                                if not over_exited:
+                                    cohort_closed = True
+                    if pid != target_cid:
+                        self.status[(proc_id, pid)] = "exited"
+                elif not open_parents:
+                    self._flag("high", "block.exit_no_entry", f"Exit of {self._who(pid)} with no recorded entry and no open parent cohort in {from_cohorts} in process {pnum}; not subtracted.", ev=ev, row_num=row_num)
+                    change = "exit (no recorded entry)"
+                    self.status[(proc_id, pid)] = "exited"
+                elif c_kind == "cohort_remainder":
                     change, cohort_closed = "exit (cohort remainder)", True
-                    pending_activations = self._close_cohort(proc_id, pid)
+                    tot_lo = tot_hi = tot_pt = 0
+                    hi_open_r = pt_open_r = False
+                    for p_c in open_parents:
+                        pr_lo, pr_hi, pr_pt = p_c.remaining_bounds()
+                        tot_lo += pr_lo
+                        if pr_hi is None:
+                            hi_open_r = True
+                        else:
+                            tot_hi += pr_hi
+                        if pr_pt is None:
+                            pt_open_r = True
+                        else:
+                            tot_pt += pr_pt
+                        pending_activations.extend(self._close_cohort(proc_id, p_c.cohort_id, unknown_closed_hi=pr_hi))
+                    lo, hi, pt = tot_lo, (None if hi_open_r else tot_hi), (None if pt_open_r else tot_pt)
+                    self.status[(proc_id, pid)] = "exited"
                 else:
                     n_named_ex = len(set((count_obj or {}).get("named_ids") or ()))
                     if n_named_ex > 0:
@@ -978,30 +1154,31 @@ class ParticipationState:
                                 ev=ev, row_num=row_num,
                             )
                         lo, hi, pt = _subtract_named_count(lo, hi, pt, c_kind, n_named_ex)
-                    if len(c_state.emerged) == 0 and (lo, hi, pt) == c_state.added and (lo != hi or pt is None):
-                        change, cohort_closed = "exit (takes back its entry)", True
-                        pending_activations = self._close_cohort(proc_id, pid)
-                    else:
-                        change = "exit"
-                        delta = (None if hi is None else -hi, -(lo or 0), None if pt is None else -pt)
-                        if live_before[1] is not None and (lo or 0) > live_before[1]:
-                            self._flag("high", "block.participation_underflow", f"{change} for {self._who(pid)} underflows live count below zero in process {pnum} (before: {live_before}); clamped to 0.", ev=ev, row_num=row_num)
-                        c_state.partial_exits_lo += lo or 0
-                        if hi is None:
-                            c_state.partial_hi_open = True
-                        else:
-                            c_state.partial_exits_hi += hi
-                        if pt is None:
-                            c_state.partial_point_open = True
-                        else:
-                            c_state.partial_exits_point += pt
-                        over_exited = c_state.added[1] is not None and len(c_state.emerged) + c_state.partial_exits_lo > c_state.added[1]
-                        if over_exited:
-                            self._flag("high", "block.cohort_overcount", f"Cohort {self._who(pid)} exits/emergences ({len(c_state.emerged) + c_state.partial_exits_lo}) exceed entered upper bound {c_state.added[1]} in process {pnum}.", ev=ev, row_num=row_num)
-                        if not c_state.has_remaining():
-                            pending_activations = self._close_cohort(proc_id, pid)
-                            if not over_exited:
-                                cohort_closed = True
+                    sum_cap_hi = (
+                        None
+                        if any(p_c.remaining_bounds()[1] is None for p_c in open_parents)
+                        else sum(p_c.remaining_bounds()[1] or 0 for p_c in open_parents)
+                    )
+                    change, cohort_closed = "exit (from cohorts)", True
+                    if sum_cap_hi is not None and (lo or 0) > sum_cap_hi:
+                        self._flag(
+                            "high", "block.cohort_overcount",
+                            f"Cohort {self._who(pid)} exit ({lo}) exceeds combined remaining capacity ({sum_cap_hi}) of parent cohorts {[p.cohort_id for p in open_parents]} in process {pnum}.",
+                            ev=ev, row_num=row_num,
+                        )
+                    if sum_cap_hi is not None and (lo or 0) >= sum_cap_hi:
+                        for p_c in open_parents:
+                            pending_activations.extend(self._close_cohort(proc_id, p_c.cohort_id, unknown_closed_hi=0))
+                    elif hi is None or hi > 0:
+                        self.pooled_debits[proc_id].append(
+                            PooledDebit(parents={p_c.cohort_id for p_c in open_parents}, lo=lo or 0, hi=hi, point=pt)
+                        )
+                    self.status[(proc_id, pid)] = "exited"
+            elif prior is None and pool_cohort is None:
+                if not signing:
+                    self._flag("high", "block.exit_no_entry", f"Exit of {self._who(pid)} with no recorded entry and no open cohort it could belong to in process {pnum}; not subtracted.", ev=ev, row_num=row_num)
+                change = "win (no recorded entry)" if signing else "exit (no recorded entry)"
+                self.status[(proc_id, pid)] = "won" if signing else "exited"
             else:
                 if pool_cohort is not None and not signing and pid not in pool_cohort.named_ids:
                     self._flag("medium", "participation.exit_from_cohort_pool", f"Exit of {self._who(pid)} with no individual entry (treated as exiting from open cohort pool).", ev=ev, row_num=row_num)
@@ -1065,7 +1242,8 @@ class ParticipationState:
                 if fid in to_ids:
                     continue
                 if fid in self.open_cohorts[proc_id] and not self.open_cohorts[proc_id][fid].remainder_closed:
-                    pending_activations.extend(self._close_cohort(proc_id, fid))
+                    gc_rem_hi = self.open_cohorts[proc_id][fid].remaining_bounds()[1]
+                    pending_activations.extend(self._close_cohort(proc_id, fid, unknown_closed_hi=gc_rem_hi))
                     cohort_closed = True
                 else:
                     self.status[(proc_id, fid)] = "exited"
@@ -1138,6 +1316,7 @@ class ParticipationState:
 
         live_now = self.live(proc_id)
         self.live_at[eid], self.status_at[eid] = live_now, self.status.get((proc_id, pid))
+        self.ancestors_at[eid] = frozenset(self.ancestors.get((proc_id, pid), ()))
         if change:
             self.changed_eids.add(eid)
             self._record_row(ev, row_num, dates, btype_excel=btype_excel, change=change, count_kind=c_kind, counts=(lo, hi, pt), delta=applied_delta, live_now=live_now, exit_meta=extra_exit)
@@ -1168,13 +1347,14 @@ def _is_bid_considered_by_target(
     spell_end: int,
     next_open_ev: dict[str, Any] | None = None,
     ext_late_deadlines: list[tuple[int, str | None, dt.date | None]] = (),
+    party_by_id: dict[str, dict[str, Any]] | None = None,
+    ancestors_of_pid: set[str] | frozenset[str] = frozenset(),
 ) -> bool:
-    """Return True iff non-``uninvited`` bid at ``bid_idx`` was considered by the target."""
+    """Return True iff the bid at ``bid_idx`` was considered by the target."""
     bid_ev = events[bid_idx]
-    if bid_ev.get("uninvited") is True:
-        return False
+    is_uninv = bid_ev.get("uninvited") is True
     bid_sort, bid_rid = ev_sort_dates[bid_idx], bid_ev.get("round_id")
-    affirmative = explicit_drop = False
+    affirmative = explicit_drop = rival_locked = False
     scan_end = min(len(events), max(window_end, spell_end + 1))
 
     for j in range(bid_idx + 1, scan_end):
@@ -1182,60 +1362,93 @@ def _is_bid_considered_by_target(
         if other.get("process_id") != proc_id:
             continue
         et, opid = other.get("event_type"), other.get("party_id")
-        if opid == pid and et == "other_material_event" and other.get("material_kind") == "admission_refused":
-            return False
-        if (j <= window_end and opid == pid and et == "merger_agreement_signed") or (
-            j < window_end
-            and (
-                (et == "differential_info" and pid in (other.get("recipient_party_ids") or ()))
-                or (
-                    opid == pid
-                    and (
-                        et in {"stage_admission", "contact", "target_interest", "deadline_revised", "deadline_set"}
-                        or (et in spec.WHOLE_BID_EVENT_TYPES and other.get("uninvited") is not True)
-                        or (et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"})
-                        or (et == "other_material_event" and other.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"})
+        if (
+            et == "exclusivity_changed"
+            and other.get("exclusivity_action") == "granted"
+            and opid not in (spec.TARGET_PARTY_ID, pid)
+            and not ((party_by_id or {}).get(opid, {}).get("role") == "cohort" and opid in ancestors_of_pid)
+        ):
+            rival_locked = True
+            continue
+        if not rival_locked:
+            if opid == pid and et == "other_material_event" and other.get("material_kind") == "admission_refused":
+                return False
+            if (j <= window_end and opid == pid and et == "merger_agreement_signed") or (
+                j < window_end
+                and (
+                    (et == "differential_info" and pid in (other.get("recipient_party_ids") or ()))
+                    or (
+                        opid == pid
+                        and (
+                            et in {"stage_admission", "contact", "target_interest", "deadline_revised", "deadline_set"}
+                            or (et in spec.WHOLE_BID_EVENT_TYPES and other.get("uninvited") is not True)
+                            or (et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"})
+                            or (et == "other_material_event" and other.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"})
+                        )
                     )
                 )
-            )
+            ):
+                affirmative = True
+                break
+        if (
+            opid == pid
+            and et == "dropped_by_target"
+            and (other.get("inferred") is not True or other.get("_superseded_explicit_drop") is True)
+            and (not is_uninv or j < window_end)
         ):
-            affirmative = True
-            break
-        if opid == pid and et == "dropped_by_target" and other.get("inferred") is not True:
             explicit_drop = True
             break
         if opid == pid and (et in spec.EXIT_EVENT_TYPES or et == "re_entered"):
+            if et in spec.EXIT_EVENT_TYPES and isinstance(other.get("count"), dict) and other["count"].get("kind") != "cohort_remainder" and j < spell_end:
+                continue
             break
 
-    if affirmative or explicit_drop or (next_open_ev is not None and pid in (next_open_ev.get("invited_ids") or ())):
+    next_inv = set((next_open_ev or {}).get("invited_ids") or ())
+    next_excl = set((next_open_ev or {}).get("excluded_ids") or ())
+    if affirmative or explicit_drop or (not rival_locked and pid in next_inv and pid not in next_excl):
         return True
-    for dl_idx, dl_rid, llbd in ext_late_deadlines:
-        if dl_idx >= bid_idx:
-            break
-        if (llbd is not None and bid_sort is not None and llbd >= bid_sort) or (llbd is None and dl_rid is not None and dl_rid == bid_rid):
-            return True
+    if not is_uninv:
+        for dl_idx, dl_rid, llbd in ext_late_deadlines:
+            if dl_idx >= bid_idx:
+                break
+            if (llbd is not None and bid_sort is not None and llbd >= bid_sort) or (llbd is None and dl_rid is not None and dl_rid == bid_rid):
+                return True
     return False
 
 
-def _bid_considered_for(events: list[dict[str, Any]], ev_sort_dates: list[dt.date | None], bid_idx: int, pid: str, **kwargs: Any) -> bool:
+def _bid_considered_for(
+    events: list[dict[str, Any]],
+    ev_sort_dates: list[dt.date | None],
+    bid_idx: int,
+    pid: str,
+    *,
+    ancestors_fn: Callable[[str], set[str] | frozenset[str]] | None = None,
+    **kwargs: Any,
+) -> bool:
     bidder = events[bid_idx]["party_id"]
     ids = [bidder] if (bidder == pid or not _bid_names(events[bid_idx], pid)) else [bidder, pid]
-    return any(_is_bid_considered_by_target(events, ev_sort_dates, bid_idx, pid=x, **kwargs) for x in ids)
+    return any(
+        _is_bid_considered_by_target(
+            events, ev_sort_dates, bid_idx, pid=x,
+            ancestors_of_pid=ancestors_fn(x) if ancestors_fn is not None else frozenset(),
+            **kwargs,
+        )
+        for x in ids
+    )
 
 
 def _partial_cohort_non_submitters(rem: tuple[int, int | None, int | None], sub: tuple[int, int | None, int | None]) -> dict[str, Any] | None:
     rem_lo, rem_hi, _ = rem
     sub_lo, sub_hi, _ = sub
-    if sub_hi is None:
+    if sub_hi is None or (rem_hi is not None and rem_hi <= sub_hi):
         return None
-    if rem_hi is not None and rem_lo == rem_hi and sub_lo == sub_hi:
-        return {"kind": "exact", "n": rem_lo - sub_lo} if rem_lo > sub_lo else None
-    if rem_hi is not None and rem_lo > sub_hi:
-        n_lo, n_hi = rem_lo - sub_hi, rem_hi - sub_lo
-        return {"kind": "exact", "n": n_lo} if n_lo == n_hi else {"kind": "range", "lo": n_lo, "hi": n_hi}
-    if rem_hi is None and rem_lo > sub_hi:
-        return {"kind": "at_least", "n": rem_lo - sub_hi}
-    return None
+    ex_lo = max(0, rem_lo - sub_hi)
+    ex_hi = None if rem_hi is None else max(0, rem_hi - sub_lo)
+    if ex_hi is not None:
+        if ex_hi == 0:
+            return None
+        return {"kind": "exact", "n": ex_lo} if ex_lo == ex_hi else {"kind": "range", "lo": ex_lo, "hi": ex_hi}
+    return {"kind": "at_least", "n": ex_lo}
 
 
 def _subtract_same_date_exits(
@@ -1285,10 +1498,12 @@ def synthesize_exits(
     scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]], dict[str, str]]:
     """Stage 1: single chronological walk driving ``ParticipationState`` inline."""
-    ev_sort_dates = [d[0] for d in spec.resolve_events_dates(events)]
+    ev_dates_all = spec.resolve_events_dates(events)
+    ev_sort_dates = [d[0] for d in ev_dates_all]
     events_by_proc: dict[str, list[int]] = defaultdict(list)
     proc_term_idx: dict[str, int] = {}
     ext_late_deadlines: dict[str, list[tuple[int, str | None, dt.date | None]]] = defaultdict(list)
+    spell_start_idx: dict[tuple[str, str], int] = {}
 
     for idx, ev in enumerate(events):
         p_id, et = ev["process_id"], ev["event_type"]
@@ -1316,7 +1531,11 @@ def synthesize_exits(
     unified: list[dict[str, Any]] = []
     auto_seq = 0
 
-    def _emit_and_apply(ev_item: dict[str, Any]) -> None:
+    def _emit_and_apply(
+        ev_item: dict[str, Any],
+        *,
+        resolved_dates: tuple[dt.date | None, dt.date | None, dt.date | None] | None = None,
+    ) -> None:
         nonlocal auto_seq
         if ev_item.get("_synthetic") and not ev_item.get("id"):
             auto_seq += 1
@@ -1328,7 +1547,7 @@ def synthesize_exits(
             if sup_eid:
                 superseded_eid_map[sup_eid] = ev_item["id"]
         unified.append(ev_item)
-        state.apply(ev_item, len(unified) - 1, unified, record=False)
+        state.apply(ev_item, len(unified) - 1, unified, record=False, resolved_dates=resolved_dates)
 
     def _next_round_or_end(proc_id: str, after_idx: int, hard_end: int) -> tuple[int, dict[str, Any] | None]:
         limit = min(hard_end, proc_term_idx.get(proc_id, len(events)))
@@ -1383,10 +1602,13 @@ def synthesize_exits(
 
     def _submitted_single_on_or_before(proc_id: str, pid: str, rid: str, cut_idx: int, cut_sort: dt.date | None, end_idx: int) -> bool:
         unit_anc = state.ancestors_of(proc_id, pid)
+        pid_start = spell_start_idx.get((proc_id, pid), 0)
         for j in events_by_proc[proc_id]:
             if j >= end_idx:
                 break
             ev_j = events[j]
+            if j < max(pid_start, spell_start_idx.get((proc_id, ev_j["party_id"]), 0)):
+                continue
             if ev_j.get("round_id") != rid or ev_j["event_type"] not in spec.WHOLE_BID_EVENT_TYPES:
                 continue
             ev_j_sort = ev_sort_dates[j]
@@ -1411,7 +1633,12 @@ def synthesize_exits(
             elif not _bid_names(ev_j, pid):
                 continue
             bid_win_end, bid_next_open = _next_round_or_end(proc_id, j, end_idx)
-            if _bid_considered_for(events, ev_sort_dates, j, pid, proc_id=proc_id, window_end=bid_win_end, spell_end=end_idx, next_open_ev=bid_next_open, ext_late_deadlines=ext_dls):
+            if _bid_considered_for(
+                events, ev_sort_dates, j, pid,
+                ancestors_fn=lambda x: state.ancestors_of(proc_id, x),
+                proc_id=proc_id, window_end=bid_win_end, spell_end=end_idx,
+                next_open_ev=bid_next_open, ext_late_deadlines=ext_dls, party_by_id=party_by_id,
+            ):
                 return ev_j
         return None
 
@@ -1455,6 +1682,8 @@ def synthesize_exits(
             synth["_superseded_ai_idx"] = ai_idx
             if not ai_ev.get("inferred"):
                 synth["_superseded_explicit"] = True
+                if ai_ev.get("event_type") == "dropped_by_target":
+                    synth["_superseded_explicit_drop"] = True
         if exit_rid is not None:
             synth["round_id"] = exit_rid
         else:
@@ -1478,7 +1707,12 @@ def synthesize_exits(
             if et_j in {"stage_admission", "contact", "target_interest"} and (p_j == pid or in_fc):
                 return True, None
             if et_j in spec.WHOLE_BID_EVENT_TYPES and (_bid_names(ev_j, pid) or in_fc):
-                if _bid_considered_for(events, ev_sort_dates, j, pid, proc_id=proc_id, window_end=win_end, spell_end=eff_end, next_open_ev=next_open_ev, ext_late_deadlines=ext_dls):
+                if _bid_considered_for(
+                    events, ev_sort_dates, j, pid,
+                    ancestors_fn=lambda x: state.ancestors_of(proc_id, x),
+                    proc_id=proc_id, window_end=win_end, spell_end=eff_end,
+                    next_open_ev=next_open_ev, ext_late_deadlines=ext_dls, party_by_id=party_by_id,
+                ):
                     return True, None
         opt_a = _option_a_later_bid(proc_id, pid, is_cohort=is_cohort, t_idx=t_idx, end_idx=eff_end, is_p1=True)
         return (True, opt_a) if opt_a is not None else (False, None)
@@ -1493,7 +1727,9 @@ def synthesize_exits(
             return True, None, late_anchor_idx, late_trigger
         if next_open_ev is not None:
             next_inv = set(next_open_ev.get("invited_ids") or ())
-            if pid in next_inv or bool(state.ancestors_of(proc_id, pid) & next_inv):
+            next_excl = set(next_open_ev.get("excluded_ids") or ())
+            p_anc = state.ancestors_of(proc_id, pid)
+            if pid not in next_excl and (pid in next_inv or (bool(p_anc & next_inv) and not bool(p_anc & next_excl))):
                 return True, None, late_anchor_idx, late_trigger
 
         c_state = state.open_cohorts[proc_id].get(pid) if is_cohort else None
@@ -1506,7 +1742,12 @@ def synthesize_exits(
                 if et_j == "stage_admission" and p_j == pid:
                     return True, None, late_anchor_idx, late_trigger
                 if et_j in spec.WHOLE_BID_EVENT_TYPES and p_j == pid:
-                    if _is_bid_considered_by_target(events, ev_sort_dates, j, proc_id=proc_id, pid=pid, window_end=win_end, spell_end=eff_end, next_open_ev=next_open_ev, ext_late_deadlines=ext_dls):
+                    if _is_bid_considered_by_target(
+                        events, ev_sort_dates, j, proc_id=proc_id, pid=pid,
+                        window_end=win_end, spell_end=eff_end, next_open_ev=next_open_ev,
+                        ext_late_deadlines=ext_dls, party_by_id=party_by_id,
+                        ancestors_of_pid=state.ancestors_of(proc_id, pid),
+                    ):
                         return True, None, late_anchor_idx, late_trigger
                 if (
                     et_j in spec.WHOLE_BID_EVENT_TYPES
@@ -1517,7 +1758,12 @@ def synthesize_exits(
                     late_anchor_idx, late_trigger = j, ev_j
             else:
                 if et_j in spec.WHOLE_BID_EVENT_TYPES and _bid_names(ev_j, pid):
-                    if _bid_considered_for(events, ev_sort_dates, j, pid, proc_id=proc_id, window_end=win_end, spell_end=eff_end, next_open_ev=next_open_ev, ext_late_deadlines=ext_dls):
+                    if _bid_considered_for(
+                        events, ev_sort_dates, j, pid,
+                        ancestors_fn=lambda x: state.ancestors_of(proc_id, x),
+                        proc_id=proc_id, window_end=win_end, spell_end=eff_end,
+                        next_open_ev=next_open_ev, ext_late_deadlines=ext_dls, party_by_id=party_by_id,
+                    ):
                         return True, None, late_anchor_idx, late_trigger
                 if p_j == pid and (
                     et_j in {"stage_admission", "deadline_revised", "deadline_set"}
@@ -1598,13 +1844,19 @@ def synthesize_exits(
             open_idx, open_ev = found if found else (idx, None)
             if open_ev is not None:
                 excl = set(open_ev.get("excluded_ids") or ())
-                if pid in excl or bool(state.ancestors_of(proc_id, pid) & excl):
+                inv = set(open_ev.get("invited_ids") or ())
+                p_anc = state.ancestors_of(proc_id, pid)
+                if pid in excl:
                     return False
-                if basis == "not_invited":
-                    inv = set(open_ev.get("invited_ids") or ())
-                    if inv and (pid in inv or bool(state.ancestors_of(proc_id, pid) & inv)):
+                if pid in inv:
+                    if basis == "not_invited":
                         undo_records.append((open_idx, "not_invited", {"proc_id": proc_id, "party_id": pid, "trigger": open_ev}))
                         return True
+                elif bool(p_anc & excl):
+                    return False
+                elif basis == "not_invited" and inv and bool(p_anc & inv):
+                    undo_records.append((open_idx, "not_invited", {"proc_id": proc_id, "party_id": pid, "trigger": open_ev}))
+                    return True
             undone, opt_a = _p1_undone(proc_id, pid, is_cohort, idx, eff_end)
             if undone:
                 undo_records.append((open_idx, "not_invited", {"proc_id": proc_id, "party_id": pid, "trigger": open_ev or ev, **({"option_a_bid": opt_a} if opt_a else {})}))
@@ -1629,28 +1881,71 @@ def synthesize_exits(
                     checked_p5.add(u)
                     if _find_spell_end(proc_id, u, idx, u_is_cohort)[1] is not None:
                         continue
-                    _emit_and_apply(_make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="not_selected_at_signing", basis="open_at_signing", trig_ev=ev, exit_rid=ev.get("round_id"), exit_stage=ev.get("stage")))
+                    _emit_and_apply(
+                        _make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="not_selected_at_signing", basis="open_at_signing", trig_ev=ev, exit_rid=ev.get("round_id"), exit_stage=ev.get("stage")),
+                        resolved_dates=ev_dates_all[idx],
+                    )
                     emitted = True
                 if not emitted:
                     break
 
         # 2. Check AI-written inferred exit against never-left undo & lockout before applying
-        if ev.get("inferred") is True and et in _AI_BOILERPLATE_EXIT_TYPES and _check_ai_inferred_exit_undo(idx, ev):
+        if ev.get("inferred") is True and not ev.get("_synthetic") and et in _AI_BOILERPLATE_EXIT_TYPES and _check_ai_inferred_exit_undo(idx, ev):
             superseded_ai_indices.add(idx)
             continue
 
         # 3. Emit & apply the current event inline
-        _emit_and_apply(ev)
+        _emit_and_apply(ev, resolved_dates=ev_dates_all[idx])
+        if et == "re_entered":
+            spell_start_idx[(proc_id, ev["party_id"])] = idx
+
+        # 3b. A10: Expand named_ids on gross cohort exits into individual exits if not already exited / same-day
+        if (
+            et in spec.EXIT_EVENT_TYPES
+            and party_by_id.get(ev["party_id"], {}).get("role") == "cohort"
+            and isinstance(ev.get("count"), dict)
+            and ev["count"].get("named_ids")
+        ):
+            for x in sorted(set(ev["count"]["named_ids"])):
+                if state.status.get((proc_id, x)) in ("exited", "won"):
+                    continue
+                has_same_day_indiv = any(
+                    events[k]["party_id"] == x and events[k]["event_type"] in spec.EXIT_EVENT_TYPES and ev_sort_dates[k] == t_sort
+                    for k in events_by_proc[proc_id] if k != idx
+                )
+                if has_same_day_indiv:
+                    continue
+                synth_x: dict[str, Any] = {
+                    "id": "", "process_id": proc_id, "party_id": x, "event_type": et,
+                    "exit_reason": str(ev.get("exit_reason") or "not_stated"),
+                    "quote": ev["quote"], "page": ev["page"],
+                    "note": f"Auto-expanded individual exit from cohort exit {ev['id']} ({party_names.get(ev['party_id'], ev['party_id'])}).",
+                    "_synthetic": True, "_exit_source": "layer3_auto", "_source_event_id": ev["id"],
+                }
+                if ev.get("inferred") is True:
+                    synth_x["inferred"] = True
+                if ev.get("inferred_basis"):
+                    synth_x["inferred_basis"] = ev["inferred_basis"]
+                if ev.get("round_id") is not None:
+                    synth_x["round_id"] = ev["round_id"]
+                else:
+                    synth_x["stage"] = ev.get("stage") or "pre"
+                for df in ("date", "when", "date_from", "date_to"):
+                    if df in ev:
+                        synth_x[df] = ev[df]
+                if state.status.get((proc_id, x)) is None and ev.get("from_cohorts"):
+                    synth_x["from_cohorts"] = list(ev["from_cohorts"])
+                _emit_and_apply(synth_x, resolved_dates=ev_dates_all[idx])
 
         # 4. Drain deferred_after exits anchored on idx (guarded by state.is_live())
         if idx in deferred_after:
             for _, d_proc, d_pid, d_synth in sorted(deferred_after.pop(idx), key=lambda x: (x[0], x[2])):
                 if state.is_live(d_proc, d_pid):
-                    _emit_and_apply(d_synth)
+                    _emit_and_apply(d_synth, resolved_dates=ev_dates_all[idx])
 
         # 5. AFTER-triggers: P1 round_opened, P2 exclusivity_changed(granted), P3/P4 deadline
-        if et == "round_opened" and ev.get("invited_ids"):
-            invited = set(ev["invited_ids"])
+        if et == "round_opened" and (ev.get("invited_ids") or ev.get("excluded_ids")):
+            invited = set(ev.get("invited_ids") or ())
             explicit_excl = set(ev.get("excluded_ids") or ())
             rnum = int(round_by_id.get(ev.get("round_id", ""), {}).get("round_num", 1))
             exit_rid, exit_stage = _prev_round_for_opening(proc_id, rnum, rounds_by_proc_num)
@@ -1661,7 +1956,18 @@ def synthesize_exits(
                     if u in checked_p1:
                         continue
                     checked_p1.add(u)
-                    if u in invited or bool(state.ancestors_of(proc_id, u) & invited):
+                    u_anc = state.ancestors_of(proc_id, u)
+                    if u in explicit_excl:
+                        is_excluded_explicit = True
+                    elif u in invited:
+                        continue
+                    elif bool(u_anc & explicit_excl):
+                        is_excluded_explicit = True
+                    elif bool(u_anc & invited):
+                        continue
+                    elif invited:
+                        is_excluded_explicit = False
+                    else:
                         continue
                     spell_end, ai_info = _find_spell_end(proc_id, u, idx, u_is_cohort)
                     if ai_info is not None:
@@ -1674,8 +1980,12 @@ def synthesize_exits(
                         for k in events_by_proc[proc_id] if idx < k < proc_term_idx.get(proc_id, len(events))
                     ):
                         continue
-                    eff_end = _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0] if (ai_info and ai_info[1].get("inferred") is True) else spell_end
-                    if not ((u in explicit_excl) or bool(state.ancestors_of(proc_id, u) & explicit_excl)):
+                    eff_end = (
+                        _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0]
+                        if (ai_info and ai_info[1].get("inferred") is True and not ai_info[1].get("_superseded_explicit"))
+                        else spell_end
+                    )
+                    if not is_excluded_explicit:
                         undone, opt_a = _p1_undone(proc_id, u, u_is_cohort, idx, eff_end)
                         if undone:
                             undo_records.append((idx, "not_invited", {"proc_id": proc_id, "party_id": u, "trigger": ev, **({"option_a_bid": opt_a} if opt_a else {})}))
@@ -1697,7 +2007,7 @@ def synthesize_exits(
                     if defer_idx is not None:
                         deferred_after[defer_idx].append((1, proc_id, u, synth))
                     else:
-                        _emit_and_apply(synth)
+                        _emit_and_apply(synth, resolved_dates=ev_dates_all[idx])
                         emitted = True
                 if not emitted:
                     break
@@ -1720,7 +2030,10 @@ def synthesize_exits(
                         ai_sort = ev_sort_dates[ai_idx_2]
                         if (t_sort is not None and ai_sort is not None and t_sort > ai_sort) or (t_sort == ai_sort and ai_ev["event_type"] == "dropped_by_target"):
                             continue
-                    _emit_and_apply(_make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="dropped_by_target", basis="rival_exclusivity", trig_ev=ev, exit_rid=ev.get("round_id"), exit_stage=ev.get("stage"), ai_exit_info=ai_info))
+                    _emit_and_apply(
+                        _make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="dropped_by_target", basis="rival_exclusivity", trig_ev=ev, exit_rid=ev.get("round_id"), exit_stage=ev.get("stage"), ai_exit_info=ai_info),
+                        resolved_dates=ev_dates_all[idx],
+                    )
                     emitted = True
                 if not emitted:
                     break
@@ -1739,9 +2052,13 @@ def synthesize_exits(
                         ai_idx_3, ai_ev = ai_info
                         if not ai_ev.get("inferred") or ai_ev.get("_superseded_explicit"):
                             continue
-                        if t_sort == ev_sort_dates[ai_idx_3] and ai_ev["event_type"] == "did_not_submit":
+                        if t_sort == ev_sort_dates[ai_idx_3] and ai_ev["event_type"] in {"did_not_submit", "dropped_by_target"}:
                             continue
-                    eff_end = _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0] if (ai_info and ai_info[1].get("inferred") is True) else spell_end
+                    eff_end = (
+                        _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0]
+                        if (ai_info and ai_info[1].get("inferred") is True and not ai_info[1].get("_superseded_explicit"))
+                        else spell_end
+                    )
                     if not u_is_cohort:
                         if _submitted_single_on_or_before(proc_id, u, rid, idx, t_sort, spell_end):
                             continue
@@ -1750,7 +2067,10 @@ def synthesize_exits(
                         win_end_c, next_open_c = _next_round_or_end(proc_id, idx, eff_end)
                         own_bids: list[tuple[int, dict[str, Any]]] = []
                         anc_submitted = False
+                        u_spell_start = spell_start_idx.get((proc_id, u), 0)
                         for j in events_by_proc[proc_id]:
+                            if j < u_spell_start:
+                                continue
                             if j >= spell_end:
                                 break
                             ev_j = events[j]
@@ -1765,6 +2085,7 @@ def synthesize_exits(
                                         events, ev_sort_dates, j, proc_id=proc_id, pid=u,
                                         window_end=win_end_c, spell_end=eff_end, next_open_ev=next_open_c,
                                         ext_late_deadlines=ext_late_deadlines[proc_id],
+                                        party_by_id=party_by_id, ancestors_of_pid=unit_anc,
                                     )
                                 ):
                                     own_bids.append((j, ev_j))
@@ -1796,23 +2117,46 @@ def synthesize_exits(
                             is_late_partial = last_bid_idx > idx
                             anchor_k = last_bid_idx if is_late_partial else idx
                             anchor_ev = last_bid_ev if is_late_partial else ev
+                            anchor_date = ev_sort_dates[anchor_k]
+                            if any(
+                                events[k]["party_id"] == u
+                                and events[k]["event_type"] == "did_not_submit"
+                                and events[k].get("inferred_basis") == "cohort_non_submitter"
+                                and events[k].get("round_id") == rid
+                                and ev_sort_dates[k] == anchor_date
+                                for k in events_by_proc[proc_id]
+                                if k < win_end_c
+                            ):
+                                continue
                             rem_adj = _subtract_same_date_exits(
                                 state.open_cohorts[proc_id][u].remaining_bounds(),
                                 events, ev_sort_dates, events_by_proc[proc_id],
-                                after_idx=anchor_k, end_idx=win_end_c, pid=u, target_date=ev_sort_dates[anchor_k],
+                                after_idx=anchor_k, end_idx=win_end_c, pid=u, target_date=anchor_date,
                             )
-                            partial_cnt = _partial_cohort_non_submitters(rem_adj, (sub_lo, None if hi_open else sub_hi, None if pt_open else sub_pt))
+                            r_lo_eff, r_hi_eff, r_pt_eff = rem_adj
+                            for deb in state.pooled_debits[proc_id]:
+                                if u in deb.parents:
+                                    r_lo_eff = 0 if deb.hi is None else max(0, r_lo_eff - deb.hi)
+                                    r_pt_eff = None if (r_pt_eff is None or deb.point is None) else max(0, r_pt_eff - deb.point)
+                            rem_eff = (r_lo_eff, r_hi_eff, r_pt_eff)
+                            sub_hi_eff = None if hi_open else sub_hi
+                            sub_pt_eff = None if pt_open else sub_pt
+                            partial_cnt = _partial_cohort_non_submitters(rem_eff, (sub_lo, sub_hi_eff, sub_pt_eff))
                             if partial_cnt is None:
                                 continue
+                            s_lo = sub_lo
+                            s_hi = sub_hi_eff if r_hi_eff is None else (min(r_hi_eff, sub_hi_eff) if sub_hi_eff is not None else r_hi_eff)
+                            s_pt = s_lo if (s_hi is not None and s_lo == s_hi) else sub_pt_eff
                             synth_part = _make_synth(
                                 proc_id=proc_id, pid=u, is_cohort=True, exit_et="did_not_submit",
                                 basis="cohort_non_submitter", trig_ev=anchor_ev, exit_rid=rid, exit_stage=None,
                                 count_override=partial_cnt,
                             )
+                            synth_part["_survivor_bounds"] = (s_lo, s_hi, s_pt)
                             if is_late_partial:
                                 deferred_after[anchor_k].append((1, proc_id, u, synth_part))
                             else:
-                                _emit_and_apply(synth_part)
+                                _emit_and_apply(synth_part, resolved_dates=ev_dates_all[idx])
                                 emitted = True
                             continue
 
@@ -1839,11 +2183,14 @@ def synthesize_exits(
                         anchor_k = max(late_anchor_idx, same_day_defer or idx)
                         use_trig = late_trig if late_anchor_idx >= (same_day_defer or idx) else ev
                         use_sort = ev_sort_dates[late_anchor_idx] if late_anchor_idx >= (same_day_defer or idx) else t_sort
-                        if ai_info is not None and use_sort == ev_sort_dates[ai_info[0]] and ai_info[1]["event_type"] == "did_not_submit":
+                        if ai_info is not None and use_sort == ev_sort_dates[ai_info[0]] and ai_info[1]["event_type"] in {"did_not_submit", "dropped_by_target"}:
                             continue
                         deferred_after[anchor_k].append((1, proc_id, u, _make_synth(proc_id=proc_id, pid=u, is_cohort=True, exit_et="did_not_submit", basis="cohort_non_submitter", trig_ev=use_trig, exit_rid=rid, exit_stage=None, ai_exit_info=ai_info)))
                     else:
-                        _emit_and_apply(_make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="did_not_submit", basis="cohort_non_submitter" if u_is_cohort else "missed_deadline", trig_ev=ev, exit_rid=rid, exit_stage=None, ai_exit_info=ai_info))
+                        _emit_and_apply(
+                            _make_synth(proc_id=proc_id, pid=u, is_cohort=u_is_cohort, exit_et="did_not_submit", basis="cohort_non_submitter" if u_is_cohort else "missed_deadline", trig_ev=ev, exit_rid=rid, exit_stage=None, ai_exit_info=ai_info),
+                            resolved_dates=ev_dates_all[idx],
+                        )
                         emitted = True
                 if not emitted:
                     break
@@ -1927,7 +2274,7 @@ def derive_participation(
         participation=state.participation, live_at=state.live_at, status_at=state.status_at,
         changed_eids=state.changed_eids, event_count_meta=state.event_count_meta, event_exit_meta=state.event_exit_meta,
         openings=state.openings, opening_reentries=state.opening_reentries,
-        member_of_cohort=state.member_of_cohort, ancestors=state.ancestors,
+        member_of_cohort=state.member_of_cohort, ancestors=state.ancestors, ancestors_at=state.ancestors_at,
         nda_singles=dict(state.nda_singles), nda_cohorts={k: dict(v) for k, v in state.nda_cohorts.items()},
         uncertain_nda_singles=dict(state.uncertain_nda_singles),
         uncertain_nda_cohorts={k: dict(v) for k, v in state.uncertain_nda_cohorts.items()},
