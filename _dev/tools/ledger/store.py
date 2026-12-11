@@ -24,7 +24,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from . import derive, spec, validate
+from . import bids, derive, participation, spec, tables, validate
 from .derive import DerivedDeal
 from .spec import REPO_ROOT, ensure_safe_output_path
 
@@ -670,10 +670,15 @@ def _code_identity() -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         commit = None
 
+    ledger_dir = Path(__file__).resolve().parent
     return {
         "git_commit": commit,
         "spec_sha256": _sha256_file(Path(spec.__file__).resolve()),
+        "normalize_sha256": _sha256_file(ledger_dir / "normalize.py"),
         "validate_sha256": _sha256_file(Path(validate.__file__).resolve()),
+        "participation_sha256": _sha256_file(Path(participation.__file__).resolve()),
+        "bids_sha256": _sha256_file(Path(bids.__file__).resolve()),
+        "tables_sha256": _sha256_file(Path(tables.__file__).resolve()),
         "derive_sha256": _sha256_file(Path(derive.__file__).resolve()),
         "store_sha256": _sha256_file(Path(__file__).resolve()),
     }

@@ -22,6 +22,7 @@ from typing import Any
 from bs4 import BeautifulSoup
 
 from . import spec
+from .normalize import normalize
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +254,7 @@ class LedgerValidator:
         input_path: str | None = None,
         filing_path: str | None = None,
     ) -> None:
-        self.data = data
+        self.data = normalize(data)
         self.filing_texts = filing_texts
         self.input_path = input_path
         self.filing_path = filing_path
@@ -305,7 +306,8 @@ class LedgerValidator:
             self.err("schema.type", path, f"Expected non-empty string for {label}; got {type(value).__name__}.", event_id=event_id)
             return False
         if not value.strip():
-            return False  # already reported by _check_sparsity
+            self.err("schema.type", path, f"Expected non-empty string for {label}; got blank string.", event_id=event_id)
+            return False
         if pattern is not None and not pattern.fullmatch(value):
             self.err("schema.pattern", path, f"Invalid {label} {value!r}; expected pattern {pattern.pattern!r}.", event_id=event_id)
             return False
@@ -316,7 +318,8 @@ class LedgerValidator:
             self.err("date.invalid", path, f"Expected ISO date string YYYY-MM-DD; got {type(value).__name__}.", event_id=event_id)
             return None
         if not value.strip():
-            return None  # already reported by _check_sparsity
+            self.err("date.invalid", path, "Expected ISO date string YYYY-MM-DD; got blank string.", event_id=event_id)
+            return None
         parsed = spec.parse_iso_date(value)
         if parsed is None:
             self.err("date.invalid", path, f"Invalid calendar ISO date {value!r}; expected YYYY-MM-DD.", event_id=event_id)
@@ -330,6 +333,7 @@ class LedgerValidator:
             self.err("schema.type", path, f"Expected string enum for {label}; got {type(value).__name__}.", event_id=event_id)
             return False
         if not value.strip():
+            self.err("schema.enum", path, f"Blank value for {label}; expected one of {list(allowed)}.", event_id=event_id)
             return False
         if value not in allowed:
             self.err(
@@ -344,9 +348,9 @@ class LedgerValidator:
     def _check_true_flag(self, value: Any, path: str, *, event_id: str | None = None) -> bool:
         if value is not True:
             self.err(
-                "sparsity.false_boolean",
+                "schema.type",
                 path,
-                f"Sparse boolean must be true when present (omit when false); got {value!r}.",
+                f"Expected boolean true when present; got {value!r}.",
                 event_id=event_id,
             )
             return False
@@ -377,33 +381,7 @@ class LedgerValidator:
                     result.append(item)
         return result
 
-    # ---- Step 1: Recursive strict sparsity check ----
-    def _check_sparsity(self, node: Any, path: str) -> None:
-        if node is None:
-            self.err("sparsity.null_value", path, "Null values are forbidden; omit absent fields.")
-            return
-        if isinstance(node, str):
-            if not node.strip():
-                self.err("sparsity.empty_string", path, "Empty or whitespace-only strings are forbidden; omit absent fields.")
-            return
-        if isinstance(node, list):
-            if len(node) == 0 and path != "questions":
-                self.err(
-                    "sparsity.empty_array",
-                    path,
-                    "Empty arrays are forbidden everywhere except top-level 'questions'; omit empty arrays.",
-                )
-            for idx, item in enumerate(node):
-                self._check_sparsity(item, f"{path}[{idx}]")
-            return
-        if isinstance(node, dict):
-            if len(node) == 0:
-                self.err("sparsity.empty_object", path, "Empty objects are forbidden; omit absent objects.")
-            for key, val in node.items():
-                child_path = key if path == "$" else f"{path}.{key}"
-                self._check_sparsity(val, child_path)
-
-    # ---- Step 2: Table validators ----
+    # ---- Step 1: Table validators ----
     def _check_deal(self, deal: Any) -> dt.date | None:
         if not isinstance(deal, dict):
             self.err("schema.type", "deal", f"Expected object for 'deal'; got {type(deal).__name__}.")
@@ -455,14 +433,10 @@ class LedgerValidator:
             self.warn("date.announced_after_filing", "deal.announced_date", f"announced_date ({announced_date}) is after filing_date ({filing_date}).")
 
         if "currency" in deal:
-            if self._check_nonempty_str(deal["currency"], "deal.currency", pattern=spec.CURRENCY_RE, label="currency"):
-                if deal["currency"] == spec.DEFAULT_CURRENCY:
-                    self.warn("sparsity.redundant_default", "deal.currency", "Omit deal.currency when it is default 'USD'.")
+            self._check_nonempty_str(deal["currency"], "deal.currency", pattern=spec.CURRENCY_RE, label="currency")
 
         if "price_unit" in deal:
-            if self._check_enum(deal["price_unit"], spec.PRICE_UNITS, "deal.price_unit", label="price_unit"):
-                if deal["price_unit"] == spec.DEFAULT_PRICE_UNIT:
-                    self.warn("sparsity.redundant_default", "deal.price_unit", "Omit deal.price_unit when it is default 'per_share'.")
+            self._check_enum(deal["price_unit"], spec.PRICE_UNITS, "deal.price_unit", label="price_unit")
 
         if isinstance(deal.get("account"), str) and deal["account"].strip() and _word_count(deal["account"]) < 15:
             self.warn("deal.account_short", "deal.account", "Deal account is very short (<15 words); aim for 4-6 plain-English sentences.")
@@ -1147,12 +1121,24 @@ class LedgerValidator:
         whole_company_bid_count = 0
         inferred_round_openings = False
 
-        # Tracking for semantic warnings
+        # Tracking for semantic warnings & high-signal lints
         party_events: dict[str, set[str]] = defaultdict(set)
         party_pivoted: set[str] = set()
         bid_excl_requests: dict[tuple[str, str, dt.date], str] = {}
         excl_req_events: list[tuple[str, str, str, dt.date, str]] = []
         alt_refs: list[tuple[str, str, dict[str, Any]]] = []  # (path, eid, ev)
+        proc_restart_event: dict[str, tuple[dt.date, str]] = {}
+        proc_first_date: dict[str, tuple[dt.date, str]] = {}
+        proc_live_parties: dict[str, set[str]] = defaultdict(set)
+        proc_cohort_exact_rem: dict[tuple[str, str], int] = {}
+        proc_has_bidder_ev: set[str] = set()
+        proc_last_date: dict[str, dt.date] = {}
+        proc_signed: set[str] = set()
+        final_triggers: list[tuple[str, str, str, str]] = []  # (path, proc_id, eid, label)
+        proc_last_excl_grantee: dict[str, str] = {}
+        round_excl_ended: dict[tuple[str, str], str | None] = {}
+        round_last_date: dict[tuple[str, str], dt.date] = {}
+        proc_last_date_any: dict[str, dt.date] = {}
 
         previous_sort: dt.date | None = None
 
@@ -1499,8 +1485,8 @@ class LedgerValidator:
                         event_id=eid,
                     )
 
-            # Payload 2: stage invitation list
-            if valid_etype and etype in {"round_opened", "stage_admission"}:
+            # Payload 2: stage invitation list (round_opened only)
+            if valid_etype and etype == "round_opened":
                 invited: list[str] = []
                 excluded: list[str] = []
                 if "invited_party_ids" in ev:
@@ -1788,6 +1774,19 @@ class LedgerValidator:
                             )
                 if "scope_pivot_partial" in ev:
                     self._check_true_flag(ev["scope_pivot_partial"], f"{path}.scope_pivot_partial", event_id=eid)
+                if (
+                    is_inferred
+                    and etype in {"dropped_by_target", "did_not_submit", "not_selected_at_signing"}
+                    and ev.get("exit_reason") == "not_stated"
+                ):
+                    self.err(
+                        "exit.silent_auto_closure_boilerplate",
+                        path,
+                        f"Do not author silent inferred {etype!r} with exit_reason='not_stated'; "
+                        "Layer 3 synthesizes P1-P5 silent exits automatically (keep explicit exits, "
+                        "stated-reason dropped_by_target, and arithmetic-inferred withdrew).",
+                        event_id=eid,
+                    )
 
             elif valid_etype and etype == "bidding_group_changed":
                 if "group_change" not in ev:
@@ -1849,7 +1848,15 @@ class LedgerValidator:
                     self.err("schema.required", f"{path}.exclusivity_action", "exclusivity_action is required on exclusivity_changed.", event_id=eid)
                 else:
                     if self._check_enum(ev["exclusivity_action"], spec.EXCLUSIVITY_ACTIONS, f"{path}.exclusivity_action", label="exclusivity_action", event_id=eid):
-                        if ev["exclusivity_action"] == "requested" and valid_proc and isinstance(party_id, str) and eff_sort is not None:
+                        act = ev["exclusivity_action"]
+                        if act in {"granted", "extended"} and (is_target or (party is not None and role not in spec.BIDDER_ROLES)):
+                            self.err(
+                                "event.party_role",
+                                f"{path}.party_id",
+                                f"exclusivity_changed({act}) requires a bidder or cohort party_id (never 'target'); got {party_id!r}.",
+                                event_id=eid,
+                            )
+                        if act == "requested" and valid_proc and isinstance(party_id, str) and eff_sort is not None:
                             excl_req_events.append((path, proc_id, party_id, eff_sort, eid or f"#{idx + 1}"))
                 if "exclusivity_days" in ev:
                     days = ev["exclusivity_days"]
@@ -1887,14 +1894,123 @@ class LedgerValidator:
                 signing_events.append((idx, ev))
                 if "whole_company_signing" in ev and ev["whole_company_signing"] is not False:
                     self.err(
-                        "sparsity.true_default_boolean",
+                        "schema.type",
                         f"{path}.whole_company_signing",
-                        "whole_company_signing defaults to true; omit when true and emit only false.",
+                        "whole_company_signing must be boolean false when present (omit when true).",
+                        event_id=eid,
+                    )
+                if ev.get("stage") == "pre" and ev.get("whole_company_signing") is not False:
+                    self.err(
+                        "round.signing_in_pre",
+                        f"{path}.stage",
+                        "Whole-company merger_agreement_signed is forbidden in stage 'pre'; assign it to a numbered round_id (or stage 'post' for a post-signing amendment).",
                         event_id=eid,
                     )
 
             elif valid_etype and etype == "merger_announced":
                 announced_events.append(idx)
+
+            # High-signal chronological lint tracking (4 advisory warnings + lapse_inferred date)
+            if valid_proc and valid_etype:
+                is_post_stage = ev.get("stage") == "post"
+                if eff_sort is not None:
+                    proc_first_date.setdefault(proc_id, (eff_sort, eid or f"#{idx + 1}"))
+                    if etype == "process_restarted" and proc_id not in proc_restart_event:
+                        proc_restart_event[proc_id] = (eff_sort, eid or f"#{idx + 1}")
+                if etype == "deadline_set" and eff_sort is not None:
+                    prev_dl_d = round_last_date.get((proc_id, rid)) if (has_round and isinstance(rid, str) and rid) else proc_last_date_any.get(proc_id)
+                    if prev_dl_d is not None and (eff_sort - prev_dl_d).days >= 30:
+                        self.warn(
+                            "round.deadline_set_gap_30d",
+                            path,
+                            f"deadline_set follows a {(eff_sort - prev_dl_d).days}-day gap (>=30 days) since {prev_dl_d}; verify whether this opened a new round (pause_reopen).",
+                            event_id=eid,
+                        )
+                if not is_post_stage:
+                    if etype == "exclusivity_changed" and ev.get("exclusivity_action") == "granted":
+                        final_triggers.append((path, proc_id, eid or f"#{idx + 1}", "exclusivity_changed(granted)"))
+                        if isinstance(party_id, str) and not is_target:
+                            proc_last_excl_grantee[proc_id] = party_id
+                    elif etype == "other_material_event" and ev.get("material_kind") == "preferred_bidder":
+                        final_triggers.append((path, proc_id, eid or f"#{idx + 1}", "preferred_bidder"))
+                    if etype == "exclusivity_changed" and ev.get("exclusivity_action") == "ended" and has_round and isinstance(rid, str) and rid:
+                        ended_pid = party_id if (isinstance(party_id, str) and not is_target) else proc_last_excl_grantee.get(proc_id)
+                        round_excl_ended[(proc_id, rid)] = ended_pid
+                    elif (
+                        has_round
+                        and isinstance(rid, str)
+                        and (proc_id, rid) in round_excl_ended
+                        and etype in {"contact", "target_interest", "nda_signed", "stage_admission"}
+                        and role in spec.BIDDER_ROLES
+                        and isinstance(party_id, str)
+                        and (round_excl_ended[(proc_id, rid)] is None or party_id != round_excl_ended[(proc_id, rid)])
+                    ):
+                        self.warn(
+                            "round.post_exclusivity_outreach_same_round",
+                            path,
+                            f"Outreach ({etype}) to {party_id!r} in round {rid!r} follows exclusivity_changed(ended) without opening a new round (ended_exclusivity_reopen).",
+                            event_id=eid,
+                        )
+                    is_partial_ev = etype == "other_scope_bid" or bool(party and party.get("scope_only_partial") is True)
+                    if not is_partial_ev and proc_id not in proc_signed:
+                        if (
+                            eff_sort is not None
+                            and proc_id in proc_has_bidder_ev
+                            and not proc_live_parties[proc_id]
+                            and proc_id in proc_last_date
+                            and (eff_sort - proc_last_date[proc_id]).days >= 90
+                        ):
+                            gap_d = (eff_sort - proc_last_date[proc_id]).days
+                            self.warn(
+                                "process.zero_live_gap_90d",
+                                path,
+                                f"Process {proc_id!r} has a {gap_d}-day zero-live acquirer gap (>=90 days) since {proc_last_date[proc_id]}; verify whether this starts a new process (lapse_inferred).",
+                                event_id=eid,
+                            )
+                        if eff_sort is not None:
+                            proc_last_date[proc_id] = eff_sort
+                        if role in spec.BIDDER_ROLES and isinstance(party_id, str):
+                            proc_has_bidder_ev.add(proc_id)
+                            if etype in {"nda_signed", "bid", "bid_reaffirmed", "stage_admission", "re_entered"}:
+                                proc_live_parties[proc_id].add(party_id)
+                                if is_cohort and isinstance(ev.get("count"), dict) and ev["count"].get("kind") == "exact" and isinstance(ev["count"].get("n"), int):
+                                    proc_cohort_exact_rem.setdefault((proc_id, party_id), int(ev["count"]["n"]))
+                            elif etype in spec.EXIT_EVENT_TYPES:
+                                if not is_cohort:
+                                    proc_live_parties[proc_id].discard(party_id)
+                                elif isinstance(ev.get("count"), dict):
+                                    ck = ev["count"].get("kind")
+                                    if ck == "cohort_remainder":
+                                        proc_live_parties[proc_id].discard(party_id)
+                                        proc_cohort_exact_rem.pop((proc_id, party_id), None)
+                                    elif ck == "exact" and isinstance(ev["count"].get("n"), int) and (proc_id, party_id) in proc_cohort_exact_rem:
+                                        proc_cohort_exact_rem[(proc_id, party_id)] -= int(ev["count"]["n"])
+                                        if proc_cohort_exact_rem[(proc_id, party_id)] <= 0:
+                                            proc_live_parties[proc_id].discard(party_id)
+                                            proc_cohort_exact_rem.pop((proc_id, party_id), None)
+                            elif etype == "bidding_group_changed" and isinstance(ev.get("group_change"), dict):
+                                raw_f = ev["group_change"].get("from_party_ids")
+                                raw_t = ev["group_change"].get("to_party_ids")
+                                gc_f = [x for x in raw_f if isinstance(x, str)] if isinstance(raw_f, list) else []
+                                gc_t = [x for x in raw_t if isinstance(x, str)] if isinstance(raw_t, list) else []
+                                had_live = any(x in proc_live_parties[proc_id] for x in gc_f) or any(
+                                    party_by_id.get(u, {}).get("role") == "cohort" for u in proc_live_parties[proc_id]
+                                )
+                                for x in gc_f:
+                                    if x not in gc_t:
+                                        proc_live_parties[proc_id].discard(x)
+                                if had_live:
+                                    proc_live_parties[proc_id].update(gc_t)
+                            elif etype == "merger_agreement_signed" and ev.get("whole_company_signing") is not False:
+                                proc_signed.add(proc_id)
+                                proc_live_parties[proc_id].clear()
+                        elif etype == "process_terminated":
+                            proc_live_parties[proc_id].clear()
+                            proc_signed.add(proc_id)
+                if eff_sort is not None:
+                    proc_last_date_any[proc_id] = eff_sort
+                    if has_round and isinstance(rid, str) and rid:
+                        round_last_date[(proc_id, rid)] = eff_sort
 
             if (
                 valid_proc
@@ -1956,6 +2072,9 @@ class LedgerValidator:
             "announced_events": announced_events,
             "whole_company_bid_count": whole_company_bid_count,
             "inferred_round_openings": inferred_round_openings,
+            "proc_restart_event": proc_restart_event,
+            "proc_first_date": proc_first_date,
+            "final_triggers": final_triggers,
         }
 
     def _check_questions(
@@ -2041,11 +2160,42 @@ class LedgerValidator:
         if not ev_info:
             return
 
-        # 1. Unused processes
+        # 1. Unused processes & lapse_inferred >= 90-day arithmetic check
         used_procs: set[str] = ev_info["used_processes"]
-        for pid in process_by_id:
+        proc_restart_event: dict[str, tuple[dt.date, str]] = ev_info.get("proc_restart_event", {})
+        proc_first_date: dict[str, tuple[dt.date, str]] = ev_info.get("proc_first_date", {})
+        for pid, proc in process_by_id.items():
             if pid not in used_procs:
                 self.err("process.unused", f"processes[{pid}]", f"Process {pid!r} has zero events in events[].")
+            if proc.get("restart_basis") == "lapse_inferred":
+                last_d = spec.parse_iso_date(proc.get("last_acquirer_contact_date"))
+                restart_info = proc_restart_event.get(pid) or proc_first_date.get(pid)
+                if last_d is not None and restart_info is not None:
+                    restart_d, restart_eid = restart_info
+                    gap_days = (restart_d - last_d).days
+                    if gap_days < 90:
+                        self.err(
+                            "process.lapse_under_90_days",
+                            f"processes[{pid}].last_acquirer_contact_date",
+                            f"Process {pid!r} has restart_basis='lapse_inferred', but gap from last_acquirer_contact_date ({last_d}) to restart ({restart_d}) is {gap_days} day(s) (< 90).",
+                            event_id=restart_eid,
+                        )
+
+        # 1b. Exclusivity / preferred_bidder with no final round warning
+        procs_with_final_round = {
+            r_pid
+            for r in round_by_id.values()
+            if (r_pid := _str_or_none(r.get("process_id"))) is not None
+            and _str_or_none(r.get("finality")) in {"announced_final", "inferred_final"}
+        }
+        for path, pid, eid, label in ev_info.get("final_triggers", ()):
+            if pid not in procs_with_final_round:
+                self.warn(
+                    "round.exclusivity_without_final_round",
+                    path,
+                    f"Process {pid!r} has {label} ({eid}) with no final round ('announced_final' or 'inferred_final'); verify finality or whether an inferred_final round opened.",
+                    event_id=eid,
+                )
 
         # 2. Every round has exactly one round_opened and it is the first event in that round
         round_events: dict[str, list[tuple[int, str, str]]] = ev_info["round_events"]
@@ -2121,7 +2271,6 @@ class LedgerValidator:
             self.err("schema.root_type", "$", f"Root JSON value must be an object; got {type(self.data).__name__}.")
             return self._build_report()
 
-        self._check_sparsity(self.data, "$")
         self._check_additional_and_required(self.data, "$", spec.TOP_LEVEL_FIELDS, spec.TOP_LEVEL_REQUIRED)
 
         if "schema_version" in self.data and self.data["schema_version"] != spec.SCHEMA_VERSION:

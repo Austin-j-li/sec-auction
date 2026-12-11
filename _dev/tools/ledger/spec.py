@@ -638,10 +638,6 @@ EVENT_PAYLOAD_FIELDS_BY_TYPE["round_opened"] |= frozenset({
     "sets_due_date_text",
     "due_date_status",
 })
-EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"] |= frozenset({
-    "invited_party_ids",
-    "explicit_exclusion_ids",
-})
 EVENT_PAYLOAD_FIELDS_BY_TYPE["nda_signed"] |= frozenset({"reused_nda"})
 EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_set"] |= frozenset({
     "due_date",
@@ -717,6 +713,30 @@ EVENT_PAYLOAD_FIELDS_BY_TYPE["merger_agreement_signed"] |= frozenset({"whole_com
 
 EVENT_ALL_PAYLOAD_FIELDS = frozenset().union(*EVENT_PAYLOAD_FIELDS_BY_TYPE.values())
 EVENT_ALL_FIELDS = EVENT_CORE_FIELDS | EVENT_ALL_PAYLOAD_FIELDS
+
+# Sparse boolean polarity SSOT (mirrors const:true / const:false in build_json_schema)
+TRUE_ONLY_FLAGS: frozenset[str] = frozenset({
+    "non_us",
+    "scope_only_partial",
+    "sort_date_raised",
+    "inferred",
+    "reused_nda",
+    "has_agreement_markup",
+    "in_definitive_negotiation",
+    "uninvited",
+    "markup_withdrawn",
+    "mixed_cohort_formality",
+    "antitrust",
+    "diligence_2wk_plus",
+    "reprice_or_walkaway",
+    "docs_only_remaining",
+    "cohort_conditions_vary",
+    "unquantified",
+    "cohort_partial",
+    "scope_pivot_partial",
+    "outside_cohorts",
+})
+FALSE_ONLY_FLAGS: frozenset[str] = frozenset({"whole_company_signing"})
 
 COUNT_FIELDS = frozenset({
     "kind",
@@ -1491,6 +1511,18 @@ def build_json_schema() -> dict[str, Any]:
                     {
                         "if": {"properties": {"event_type": {"const": "exclusivity_changed"}}, "required": ["event_type"]},
                         "then": {"required": ["exclusivity_action"]},
+                    },
+                    {
+                        "if": {
+                            "properties": {
+                                "event_type": {"const": "exclusivity_changed"},
+                                "exclusivity_action": {"enum": ["granted", "extended"]},
+                            },
+                            "required": ["event_type", "exclusivity_action"],
+                        },
+                        "then": {
+                            "properties": {"party_id": {"not": {"const": "target"}}},
+                        },
                     },
                     {
                         "if": {"properties": {"event_type": {"const": "differential_info"}}, "required": ["event_type"]},

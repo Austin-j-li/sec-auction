@@ -10,6 +10,9 @@ from .derive import (
     derive_deal,
     derive_file,
 )
+from .normalize import (
+    normalize,
+)
 from .project import (
     project_xlsx,
     project_xlsx_bytes,
@@ -88,6 +91,7 @@ __all__ = [
     "fold_punctuation",
     "is_blank",
     "load_filing_texts",
+    "normalize",
     "normalize_contiguous",
     "parse_iso_date",
     "project_xlsx",

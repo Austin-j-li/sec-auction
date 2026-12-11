@@ -59,6 +59,7 @@ import fetch_filing  # noqa: E402
 import repo_check  # noqa: E402
 from ledger import cli as ledger_cli  # noqa: E402
 from ledger import derive as ledger_derive  # noqa: E402
+from ledger import normalize as ledger_normalize  # noqa: E402
 from ledger import project as ledger_project  # noqa: E402
 from ledger import spec as ledger_spec  # noqa: E402
 from ledger import store as ledger_store  # noqa: E402
@@ -593,30 +594,35 @@ class TestSuite1RealFilingRoundTripAndValidation(unittest.TestCase):
         self.assertFalse(rep_fk.ok)
         self.assertTrue(any(i.code.startswith("fk.") for i in rep_fk.mechanical_errors))
 
-        # 2. Explicit null value
-        bad_null = copy.deepcopy(base)
-        bad_null["events"][0]["note"] = None
-        rep_null = ledger_validate.validate_ledger(bad_null)
+        # 2-4. Optional nulls, empty strings, empty arrays, and trivial defaults are silently normalized
+        noisy_opt = copy.deepcopy(base)
+        noisy_opt["events"][0]["note"] = None
+        noisy_opt["events"][1]["note"] = "   "
+        noisy_opt["parties"][0]["aliases"] = []
+        noisy_opt["deal"]["currency"] = "USD"
+        noisy_opt["deal"]["price_unit"] = "per_share"
+        noisy_opt["events"][2]["count"] = {"kind": "exact", "n": 1}
+        noisy_before = copy.deepcopy(noisy_opt)
+        rep_noisy = ledger_validate.validate_ledger(noisy_opt)
+        self.assertTrue(rep_noisy.ok, [e.to_dict() for e in rep_noisy.mechanical_errors])
+        self.assertEqual(noisy_opt, noisy_before, "validate_ledger/normalize must not mutate caller dict")
+
+        # Required strings stripped by normalize() still fail mechanical validation
+        bad_req_null = copy.deepcopy(base)
+        bad_req_null["events"][0]["quote"] = None
+        rep_null = ledger_validate.validate_ledger(bad_req_null)
         self.assertFalse(rep_null.ok)
-        self.assertTrue(any("null" in i.code or "null" in i.message.lower() for i in rep_null.mechanical_errors))
+        self.assertTrue(any(i.code == "schema.required" for i in rep_null.mechanical_errors))
 
-        # 3. Empty string ""
-        bad_empty_str = copy.deepcopy(base)
-        bad_empty_str["events"][0]["note"] = ""
-        rep_estr = ledger_validate.validate_ledger(bad_empty_str)
+        bad_req_empty = copy.deepcopy(base)
+        bad_req_empty["parties"][0]["name"] = ""
+        rep_estr = ledger_validate.validate_ledger(bad_req_empty)
         self.assertFalse(rep_estr.ok)
-        self.assertTrue(any("empty" in i.code or "empty" in i.message.lower() for i in rep_estr.mechanical_errors))
+        self.assertTrue(any(i.code == "schema.required" for i in rep_estr.mechanical_errors))
 
-        # 4. Empty array [] on non-questions field (whereas questions=[] is valid)
         valid_empty_q = copy.deepcopy(base)
         valid_empty_q["questions"] = []
         self.assertTrue(ledger_validate.validate_ledger(valid_empty_q).ok)
-
-        bad_empty_arr = copy.deepcopy(base)
-        bad_empty_arr["parties"][0]["aliases"] = []
-        rep_earr = ledger_validate.validate_ledger(bad_empty_arr)
-        self.assertFalse(rep_earr.ok)
-        self.assertTrue(any("empty" in i.code or "empty" in i.message.lower() for i in rep_earr.mechanical_errors))
 
         # 5. Fabricated quote against real STEC HTML
         bad_quote = copy.deepcopy(base)
@@ -654,9 +660,9 @@ class TestSuite1RealFilingRoundTripAndValidation(unittest.TestCase):
             self.assertFalse(rep_dd.ok, f"diligence_2wk_plus with {dd_val} must fail")
             self.assertTrue(any("diligence" in i.code or "diligence" in i.message.lower() for i in rep_dd.mechanical_errors))
 
-        # 9. count on single bidder party
+        # 9. Non-trivial count (>1) on single bidder party is rejected (while trivial count=1 is silently normalized)
         bad_cnt = copy.deepcopy(base)
-        bad_cnt["events"][2]["count"] = {"kind": "exact", "n": 1}
+        bad_cnt["events"][2]["count"] = {"kind": "exact", "n": 2}
         rep_cnt = ledger_validate.validate_ledger(bad_cnt)
         self.assertFalse(rep_cnt.ok)
         self.assertTrue(any("count" in i.code or "cohort" in i.message.lower() for i in rep_cnt.mechanical_errors))
@@ -1044,23 +1050,18 @@ def _make_pw_transfer_ledger() -> dict[str, Any]:
             conditions=dict(DEFAULT_COND),
         ),
         _ev("e8", "deadline", "target", "2016-05-19", round_id="r1", deadline_outcome="enforced"),
-        _ev("e9", "did_not_submit", "b1", None, round_id="r1", when="by 2016-05-19", date_to="2016-05-19", sort_date="2016-05-19", inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
-        _ev("e10", "did_not_submit", "c1", None, round_id="r1", when="by 2016-05-19", date_to="2016-05-19", sort_date="2016-05-19", inferred=True, inferred_basis="missed_deadline", count={"kind": "cohort_remainder"}, exit_reason="not_stated"),
-        _ev("e11", "did_not_submit", "c2", None, round_id="r1", when="by 2016-05-19", date_to="2016-05-19", sort_date="2016-05-19", inferred=True, inferred_basis="missed_deadline", count={"kind": "cohort_remainder"}, exit_reason="not_stated"),
         # Round 2 opens; 2 low IOI bidders dropped from c4 (leaving 7), then b4 enters -> 8
         _ev("e12", "round_opened", "target", "2016-06-01", round_id="r2", invited_party_ids=["b2", "b3", "b5", "b6", "b7", "b8", "b9"], sets_due_date="2016-07-20"),
         _ev("e13", "dropped_by_target", "c4", "2016-06-01", round_id="r2", count={"kind": "exact", "n": 2}, exit_reason="lower_than_rivals"),
         _ev("e14", "nda_signed", "b4", "2016-07-10", round_id="r2"),
         _ev("e15", "bid", "b4", "2016-07-12", round_id="r2", **bid_kw),
         _ev("e16", "stage_admission", "b4", "2016-07-14", round_id="r2"),
-        # Round 2 bids (b3, b6, b5, b4, b7; b2 late on 07-21); b8 and b9 miss deadline -> 6
+        # Round 2 bids (b3, b6, b5, b4, b7; b2 late on 07-21); c4 remaining (b8, b9) auto-closed at deadline -> 6
         _ev("e17", "bid", "b3", "2016-07-19", round_id="r2", **bid_kw),
         _ev("e18", "bid", "b6", "2016-07-19", round_id="r2", from_cohort_id="c1", **bid_kw),
         _ev("e19", "bid", "b5", "2016-07-19", round_id="r2", from_cohort_id="c2", **bid_kw),
         _ev("e20", "bid", "b7", "2016-07-19", round_id="r2", from_cohort_id="c1", **bid_kw),
         _ev("e21", "deadline", "target", "2016-07-20", round_id="r2", deadline_outcome="extended_late_bid", last_late_bid_date="2016-07-21"),
-        _ev("e22", "did_not_submit", "b8", None, round_id="r2", when="by 2016-07-20", date_to="2016-07-20", sort_date="2016-07-20", inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
-        _ev("e23", "did_not_submit", "b9", None, round_id="r2", when="by 2016-07-20", date_to="2016-07-20", sort_date="2016-07-20", inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
         _ev("e24", "bid", "b2", "2016-07-21", round_id="r2", **bid_kw),
         # Round 3 invites b2, b3 and explicitly excludes b4-b7 -> 2
         _ev("e25", "round_opened", "target", "2016-07-27", round_id="r3", invited_party_ids=["b2", "b3"], explicit_exclusion_ids=["b4", "b5", "b6", "b7"]),
@@ -1077,7 +1078,6 @@ def _make_pw_transfer_ledger() -> dict[str, Any]:
         _ev("e35", "bid", "b2", "2016-08-12", round_id="r3", upfront={"kind": "point", "val": 25.0}, stock={"kind": "exact", "pct": 0}, has_agreement_markup=True, conditions={"due_diligence": "complete", "financing": "not_needed", "regulatory": "no_concern", "exclusivity": "not_stated"}),
         _ev("e36", "merger_agreement_signed", "b2", "2016-08-12", round_id="r3"),
         _ev("e37", "not_selected_at_signing", "b3", "2016-08-12", round_id="r3", exit_reason="lower_than_rivals"),
-        _ev("e38", "not_selected_at_signing", "b6", None, round_id="r3", when="by 2016-08-12", date_to="2016-08-12", sort_date="2016-08-12", inferred=True, inferred_basis="open_at_signing", exit_reason="not_stated"),
     ]
     return _base_ledger(
         slug="pw-transfer",
@@ -1145,14 +1145,14 @@ class TestSuite3CoupledCohortsOptionABlocksAndStore(unittest.TestCase):
 
         self.assertEqual([f for f in derived.audit_flags if f["code"].startswith("block.")], [])
         self.assertEqual([f for f in derived.audit_flags if f["priority"] in ("high", "medium")], [])
-        part_by_eid = {p["event_id"]: p for p in derived.participation}
+        live_by_eid = {e["event_id"]: (e["live_lo"], e["live_hi"], e["live_point"]) for e in derived.events}
         trajectory = [
-            (part_by_eid[eid]["live_lo"], part_by_eid[eid]["live_hi"], part_by_eid[eid]["live_point"])
-            for eid in ("e6", "e14", "e23", "e29", "e30", "e32", "e34", "e38")
+            live_by_eid[eid]
+            for eid in ("e6", "e12", "e14", "e24", "e29", "e30", "e32", "e34", "e37")
         ]
         self.assertEqual(
             trajectory,
-            [(25, 25, 25), (8, 8, 8), (6, 6, 6), (2, 2, 2), (3, 3, 3), (4, 4, 4), (3, 3, 3), (0, 0, 0)],
+            [(25, 25, 25), (9, 9, 9), (8, 8, 8), (6, 6, 6), (2, 2, 2), (3, 3, 3), (4, 4, 4), (3, 3, 3), (0, 0, 0)],
         )
 
         # Unlinked bid cohort while another cohort is open emits non-blocking high cohort.unlinked_bid_cohort
@@ -1565,14 +1565,31 @@ class TestSuite3CoupledCohortsOptionABlocksAndStore(unittest.TestCase):
         )
         self.assertIn("block.signing_no_entry", _codes(d9))
 
-        # CPI Process 1 style 0-NDA / 0-bid historical signing: stays non-blocking high participation.signing_no_entry!
-        d_cpi_hist = _base_ledger(
-            slug="cpi-zero-nda-historical", acquirer_id="b1", signed_date="2010-05-08",
+        # CPI Process 1 style 0-NDA / 0-bid historical signing: stage="pre" is now rejected by round.signing_in_pre,
+        # while assigning to a numbered round stays valid and keeps non-blocking high participation.signing_no_entry!
+        d_cpi_pre = _base_ledger(
+            slug="cpi-zero-nda-pre", acquirer_id="b1", signed_date="2010-05-08",
             processes=[{"id": "p1", "process_num": 1}],
             parties=[{"id": "b1", "name": "Comtech", "role": "bidder", "bidder_type": "strategic"}],
             events=[
                 _ev("e1", "merger_agreement_signed", "b1", "2010-05-08", stage="pre"),
                 _ev("e2", "process_terminated", "target", "2010-09-07", stage="post"),
+            ],
+            deal_extra={"non_whole_scope_note": "Historical pre-Background signing terminated before whole-company bids."},
+        )
+        rep_cpi_pre = ledger_validate.validate_ledger(d_cpi_pre)
+        self.assertFalse(rep_cpi_pre.ok)
+        self.assertTrue(any(i.code == "round.signing_in_pre" for i in rep_cpi_pre.mechanical_errors))
+
+        d_cpi_hist = _base_ledger(
+            slug="cpi-zero-nda-historical", acquirer_id="b1", signed_date="2010-05-08",
+            processes=[{"id": "p1", "process_num": 1}],
+            rounds=[{"id": "r1", "process_id": "p1", "round_num": 1, "opening_trigger": "single_bidder_launch", "finality": "announced_final", "how_opened_note": "Historical signing.", "how_ended_note": "Terminated."}],
+            parties=[{"id": "b1", "name": "Comtech", "role": "bidder", "bidder_type": "strategic"}],
+            events=[
+                _ev("e1", "round_opened", "target", "2010-05-08", round_id="r1"),
+                _ev("e2", "merger_agreement_signed", "b1", "2010-05-08", round_id="r1"),
+                _ev("e3", "process_terminated", "target", "2010-09-07", stage="post"),
             ],
             deal_extra={"non_whole_scope_note": "Historical pre-Background signing terminated before whole-company bids."},
         )
@@ -1682,7 +1699,7 @@ class TestSuite3CoupledCohortsOptionABlocksAndStore(unittest.TestCase):
         self.assertIsNone(bids_cr["e3"]["package_low"])
         self.assertEqual((bids_cr["e6"]["price_obs_terms__T1"], bids_cr["e6"]["returns_to_older_price"]), (1, 0))
 
-        # 3. Schema-valid partial cohort-exit doc_coh validates, derives with 0 flags, and projects clean Who
+        # 3. Schema-valid partial cohort-bid (zep 24-5=19): Stage 1 auto-synthesizes the 19 non-submitter exit cleanly
         doc_coh = _base_ledger(
             slug="cohort-partial-exit",
             acquirer_id=None,
@@ -1694,10 +1711,10 @@ class TestSuite3CoupledCohortsOptionABlocksAndStore(unittest.TestCase):
             ],
             rounds=[{"id": "r1", "process_id": "p1", "round_num": 1, "opening_trigger": "competitive_outreach", "finality": "not_final", "how_opened_note": "Broad outreach.", "how_ended_note": "Terminated."}],
             events=[
-                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1"),
+                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1", sets_due_date="2014-04-14"),
                 _ev("e2", "nda_signed", "c2", "2014-03-10", round_id="r1", count={"kind": "exact", "n": 24}),
                 _ev("e3", "bid", "c2", "2014-04-14", round_id="r1", count={"kind": "exact", "n": 5}, upfront={"kind": "range", "lo": 20.0, "hi": 22.0}, stock={"kind": "not_stated"}, conditions=dict(DEFAULT_COND)),
-                _ev("e4", "did_not_submit", "c2", None, round_id="r1", when="by 2014-04-14", date_to="2014-04-14", sort_date="2014-04-14", count={"kind": "exact", "n": 19}, exit_reason="not_stated", inferred=True, inferred_basis="missed_deadline"),
+                _ev("e4", "deadline", "target", "2014-04-14", round_id="r1", deadline_outcome="enforced"),
                 _ev("e5", "withdrew", "c2", "2014-06-15", round_id="r1", count={"kind": "exact", "n": 5}, exit_reason="value_below_market"),
                 _ev("e6", "process_terminated", "target", "2014-06-26", round_id="r1"),
             ],
@@ -1705,7 +1722,9 @@ class TestSuite3CoupledCohortsOptionABlocksAndStore(unittest.TestCase):
         rep_coh = ledger_validate.validate_ledger(doc_coh)
         self.assertTrue(rep_coh.ok, f"doc_coh must be schema-valid: {[e.to_dict() for e in rep_coh.mechanical_errors]}")
         d_coh = ledger_derive.derive_deal(doc_coh, slug="cohort-partial-exit")
-        self.assertEqual(d_coh.audit_flags, [])
+        self.assertEqual([f for f in d_coh.audit_flags if f["priority"] in ("high", "medium")], [])
+        auto_19 = next(p for p in d_coh.participation if p["event_type"] == "did_not_submit" and p["party_id"] == "c2")
+        self.assertEqual((auto_19["count_lo"], auto_19["count_hi"], auto_19["live_lo"], auto_19["live_hi"]), (19, 19, 5, 5))
         xlsx_coh = ledger_project.project_xlsx_bytes(d_coh)
         wb_coh = openpyxl.load_workbook(io.BytesIO(xlsx_coh), read_only=True)
         try:
@@ -2179,10 +2198,10 @@ BID_KW = {
 }
 
 
-def _rnd(num: int, trigger: str = "competitive_outreach") -> dict[str, Any]:
+def _rnd(num: int, trigger: str = "competitive_outreach", *, finality: str = "not_final") -> dict[str, Any]:
     return {
         "id": f"r{num}", "process_id": "p1", "round_num": num, "opening_trigger": trigger,
-        "finality": "not_final", "how_opened_note": "Opened.", "how_ended_note": "Ended.",
+        "finality": finality, "how_opened_note": "Opened.", "how_ended_note": "Ended.",
     }
 
 
@@ -2339,7 +2358,7 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
         self.assertTrue(ledger_validate.validate_ledger(pw).ok)
         d_pw = ledger_derive.derive_deal(pw, slug="pw-no-invite-list")
         self.assertNotIn(("did_not_submit", "missed_deadline", "2016-05-19"), _synthetic_exits(d_pw, "b3"))
-        self.assertEqual(_live_by_event(d_pw)["e11"], (9, 9, 9))
+        self.assertEqual(_live_by_event(d_pw)["e12"], (9, 9, 9))
         self.assertEqual(_block_codes(d_pw), [])
 
     def test_unentered_exit_needs_an_open_cohort_it_could_belong_to(self) -> None:
@@ -2541,6 +2560,658 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
         self.assertEqual((by_eid["e5"]["basis_definitive_neg"], by_eid["e5"]["T1"]), (1, "Formal"))
         # Exit + re-entry resets Route 3 so e8 requires fresh qualification.
         self.assertEqual((by_eid["e8"]["basis_definitive_neg"], by_eid["e8"]["T1"]), (0, "Informal"))
+
+
+class TestSuite6Phase1EngineAndLints(unittest.TestCase):
+    """Zero-mock real-world contract fixtures for Phase 1 unified engine, bug fixes, normalize(), and lints."""
+
+    def test_petsmart_finalist_merge_uninvited_partner_and_all_five_group_cohort_bugs(self) -> None:
+        # 1. PetSmart finalist merge from open cohort: b1 (live single) + b2 (un-emerged in c1) -> b3 (consortium)
+        doc_ps = _base_ledger(
+            slug="petsmart-merge",
+            acquirer_id="b3",
+            signed_date="2014-12-14",
+            agreed_upfront_price=83.0,
+            parties=[
+                {"id": "b1", "name": "BC Partners", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b2", "name": "La Caisse", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b3", "name": "BC Partners Consortium", "role": "bidder", "bidder_type": "financial"},
+                {"id": "c1", "name": "3 financial NDA signers", "role": "cohort", "bidder_type": "financial"},
+            ],
+            rounds=[
+                _rnd(1),
+                _rnd(2, "stage_admission", finality="announced_final"),
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-08-01", round_id="r1", sets_due_date="2014-10-01"),
+                _ev("e2", "nda_signed", "b1", "2014-08-10", round_id="r1"),
+                _ev("e3", "nda_signed", "c1", "2014-08-12", round_id="r1", count={"kind": "exact", "n": 3, "includes_ids": ["b2"]}),
+                _ev("e4", "bid", "b1", "2014-09-25", round_id="r1", has_agreement_markup=True, in_definitive_negotiation=True, **BID_KW),
+                # Merge BEFORE deadline: b2 emerges from c1 (decrementing c1 3->2), live drops 4 -> 3 (b3 + 2 in c1)
+                _ev("e5", "bidding_group_changed", "b3", "2014-09-28", round_id="r1", group_change={"action": "merge", "from_party_ids": ["b1", "b2"], "to_party_ids": ["b3"]}),
+                _ev("e6", "deadline", "target", "2014-10-01", round_id="r1", deadline_outcome="enforced"),
+                # Round 2 invites b1 (pre-merge ancestor of b3): transitive ancestors keeps b3 live!
+                _ev("e7", "round_opened", "target", "2014-10-10", round_id="r2", invited_party_ids=["b1"]),
+                # Post-merge bid without new markup inherits Route 1 markup & Route 3 def-neg from b1!
+                _ev("e8", "bid", "b3", "2014-11-15", round_id="r2", upfront={"kind": "point", "val": 83.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e9", "merger_agreement_signed", "b3", "2014-12-14", round_id="r2"),
+            ],
+        )
+        rep_ps = ledger_validate.validate_ledger(doc_ps)
+        self.assertTrue(rep_ps.ok, [e.to_dict() for e in rep_ps.mechanical_errors])
+        d_ps = ledger_derive.derive_deal(doc_ps, slug="petsmart-merge")
+        self.assertEqual(_block_codes(d_ps), [])
+        live_ps = _live_by_event(d_ps)
+        self.assertEqual(live_ps["e3"], (4, 4, 4))
+        self.assertEqual(live_ps["e5"], (3, 3, 3))  # Bug 1: c1 decremented 3->2, b1 exited, b3 entered => 3
+        self.assertEqual(live_ps["e7"], (1, 1, 1))  # Bug 3 (P1): b3 stays live via ancestor b1
+        self.assertEqual(_synthetic_exits(d_ps, "b3"), [])
+        self.assertEqual(_synthetic_exits(d_ps, "c1"), [("did_not_submit", "cohort_non_submitter", "2014-10-01")])
+        e8_bid = next(b for b in d_ps.bids if b["event_id"] == "e8")
+        # Bug 3 (Pass 3): b3 inherits markup (Route 1), final-round invite (Route 2), and def-neg (Route 3)
+        self.assertEqual((e8_bid["basis_documents"], e8_bid["basis_final_round"], e8_bid["basis_definitive_neg"], e8_bid["T0"]), (1, 1, 1, "Formal"))
+
+        # 2. Uninvited-partner merge case (Bug 4: pre-merge P1/P3 triggers NOT swallowed by later merge)
+        doc_uninv = _base_ledger(
+            slug="petsmart-uninvited-partner",
+            acquirer_id="b3",
+            signed_date="2014-12-14",
+            agreed_upfront_price=83.0,
+            parties=[
+                {"id": "b1", "name": "Finalist A", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b2", "name": "Dropped Partner B", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b3", "name": "Joint BidCo", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-08-01", round_id="r1", sets_due_date="2014-10-01"),
+                _ev("e2", "nda_signed", "b1", "2014-08-10", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2014-08-10", round_id="r1"),
+                _ev("e4", "bid", "b1", "2014-09-25", round_id="r1", **BID_KW),
+                _ev("e5", "deadline", "target", "2014-10-01", round_id="r1", deadline_outcome="enforced"),
+                _ev("e6", "round_opened", "target", "2014-10-10", round_id="r2", invited_party_ids=["b1"]),
+                # b2 missed R1 deadline BEFORE merging with b1 -> pre-merge P3 trigger must fire (not be swallowed)
+                _ev("e7", "bidding_group_changed", "b3", "2014-11-01", round_id="r2", group_change={"action": "merge", "from_party_ids": ["b1", "b2"], "to_party_ids": ["b3"]}),
+                _ev("e8", "bid", "b3", "2014-11-15", round_id="r2", upfront={"kind": "point", "val": 83.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e9", "merger_agreement_signed", "b3", "2014-12-14", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_uninv).ok)
+        d_uninv = ledger_derive.derive_deal(doc_uninv, slug="petsmart-uninvited-partner")
+        self.assertEqual(_synthetic_exits(d_uninv, "b2"), [("did_not_submit", "missed_deadline", "2014-10-01")])
+        self.assertEqual(_live_by_event(d_uninv)["e7"], (1, 1, 1))
+        self.assertEqual(_block_codes(d_uninv), [])
+
+        # 3. Bug 2: already-exited from_party_ids cannot silently re-enter via bidding_group_changed + cohort to_party_ids recounts
+        doc_exited_gc = _base_ledger(
+            slug="exited-group-change",
+            acquirer_id=None,
+            signed_date=None,
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "b1", "name": "Exited A", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b2", "name": "New Shell", "role": "bidder", "bidder_type": "financial"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-08-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2014-08-05", round_id="r1"),
+                _ev("e3", "withdrew", "b1", "2014-08-10", round_id="r1", exit_reason="other_stated"),
+                _ev("e4", "bidding_group_changed", "b2", "2014-08-15", round_id="r1", group_change={"action": "rename", "from_party_ids": ["b1"], "to_party_ids": ["b2"]}),
+            ],
+        )
+        d_ex_gc = ledger_derive.derive_deal(doc_exited_gc, slug="exited-group-change")
+        self.assertIn("block.reentry_without_exit", _block_codes(d_ex_gc))
+        self.assertEqual(_live_by_event(d_ex_gc)["e4"], (0, 0, 0))
+
+        # Cohort to_party_ids in bidding_group_changed recounts properly
+        doc_coh_gc = _base_ledger(
+            slug="cohort-to-party-gc",
+            acquirer_id=None,
+            signed_date=None,
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "b1", "name": "Bidder A", "role": "bidder", "bidder_type": "financial"},
+                {"id": "c2", "name": "2 split bidders", "role": "cohort", "bidder_type": "financial"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-08-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2014-08-05", round_id="r1"),
+                _ev("e3", "bidding_group_changed", "c2", "2014-08-15", round_id="r1", count={"kind": "exact", "n": 2}, group_change={"action": "split", "from_party_ids": ["b1"], "to_party_ids": ["c2"]}),
+                _ev("e4", "withdrew", "c2", "2014-08-20", round_id="r1", count={"kind": "cohort_remainder"}, exit_reason="other_stated"),
+            ],
+        )
+        d_cgc = ledger_derive.derive_deal(doc_coh_gc, slug="cohort-to-party-gc")
+        self.assertEqual(_live_by_event(d_cgc)["e3"], (2, 2, 2))
+        self.assertEqual(_live_by_event(d_cgc)["e4"], (0, 0, 0))
+        self.assertEqual(_block_codes(d_cgc), [])
+
+        # 4. Bug 5: un-emerged pending_named_ids are marked exited when their cohort closes
+        doc_closed_named = _base_ledger(
+            slug="closed-cohort-named",
+            acquirer_id=None,
+            signed_date=None,
+            rounds=[_rnd(1), _rnd(2, "stage_admission")],
+            parties=[
+                {"id": "c1", "name": "3 NDA signers", "role": "cohort", "bidder_type": "strategic"},
+                {"id": "b1", "name": "Other Finalist", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Named Member", "role": "bidder", "bidder_type": "strategic"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-08-01", round_id="r1", sets_due_date="2014-08-15"),
+                _ev("e2", "nda_signed", "b1", "2014-08-04", round_id="r1"),
+                _ev("e3", "nda_signed", "c1", "2014-08-05", round_id="r1", count={"kind": "exact", "n": 3, "includes_ids": ["b2"]}),
+                _ev("e4", "bid", "b1", "2014-08-15", round_id="r1", **BID_KW),
+                _ev("e5", "deadline", "target", "2014-08-15", round_id="r1", deadline_outcome="enforced"),
+                _ev("e6", "round_opened", "target", "2014-08-20", round_id="r2", invited_party_ids=["b1"]),
+                # c1 closed at e5 with b2 un-emerged -> b2 is marked exited, so non-uninvited R2 bid without re_entered blocks!
+                _ev("e7", "bid", "b2", "2014-08-25", round_id="r2", **BID_KW),
+            ],
+        )
+        d_cn = ledger_derive.derive_deal(doc_closed_named, slug="closed-cohort-named")
+        self.assertIn("block.bid_after_exit", _block_codes(d_cn))
+
+    def test_datalink_three_level_nda_ioi_stage_admission_funnel(self) -> None:
+        doc = _base_ledger(
+            slug="datalink-3-level-funnel",
+            acquirer_id="b1",
+            signed_date="2016-11-06",
+            agreed_upfront_price=11.25,
+            parties=[
+                {"id": "c1", "name": "10 NDA signers", "role": "cohort", "bidder_type": "mixed"},
+                {"id": "c2", "name": "4 IOI bidders", "role": "cohort", "bidder_type": "mixed"},
+                {"id": "c3", "name": "2 Round 2 finalists", "role": "cohort", "bidder_type": "mixed"},
+                {"id": "b1", "name": "Insight", "role": "bidder", "bidder_type": "strategic"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2016-06-01", round_id="r1", sets_due_date="2016-07-15"),
+                _ev("e2", "nda_signed", "c1", "2016-06-15", round_id="r1", count={"kind": "exact", "n": 10}),
+                _ev("e3", "bid", "c2", "2016-07-15", round_id="r1", count={"kind": "exact", "n": 4}, from_cohort_ids=["c1"], upfront={"kind": "range", "lo": 9.5, "hi": 10.5}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e4", "deadline", "target", "2016-07-15", round_id="r1", deadline_outcome="enforced"),
+                _ev("e5", "round_opened", "target", "2016-08-01", round_id="r2", invited_party_ids=["c3"], sets_due_date="2016-09-15"),
+                _ev("e6", "stage_admission", "c3", "2016-08-01", round_id="r2", count={"kind": "exact", "n": 2}, from_cohort_ids=["c2"]),
+                # b1 emerges in R2 citing 2-hop grandparent c1 -> resolves transitively to active c3 (delta=0) & inherits R2 finality!
+                _ev("e7", "bid", "b1", "2016-09-15", round_id="r2", from_cohort_id="c1", upfront={"kind": "point", "val": 11.25}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e8", "deadline", "target", "2016-09-15", round_id="r2", deadline_outcome="enforced"),
+                _ev("e9", "merger_agreement_signed", "b1", "2016-11-06", round_id="r2"),
+            ],
+        )
+        rep = ledger_validate.validate_ledger(doc)
+        self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+        derived = ledger_derive.derive_deal(doc, slug="datalink-3-level-funnel")
+        self.assertEqual(_block_codes(derived), [])
+        live = _live_by_event(derived)
+        self.assertEqual(live["e2"], (10, 10, 10))
+        self.assertEqual(live["e5"], (4, 4, 4))
+        self.assertEqual(live["e7"], (2, 2, 2))  # c2 closed after e6 activating c3(2); b1 emerged from c3 (delta=0)
+        self.assertEqual(live["e9"], (0, 0, 0))
+        b1_bid = next(b for b in derived.bids if b["event_id"] == "e7")
+        self.assertEqual((b1_bid["basis_final_round"], b1_bid["T0"], b1_bid["T3"]), (1, "Formal", "Formal"))
+
+    def test_penford_party_a_uninvited_but_solicited_bids(self) -> None:
+        doc = _base_ledger(
+            slug="penford-party-a",
+            acquirer_id="b1",
+            signed_date="2014-10-14",
+            agreed_upfront_price=19.0,
+            parties=[
+                {"id": "b1", "name": "Ingredion", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Party A", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "first_final_request", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-07-01", round_id="r1", sets_due_date="2014-08-01"),
+                _ev("e2", "nda_signed", "b1", "2014-07-05", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2014-07-06", round_id="r1"),
+                _ev("e4", "bid", "b1", "2014-08-01", round_id="r1", **BID_KW),
+                _ev("e5", "bid", "b2", "2014-08-01", round_id="r1", **BID_KW),
+                _ev("e6", "deadline", "target", "2014-08-01", round_id="r1", deadline_outcome="enforced"),
+                # R2 final round invites ONLY b1; target still contacts Party A (b2) and engages its non-uninvited bid
+                _ev("e7", "round_opened", "target", "2014-08-15", round_id="r2", invited_party_ids=["b1"]),
+                _ev("e8", "contact", "b2", "2014-08-20", round_id="r2"),
+                _ev("e9", "bid", "b2", "2014-09-01", round_id="r2", upfront={"kind": "point", "val": 18.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e10", "bid", "b1", "2014-09-10", round_id="r2", upfront={"kind": "point", "val": 19.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e11", "merger_agreement_signed", "b1", "2014-10-14", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc).ok)
+        derived = ledger_derive.derive_deal(doc, slug="penford-party-a")
+        self.assertEqual(_block_codes(derived), [])
+        self.assertTrue(any(f["code"] == "auto_exit.undo_not_invited" and f["party_id"] == "b2" for f in derived.audit_flags))
+        # Party A stayed live (never-left undo), closing only at signing, while its R2 bid stays Informal (basis_final_round=0)
+        self.assertEqual(_synthetic_exits(derived, "b2"), [("not_selected_at_signing", "open_at_signing", "2014-10-14")])
+        b2_r2 = next(b for b in derived.bids if b["event_id"] == "e9")
+        b1_r2 = next(b for b in derived.bids if b["event_id"] == "e10")
+        self.assertEqual((b2_r2["basis_final_round"], b2_r2["T0"], b2_r2["T1"]), (0, "Informal", "Informal"))
+        self.assertEqual((b1_r2["basis_final_round"], b1_r2["T0"], b1_r2["T1"]), (1, "Formal", "Formal"))
+
+    def test_kraton_party_j_without_e43_and_ignored_late_bid_after_enforced_deadline(self) -> None:
+        # 1. Kraton Party J without e43: clause (b) extended_late_bid with last_late_bid_date >= bid_sort_date
+        #    keeps b2 live; b3 bidding AFTER last_late_bid_date and b4 followed by admission_refused are NOT considered.
+        doc_k = _base_ledger(
+            slug="kraton-no-e43",
+            acquirer_id="b1",
+            signed_date="2021-09-27",
+            agreed_upfront_price=46.5,
+            parties=[
+                {"id": "b1", "name": "DL Chemical", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Party J", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b3", "name": "Too Late Party", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b4", "name": "Refused Party", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2021-05-28", round_id="r1", sets_due_date="2021-06-29"),
+                _ev("e2", "nda_signed", "b1", "2021-06-02", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2021-06-05", round_id="r1"),
+                _ev("e4", "nda_signed", "b3", "2021-06-05", round_id="r1"),
+                _ev("e5", "nda_signed", "b4", "2021-06-05", round_id="r1"),
+                _ev("e6", "bid", "b1", "2021-06-29", round_id="r1", **BID_KW),
+                _ev("e7", "deadline", "target", "2021-06-29", round_id="r1", deadline_outcome="extended_late_bid", last_late_bid_date="2021-07-02"),
+                _ev("e8", "bid", "b4", "2021-07-01", round_id="r1", **BID_KW),
+                _ev("e9", "other_material_event", "b4", "2021-07-01", round_id="r1", material_kind="admission_refused"),
+                # Party J bids on last_late_bid_date with ZERO e43 engagement or explicit drop -> Clause (b) keeps Party J live!
+                _ev("e10", "bid", "b2", "2021-07-02", round_id="r1", **BID_KW),
+                # b3 bids AFTER last_late_bid_date with zero engagement -> NOT considered
+                _ev("e11", "bid", "b3", "2021-07-05", round_id="r1", **BID_KW),
+                _ev("e12", "round_opened", "target", "2021-07-10", round_id="r2", invited_party_ids=["b1", "b2"]),
+                _ev("e13", "bid", "b1", "2021-09-20", round_id="r2", upfront={"kind": "point", "val": 46.5}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e14", "merger_agreement_signed", "b1", "2021-09-27", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_k).ok)
+        dk = ledger_derive.derive_deal(doc_k, slug="kraton-no-e43")
+        self.assertEqual(_synthetic_exits(dk, "b2"), [("not_selected_at_signing", "open_at_signing", "2021-09-27")])
+        self.assertEqual(_synthetic_exits(dk, "b3"), [("did_not_submit", "missed_deadline", "2021-06-29")])
+        self.assertEqual(_synthetic_exits(dk, "b4"), [("did_not_submit", "missed_deadline", "2021-06-29")])
+
+        # 2. Ignored late bid after enforced deadline (verifies has_non_p5_exit_after hack is deleted!):
+        #    Even with a later explicit withdrew after the late bid, an unengaged late bid after enforced deadline does NOT undo P1!
+        doc_ign = _base_ledger(
+            slug="ignored-late-enforced",
+            acquirer_id="b1",
+            signed_date="2021-09-27",
+            agreed_upfront_price=46.5,
+            parties=[
+                {"id": "b1", "name": "Winner", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Ignored Late Bidder", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2021-05-28", round_id="r1", sets_due_date="2021-06-29"),
+                _ev("e2", "nda_signed", "b1", "2021-06-02", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2021-06-05", round_id="r1"),
+                _ev("e4", "bid", "b1", "2021-06-29", round_id="r1", **BID_KW),
+                _ev("e5", "deadline", "target", "2021-06-29", round_id="r1", deadline_outcome="enforced"),
+                _ev("e6", "round_opened", "target", "2021-07-06", round_id="r2", invited_party_ids=["b1"]),
+                # Unengaged late bid followed only by withdrew (NOT explicit dropped_by_target!) -> must NOT undo P1!
+                _ev("e7", "bid", "b2", "2021-07-19", round_id="r2", **BID_KW),
+                _ev("e8", "withdrew", "b2", "2021-07-20", round_id="r2", exit_reason="other_stated"),
+                _ev("e9", "merger_agreement_signed", "b1", "2021-09-27", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_ign).ok)
+        d_ign = ledger_derive.derive_deal(doc_ign, slug="ignored-late-enforced")
+        self.assertEqual(_synthetic_exits(d_ign, "b2"), [("dropped_by_target", "not_invited", "2021-07-06")])
+        self.assertIn("block.bid_after_exit", _block_codes(d_ign))
+
+    def test_zep_pw_partial_cohort_remainders_and_same_day_p1_p3_tiebreak(self) -> None:
+        # 1. pw 25-9=16 single-cohort partial bid remainder + range cohort (10-12 minus 4 = 6-8)
+        doc_pw_part = _base_ledger(
+            slug="pw-partial-16",
+            acquirer_id=None,
+            signed_date=None,
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "c1", "name": "25 NDA signers", "role": "cohort", "bidder_type": "mixed"},
+                {"id": "c2", "name": "10 to 12 strategic NDAs", "role": "cohort", "bidder_type": "strategic"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2016-03-24", round_id="r1", sets_due_date="2016-05-19"),
+                _ev("e2", "nda_signed", "c1", "2016-04-10", round_id="r1", count={"kind": "exact", "n": 25}),
+                _ev("e3", "nda_signed", "c2", "2016-04-11", round_id="r1", count={"kind": "range", "lo": 10, "hi": 12}),
+                _ev("e4", "bid", "c1", "2016-05-19", round_id="r1", count={"kind": "exact", "n": 9}, **BID_KW),
+                _ev("e5", "bid", "c2", "2016-05-19", round_id="r1", count={"kind": "exact", "n": 4}, **BID_KW),
+                _ev("e6", "deadline", "target", "2016-05-19", round_id="r1", deadline_outcome="enforced"),
+                _ev("e7", "process_terminated", "target", "2016-06-01", round_id="r1"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_pw_part).ok)
+        dp = ledger_derive.derive_deal(doc_pw_part, slug="pw-partial-16")
+        self.assertEqual(_block_codes(dp), [])
+        ex_c1 = next(p for p in dp.participation if p["party_id"] == "c1" and p["event_type"] == "did_not_submit")
+        ex_c2 = next(p for p in dp.participation if p["party_id"] == "c2" and p["event_type"] == "did_not_submit")
+        self.assertEqual((ex_c1["count_lo"], ex_c1["count_hi"]), (16, 16))
+        self.assertEqual((ex_c2["count_lo"], ex_c2["count_hi"]), (6, 8))
+        # After both partial non-submitter exits: c1 has exact 9 left; c2 has honest Decision A interval [10-8, 12-6]=[2, 6] => [11, 15]
+        self.assertEqual(_live_by_event(dp)[ex_c2["event_id"]], (11, 15, None))
+
+        # 2. Same-day P1 (round_opened) vs P3 (deadline) event-index chronological tie-breaking
+        doc_same_day = _base_ledger(
+            slug="same-day-p1-p3",
+            acquirer_id="b1",
+            signed_date="2020-06-01",
+            agreed_upfront_price=30.0,
+            parties=[
+                {"id": "b1", "name": "Winner", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Submitter Cut At R2", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b3", "name": "Non-Submitter At DL", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2020-04-01", round_id="r1", sets_due_date="2020-05-01"),
+                _ev("e2", "nda_signed", "b1", "2020-04-05", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2020-04-05", round_id="r1"),
+                _ev("e4", "nda_signed", "b3", "2020-04-05", round_id="r1"),
+                _ev("e5", "bid", "b1", "2020-05-01", round_id="r1", **BID_KW),
+                _ev("e6", "bid", "b2", "2020-05-01", round_id="r1", **BID_KW),
+                # Same date 2020-05-01: deadline FIRST (P3 catches non-submitter b3), round_opened SECOND (P1 catches submitter b2)
+                _ev("e7", "deadline", "target", "2020-05-01", round_id="r1", deadline_outcome="enforced"),
+                _ev("e8", "round_opened", "target", "2020-05-01", round_id="r2", invited_party_ids=["b1"]),
+                _ev("e9", "bid", "b1", "2020-05-20", round_id="r2", upfront={"kind": "point", "val": 30.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e10", "merger_agreement_signed", "b1", "2020-06-01", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_same_day).ok)
+        dsd = ledger_derive.derive_deal(doc_same_day, slug="same-day-p1-p3")
+        self.assertEqual(_block_codes(dsd), [])
+        ex_by_p = {p["party_id"]: p for p in dsd.participation if p["event_type"] in ledger_spec.EXIT_EVENT_TYPES}
+        self.assertEqual((ex_by_p["b3"]["event_type"], ex_by_p["b3"]["exit_actor"], ex_by_p["b3"]["inferred_basis"]), ("did_not_submit", "bidder", "missed_deadline"))
+        self.assertEqual((ex_by_p["b2"]["event_type"], ex_by_p["b2"]["exit_actor"], ex_by_p["b2"]["inferred_basis"]), ("dropped_by_target", "target", "not_invited"))
+
+    def test_unlinked_nda_absorption_ai_undo_signing_def_neg_and_schema_bans(self) -> None:
+        # 1. Unlinked single-bidder nda_signed absorbed into compatible open cohort (+0, cohort.presumed_member, auction_screen=5),
+        #    while incompatible type & late-contact entrant add +1
+        doc_nda = _base_ledger(
+            slug="unlinked-nda-absorb",
+            acquirer_id="b1",
+            signed_date="2019-06-01",
+            agreed_upfront_price=20.0,
+            parties=[
+                {"id": "c1", "name": "5 financial NDAs", "role": "cohort", "bidder_type": "financial"},
+                {"id": "b1", "name": "Unlinked Financial", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b2", "name": "Strategic Outsider", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b3", "name": "Late Contact Financial", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1)],
+            events=[
+                _ev("e1", "round_opened", "target", "2019-03-01", round_id="r1"),
+                _ev("e2", "nda_signed", "c1", "2019-03-10", round_id="r1", count={"kind": "exact", "n": 5}),
+                _ev("e3", "nda_signed", "b1", "2019-03-12", round_id="r1"),  # absorbed into c1 (delta=0)
+                _ev("e4", "nda_signed", "b2", "2019-03-15", round_id="r1"),  # incompatible type -> +1 (total 6)
+                _ev("e5", "contact", "b3", "2019-03-18", round_id="r1"),
+                _ev("e6", "nda_signed", "b3", "2019-03-20", round_id="r1"),  # post-cohort contact -> +1 (total 7)
+                _ev("e7", "bid", "b1", "2019-05-01", round_id="r1", **BID_KW),
+                _ev("e8", "merger_agreement_signed", "b1", "2019-06-01", round_id="r1"),
+                # 2. merger_agreement_signed wires into in_def_neg_state -> post-signing matching bid stays Route 3 Formal!
+                _ev("e9", "bid", "b1", "2019-06-10", stage="post", upfront={"kind": "point", "val": 21.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_nda).ok)
+        dn = ledger_derive.derive_deal(doc_nda, slug="unlinked-nda-absorb")
+        self.assertEqual(_block_codes(dn), [])
+        live_n = _live_by_event(dn)
+        self.assertEqual(live_n["e2"], (5, 5, 5))
+        self.assertEqual(live_n["e3"], (5, 5, 5))  # NOT 6!
+        self.assertEqual(live_n["e4"], (6, 6, 6))
+        self.assertEqual(live_n["e6"], (7, 7, 7))
+        self.assertTrue(any(f["code"] == "cohort.presumed_member" and f["party_id"] == "b1" for f in dn.audit_flags))
+        self.assertTrue(any(f["code"] == "cohort.late_contact_entrant" and f["party_id"] == "b3" for f in dn.audit_flags))
+        self.assertEqual((dn.processes[0]["auction_count_lo"], dn.processes[0]["auction_count_hi"], dn.processes[0]["auction_met"]), (7, 7, 1))
+        e9_bid = next(b for b in dn.bids if b["event_id"] == "e9")
+        self.assertEqual((e9_bid["basis_definitive_neg"], e9_bid["T0"]), (1, "Formal"))
+
+        # 3. AI-written inferred exits undergo the exact same never-left undo / lockout checks as auto-exits
+        doc_ai_undo = _base_ledger(
+            slug="ai-inferred-undo",
+            acquirer_id="b1",
+            signed_date="2019-06-01",
+            agreed_upfront_price=20.0,
+            parties=[
+                {"id": "b1", "name": "Winner", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Submitted On Time", "role": "bidder", "bidder_type": "financial"},
+                {"id": "b3", "name": "Locked Out Rival", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1)],
+            events=[
+                _ev("e1", "round_opened", "target", "2019-03-01", round_id="r1", sets_due_date="2019-04-01"),
+                _ev("e2", "nda_signed", "b1", "2019-03-02", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2019-03-02", round_id="r1"),
+                _ev("e4", "nda_signed", "b3", "2019-03-02", round_id="r1"),
+                _ev("e5", "bid", "b1", "2019-04-01", round_id="r1", **BID_KW),
+                _ev("e6", "bid", "b2", "2019-04-01", round_id="r1", **BID_KW),
+                _ev("e7", "deadline", "target", "2019-04-01", round_id="r1", deadline_outcome="enforced"),
+                # Erroneous AI-written inferred did_not_submit on b2 (who DID bid on time) -> undone!
+                _ev("e8", "did_not_submit", "b2", "2019-04-01", round_id="r1", inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
+                # Same-day rival exclusivity granted to b1 locks out b3 -> AI inferred dropped_by_target NOT undone even if b3 later contacts
+                _ev("e9", "exclusivity_changed", "b1", "2019-05-01", round_id="r1", exclusivity_action="granted", exclusivity_days=14),
+                _ev("e10", "dropped_by_target", "b3", "2019-05-01", round_id="r1", inferred=True, inferred_basis="not_invited", exit_reason="lower_than_rivals"),
+                _ev("e11", "merger_agreement_signed", "b1", "2019-06-01", round_id="r1"),
+            ],
+        )
+        d_ai = ledger_derive.derive_deal(doc_ai_undo, slug="ai-inferred-undo")
+        self.assertEqual(_block_codes(d_ai), [])
+        self.assertNotIn("e8", [e["event_id"] for e in d_ai.events])  # erroneous AI did_not_submit undone!
+        # b2's erroneous April 1 did_not_submit was undone, so b2 stayed live until b1's May 1 rival exclusivity lockout!
+        self.assertEqual(_synthetic_exits(d_ai, "b2"), [("dropped_by_target", "rival_exclusivity", "2019-05-01")])
+
+        # 4. exclusivity_changed(granted/extended) bans party_id == "target" (validate + JSON Schema)
+        schema = ledger_spec.build_json_schema()
+        ev_all_of = schema["$defs"]["event"]["allOf"]
+        self.assertTrue(
+            any(
+                clause.get("if", {}).get("properties", {}).get("event_type", {}).get("const") == "exclusivity_changed"
+                and set(clause.get("if", {}).get("properties", {}).get("exclusivity_action", {}).get("enum") or ()) == {"granted", "extended"}
+                and clause.get("then", {}).get("properties", {}).get("party_id", {}).get("not", {}).get("const") == "target"
+                for clause in ev_all_of
+            ),
+            "JSON Schema must forbid party_id=='target' on exclusivity_changed(granted/extended)",
+        )
+        for act in ("granted", "extended"):
+            bad_excl = _base_ledger(
+                slug=f"excl-target-{act}",
+                acquirer_id=None,
+                signed_date=None,
+                rounds=[_rnd(1)],
+                events=[
+                    _ev("e1", "round_opened", "target", "2019-03-01", round_id="r1"),
+                    _ev("e2", "exclusivity_changed", "target", "2019-04-01", round_id="r1", exclusivity_action=act),
+                ],
+            )
+            rep_ex = ledger_validate.validate_ledger(bad_excl)
+            self.assertFalse(rep_ex.ok)
+            self.assertTrue(any(i.code == "event.party_role" for i in rep_ex.mechanical_errors))
+
+        # 5. Dead stage_admission.invited_party_ids / explicit_exclusion_ids rejected (validate + JSON Schema)
+        self.assertNotIn("invited_party_ids", ledger_spec.EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"])
+        self.assertNotIn("explicit_exclusion_ids", ledger_spec.EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"])
+        for dead_field in ("invited_party_ids", "explicit_exclusion_ids"):
+            bad_sa = _base_ledger(
+                slug=f"dead-sa-{dead_field}",
+                acquirer_id=None,
+                signed_date=None,
+                rounds=[_rnd(1)],
+                events=[
+                    _ev("e1", "round_opened", "target", "2019-03-01", round_id="r1"),
+                    _ev("e2", "stage_admission", "b1", "2019-03-05", round_id="r1", **{dead_field: ["b1"]}),
+                ],
+            )
+            rep_sa = ledger_validate.validate_ledger(bad_sa)
+            self.assertFalse(rep_sa.ok)
+            self.assertTrue(any(i.code == "event.payload_forbidden_for_type" for i in rep_sa.mechanical_errors))
+
+    def test_stage1_replay_idempotence_with_and_without_synthetic_markers(self) -> None:
+        pw = _make_pw_transfer_ledger()
+        derived = ledger_derive.derive_deal(pw, slug="pw-replay")
+        self.assertEqual(_block_codes(derived), [])
+
+        # Directly run synthesize_exits twice AND with all internal '_' keys stripped from unified_events
+        doc = ledger_normalize(pw)
+        p_num = {p["id"]: int(p["process_num"]) for p in doc["processes"]}
+        p_id = {int(p["process_num"]): p["id"] for p in doc["processes"]}
+        r_by_id = {r["id"]: r for r in doc["rounds"]}
+        r_by_pn = {(r["process_id"], int(r["round_num"])): r["id"] for r in doc["rounds"]}
+        pt_by_id = {p["id"]: p for p in doc["parties"]}
+        pt_names = {ledger_spec.TARGET_PARTY_ID: "Target", **{p["id"]: p["name"] for p in doc["parties"]}}
+        kw = dict(deal_slug="pw-replay", process_num_by_id=p_num, process_id_by_num=p_id, round_by_id=r_by_id, rounds_by_proc_num=r_by_pn, party_by_id=pt_by_id, party_names=pt_names)
+
+        u1, _, _ = ledger_derive.synthesize_exits(doc["events"], **kw)
+        u2, _, _ = ledger_derive.synthesize_exits(u1, **kw)
+        stripped = [{k: v for k, v in ev.items() if not k.startswith("_")} for ev in u1]
+        u3, _, _ = ledger_derive.synthesize_exits(stripped, **kw)
+        self.assertEqual([e["id"] for e in u2], [e["id"] for e in u1])
+        self.assertEqual([e["id"] for e in u3], [e["id"] for e in u1])
+
+    def test_normalize_and_all_phase1_validation_lints(self) -> None:
+        # 1. normalize(): pure, non-mutating, idempotent, preserves whole_company_signing: false & questions: []
+        raw = _base_ledger(
+            slug="norm-check",
+            acquirer_id="b1",
+            signed_date="2020-06-01",
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "b1", "name": "Buyer One", "role": "bidder", "bidder_type": "strategic", "aliases": [], "non_us": False, "note": "   "},
+                {"id": "c1", "name": "3 NDA signers", "role": "cohort", "bidder_type": "financial"},
+            ],
+            events=[
+                _ev("e1", "merger_agreement_signed", "b1", "2020-02-15", stage="pre", whole_company_signing=False),
+                _ev("e2", "round_opened", "target", "2020-03-01", round_id="r1", inferred=False, note=None),
+                _ev("e3", "nda_signed", "b1", "2020-03-02", round_id="r1", count=1, outside_cohorts=False),
+                _ev("e4", "nda_signed", "c1", "2020-03-02", round_id="r1", count={"kind": "exact", "n": 3}),
+                _ev("e5", "bid", "b1", "2020-04-01", round_id="r1", count={"kind": "exact", "n": 1}, uninvited=False, **BID_KW),
+                _ev("e6", "merger_agreement_signed", "b1", "2020-06-01", round_id="r1", whole_company_signing=True),
+            ],
+            deal_extra={"currency": "USD", "price_unit": "per_share", "earlier_approaches": ""},
+        )
+        raw["questions"] = []
+        raw_snap = copy.deepcopy(raw)
+        norm = ledger_normalize(raw)
+        self.assertEqual(raw, raw_snap, "normalize() must never mutate raw input")
+        self.assertEqual(ledger_normalize(norm), norm, "normalize() must be idempotent")
+        self.assertNotIn("currency", norm["deal"])
+        self.assertNotIn("price_unit", norm["deal"])
+        self.assertNotIn("earlier_approaches", norm["deal"])
+        self.assertEqual(norm["questions"], [])
+        self.assertNotIn("aliases", norm["parties"][0])
+        self.assertNotIn("non_us", norm["parties"][0])
+        self.assertNotIn("note", norm["parties"][0])
+        self.assertIs(norm["events"][0]["whole_company_signing"], False)  # const: false preserved!
+        self.assertNotIn("count", norm["events"][2])
+        self.assertIn("count", norm["events"][3])  # cohort count preserved
+        self.assertNotIn("count", norm["events"][4])
+        self.assertNotIn("whole_company_signing", norm["events"][5])  # true default stripped!
+        # Validating norm passes (non-whole-company signing in stage="pre" is allowed; whole-company signing in r1 is allowed)
+        rep_norm = ledger_validate.validate_ledger(raw)
+        self.assertTrue(rep_norm.ok, [e.to_dict() for e in rep_norm.mechanical_errors])
+
+        # 2. Hard arithmetic check: process.lapse_under_90_days (89 days fails; 90 days passes)
+        def _lapse_doc(restart_date: str) -> dict[str, Any]:
+            return _base_ledger(
+                slug="lapse-check",
+                acquirer_id="b1",
+                signed_date="2020-12-01",
+                processes=[
+                    {"id": "p1", "process_num": 1},
+                    {"id": "p2", "process_num": 2, "restart_basis": "lapse_inferred", "last_acquirer_contact_date": "2020-03-01"},
+                ],
+                rounds=[
+                    {"id": "r1", "process_id": "p1", "round_num": 1, "opening_trigger": "single_bidder_launch", "finality": "not_final", "how_opened_note": "P1.", "how_ended_note": "Lapsed."},
+                    {"id": "r2", "process_id": "p2", "round_num": 1, "opening_trigger": "single_bidder_launch", "finality": "announced_final", "how_opened_note": "P2.", "how_ended_note": "Signed."},
+                ],
+                events=[
+                    _ev("e1", "round_opened", "target", "2020-02-01", round_id="r1"),
+                    _ev("e2", "nda_signed", "b1", "2020-02-10", round_id="r1"),
+                    _ev("e3", "contact", "b1", "2020-03-01", round_id="r1"),
+                    _ev("e4", "process_restarted", "target", restart_date, process_id="p2", stage="pre"),
+                    _ev("e5", "round_opened", "target", restart_date, process_id="p2", round_id="r2"),
+                    _ev("e6", "bid", "b1", "2020-11-01", process_id="p2", round_id="r2", **BID_KW),
+                    _ev("e7", "merger_agreement_signed", "b1", "2020-12-01", process_id="p2", round_id="r2"),
+                ],
+                questions=[{
+                    "id": "q1", "kind": "process", "question": "Was P2 a restart?", "recommended_answer": "Yes",
+                    "rationale": "90-day lapse.", "impact": "Process boundary.", "pages": ["p. 10"], "event_ids": ["e4"],
+                }],
+            )
+
+        rep_89 = ledger_validate.validate_ledger(_lapse_doc("2020-05-29"))  # 89 days from 2020-03-01
+        self.assertFalse(rep_89.ok)
+        self.assertTrue(any(i.code == "process.lapse_under_90_days" for i in rep_89.mechanical_errors))
+        rep_90 = ledger_validate.validate_ledger(_lapse_doc("2020-05-30"))  # 90 days from 2020-03-01
+        self.assertTrue(rep_90.ok, [e.to_dict() for e in rep_90.mechanical_errors])
+
+        # 3. Boilerplate exit ban (exit.silent_auto_closure_boilerplate) vs allowed exits
+        for et_ban in ("dropped_by_target", "did_not_submit", "not_selected_at_signing"):
+            bad_bp = _base_ledger(
+                slug=f"bp-{et_ban}",
+                acquirer_id=None,
+                signed_date=None,
+                rounds=[_rnd(1)],
+                events=[
+                    _ev("e1", "round_opened", "target", "2020-03-01", round_id="r1"),
+                    _ev("e2", "nda_signed", "b1", "2020-03-02", round_id="r1"),
+                    _ev("e3", et_ban, "b1", "2020-04-01", round_id="r1", inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
+                ],
+            )
+            rep_bp = ledger_validate.validate_ledger(bad_bp)
+            self.assertFalse(rep_bp.ok, et_ban)
+            self.assertTrue(any(i.code == "exit.silent_auto_closure_boilerplate" for i in rep_bp.mechanical_errors), et_ban)
+
+        # Allowed: AI-authored dropped_by_target with stated exit_reason != "not_stated" AND arithmetic-inferred withdrew (adept 20-5=15)
+        ok_exits = _base_ledger(
+            slug="allowed-exits",
+            acquirer_id=None,
+            signed_date=None,
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "b1", "name": "Party A", "role": "bidder", "bidder_type": "financial"},
+                {"id": "c1", "name": "20 NDA signers", "role": "cohort", "bidder_type": "mixed"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2020-03-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2020-03-02", round_id="r1"),
+                _ev("e3", "nda_signed", "c1", "2020-03-02", round_id="r1", count={"kind": "exact", "n": 20}),
+                _ev("e4", "bid", "b1", "2020-03-25", round_id="r1", **BID_KW),
+                _ev("e5", "dropped_by_target", "b1", "2020-04-01", round_id="r1", inferred=True, inferred_basis="not_invited", exit_reason="lower_than_rivals"),
+                _ev("e6", "withdrew", "c1", "2020-04-05", round_id="r1", count={"kind": "exact", "n": 15}, inferred=True, exit_reason="not_stated"),
+                _ev("e7", "withdrew", "c1", "2020-04-10", round_id="r1", count={"kind": "exact", "n": 5}, exit_reason="not_stated"),
+            ],
+        )
+        rep_ok_ex = ledger_validate.validate_ledger(ok_exits)
+        self.assertTrue(rep_ok_ex.ok, [e.to_dict() for e in rep_ok_ex.mechanical_errors])
+
+        # 4. All 4 non-blocking advisory warnings (must keep report.ok == True!)
+        warn_doc = _base_ledger(
+            slug="four-warnings",
+            acquirer_id="b1",
+            signed_date="2020-12-01",
+            parties=[
+                {"id": "b1", "name": "Bidder One", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Bidder Two", "role": "bidder", "bidder_type": "financial"},
+            ],
+            rounds=[_rnd(1, finality="not_final")],  # No final round -> exclusivity warning!
+            events=[
+                _ev("e1", "round_opened", "target", "2020-01-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2020-01-05", round_id="r1"),
+                _ev("e3", "withdrew", "b1", "2020-01-10", round_id="r1", exit_reason="other_stated"),
+                # >=90-day zero-live gap (2020-01-10 -> 2020-05-01 = 112 days)
+                _ev("e4", "re_entered", "b1", "2020-05-01", round_id="r1"),
+                # >=30-day gap before deadline_set (2020-05-01 -> 2020-06-15 = 45 days)
+                _ev("e5", "deadline_set", "target", "2020-06-15", round_id="r1", due_date="2020-07-01"),
+                _ev("e6", "bid", "b1", "2020-07-01", round_id="r1", **BID_KW),
+                _ev("e7", "exclusivity_changed", "b1", "2020-07-10", round_id="r1", exclusivity_action="granted", exclusivity_days=14),
+                _ev("e8", "exclusivity_changed", "b1", "2020-07-24", round_id="r1", exclusivity_action="ended"),
+                # Post-exclusivity outreach to another bidder (b2) in the SAME round r1
+                _ev("e9", "contact", "b2", "2020-08-01", round_id="r1"),
+                _ev("e10", "merger_agreement_signed", "b1", "2020-12-01", round_id="r1"),
+            ],
+        )
+        rep_w = ledger_validate.validate_ledger(warn_doc)
+        self.assertTrue(rep_w.ok, [e.to_dict() for e in rep_w.mechanical_errors])
+        warn_codes = {w.code for w in rep_w.semantic_warnings}
+        self.assertIn("process.zero_live_gap_90d", warn_codes)
+        self.assertIn("round.exclusivity_without_final_round", warn_codes)
+        self.assertIn("round.post_exclusivity_outreach_same_round", warn_codes)
+        self.assertIn("round.deadline_set_gap_30d", warn_codes)
 
 
 if __name__ == "__main__":
