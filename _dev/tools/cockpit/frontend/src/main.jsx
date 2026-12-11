@@ -236,7 +236,7 @@ function App() {
         setSelectedBySection({
           events: initial,
           parties: data.doc?.parties?.[0]?.id || null,
-          rounds: data.doc?.rounds?.[0]?.id || null,
+          rounds: data.derived?.rounds?.[0]?.round_id || null,
           questions: data.doc?.questions?.[0]?.id || null,
         });
         document.title = `${data.name || currentSlug} · Ledger cockpit`;
@@ -594,10 +594,6 @@ function App() {
       values = { process_id: selected?.process_id || defaultProc, stage: 'pre', party_id: 'target', event_type: 'other_material_event', material_kind: 'other', date: '', quote: '', page: '' };
     } else if (section === 'parties') {
       values = { name: '', role: 'bidder', bidder_type: 'unknown' };
-    } else if (section === 'rounds') {
-      const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
-      const maxNum = list.filter(r => r.process_id === defaultProc).reduce((m, r) => Math.max(m, Number(r.round_num) || 0), 0);
-      values = { process_id: defaultProc, round_num: maxNum + 1, opening_trigger: 'competitive_outreach', finality: 'not_final', how_opened_note: '', how_ended_note: '' };
     } else if (section === 'processes') {
       const maxNum = list.reduce((m, p) => Math.max(m, Number(p.process_num) || 0), 0);
       values = { process_num: maxNum + 1, ...(maxNum >= 1 ? { restart_basis: 'reported_termination' } : {}) };
@@ -641,7 +637,6 @@ function App() {
     if (!item || !editable) return;
     const label = section === 'events' ? compact(deal.choices?.event_type_labels?.[item.event_type] || item.event_type, 50)
       : section === 'parties' ? item.name || id
-      : section === 'rounds' ? `${item.process_id} / Round ${item.round_num}`
       : section === 'processes' ? `Process ${item.process_num}`
       : compact(item.question || id, 60);
     setDeletePrompt({ section, id, label });
@@ -926,7 +921,8 @@ function App() {
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
             <TabScroller activeTab={tab}>
               {TABS.map(([key, label]) => {
-                const tabCount = ['events', 'parties', 'rounds', 'questions'].includes(key) ? sectionItems(deal, key).length
+                const tabCount = key === 'rounds' ? (deal.derived?.rounds || []).length
+                  : ['events', 'parties', 'questions'].includes(key) ? sectionItems(deal, key).length
                   : key === 'runs' && jobsActive ? jobs.filter(isActive).length
                   : null;
                 return <button key={key} id={`tab-${key}`} role="tab" aria-selected={tab === key} aria-controls="workspace-panel" tabIndex={tab === key ? 0 : -1} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>
@@ -939,7 +935,7 @@ function App() {
               {!versionLoading && <>
                 {tab === 'events' && <EventsTab deal={deal} selectedId={selectedEventId} onSelect={selectEvent} onShowFiling={showEventEvidence} onOpenQuestion={openQuestion} onStep={stepEvent} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} onReview={setReview} editable={editable} dirtyFor={dirtyFor} reviewDirty={reviewDirty} trace={trace}/>}
                 {tab === 'parties' && <PartiesTab deal={deal} selectedId={selectedBySection.parties} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
-                {tab === 'rounds' && <RoundsTab deal={deal} selectedId={selectedBySection.rounds} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'rounds' && <RoundsTab deal={deal} selectedId={selectedBySection.rounds} onSelect={selectSection} onJumpEvent={selectEvent}/>}
                 {tab === 'questions' && <QuestionsTab deal={deal} selectedId={selectedBySection.questions} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
                 {tab === 'deal' && <DealTab deal={deal} editable={editable} onEditDeal={editDeal} onEditProcess={editEntity} onAddProcess={() => addEntity('processes')} onDeleteProcess={requestDelete} dirtyDeal={dirtyDeal} dirtyFor={dirtyFor} trace={trace}/>}
                 {tab === 'review' && <ReviewTab deal={deal} onJumpEvent={selectEvent} trace={trace}/>}

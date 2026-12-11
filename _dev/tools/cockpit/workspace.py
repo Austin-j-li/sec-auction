@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from cockpit import data
-from ledger import derive, spec, validate
+from ledger import derive, normalize, spec, validate
 
-SECTIONS = ("processes", "rounds", "parties", "events", "questions")
+SECTIONS = ("processes", "parties", "events", "questions")
 SHEETS = SECTIONS
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 # A past working revision, read only: "rev:0" is the starting base, "rev:N" is saved revision N.
@@ -34,30 +34,9 @@ VERSION_FIELDS = (
     "checker",
 )
 
-# Guardrail #1: the 19 sparse booleans emitted ONLY when True (strip False).
-TRUE_ONLY_FLAGS = frozenset({
-    "non_us",
-    "scope_only_partial",
-    "sort_date_raised",
-    "inferred",
-    "reused_nda",
-    "has_agreement_markup",
-    "in_definitive_negotiation",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "antitrust",
-    "diligence_2wk_plus",
-    "reprice_or_walkaway",
-    "docs_only_remaining",
-    "cohort_conditions_vary",
-    "unquantified",
-    "cohort_partial",
-    "scope_pivot_partial",
-    "outside_cohorts",
-})
-# whole_company_signing defaults to True and is emitted ONLY when False (strip True, preserve False!).
-FALSE_ONLY_FLAGS = frozenset({"whole_company_signing"})
+# Guardrail #1: sparse booleans sourced from ledger.spec (const:true / const:false SSOT).
+TRUE_ONLY_FLAGS = spec.TRUE_ONLY_FLAGS
+FALSE_ONLY_FLAGS = spec.FALSE_ONLY_FLAGS
 
 
 class WorkspaceError(ValueError):
@@ -117,7 +96,7 @@ def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ())
 
 
 def all_entity_ids(doc: dict[str, Any] | None) -> set[str]:
-    """Every entity ID present across processes, rounds, parties, events, and questions."""
+    """Every entity ID present across processes, parties, events, and questions."""
     if not isinstance(doc, dict):
         return set()
     ids: set[str] = set()
@@ -145,10 +124,6 @@ def record_label(section: str, previous: dict[str, Any] | None, current: dict[st
     if section == "parties":
         name = str(record.get("name") or "").strip()
         return f"Party {ident} · {name}" if name else f"Party {ident}"
-    if section == "rounds":
-        proc = record.get("process_id") or "?"
-        num = record.get("round_num")
-        return f"Round {ident} ({proc} / R{num if num is not None else '?'})"
     if section == "processes":
         num = record.get("process_num")
         return f"Process {ident} (#{num if num is not None else '?'})"
@@ -182,10 +157,9 @@ def _check_json_value(value: Any, depth: int = 0) -> None:
 def _prune_sparse(obj: Any, *, is_root: bool = False, is_event: bool = False) -> Any:
     """Enforce ledger-json-v1 sparsity recursively.
 
-    Strips None, whitespace-only strings, False on the 19 true-only flags,
-    True (preserving False!) on whole_company_signing, empty arrays (except
-    top-level 'questions'), and empty nested dicts. On events with exact 'date',
-    drops 'when', 'date_from', 'date_to' (and 'sort_date' unless sort_date_raised is True).
+    Strips None, whitespace-only strings, False on TRUE_ONLY_FLAGS, True on
+    FALSE_ONLY_FLAGS, empty arrays (except top-level 'questions'), and empty
+    nested dicts. On events with exact 'date', drops 'when', 'date_from', 'date_to'.
     """
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
@@ -241,8 +215,6 @@ def _prune_sparse(obj: Any, *, is_root: bool = False, is_event: bool = False) ->
             cleaned.pop("when", None)
             cleaned.pop("date_from", None)
             cleaned.pop("date_to", None)
-            if cleaned.get("sort_date_raised") is not True:
-                cleaned.pop("sort_date", None)
         if is_root and "questions" not in cleaned:
             cleaned["questions"] = []
         return cleaned
@@ -272,6 +244,7 @@ def schema_choices() -> dict[str, Any]:
     """Controlled vocabularies and display labels sourced directly from ledger.spec."""
     return {
         "price_unit": list(spec.PRICE_UNITS),
+        "adviser_role": list(spec.ADVISER_ROLES),
         "restart_basis": list(spec.RESTART_BASES),
         "opening_trigger": list(spec.ROUND_OPENING_TRIGGERS),
         "finality": list(spec.FINALITIES),
@@ -288,7 +261,6 @@ def schema_choices() -> dict[str, Any]:
         "financing": list(spec.FINANCING_VALUES),
         "regulatory": list(spec.REGULATORY_VALUES),
         "exclusivity": list(spec.EXCLUSIVITY_VALUES),
-        "due_date_status": list(spec.DUE_DATE_STATUSES),
         "deadline_outcome": list(spec.DEADLINE_OUTCOMES),
         "exit_reason": list(spec.EXIT_REASONS),
         "inferred_basis": list(spec.INFERRED_BASES),
@@ -299,6 +271,7 @@ def schema_choices() -> dict[str, Any]:
         "material_kind": list(spec.MATERIAL_KINDS),
         "question_kind": list(spec.QUESTION_KINDS),
         "cohort_link_event_types": sorted(spec.COHORT_LINK_EVENT_TYPES),
+        "outside_cohorts_event_types": sorted(spec.OUTSIDE_COHORTS_EVENT_TYPES),
         "aggregate_cohort_link_event_types": sorted(spec.AGGREGATE_COHORT_LINK_EVENT_TYPES),
         "event_type_labels": dict(spec.EVENT_TYPE_TO_EXCEL),
         "finality_labels": dict(spec.FINALITY_TO_EXCEL),
@@ -317,31 +290,27 @@ def _next_id(used: set[str], section: str, values: dict[str, Any]) -> str:
     if section == "parties":
         prefix = spec.PARTY_ROLE_PREFIXES.get(str(values.get("role") or ""), "b")
     else:
-        prefix = {"processes": "p", "rounds": "r", "events": "e", "questions": "q"}[section]
+        prefix = {"processes": "p", "events": "e", "questions": "q"}[section]
     number = re.compile(re.escape(prefix) + r"([0-9]+)\Z")
     top = max((int(found.group(1)) for found in map(number.match, used) if found), default=0)
     return f"{prefix}{top + 1}"
 
 
 def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[str]:
-    """Return sorted referencing IDs blocking deletion of target_id across all 17 schema FK fields."""
+    """Return sorted referencing IDs blocking deletion of target_id across all schema FK fields."""
     refs: set[str] = set()
-    deal = doc.get("deal")
+    events = [ev for ev in (doc.get("events") or []) if isinstance(ev, dict)]
     if section == "parties":
-        if isinstance(deal, dict) and deal.get("acquirer_id") == target_id:
-            refs.add("deal.acquirer_id")
-        for ev in doc.get("events") or []:
-            if not isinstance(ev, dict):
-                continue
+        for ev in events:
             eid = str(ev.get("id") or "event")
-            if ev.get("party_id") == target_id or ev.get("from_cohort_id") == target_id:
+            if ev.get("party_id") == target_id:
                 refs.add(eid)
                 continue
             hit = False
             for list_field in (
-                "from_cohort_ids",
-                "invited_party_ids",
-                "explicit_exclusion_ids",
+                "from_cohorts",
+                "invited_ids",
+                "excluded_ids",
                 "recipient_party_ids",
                 "excluded_party_ids",
             ):
@@ -352,11 +321,9 @@ def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[
             if not hit:
                 count_obj = ev.get("count")
                 if isinstance(count_obj, dict):
-                    for list_field in ("excluding_ids", "includes_ids"):
-                        val = count_obj.get(list_field)
-                        if isinstance(val, list) and target_id in val:
-                            hit = True
-                            break
+                    val = count_obj.get("named_ids")
+                    if isinstance(val, list) and target_id in val:
+                        hit = True
             if not hit:
                 gc = ev.get("group_change")
                 if isinstance(gc, dict):
@@ -368,21 +335,35 @@ def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[
             if hit:
                 refs.add(eid)
     elif section == "processes":
-        for rnd in doc.get("rounds") or []:
-            if isinstance(rnd, dict) and rnd.get("process_id") == target_id:
-                refs.add(str(rnd.get("id") or "round"))
-        for ev in doc.get("events") or []:
-            if isinstance(ev, dict) and ev.get("process_id") == target_id:
-                refs.add(str(ev.get("id") or "event"))
-    elif section == "rounds":
-        for ev in doc.get("events") or []:
-            if isinstance(ev, dict) and ev.get("round_id") == target_id:
+        for ev in events:
+            if ev.get("process_id") == target_id:
                 refs.add(str(ev.get("id") or "event"))
     elif section == "events":
-        for ev in doc.get("events") or []:
-            if not isinstance(ev, dict) or ev.get("id") == target_id:
+        target_ev = next((ev for ev in events if ev.get("id") == target_id), None)
+        opened_round_id = (
+            target_ev.get("round_id")
+            if isinstance(target_ev, dict)
+            and target_ev.get("event_type") == "round_opened"
+            and isinstance(target_ev.get("round_id"), str)
+            and target_ev.get("round_id")
+            else None
+        )
+        other_opener = (
+            any(
+                ev.get("id") != target_id
+                and ev.get("event_type") == "round_opened"
+                and ev.get("round_id") == opened_round_id
+                for ev in events
+            )
+            if opened_round_id
+            else False
+        )
+        for ev in events:
+            if ev.get("id") == target_id:
                 continue
             if ev.get("same_offer_as") == target_id or ev.get("alternative_to") == target_id:
+                refs.add(str(ev.get("id") or "event"))
+            if opened_round_id and not other_opener and ev.get("round_id") == opened_round_id:
                 refs.add(str(ev.get("id") or "event"))
         for q in doc.get("questions") or []:
             if not isinstance(q, dict):
@@ -1270,7 +1251,7 @@ class Workspace:
                     created = self._apply(current, op, actor, used)
                     if created is not None and client_id is not None:
                         client_ids[client_id] = created
-                current["doc"] = _prune_sparse(current["doc"], is_root=True)
+                current["doc"] = normalize(_prune_sparse(current["doc"], is_root=True))
             changes = self._diff(before, current)
             if not changes:
                 raise WorkspaceError("no changes to save")

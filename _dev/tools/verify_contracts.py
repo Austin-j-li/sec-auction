@@ -81,11 +81,12 @@ def _build_stec_json_ledger() -> dict[str, Any]:
             "slug": "stec",
             "target_name": "sTec, Inc.",
             "target_short_name": "sTec",
-            "acquirer_id": "b1",
             "agreed_consideration": "$6.85 per share in cash",
             "agreed_upfront_price": 6.85,
             "agreed_stock_pct": 0,
-            "signed_date": "2013-06-23",
+            "advisers": [
+                {"name": "Gibson Dunn", "role": "legal"},
+            ],
             "filing_type": "DEFM14A",
             "filing_date": "2013-08-08",
             "background_pages": "23-35",
@@ -96,17 +97,6 @@ def _build_stec_json_ledger() -> dict[str, Any]:
             ),
         },
         "processes": [{"id": "p1", "process_num": 1}],
-        "rounds": [
-            {
-                "id": "r1",
-                "process_id": "p1",
-                "round_num": 1,
-                "opening_trigger": "competitive_outreach",
-                "finality": "announced_final",
-                "how_opened_note": "Target initiated sale process discussions.",
-                "how_ended_note": "Merger agreement signed with WDC at $6.85/share.",
-            }
-        ],
         "parties": [
             {
                 "id": "b1",
@@ -139,10 +129,13 @@ def _build_stec_json_ledger() -> dict[str, Any]:
                 "id": "e2",
                 "process_id": "p1",
                 "round_id": "r1",
+                "round_num": 1,
+                "opening_trigger": "competitive_outreach",
+                "finality": "announced_final",
                 "party_id": "target",
                 "event_type": "round_opened",
                 "date": "2013-03-13",
-                "invited_party_ids": ["b1", "b2"],
+                "invited_ids": ["b1", "b2"],
                 "note": "Target initiates sale process discussions.",
                 "quote": STEC_Q_MEETING[1],
                 "page": STEC_Q_MEETING[0],
@@ -606,25 +599,25 @@ class RealFilingAndSeedContracts(unittest.TestCase):
         self.assertEqual(text.count("\u2014"), 0, msg="Instruction v2.0 must contain zero em dashes")
         self.assertEqual(instructions.header_version(text), "v2.0")
         self.assertNotIn("Version 1", text[:600])
-        self.assertIn("from_cohort_ids", text)
+        self.assertIn("from_cohorts", text)
         self.assertIn("ledger-json-v1", text)
 
 
 class JsonCockpitRoundTripContracts(_HttpTestCase):
     def test_prune_sparse_boolean_polarity_guardrail(self) -> None:
-        """Guardrail #1: strip False on all 19 true-only flags; strip True & preserve False on whole_company_signing."""
-        probe_true_false = {flag: False for flag in workspace.TRUE_ONLY_FLAGS}
-        probe_true_false["whole_company_signing"] = False
-        pruned_keep_false = workspace._prune_sparse(probe_true_false)
-        self.assertEqual(pruned_keep_false, {"whole_company_signing": False})
+        """Guardrail #1: strip False on all 19 true-only flags (incl. partial_signing, reaffirms_prior)."""
+        self.assertEqual(workspace.FALSE_ONLY_FLAGS, frozenset())
+        self.assertIn("partial_signing", workspace.TRUE_ONLY_FLAGS)
+        self.assertIn("reaffirms_prior", workspace.TRUE_ONLY_FLAGS)
 
-        probe_true_true = {flag: True for flag in workspace.TRUE_ONLY_FLAGS}
-        probe_true_true["whole_company_signing"] = True
-        pruned_strip_true = workspace._prune_sparse(probe_true_true)
-        self.assertEqual(set(pruned_strip_true), set(workspace.TRUE_ONLY_FLAGS))
-        self.assertNotIn("whole_company_signing", pruned_strip_true)
+        probe_all_false = {flag: False for flag in workspace.TRUE_ONLY_FLAGS}
+        self.assertEqual(workspace._prune_sparse(probe_all_false), {})
 
-        # Exact date strips redundant when/date_from/date_to and unraised sort_date.
+        probe_all_true = {flag: True for flag in workspace.TRUE_ONLY_FLAGS}
+        pruned_keep_true = workspace._prune_sparse(probe_all_true)
+        self.assertEqual(set(pruned_keep_true), set(workspace.TRUE_ONLY_FLAGS))
+
+        # Exact date strips redundant when/date_from/date_to, blank strings, and empty arrays.
         ev_pruned = workspace._prune_sparse(
             {
                 "id": "e1",
@@ -632,25 +625,12 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                 "when": "June 23, 2013",
                 "date_from": "2013-06-23",
                 "date_to": "2013-06-23",
-                "sort_date": "2013-06-23",
                 "note": "   ",
                 "aliases": [],
             },
             is_event=True,
         )
         self.assertEqual(ev_pruned, {"id": "e1", "date": "2013-06-23"})
-
-        ev_raised = workspace._prune_sparse(
-            {
-                "id": "e2",
-                "date": "2013-06-23",
-                "sort_date": "2013-06-24",
-                "sort_date_raised": True,
-            },
-            is_event=True,
-        )
-        self.assertEqual(ev_raised["sort_date"], "2013-06-24")
-        self.assertTrue(ev_raised["sort_date_raised"])
 
     def test_json_cockpit_api_edit_exports_export_repo_and_backup_rehearse(self) -> None:
         prev = os.environ.pop("COCKPIT_REQUIRE_ACCESS", None)
@@ -702,6 +682,12 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                     for eid, q_info in deal_payload["event_quotes"].items():
                         self.assertTrue(q_info["located"], f"Real sTec quote for {eid} failed to locate")
                     self.assertIn("bid", deal_payload["choices"]["event_type"])
+                    self.assertNotIn("bid_reaffirmed", deal_payload["choices"]["event_type"])
+                    self.assertNotIn("due_date_status", deal_payload["choices"])
+                    self.assertEqual(deal_payload["choices"]["adviser_role"], ["financial", "legal"])
+                    self.assertEqual(deal_payload["derived"]["deal"]["acquirer_id"], "b1")
+                    self.assertEqual(deal_payload["derived"]["deal"]["merger_signed"], "2013-06-23")
+                    self.assertEqual(len(deal_payload["derived"]["rounds"]), 1)
                     self.assertEqual(deal_payload["workspace"]["revision"], 0)
                     base_sha = deal_payload["workspace"]["base_sha256"]
                     bid_before = next(b for b in deal_payload["derived"]["bids"] if b["event_id"] == "e5")
@@ -713,6 +699,16 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                         "base_sha256": base_sha,
                         "reason": "Test sparse boolean polarity and live re-derivation",
                         "operations": [
+                            {
+                                "type": "update_deal",
+                                "values": {
+                                    "currency": "USD",
+                                    "advisers": [
+                                        {"name": "Gibson Dunn", "role": "legal", "note": ""},
+                                        {"name": "BofA Merrill Lynch", "role": "financial", "engaged_date": "2013-01-10"},
+                                    ],
+                                },
+                            },
                             {
                                 "type": "update",
                                 "section": "parties",
@@ -739,7 +735,7 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                                 "section": "events",
                                 "id": "e7",
                                 "values": {
-                                    "whole_company_signing": False,
+                                    "partial_signing": True,
                                     "inferred": False,
                                     "note": "Temporary non-whole signing probe.",
                                 },
@@ -752,6 +748,9 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                     self.assertEqual(status, 200, msg=raw.decode("utf-8", errors="replace"))
                     rev1 = json.loads(raw)
                     self.assertEqual(rev1["workspace"]["revision"], 1)
+                    self.assertNotIn("currency", rev1["doc"]["deal"])
+                    self.assertEqual(len(rev1["doc"]["deal"]["advisers"]), 2)
+                    self.assertNotIn("note", rev1["doc"]["deal"]["advisers"][0])
                     b1_r1 = next(p for p in rev1["doc"]["parties"] if p["id"] == "b1")
                     self.assertNotIn("non_us", b1_r1)
                     self.assertNotIn("scope_only_partial", b1_r1)
@@ -759,36 +758,40 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                     self.assertNotIn("uninvited", e5_r1)
                     self.assertNotIn("antitrust", e5_r1["conditions"])
                     e7_r1 = next(e for e in rev1["doc"]["events"] if e["id"] == "e7")
-                    self.assertIn("whole_company_signing", e7_r1)
-                    self.assertIs(e7_r1["whole_company_signing"], False)
+                    self.assertIn("partial_signing", e7_r1)
+                    self.assertIs(e7_r1["partial_signing"], True)
                     self.assertNotIn("inferred", e7_r1)
                     # Live re-derivation immediately reflects contingent financing -> Heavy / Informal T1
                     bid_r1 = next(b for b in rev1["derived"]["bids"] if b["event_id"] == "e5")
                     self.assertEqual((bid_r1["T1"], bid_r1["conditions"]), ("Informal", "Heavy"))
 
-                    # Export rev:1 JSON still preserves whole_company_signing: false
+                    # Export rev:1 JSON still preserves partial_signing: true
                     status, rev1_json_bytes, _ = self._request(
                         port, "GET", "/api/deal/stec/export?version=rev:1&format=json"
                     )
                     self.assertEqual(status, 200)
                     rev1_exported = json.loads(rev1_json_bytes.decode("utf-8"))
                     e7_rev1_exp = next(e for e in rev1_exported["events"] if e["id"] == "e7")
-                    self.assertIs(e7_rev1_exp["whole_company_signing"], False)
+                    self.assertIs(e7_rev1_exp["partial_signing"], True)
 
-                    # FK guard: refusing to delete referenced party b1 -> 400
-                    del_bad = json.dumps({
-                        "revision": 1,
-                        "base_sha256": base_sha,
-                        "reason": "Attempt deleting referenced party",
-                        "operations": [{"type": "delete", "section": "parties", "id": "b1"}],
-                    }).encode("utf-8")
-                    status, raw, _ = self._request(
-                        port, "POST", "/api/deal/stec/edit", headers=post_headers, body=del_bad
-                    )
-                    self.assertEqual(status, 400)
-                    self.assertIn("referenced", json.loads(raw)["error"].lower())
+                    # FK guards: refusing to delete referenced party b1 or round_opened e2 -> 400
+                    for bad_op in (
+                        {"type": "delete", "section": "parties", "id": "b1"},
+                        {"type": "delete", "section": "events", "id": "e2"},
+                    ):
+                        del_bad = json.dumps({
+                            "revision": 1,
+                            "base_sha256": base_sha,
+                            "reason": "Attempt deleting referenced record",
+                            "operations": [bad_op],
+                        }).encode("utf-8")
+                        status, raw, _ = self._request(
+                            port, "POST", "/api/deal/stec/edit", headers=post_headers, body=del_bad
+                        )
+                        self.assertEqual(status, 400)
+                        self.assertIn("referenced", json.loads(raw)["error"].lower())
 
-                    # 4. POST /api/deal/stec/edit (Rev 2): strip whole_company_signing: True & restore Formal bid
+                    # 4. POST /api/deal/stec/edit (Rev 2): strip partial_signing: False & restore Formal bid
                     edit2_body = json.dumps({
                         "revision": 1,
                         "base_sha256": base_sha,
@@ -813,7 +816,7 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                                 "section": "events",
                                 "id": "e7",
                                 "values": {
-                                    "whole_company_signing": True,
+                                    "partial_signing": False,
                                     "note": "Definitive merger agreement executed.",
                                 },
                             },
@@ -826,7 +829,7 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
                     rev2 = json.loads(raw)
                     self.assertEqual(rev2["workspace"]["revision"], 2)
                     e7_r2 = next(e for e in rev2["doc"]["events"] if e["id"] == "e7")
-                    self.assertNotIn("whole_company_signing", e7_r2)
+                    self.assertNotIn("partial_signing", e7_r2)
                     bid_r2 = next(b for b in rev2["derived"]["bids"] if b["event_id"] == "e5")
                     self.assertEqual((bid_r2["T1"], bid_r2["conditions"]), ("Formal", "None"))
                     self.assertFalse(rev2["blocked"])
@@ -1048,7 +1051,7 @@ class BaseScopedTraceContracts(unittest.TestCase):
         repo = _make_temp_repo_copy(tmp, stec_doc=doc_a)
         doc_b = copy.deepcopy(doc_a)
         doc_b["parties"][0].update(name="Another Buyer", bidder_type="financial", ownership="private")
-        doc_b["deal"]["acquirer_id"] = "b2"
+        doc_b["deal"]["acquirer_type_note"] = "Financial sponsor"
         seed_b = workspace.render_json(doc_b)
         (repo / "_dev/seed_versions/stec-v2.json").write_bytes(seed_b)
         catalog = json.loads((repo / "_dev/cockpit/catalog.json").read_text(encoding="utf-8"))
@@ -1114,10 +1117,10 @@ class BaseScopedTraceContracts(unittest.TestCase):
             ])
             self.assertEqual(ids(saved, "events")[-1], "e9")
             saved = self._save(ck, [
-                {"type": "insert", "section": "parties", "client_id": "new-x", "values": {"name": "Goldman", "role": "financial_adviser"}},
+                {"type": "insert", "section": "parties", "client_id": "new-x", "values": {"name": "Starboard", "role": "activist"}},
                 {"type": "insert", "section": "events", "client_id": "new-y", "values": {**event, "party_id": "new-x"}},
             ])
-            prefix = spec.PARTY_ROLE_PREFIXES["financial_adviser"]
+            prefix = spec.PARTY_ROLE_PREFIXES["activist"]
             self.assertEqual(ids(saved, "parties")[-1], f"{prefix}1")
             self.assertEqual(saved["doc"]["events"][-1], {**event, "id": "e10", "party_id": f"{prefix}1"})
 

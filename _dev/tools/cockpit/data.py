@@ -591,8 +591,10 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
     deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
     parties = doc.get("parties") if isinstance(doc.get("parties"), list) else []
-    rounds = doc.get("rounds") if isinstance(doc.get("rounds"), list) else []
     questions = doc.get("questions") if isinstance(doc.get("questions"), list) else []
+    round_count = sum(
+        1 for ev in events if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
+    )
     quotes_total = sum(
         1 for ev in events if isinstance(ev, dict) and not spec.is_blank(ev.get("quote"))
     )
@@ -603,6 +605,7 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
     high_count = 0
     try:
         derived = derive.derive_deal(doc, slug=slug)
+        round_count = len(derived.rounds)
         for flag in derived.audit_flags:
             code = str(flag.get("code") or "")
             if code.startswith("block."):
@@ -627,7 +630,7 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
         "target": str(deal.get("target_name") or ""),
         "rows": len(events),
         "parties": len(parties),
-        "rounds": len(rounds),
+        "rounds": round_count,
         "questions": len(questions),
         "quotes_total": quotes_total,
         "quick_check": quick_check,
@@ -1081,6 +1084,17 @@ class Cockpit:
                 })
                 continue
             doc = payload.get("doc") or {}
+            derived_obj = payload.get("derived") or {}
+            derived_rounds = derived_obj.get("rounds")
+            round_count = (
+                len(derived_rounds)
+                if isinstance(derived_rounds, list) and not derived_obj.get("error")
+                else sum(
+                    1
+                    for ev in (doc.get("events") or [])
+                    if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
+                )
+            )
             quotes = [q for q in (payload.get("event_quotes") or {}).values() if q is not None]
             deals.append({
                 "slug": slug,
@@ -1091,7 +1105,7 @@ class Cockpit:
                 "date_filed": payload["filing"]["date_filed"],
                 "rows": len(doc.get("events") or []),
                 "parties": len(doc.get("parties") or []),
-                "rounds": len(doc.get("rounds") or []),
+                "rounds": round_count,
                 "questions": len(doc.get("questions") or []),
                 "check": payload["check"],
                 "blocked": payload["blocked"],

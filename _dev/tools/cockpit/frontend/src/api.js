@@ -50,7 +50,7 @@ export function activityQuery({ actor = '', slug = '', kind = '', before = '', l
   return `/api/activity?${params}`;
 }
 
-export const SECTIONS = ['processes', 'rounds', 'parties', 'events', 'questions'];
+export const SECTIONS = ['processes', 'parties', 'events', 'questions'];
 export const text = value => value == null ? '' : String(value);
 export const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
 export const sectionItems = (deal, section) => (Array.isArray(deal?.doc?.[section]) ? deal.doc[section] : []);
