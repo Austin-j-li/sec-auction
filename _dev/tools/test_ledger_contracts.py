@@ -3213,6 +3213,90 @@ class TestSuite6Phase1EngineAndLints(unittest.TestCase):
         self.assertIn("round.post_exclusivity_outreach_same_round", warn_codes)
         self.assertIn("round.deadline_set_gap_30d", warn_codes)
 
+    def test_adept_followup_bids_and_pw_late_partial_cohort_remainder(self) -> None:
+        # 1. Adept Technology regression: Party A omitted from R2 invited_party_ids, then submits two
+        #    non-uninvited bids before signing + not_selected_at_signing -> follow-up bid keeps Party A live (zero blocks!)
+        doc_adept = _base_ledger(
+            slug="adept-followup-bids",
+            acquirer_id="b1",
+            signed_date="2015-09-16",
+            agreed_upfront_price=13.0,
+            parties=[
+                {"id": "b1", "name": "Omron", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Party A", "role": "bidder", "bidder_type": "strategic"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2015-06-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2015-06-05", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2015-06-06", round_id="r1"),
+                _ev("e4", "bid", "b1", "2015-07-10", round_id="r1", **BID_KW),
+                _ev("e5", "bid", "b2", "2015-07-10", round_id="r1", **BID_KW),
+                _ev("e6", "round_opened", "target", "2015-07-24", round_id="r2", invited_party_ids=["b1"]),
+                # Two follow-up non-uninvited bids by Party A before signing
+                _ev("e7", "bid", "b2", "2015-09-08", round_id="r2", upfront={"kind": "point", "val": 11.5}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e8", "bid", "b2", "2015-09-13", round_id="r2", upfront={"kind": "point", "val": 12.25}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e9", "bid", "b1", "2015-09-15", round_id="r2", upfront={"kind": "point", "val": 13.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e10", "merger_agreement_signed", "b1", "2015-09-16", round_id="r2"),
+                _ev("e11", "not_selected_at_signing", "b2", "2015-09-16", round_id="r2", exit_reason="lower_than_rivals"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_adept).ok)
+        da = ledger_derive.derive_deal(doc_adept, slug="adept-followup-bids")
+        self.assertEqual(_block_codes(da), [])
+        self.assertEqual(_synthetic_exits(da, "b2"), [])
+        self.assertTrue(any(f["code"] == "auto_exit.undo_not_invited" and f["party_id"] == "b2" for f in da.audit_flags))
+        e7_live = next((e["live_lo"], e["live_hi"]) for e in da.events if e["event_id"] == "e7")
+        self.assertEqual(e7_live, (2, 2))
+
+        # 2. P&W Arm C regression: formal extended deadline stays quiet, then late partial cohort bid (n=9 of 25)
+        #    on 2016-06-01 (same date as R2 opening + n=2 drop!) synthesizes exact -16 on 2016-06-01 with dense auto_1 ID!
+        doc_pwc = _base_ledger(
+            slug="pw-arm-c-late-partial",
+            acquirer_id="b1",
+            signed_date="2016-08-12",
+            agreed_upfront_price=25.0,
+            parties=[
+                {"id": "c4", "name": "25 NDA signers", "role": "cohort", "bidder_type": "mixed"},
+                {"id": "b1", "name": "G&W", "role": "bidder", "bidder_type": "strategic"},
+            ],
+            rounds=[_rnd(1), _rnd(2, "stage_admission", finality="announced_final")],
+            events=[
+                _ev("e1", "round_opened", "target", "2016-03-24", round_id="r1", sets_due_date="2016-05-10"),
+                _ev("e2", "nda_signed", "c4", "2016-04-10", round_id="r1", count={"kind": "exact", "n": 25}),
+                _ev("e3", "deadline", "target", "2016-05-10", round_id="r1", deadline_outcome="extended"),
+                _ev("e4", "deadline", "target", "2016-05-19", round_id="r1", deadline_outcome="extended_late_bid", last_late_bid_date="2016-06-01"),
+                _ev("e5", "bid", "c4", "2016-06-01", round_id="r1", count={"kind": "exact", "n": 9}, **BID_KW),
+                _ev("e6", "round_opened", "target", "2016-06-01", round_id="r2"),
+                _ev("e7", "dropped_by_target", "c4", "2016-06-01", round_id="r2", count={"kind": "exact", "n": 2}, exit_reason="lower_than_rivals"),
+                _ev("e8", "bid", "b1", "2016-07-19", round_id="r2", from_cohort_id="c4", upfront={"kind": "point", "val": 25.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e9", "merger_agreement_signed", "b1", "2016-08-12", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc_pwc).ok)
+        dpwc = ledger_derive.derive_deal(doc_pwc, slug="pw-arm-c-late-partial")
+        self.assertEqual(_block_codes(dpwc), [])
+        # Quiet on formal extended deadline e3
+        self.assertFalse(any(f["code"] == "auto_exit.undo_cohort_non_submitter" and f["event_id"] == "e3" for f in dpwc.audit_flags))
+        # Exact -16 synthesized right after e5 on 2016-06-01 with dense auto_1, auto_2 IDs
+        synth_evs = [e for e in dpwc.events if e["is_synthetic"] == 1]
+        self.assertEqual([e["event_id"] for e in synth_evs], ["auto_1", "auto_2"])
+        self.assertEqual((synth_evs[0]["event_type"], synth_evs[0]["party_id"], synth_evs[0]["sort_date"], synth_evs[0]["count_lo"], synth_evs[0]["count_hi"]), ("did_not_submit", "c4", "2016-06-01", 16, 16))
+        ev_live = {e["event_id"]: (e["live_lo"], e["live_hi"]) for e in dpwc.events}
+        self.assertEqual((ev_live["auto_1"], ev_live["e6"], ev_live["e7"], ev_live["e9"]), ((9, 9), (9, 9), (7, 7), (0, 0)))
+
+        # Legacy compatibility: if boilerplate e16 (-16) IS present in an unmodified pilot JSON, derive_deal emits no duplicate!
+        doc_pwc_legacy = copy.deepcopy(doc_pwc)
+        doc_pwc_legacy["events"].insert(
+            5,
+            _ev("e16", "did_not_submit", "c4", "2016-06-01", round_id="r1", count={"kind": "exact", "n": 16}, inferred=True, inferred_basis="missed_deadline", exit_reason="not_stated"),
+        )
+        dpwc_leg = ledger_derive.derive_deal(doc_pwc_legacy, slug="pw-arm-c-legacy")
+        self.assertEqual(_block_codes(dpwc_leg), [])
+        self.assertEqual([e["event_id"] for e in dpwc_leg.events if e["is_synthetic"] == 1], ["auto_1"])
+        ev_live_leg = {e["event_id"]: (e["live_lo"], e["live_hi"]) for e in dpwc_leg.events}
+        self.assertEqual((ev_live_leg["e16"], ev_live_leg["e7"], ev_live_leg["e9"]), ((9, 9), (7, 7), (0, 0)))
+
 
 if __name__ == "__main__":
     unittest.main()

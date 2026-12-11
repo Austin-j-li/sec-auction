@@ -1121,6 +1121,7 @@ def _is_bid_considered_by_target(
                 opid == pid
                 and (
                     et in {"stage_admission", "contact", "target_interest", "merger_agreement_signed", "deadline_revised", "deadline_set"}
+                    or (et in spec.WHOLE_BID_EVENT_TYPES and other.get("uninvited") is not True)
                     or (et == "exclusivity_changed" and other.get("exclusivity_action") in {"granted", "extended"})
                     or (et == "other_material_event" and other.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"})
                 )
@@ -1251,6 +1252,16 @@ def synthesize_exits(
     auto_seq = 0
 
     def _emit_and_apply(ev_item: dict[str, Any]) -> None:
+        nonlocal auto_seq
+        if ev_item.get("_synthetic") and not ev_item.get("id"):
+            auto_seq += 1
+            ev_item["id"] = f"auto_{auto_seq}"
+            sup_idx = ev_item.pop("_superseded_ai_idx", None)
+            sup_eid = ev_item.get("_superseded_event_id")
+            if sup_idx is not None:
+                superseded_ai_indices.add(sup_idx)
+            if sup_eid:
+                superseded_eid_map[sup_eid] = ev_item["id"]
         unified.append(ev_item)
         state.apply(ev_item, len(unified) - 1, unified, record=False)
 
@@ -1354,8 +1365,6 @@ def synthesize_exits(
         ai_exit_info: tuple[int, dict[str, Any]] | None = None,
         count_override: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        nonlocal auto_seq
-        auto_seq += 1
         rnum_disp = round_by_id[trig_ev["round_id"]]["round_num"] if trig_ev.get("round_id") in round_by_id else None
         note_by_basis = {
             "not_invited": f"Auto-closed (not invited to Round {rnum_disp})." if rnum_disp else "Auto-closed (not invited to next stage).",
@@ -1378,7 +1387,7 @@ def synthesize_exits(
             synth_note = f"{note_by_basis[basis]} Later {ai_lbl} on {ai_date}: {ai_orig}" if ai_orig else f"{note_by_basis[basis]} Later {ai_lbl} on {ai_date} supplies exit reason (no second exit)."
 
         synth: dict[str, Any] = {
-            "id": f"auto_{auto_seq}",
+            "id": "",
             "process_id": proc_id,
             "party_id": pid,
             "event_type": exit_et,
@@ -1395,10 +1404,9 @@ def synthesize_exits(
         if ai_exit_info is not None:
             ai_idx, ai_ev = ai_exit_info
             synth["_superseded_event_id"] = ai_ev["id"]
+            synth["_superseded_ai_idx"] = ai_idx
             if not ai_ev.get("inferred"):
                 synth["_superseded_explicit"] = True
-            superseded_ai_indices.add(ai_idx)
-            superseded_eid_map[ai_ev["id"]] = synth["id"]
         if exit_rid is not None:
             synth["round_id"] = exit_rid
         else:
@@ -1672,7 +1680,7 @@ def synthesize_exits(
                 if not emitted:
                     break
 
-        elif et == "deadline" and ev.get("round_id"):
+        elif et == "deadline" and ev.get("round_id") and ev.get("deadline_outcome") != "extended":
             rid, outcome = ev["round_id"], ev.get("deadline_outcome")
             checked_p3: set[str] = set()
             while True:
@@ -1688,12 +1696,14 @@ def synthesize_exits(
                             continue
                         if t_sort == spec.resolve_event_dates(ai_ev)[0] and ai_ev["event_type"] == "did_not_submit":
                             continue
+                    eff_end = _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0] if (ai_info and ai_info[1].get("inferred") is True) else spell_end
                     if not u_is_cohort:
                         if _submitted_single_on_or_before(proc_id, u, rid, idx, t_sort, spell_end):
                             continue
                     else:
                         unit_anc = state.ancestors_of(proc_id, u)
-                        own_bids: list[dict[str, Any]] = []
+                        win_end_c, next_open_c = _next_round_or_end(proc_id, idx, eff_end)
+                        own_bids: list[tuple[int, dict[str, Any]]] = []
                         anc_submitted = False
                         for j in events_by_proc[proc_id]:
                             if j >= spell_end:
@@ -1702,17 +1712,29 @@ def synthesize_exits(
                             if ev_j.get("round_id") != rid or ev_j["event_type"] not in spec.WHOLE_BID_EVENT_TYPES:
                                 continue
                             ev_j_sort = spec.resolve_event_dates(ev_j)[0]
-                            if not ((j <= idx) or (t_sort is not None and ev_j_sort is not None and ev_j_sort <= t_sort)):
-                                continue
+                            on_or_before = (j <= idx) or (t_sort is not None and ev_j_sort is not None and ev_j_sort <= t_sort)
                             if ev_j["party_id"] == u:
-                                own_bids.append(ev_j)
-                            elif ev_j["party_id"] in unit_anc:
+                                if on_or_before or (
+                                    j < win_end_c
+                                    and _is_bid_considered_by_target(
+                                        events,
+                                        j,
+                                        proc_id=proc_id,
+                                        pid=u,
+                                        window_end=win_end_c,
+                                        spell_end=eff_end,
+                                        next_open_ev=next_open_c,
+                                        ext_late_deadlines=ext_late_deadlines[proc_id],
+                                    )
+                                ):
+                                    own_bids.append((j, ev_j))
+                            elif on_or_before and ev_j["party_id"] in unit_anc:
                                 anc_submitted = True
                         if anc_submitted:
                             continue
                         if own_bids:
                             sub_lo, sub_hi, sub_pt, hi_open, pt_open = 0, 0, 0, False, False
-                            for ob in own_bids:
+                            for _, ob in own_bids:
                                 b_lo, b_hi, b_pt, _ = count_bounds(ob.get("count"))
                                 sub_lo = max(sub_lo, b_lo or 0)
                                 hi_open = hi_open or (b_hi is None)
@@ -1721,18 +1743,41 @@ def synthesize_exits(
                                     sub_hi = max(sub_hi, b_hi)
                                 if b_pt is not None:
                                     sub_pt = max(sub_pt, b_pt)
-                            rem_adj = _subtract_same_date_exits(state.open_cohorts[proc_id][u].remaining_bounds(), events, events_by_proc[proc_id], after_idx=idx, end_idx=spell_end, pid=u, target_date=t_sort)
+                            last_bid_idx, last_bid_ev = own_bids[-1]
+                            is_late_partial = last_bid_idx > idx
+                            anchor_k = last_bid_idx if is_late_partial else idx
+                            anchor_ev = last_bid_ev if is_late_partial else ev
+                            anchor_sort = spec.resolve_event_dates(anchor_ev)[0]
+                            rem_adj = _subtract_same_date_exits(
+                                state.open_cohorts[proc_id][u].remaining_bounds(),
+                                events,
+                                events_by_proc[proc_id],
+                                after_idx=anchor_k,
+                                end_idx=win_end_c,
+                                pid=u,
+                                target_date=anchor_sort,
+                            )
                             partial_cnt = _partial_cohort_non_submitters(rem_adj, (sub_lo, None if hi_open else sub_hi, None if pt_open else sub_pt))
                             if partial_cnt is None:
                                 continue
-                            if outcome == "extended":
-                                undo_records.append((idx, "cohort_non_submitter", {"proc_id": proc_id, "party_id": u, "trigger": ev}))
-                                continue
-                            _emit_and_apply(_make_synth(proc_id=proc_id, pid=u, is_cohort=True, exit_et="did_not_submit", basis="cohort_non_submitter", trig_ev=ev, exit_rid=rid, exit_stage=None, count_override=partial_cnt))
-                            emitted = True
+                            synth_part = _make_synth(
+                                proc_id=proc_id,
+                                pid=u,
+                                is_cohort=True,
+                                exit_et="did_not_submit",
+                                basis="cohort_non_submitter",
+                                trig_ev=anchor_ev,
+                                exit_rid=rid,
+                                exit_stage=None,
+                                count_override=partial_cnt,
+                            )
+                            if is_late_partial:
+                                deferred_after[anchor_k].append((1, proc_id, u, synth_part))
+                            else:
+                                _emit_and_apply(synth_part)
+                                emitted = True
                             continue
 
-                    eff_end = _find_spell_end(proc_id, u, idx, u_is_cohort, skip_inferred_exit=True)[0] if (ai_info and ai_info[1].get("inferred") is True) else spell_end
                     undone, opt_a, late_anchor_idx, late_trig = _p3_undone_and_late_anchor(proc_id, u, u_is_cohort, idx, rid, outcome, eff_end)
                     if undone:
                         undo_records.append((idx, "cohort_non_submitter" if u_is_cohort else "missed_deadline", {"proc_id": proc_id, "party_id": u, "trigger": ev, **({"option_a_bid": opt_a} if opt_a else {})}))
