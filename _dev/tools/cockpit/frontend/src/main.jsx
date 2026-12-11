@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuItemLink, MenuList, MenuPopover, MenuTrigger, Select, Textarea } from '@fluentui/react-components';
-import { ArrowLeftIcon, ArrowsClockwiseIcon, CaretDownIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XIcon } from '@phosphor-icons/react';
+import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger, Select, Textarea } from '@fluentui/react-components';
+import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon, XIcon } from '@phosphor-icons/react';
 import Filing from './Filing';
 import SplitPane from './SplitPane';
 import TabScroller from './TabScroller';
@@ -9,24 +9,31 @@ import Overview from './Overview';
 import ActivityPage from './Activity';
 import WhatsNew from './WhatsNew';
 import SettingsPage from './Settings';
-import InstructionsPage from './Instructions';
-import { ExtractDialog, RunBadge, RunsTab } from './Runs';
+import InstructionsPage from './Instructions.jsx';
+import { ExtractDialog, RunBadge, RunsTab } from './Runs.jsx';
 import AddDealDialog from './AddDeal';
-import { compact, LedgerTab, SheetTab } from './Records';
+import { compact, DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from './Records';
 import { ChangesTab, friendlyDate, HistoryTab, ReviewTab } from './Review';
 import { Dot, Loading, Message } from './ui';
 import { cockpitTheme } from './theme';
-import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, nextQuestionId, recordValues, rowId, saveDeal, setDealReview, sheetColumns, sheetRows, text, versionAction } from './api';
+import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
-import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs';
+import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs.js';
 import { hiddenLine, REVIEW_STATUSES, reviewByline } from './deals';
 import { exportLinks } from './downloads';
-import { bulkChanges, bulkReason, bulkValues, eventList, stageBulk, stagedCount, updateToExtend, withoutBulkRow } from './bulk';
 import './style.css';
 
-const SHEETS = { ledger: 'Deal ledger', rounds: 'Rounds', questions: 'Questions', facts: 'Deal facts' };
-const SHEET_TABS = Object.fromEntries(Object.entries(SHEETS).map(([key, sheet]) => [sheet, key]));
-const TABS = [['ledger', 'Ledger'], ['rounds', 'Rounds'], ['questions', 'Questions'], ['facts', 'Deal facts'], ['review', 'Review'], ['changes', 'Changes'], ['history', 'History'], ['runs', 'Runs']];
+const TABS = [
+  ['events', 'Events'],
+  ['parties', 'Parties'],
+  ['rounds', 'Rounds'],
+  ['questions', 'Questions'],
+  ['deal', 'Deal'],
+  ['review', 'Review'],
+  ['changes', 'Changes'],
+  ['history', 'History'],
+  ['runs', 'Runs'],
+];
 const EMPTY = { user: '', can_edit: false, csrf_token: '' };
 const NO_FIELDS = new Set();
 const JOB_POLL_MS = 5000;
@@ -34,7 +41,6 @@ const PAGES = { activity: '/activity', settings: '/settings', instructions: '/in
 
 function routeFromLocation() {
   const match = location.pathname.match(/^\/deal\/([a-z0-9][a-z0-9-]*)\/?$/);
-  // ?version=<id> opens a deal at one of its versions (links from Activity to an imported run).
   if (match) return { slug: match[1], page: 'deal', version: new URLSearchParams(location.search).get('version') || 'working' };
   const page = Object.keys(PAGES).find(key => new RegExp(`^${PAGES[key]}/?$`).test(location.pathname));
   return { slug: null, page: page || 'overview' };
@@ -43,6 +49,28 @@ const instructionsPath = id => `/instructions${id ? `?id=${encodeURIComponent(id
 function clone(value) { return structuredClone(value); }
 function confirmLoss() { return window.confirm('You have unsaved edits. Discard them and leave this view?'); }
 function failure(title, err) { return { title, detail: err?.message || text(err) }; }
+
+let unsavedSerial = 0;
+// Temporary id for an unsaved record; the server assigns the real id and remaps references to it on save.
+function unsavedId() { return `new-${Date.now().toString(36)}-${++unsavedSerial}`; }
+
+function mentions(value, id) {
+  return value === id || (value !== null && typeof value === 'object' && Object.values(value).some(v => mentions(v, id)));
+}
+// The server remaps a temporary id only in operations after its insert, so a patch that references a
+// record inserted after ops[index] cannot be merged into ops[index].
+function refersToLaterInsert(ops, index, patch) {
+  return ops.slice(index + 1).some(op => op.type === 'insert' && mentions(patch, op.client_id));
+}
+
+function findUpdateToExtend(ops, section, id, patch) {
+  for (let i = ops.length - 1; i >= 0; i--) {
+    const op = ops[i];
+    if (op.type === 'review' && op.id === id) return null;
+    if (op.type === 'update' && op.section === section && op.id === id) return refersToLaterInsert(ops, i, patch) ? null : op;
+  }
+  return null;
+}
 
 function App() {
   const [route, setRoute] = useState(routeFromLocation);
@@ -58,9 +86,9 @@ function App() {
   const [saveState, setSaveState] = useState('');
   const [ops, setOps] = useState([]);
   const [reason, setReason] = useState('');
-  const [selectedUid, setSelectedUid] = useState(null);
-  const [selectedBySheet, setSelectedBySheet] = useState({});
-  const [tab, setTab] = useState('ledger');
+  const [selectedEventId, setSelectedEventId] = useState(null);
+  const [selectedBySection, setSelectedBySection] = useState({});
+  const [tab, setTab] = useState('events');
   const [version, setVersion] = useState('working');
   const [mobilePane, setMobilePane] = useState('workspace');
   const [filingScrollRequest, setFilingScrollRequest] = useState(0);
@@ -69,7 +97,6 @@ function App() {
   const [auxLoading, setAuxLoading] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [deletePrompt, setDeletePrompt] = useState(null);
-  const [bulkPrompt, setBulkPrompt] = useState(null);
   const [threads, setThreads] = useState(null);
   const [threadsError, setThreadsError] = useState('');
   const [news, setNews] = useState(null);
@@ -86,8 +113,8 @@ function App() {
   const [hidePrompt, setHidePrompt] = useState(null);
   const [dealBusy, setDealBusy] = useState(false);
   const [reviewBusy, setReviewBusy] = useState(false);
-  // Unsaved text on a page outside the deal workspace (an instruction draft) guards navigation like unsaved edits.
   const [pageDirty, setPageDirty] = useState(false);
+
   const slugRef = useRef(null);
   const versionRef = useRef('working');
   const jobStates = useRef(new Map());
@@ -96,19 +123,20 @@ function App() {
   const sessionRef = useRef(session);
   const leaveMark = useRef(null);
   const leaving = useRef(null);
-  const stepRowRef = useRef(null);
+  const stepEventRef = useRef(null);
   const modalRef = useRef(null);
   const modalReturnFocus = useRef(null);
   const routeSerial = useRef(0);
   const filingCache = useRef(new Map());
   const loadedSlug = useRef(null);
   const reviewTouched = useRef(new Map());
+
   const dirty = ops.length > 0;
   const unsaved = dirty || pageDirty;
   const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && !versionLoading);
   const slug = route.slug;
   const hasDeal = Boolean(deal);
-  const modalOpen = Boolean(deletePrompt || bulkPrompt || rebasePrompt || extract || addDeal || hidePrompt);
+  const modalOpen = Boolean(deletePrompt || rebasePrompt || extract || addDeal || hidePrompt);
   pendingRef.current = Boolean(deal?.pending);
   sessionRef.current = session;
   slugRef.current = slug;
@@ -132,8 +160,8 @@ function App() {
     if (!hasDeal || modalOpen) return;
     const listener = event => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.target?.closest?.('[role="separator"]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
-      if (event.key === 'j' || event.key === 'ArrowDown') { event.preventDefault(); stepRowRef.current?.(1); }
-      if (event.key === 'k' || event.key === 'ArrowUp') { event.preventDefault(); stepRowRef.current?.(-1); }
+      if (event.key === 'j' || event.key === 'ArrowDown') { event.preventDefault(); stepEventRef.current?.(1); }
+      if (event.key === 'k' || event.key === 'ArrowUp') { event.preventDefault(); stepEventRef.current?.(-1); }
     };
     window.addEventListener('keydown', listener);
     return () => window.removeEventListener('keydown', listener);
@@ -143,7 +171,15 @@ function App() {
     modalReturnFocus.current = document.activeElement;
     (modalRef.current?.querySelector('[data-autofocus]') || modalRef.current?.querySelector('button'))?.focus();
     const onKeyDown = event => {
-      if (event.key === 'Escape') { event.preventDefault(); setDeletePrompt(null); setBulkPrompt(null); setRebasePrompt(current => current?.busy ? current : null); setExtract(current => current?.busy ? current : null); setAddDeal(false); setHidePrompt(current => current?.busy ? current : null); return; }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setDeletePrompt(null);
+        setRebasePrompt(current => current?.busy ? current : null);
+        setExtract(current => current?.busy ? current : null);
+        setAddDeal(false);
+        setHidePrompt(current => current?.busy ? current : null);
+        return;
+      }
       if (event.key !== 'Tab' || !modalRef.current) return;
       const focusables = [...modalRef.current.querySelectorAll('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href]')];
       if (!focusables.length) return;
@@ -155,19 +191,19 @@ function App() {
   }, [modalOpen]);
   useEffect(() => { if (!ops.length) reviewTouched.current = new Map(); }, [ops.length]);
 
-  // Which fields carry a staged value, by sheet and record: drives the per-field "edited" marker.
   const dirtyFields = useMemo(() => {
     const map = new Map();
     const add = (key, fields) => { if (!map.has(key)) map.set(key, new Set()); fields.forEach(field => map.get(key).add(field)); };
     for (const op of ops) {
-      if (op.type === 'update') add(`${op.sheet}|${op.uid}`, Object.keys(op.values || {}));
-      if (op.type === 'bulk_update') op.uids.forEach(uid => add(`${op.sheet}|${uid}`, Object.keys(op.values || {})));
-      if (op.type === 'insert') add(`${op.sheet}|${op.client_uid}`, Object.entries(op.values || {}).filter(([, value]) => text(value) !== '').map(([field]) => field));
+      if (op.type === 'update_deal') add('deal', Object.keys(op.values || {}));
+      if (op.type === 'update') add(`${op.section}|${op.id}`, Object.keys(op.values || {}));
+      if (op.type === 'insert') add(`${op.section}|${op.client_id}`, Object.keys(op.values || {}));
     }
     return map;
   }, [ops]);
-  const dirtyFor = useCallback((sheet, uid) => dirtyFields.get(`${sheet}|${uid}`) || NO_FIELDS, [dirtyFields]);
-  const reviewDirty = useCallback(uid => (ops.some(op => op.type === 'review' && op.uid === uid) && reviewTouched.current.get(uid)) || NO_FIELDS, [ops]);
+  const dirtyFor = useCallback((section, id) => dirtyFields.get(`${section}|${id}`) || NO_FIELDS, [dirtyFields]);
+  const dirtyDeal = dirtyFields.get('deal') || NO_FIELDS;
+  const reviewDirty = useCallback(id => (ops.some(op => op.type === 'review' && op.id === id) && reviewTouched.current.get(id)) || NO_FIELDS, [ops]);
 
   function navigate(path) {
     if (saveState === 'saving') return;
@@ -175,27 +211,34 @@ function App() {
     history.pushState(null, '', path);
     setRoute(routeFromLocation());
   }
+
   const load = useCallback(async (currentSlug, currentVersion = 'working') => {
     const token = ++routeSerial.current;
-    // A version switch keeps the current deal (and the filing pane) mounted; only the workspace waits.
     const sameDeal = Boolean(currentSlug) && loadedSlug.current === currentSlug;
-    setError(null); setConflict(false); setOps([]); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null); setBulkPrompt(null);
+    setError(null); setConflict(false); setOps([]); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null);
     if (sameDeal) setVersionLoading(true);
     else { setLoading(true); setDeal(null); loadedSlug.current = null; }
     try {
       if (!currentSlug) {
-        await leaving.current; // the overview's "since you last looked" must reflect a deal just left
+        await leaving.current;
         const list = await json('/api/deals');
         if (token === routeSerial.current) { setDeals(list); document.title = 'Ledger cockpit'; }
       } else {
         const data = await json(`/api/deal/${currentSlug}?version=${encodeURIComponent(currentVersion)}`);
         if (token !== routeSerial.current) return;
         loadedSlug.current = currentSlug;
-        setDeal(data); setVersion(currentVersion); setTab('ledger');
+        setDeal(data); setVersion(currentVersion); setTab('events');
         const hash = location.hash.match(/^#row-(.+)$/);
-        const target = hash && data.ledger?.rows?.find(row => rowId(row) === decodeURIComponent(hash[1]));
-        const initial = target?.uid || data.ledger?.rows?.[0]?.uid || null;
-        setSelectedUid(initial); setSelectedBySheet({ 'Deal ledger': initial });
+        const events = data.doc?.events || [];
+        const target = hash && events.find(ev => ev.id === decodeURIComponent(hash[1]));
+        const initial = target?.id || events[0]?.id || null;
+        setSelectedEventId(initial);
+        setSelectedBySection({
+          events: initial,
+          parties: data.doc?.parties?.[0]?.id || null,
+          rounds: data.doc?.rounds?.[0]?.id || null,
+          questions: data.doc?.questions?.[0]?.id || null,
+        });
         document.title = `${data.name || currentSlug} · Ledger cockpit`;
         const cached = filingCache.current.get(currentSlug);
         if (cached) { setFiling(cached); setFilingLoading(false); }
@@ -214,7 +257,7 @@ function App() {
     }
   }, []);
   useEffect(() => { load(slug, route.version || 'working'); }, [slug, route.page, route.version, load]);
-  // Comment threads are deal-level (shared by every version); immutable versions show them read only.
+
   useEffect(() => {
     setThreads(null); setThreadsError(''); setFocusThread(null); setFocusRevision(null);
     if (!slug) return;
@@ -224,7 +267,7 @@ function App() {
       .catch(err => { if (alive) setThreadsError(err.message); });
     return () => { alive = false; };
   }, [slug]);
-  // What's new: a snapshot of the unseen activity when the deal opens. Signed-in users only.
+
   useEffect(() => {
     setNews(null);
     if (!slug || !knownUser(session.user)) return;
@@ -239,7 +282,7 @@ function App() {
       .catch(() => {});
     return () => { alive = false; };
   }, [slug, session.user]);
-  // Leaving a deal whose What's new panel was shown marks it read, unless the reader already chose read or unread.
+
   useEffect(() => {
     if (!slug) return;
     const flush = () => {
@@ -250,6 +293,7 @@ function App() {
     window.addEventListener('pagehide', flush);
     return () => { window.removeEventListener('pagehide', flush); flush(); };
   }, [slug]);
+
   const baseId = deal?.workspace?.base_version || null;
   const compareFrom = compare?.from ?? baseId, compareTo = compare?.to ?? 'working';
   const compareDefault = compareFrom === baseId && compareTo === 'working';
@@ -257,7 +301,6 @@ function App() {
     if (!slug || !deal || !['changes', 'history'].includes(tab)) return;
     let alive = true;
     setAuxLoading(true);
-    // The default comparison is the working copy against its base (uid-matched); any other pair uses /compare.
     json(tab === 'changes' && !compareDefault ? compareQuery(slug, compareFrom, compareTo) : `/api/deal/${slug}/${tab}`)
       .then(data => { if (alive) { if (tab === 'changes') setChangesData(data); else setHistoryData(data); } })
       .catch(err => { if (alive) setError(failure(tab === 'changes' ? 'Changes could not be loaded.' : 'History could not be loaded.', err)); })
@@ -265,15 +308,15 @@ function App() {
     return () => { alive = false; };
   }, [slug, deal?.workspace?.revision, tab, compareFrom, compareTo]);
 
-  // Extraction runs. A deal's versions list is refreshed (without touching unsaved edits) when a run finishes.
   const refreshVersions = useCallback(async currentSlug => {
     try {
       const data = await json(`/api/deal/${currentSlug}?version=${encodeURIComponent(versionRef.current)}`);
       if (currentSlug !== slugRef.current || loadedSlug.current !== currentSlug) return;
-      if (pendingRef.current && !data?.pending) { load(currentSlug); return; } // the first run finished: open the new working copy
+      if (pendingRef.current && !data?.pending) { load(currentSlug); return; }
       setDeal(current => current && ({ ...current, versions: data?.versions || current.versions, workspace: { ...current.workspace, base_version: data?.workspace?.base_version ?? current.workspace?.base_version } }));
-    } catch { /* the next poll or reload catches up */ }
+    } catch { /* next poll catches up */ }
   }, [load]);
+
   const applyJobs = useCallback((currentSlug, list) => {
     const previous = jobStates.current;
     const finished = list.some(job => job.state === 'completed' && previous.has(job.id) && previous.get(job.id) !== 'completed');
@@ -281,6 +324,7 @@ function App() {
     setJobs(list); setJobsError('');
     if (finished) refreshVersions(currentSlug);
   }, [refreshVersions]);
+
   const fetchJobs = useCallback(async currentSlug => {
     try {
       const data = await json(`/api/deal/${currentSlug}/jobs`);
@@ -289,15 +333,16 @@ function App() {
       if (currentSlug === slugRef.current) setJobsError(err.message);
     }
   }, [applyJobs]);
+
   useEffect(() => {
     setJobs(null); setJobsError(''); setShowHidden(false); setExtract(null); jobStates.current = new Map();
     if (slug) fetchJobs(slug);
   }, [slug, fetchJobs]);
-  // "Add and extract": once the new deal has loaded, open its Extract dialog.
+
   useEffect(() => {
     if (deal && slug && extractAfterAdd.current === slug && loadedSlug.current === slug) { extractAfterAdd.current = null; openExtract(); }
   }, [deal, slug]);
-  // Opening the Runs tab picks up runs the other person started since the deal was opened.
+
   useEffect(() => { if (slug && tab === 'runs') fetchJobs(slug); }, [slug, tab, fetchJobs]);
   const jobsActive = Boolean(jobs?.some(isActive));
   useEffect(() => {
@@ -306,22 +351,24 @@ function App() {
     return () => clearInterval(timer);
   }, [slug, jobsActive, fetchJobs]);
 
-  function selectRow(uid, fromFiling = false) {
-    const row = deal?.ledger?.rows?.find(item => item.uid === uid);
-    if (!row) return;
-    setSelectedUid(uid); setSelectedBySheet(current => ({ ...current, 'Deal ledger': uid })); setTab('ledger');
-    history.replaceState(null, '', `/deal/${slug}#row-${encodeURIComponent(rowId(row))}`);
+  function selectEvent(id, fromFiling = false) {
+    setSelectedEventId(id);
+    setSelectedBySection(current => ({ ...current, events: id }));
+    setTab('events');
+    history.replaceState(null, '', `/deal/${slug}#row-${encodeURIComponent(id)}`);
     if (fromFiling) setMobilePane('workspace');
   }
-  function selectOther(sheet, uid) { setSelectedBySheet(current => ({ ...current, [sheet]: uid })); }
-  function stepRow(delta) {
-    const rows = deal?.ledger?.rows || [];
-    if (!rows.length) return;
-    const index = rows.findIndex(item => item.uid === selectedUid);
-    selectRow(rows[Math.max(0, Math.min(rows.length - 1, index + delta))].uid);
+  function selectSection(section, id) { setSelectedBySection(current => ({ ...current, [section]: id })); }
+  function stepEvent(delta) {
+    const events = deal?.doc?.events || [];
+    if (!events.length) return;
+    const index = events.findIndex(item => item.id === selectedEventId);
+    const nextIdx = index < 0 ? 0 : Math.max(0, Math.min(events.length - 1, index + delta));
+    selectEvent(events[nextIdx].id);
   }
-  stepRowRef.current = stepRow;
+  stepEventRef.current = stepEvent;
   function switchVersion(id) { if (dirty && !confirmLoss()) return; load(slug, id); }
+
   async function setSeen(status) {
     if (!news) return;
     leaveMark.current = null;
@@ -340,9 +387,11 @@ function App() {
   }
   function openThread(target, threadId) {
     setFocusThread({ threadId, nonce: Date.now() });
-    if (target?.kind === 'row' && sheetRows(deal, target.sheet).some(row => row.uid === target.uid)) {
-      if (target.sheet === 'Deal ledger') selectRow(target.uid);
-      else { selectOther(target.sheet, target.uid); setTab(SHEET_TABS[target.sheet]); }
+    const sec = target?.sheet;
+    if (target?.kind === 'row' && sec && sectionItems(deal, sec).some(item => item.id === target.uid)) {
+      if (sec === 'events') selectEvent(target.uid);
+      else if (sec === 'processes') setTab('deal');
+      else { selectSection(sec, target.uid); setTab(sec); }
     } else {
       setTab('review');
     }
@@ -354,13 +403,10 @@ function App() {
     if (INSTRUCTION_KINDS.has(item.kind)) navigate(instructionsPath(item.instruction_id));
     else if (EDIT_KINDS.has(item.kind)) openRevision(item.revision);
     else if (RUN_KINDS.has(item.kind) || VERSION_KINDS.has(item.kind)) {
-      // An extraction item opens the version it produced when the feed names it; otherwise the Runs tab.
       if (item.kind !== 'extraction_failed' && item.version_id && deal?.versions?.some(v => v.id === item.version_id)) switchVersion(item.version_id);
       else openRuns();
-    }
-    else openThread(item.target, item.thread_id);
+    } else openThread(item.target, item.thread_id);
   }
-  // A rebase or restore replaces rows, so the threads on them must be re-read to show where their rows went.
   function refreshThreads() {
     json(`/api/deal/${slug}/comments`).then(data => { if (slugRef.current === slug) setThreads(data?.threads || []); }).catch(() => {});
   }
@@ -411,7 +457,6 @@ function App() {
       setVersionBusy(false);
     }
   }
-  // Hiding a deal takes it out of the deal list for both users; it still opens here, untouched, with a banner.
   async function hideDeal() {
     if (!hidePrompt || hidePrompt.busy) return;
     setHidePrompt(current => ({ ...current, busy: true, error: '' }));
@@ -434,7 +479,6 @@ function App() {
       setDealBusy(false);
     }
   }
-  // The working copy's review status is recorded at the saved revision on screen, so unsaved edits must be saved first.
   async function changeReview(status) {
     setReviewBusy(true); setError(null);
     try {
@@ -455,14 +499,12 @@ function App() {
       setError(failure('The deal could not be unhidden.', err));
     }
   }
-  // The rebase dialog first lists what stops applying (row marks, finding decisions, threads), read from the server.
   function openRebase(item) {
     setRebasePrompt({ version: item, reason: '', busy: false, error: '', preview: null, previewError: '' });
     json(`/api/deal/${encodeURIComponent(slug)}/rebase?to=${encodeURIComponent(item.id)}`)
       .then(preview => setRebasePrompt(current => current?.version.id === item.id ? { ...current, preview } : current))
       .catch(err => setRebasePrompt(current => current?.version.id === item.id ? { ...current, previewError: err.message } : current));
   }
-  // Rebase: the working copy takes the selected original as its new base, in one new revision.
   async function rebase() {
     const reasonText = rebasePrompt?.reason.trim();
     if (!reasonText || rebasePrompt.busy) return;
@@ -478,10 +520,10 @@ function App() {
     }
   }
 
-  function clearReviewedLocal(rowReview, uids) {
+  function clearReviewedLocal(rowReview, ids) {
     if (!rowReview) return rowReview;
     let next = rowReview;
-    for (const id of uids) {
+    for (const id of ids) {
       if (next[id]?.status === 'reviewed') {
         if (next === rowReview) next = { ...rowReview };
         delete next[id];
@@ -490,152 +532,191 @@ function App() {
     return next;
   }
 
-  function editValue(sheet, uid, field, value) {
+  function editDeal(patch) {
+    if (!editable) return;
     setDeal(current => {
-      if (!current) return current;
-      if (sheet === 'Deal facts') {
-        const list = current.facts || [];
-        const index = list.findIndex(item => item.uid === uid);
-        if (index < 0) return current;
-        const prop = field === 'Field' ? 'field' : 'value';
-        const changed = list[index][prop] !== value;
-        const nextFacts = list.slice();
-        nextFacts[index] = { ...list[index], [prop]: value };
-        const nextReview = changed ? clearReviewedLocal(current.row_review, [uid]) : current.row_review;
-        return { ...current, facts: nextFacts, row_review: nextReview };
-      }
-      const key = sheet === 'Deal ledger' ? 'ledger' : sheet === 'Rounds' ? 'rounds' : 'questions';
-      const part = current[key];
-      const list = part?.rows || [];
-      const index = list.findIndex(item => item.uid === uid);
-      if (index < 0) return current;
-      const oldRow = list[index];
-      const changed = oldRow.cells?.[field] !== value;
-      const nextRow = { ...oldRow, cells: { ...oldRow.cells, [field]: value } };
-      if ((sheet === 'Deal ledger' && field === '#') || (sheet === 'Questions' && field === 'Q')) nextRow.id = value;
-      const nextRows = list.slice();
-      nextRows[index] = nextRow;
-      const nextReview = changed ? clearReviewedLocal(current.row_review, [uid]) : current.row_review;
-      return { ...current, [key]: { ...part, rows: nextRows }, row_review: nextReview };
+      if (!current?.doc) return current;
+      const nextDeal = { ...(current.doc.deal || {}), ...patch };
+      for (const [k, v] of Object.entries(nextDeal)) if (v === null) delete nextDeal[k];
+      return { ...current, doc: { ...current.doc, deal: nextDeal } };
     });
     setOps(previous => {
-      const insertIdx = previous.findIndex(op => op.type === 'insert' && op.client_uid === uid);
-      if (insertIdx >= 0) {
+      const last = previous.at(-1);
+      if (last?.type === 'update_deal') {
+        return [...previous.slice(0, -1), { ...last, values: { ...last.values, ...patch } }];
+      }
+      return [...previous, { type: 'update_deal', values: { ...patch } }];
+    });
+    setSaveState('');
+  }
+
+  function editEntity(section, id, patch) {
+    if (!editable) return;
+    setDeal(current => {
+      if (!current?.doc) return current;
+      const list = Array.isArray(current.doc[section]) ? current.doc[section].slice() : [];
+      const idx = list.findIndex(item => item.id === id);
+      if (idx < 0) return current;
+      const nextItem = { ...list[idx], ...patch };
+      for (const [k, v] of Object.entries(nextItem)) if (v === null) delete nextItem[k];
+      list[idx] = nextItem;
+      return { ...current, doc: { ...current.doc, [section]: list }, row_review: clearReviewedLocal(current.row_review, [id]) };
+    });
+    setOps(previous => {
+      const insertIdx = previous.findIndex(op => op.type === 'insert' && op.section === section && op.client_id === id);
+      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)) {
         const next = previous.slice();
-        next[insertIdx] = { ...previous[insertIdx], values: { ...previous[insertIdx].values, [field]: value } };
-        return next.filter(op => !(op.type === 'review' && op.uid === uid && op.status === 'reviewed'));
+        next[insertIdx] = { ...previous[insertIdx], values: { ...previous[insertIdx].values, ...patch } };
+        return next.filter(op => !(op.type === 'review' && op.id === id && op.status === 'reviewed'));
       }
-      const existing = updateToExtend(previous, sheet, uid);
+      const existing = findUpdateToExtend(previous, section, id, patch);
       if (existing) {
-        return previous.map(op => op === existing ? { ...op, values: { ...op.values, [field]: value } } : op);
+        return previous.map(op => op === existing ? { ...op, values: { ...op.values, ...patch } } : op);
       }
-      return [...previous, { type: 'update', sheet, uid, values: { [field]: value } }];
+      return [...previous, { type: 'update', section, id, values: { ...patch } }];
     });
     setSaveState('');
   }
-  function addRow(sheet, cloneUid = null) {
-    if (!editable) return;
-    const rows = sheetRows(deal, sheet);
-    const selected = rows.find(row => row.uid === (cloneUid || selectedBySheet[sheet]));
-    const afterUid = selected?.uid || rows.at(-1)?.uid || null;
-    const values = Object.fromEntries(sheetColumns(deal, sheet).map(field => [field, cloneUid ? text(recordValues(selected, sheet)[field]) : '']));
-    if (sheet === 'Deal ledger') { values['#'] = ''; if (cloneUid) values.Count = ''; }
-    if (sheet === 'Questions') values.Q = nextQuestionId(rows, cloneUid ? selected : null);
-    const temporary = `new-${crypto.randomUUID()}`;
-    const row = sheet === 'Deal facts' ? { uid: temporary, field: values.Field, value: values.Value } : { uid: temporary, id: '', excel_row: null, cells: values, issues: [], quote: null };
-    setDeal(current => {
-      const next = clone(current), list = sheetRows(next, sheet), index = list.findIndex(item => item.uid === afterUid);
-      list.splice(index + 1, 0, row); return next;
-    });
-    const insertValues = { ...values };
-    if (sheet === 'Deal ledger') delete insertValues['#'];
-    setOps(previous => [...previous, { type: 'insert', sheet, client_uid: temporary, after_uid: afterUid, values: insertValues }]);
-    selectOther(sheet, temporary);
-    if (sheet === 'Deal ledger') setSelectedUid(temporary);
-    setSaveState('');
-  }
-  function moveRow(sheet, uid, direction) {
-    if (!editable) return;
-    const rows = sheetRows(deal, sheet), index = rows.findIndex(row => row.uid === uid), nextIndex = index + direction;
-    if (index < 0 || nextIndex < 0 || nextIndex >= rows.length) return;
-    const afterUid = direction < 0 ? rows[index - 2]?.uid || null : rows[index + 1].uid;
-    setDeal(current => { const next = clone(current), list = sheetRows(next, sheet), [row] = list.splice(index, 1); list.splice(nextIndex, 0, row); return next; });
-    setOps(previous => [...previous, { type: 'move', sheet, uid, after_uid: afterUid }]);
-    setSaveState('');
-  }
-  function requestDelete(sheet, uid) {
-    const row = sheetRows(deal, sheet).find(item => item.uid === uid);
-    if (!row || !editable) return;
-    const idLabel = sheet === 'Deal ledger' ? `#${rowId(row)}` : '';
-    const label = sheet === 'Deal ledger' ? compact(row.cells?.Event, 50) : sheet === 'Deal facts' ? row.field : compact(row.cells?.Q || row.cells?.Question || row.cells?.Round, 70);
-    setDeletePrompt({ sheet, uid, hasReferences: Boolean(row.has_references), idLabel, label, replacement: '' });
-  }
-  function deleteRow() {
-    if (!deletePrompt) return;
-    const { sheet, uid, replacement } = deletePrompt;
-    setDeal(current => { const next = clone(current), rows = sheetRows(next, sheet), index = rows.findIndex(row => row.uid === uid); rows.splice(index, 1); return next; });
-    setOps(previous => {
-      const predecessor = previous.find(op => op.type === 'insert' && op.client_uid === uid)?.after_uid || null;
-      const next = withoutBulkRow(previous, uid).filter(op => !(op.uid === uid && ['update', 'move', 'review'].includes(op.type)));
-      if (uid.startsWith('new-')) return next.filter(op => !(op.type === 'insert' && op.client_uid === uid)).map(op => op.after_uid === uid ? { ...op, after_uid: predecessor } : op);
-      const op = { type: 'delete', sheet, uid };
-      if (sheet === 'Deal ledger' && replacement) op.replacement_uid = replacement;
-      next.push(op); return next;
-    });
-    const left = sheetRows(deal, sheet).filter(row => row.uid !== uid);
-    selectOther(sheet, left[0]?.uid || null);
-    if (sheet === 'Deal ledger') setSelectedUid(left[0]?.uid || null);
-    setDeletePrompt(null); setSaveState('');
-  }
-  // Bulk Process/Round: the dialog's values go on the selected events that they change, as one staged operation.
-  function applyBulk() {
-    const { values, error } = bulkValues(bulkPrompt.process, bulkPrompt.round);
-    const uids = error ? [] : bulkChanges(deal.ledger?.rows || [], new Set(bulkPrompt.uids), values).map(row => row.uid);
-    if (!editable || !uids.length) return;
+
+  function addEntity(section, cloneId = null) {
+    if (!editable || !deal?.doc) return;
+    const list = sectionItems(deal, section);
+    const selected = list.find(item => item.id === (cloneId || (section === 'events' ? selectedEventId : selectedBySection[section])));
+    const afterId = selected?.id || list.at(-1)?.id || null;
+    const newId = unsavedId();
+    let values;
+    if (cloneId && selected) {
+      values = clone(selected);
+      delete values.id;
+      if (section === 'events') delete values.count;
+    } else if (section === 'events') {
+      const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
+      values = { process_id: selected?.process_id || defaultProc, stage: 'pre', party_id: 'target', event_type: 'other_material_event', material_kind: 'other', date: '', quote: '', page: '' };
+    } else if (section === 'parties') {
+      values = { name: '', role: 'bidder', bidder_type: 'unknown' };
+    } else if (section === 'rounds') {
+      const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
+      const maxNum = list.filter(r => r.process_id === defaultProc).reduce((m, r) => Math.max(m, Number(r.round_num) || 0), 0);
+      values = { process_id: defaultProc, round_num: maxNum + 1, opening_trigger: 'competitive_outreach', finality: 'not_final', how_opened_note: '', how_ended_note: '' };
+    } else if (section === 'processes') {
+      const maxNum = list.reduce((m, p) => Math.max(m, Number(p.process_num) || 0), 0);
+      values = { process_num: maxNum + 1, ...(maxNum >= 1 ? { restart_basis: 'reported_termination' } : {}) };
+    } else {
+      values = { kind: 'substantive', question: '', recommended_answer: '', rationale: '', pages: [], impact: '' };
+    }
     setDeal(current => {
       const next = clone(current);
-      for (const record of next.ledger.rows) if (uids.includes(record.uid)) Object.assign(record.cells, values);
-      next.row_review = clearReviewedLocal(next.row_review, uids);
+      if (!Array.isArray(next.doc[section])) next.doc[section] = [];
+      const arr = next.doc[section];
+      const idx = arr.findIndex(item => item.id === afterId);
+      arr.splice(idx >= 0 ? idx + 1 : arr.length, 0, { id: newId, ...values });
       return next;
     });
-    setOps(previous => stageBulk(previous, uids, values));
-    if (!reason.trim()) setReason(bulkReason(values, uids.length));
-    setBulkPrompt(null); setSaveState('');
+    setOps(previous => [...previous, { type: 'insert', section, after_id: afterId, client_id: newId, values: clone(values) }]);
+    selectSection(section, newId);
+    if (section === 'events') setSelectedEventId(newId);
+    setSaveState('');
   }
-  // Review notes became comments (phase 1): the review operation carries only the status and an empty note.
-  function setReview(uid, status) {
-    const previous = deal.row_review?.[uid] || { status: 'unreviewed' };
-    const touched = new Set(reviewTouched.current.get(uid) || []);
+
+  function moveEntity(section, id, direction) {
+    if (!editable || !deal?.doc) return;
+    const list = sectionItems(deal, section);
+    const index = list.findIndex(item => item.id === id);
+    const nextIndex = index + direction;
+    if (index < 0 || nextIndex < 0 || nextIndex >= list.length) return;
+    const afterId = direction < 0 ? list[index - 2]?.id || null : list[index + 1].id;
+    setDeal(current => {
+      const next = clone(current);
+      const arr = next.doc[section];
+      const [row] = arr.splice(index, 1);
+      arr.splice(nextIndex, 0, row);
+      return next;
+    });
+    setOps(previous => [...previous, { type: 'move', section, id, after_id: afterId }]);
+    setSaveState('');
+  }
+
+  function requestDelete(section, id) {
+    const item = sectionItems(deal, section).find(x => x.id === id);
+    if (!item || !editable) return;
+    const label = section === 'events' ? compact(deal.choices?.event_type_labels?.[item.event_type] || item.event_type, 50)
+      : section === 'parties' ? item.name || id
+      : section === 'rounds' ? `${item.process_id} / Round ${item.round_num}`
+      : section === 'processes' ? `Process ${item.process_num}`
+      : compact(item.question || id, 60);
+    setDeletePrompt({ section, id, label });
+  }
+
+  function confirmDelete() {
+    if (!deletePrompt) return;
+    const { section, id } = deletePrompt;
+    setDeal(current => {
+      const next = clone(current);
+      const arr = next.doc[section] || [];
+      const idx = arr.findIndex(item => item.id === id);
+      if (idx >= 0) arr.splice(idx, 1);
+      return next;
+    });
+    setOps(previous => {
+      const inserted = previous.find(op => op.type === 'insert' && op.section === section && op.client_id === id);
+      const filtered = previous.filter(op => !((op.section === section && op.id === id && ['update', 'move'].includes(op.type)) || (op.type === 'review' && op.id === id)));
+      if (inserted) {
+        const pred = inserted.after_id;
+        return filtered.filter(op => op !== inserted)
+          .map(op => op.section === section && op.after_id === id ? { ...op, after_id: pred } : op);
+      }
+      return [...filtered, { type: 'delete', section, id }];
+    });
+    const left = sectionItems(deal, section).filter(item => item.id !== id);
+    selectSection(section, left[0]?.id || null);
+    if (section === 'events') setSelectedEventId(left[0]?.id || null);
+    setDeletePrompt(null);
+    setSaveState('');
+  }
+
+  function setReview(id, status) {
+    const previous = deal.row_review?.[id] || { status: 'unreviewed' };
+    const touched = new Set(reviewTouched.current.get(id) || []);
     if ((previous.status || 'unreviewed') !== status) touched.add('status');
-    reviewTouched.current.set(uid, touched);
-    setDeal(current => { const next = clone(current); next.row_review = { ...next.row_review, [uid]: { ...(next.row_review?.[uid] || {}), status } }; return next; });
+    reviewTouched.current.set(id, touched);
+    setDeal(current => {
+      const next = clone(current);
+      next.row_review = { ...next.row_review, [id]: { ...(next.row_review?.[id] || {}), status } };
+      return next;
+    });
     setOps(previousOps => [
-      ...previousOps.filter(op => !(op.type === 'review' && op.uid === uid)),
-      { type: 'review', uid, status, note: '' },
+      ...previousOps.filter(op => !(op.type === 'review' && op.id === id)),
+      { type: 'review', id, status },
     ]);
     setSaveState('');
   }
+
   async function save() {
     if (!dirty || !editable || saveState === 'saving' || conflict) return;
     setSaveState('saving'); setError(null);
     const operations = ops.map(op => ({ ...op }));
     try {
-      const result = await saveDeal(slug, session, { revision: deal.workspace.revision, base_sha256: deal.workspace.base_sha256, reason: reason.trim() || 'Cockpit edit', operations });
-      const selectedRow = deal.ledger?.rows?.find(row => row.uid === selectedUid);
-      const stable = selectedUid?.startsWith('new-') ? null : selectedUid;
-      const localLedgerIndex = deal.ledger?.rows?.findIndex(row => row.uid === selectedUid) ?? -1;
-      const savedSheetSelection = Object.fromEntries(Object.entries(selectedBySheet).map(([sheet, uid]) => {
-        const localIndex = sheetRows(deal, sheet).findIndex(row => row.uid === uid);
-        return [sheet, uid?.startsWith('new-') ? sheetRows(result, sheet)[localIndex]?.uid || null : uid];
-      }));
+      const result = await saveDeal(slug, session, {
+        revision: deal.workspace.revision,
+        base_sha256: deal.workspace.base_sha256,
+        reason: reason.trim() || 'Cockpit edit',
+        operations,
+      });
       setDeal(result); setOps([]); setReason(''); setSaveState('saved'); setConflict(false); setChangesData(null); setHistoryData(null);
-      setSelectedUid(result.ledger?.rows?.find(row => row.uid === stable)?.uid || result.ledger?.rows?.[localLedgerIndex]?.uid || result.ledger?.rows?.find(row => rowId(row) === rowId(selectedRow))?.uid || result.ledger?.rows?.[0]?.uid || null);
-      setSelectedBySheet(savedSheetSelection);
+      // The response does not return the client_id mapping; ops replay in order, so a saved insert keeps its list position.
+      const savedId = (section, id) => text(id).startsWith('new-')
+        ? sectionItems(result, section)[sectionItems(deal, section).findIndex(item => item.id === id)]?.id ?? null
+        : id;
+      setSelectedBySection(current => Object.fromEntries(Object.entries(current).map(([section, id]) => [section, savedId(section, id)])));
+      const events = result.doc?.events || [];
+      const eventId = savedId('events', selectedEventId);
+      if (selectedEventId) setSelectedEventId(events.some(ev => ev.id === eventId) ? eventId : events[0]?.id || null);
     } catch (err) {
       setError(err.status === 409 ? failure('Another editor saved a newer revision. Your unsaved edits remain in this browser.', err) : failure('Your changes could not be saved.', err));
       setConflict(err.status === 409); setSaveState('error');
     }
   }
+
   function downloadDraft() {
     const draft = { deal: slug, based_on_revision: deal.workspace.revision, base_sha256: deal.workspace.base_sha256, reason, operations: ops };
     const url = URL.createObjectURL(new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' }));
@@ -643,31 +724,42 @@ function App() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   function discardAndReload() { if (confirmLoss()) load(slug, 'working'); }
+
   async function restore(revision) {
     if (!editable) return;
     if (dirty && !confirmLoss()) return;
     if (!window.confirm(`Restore revision ${revision} as a new working revision? The current version remains in history.`)) return;
     setError(null); setSaveState('saving');
     try {
-      const result = await saveDeal(slug, session, { revision: deal.workspace.revision, base_sha256: deal.workspace.base_sha256, reason: `Restore revision ${revision}`, operations: [{ type: 'restore', target_revision: revision }] });
+      const result = await saveDeal(slug, session, {
+        revision: deal.workspace.revision,
+        base_sha256: deal.workspace.base_sha256,
+        reason: `Restore revision ${revision}`,
+        operations: [{ type: 'restore', target_revision: revision }],
+      });
       setDeal(result); setOps([]); setHistoryData(null); setChangesData(null); setSaveState('saved'); refreshThreads();
-      setSelectedUid(result.ledger?.rows?.some(row => row.uid === selectedUid) ? selectedUid : result.ledger?.rows?.[0]?.uid || null);
-      setSelectedBySheet({});
+      const events = result.doc?.events || [];
+      setSelectedEventId(events.some(ev => ev.id === selectedEventId) ? selectedEventId : events[0]?.id || null);
+      setSelectedBySection({});
     } catch (err) {
       setError(err.status === 409 ? failure('Another editor saved a newer revision. Your unsaved edits remain in this browser.', err) : failure('The revision could not be restored.', err));
       setConflict(err.status === 409); setSaveState('error');
     }
   }
+
+  // Selection from filing sets quote and page separately on the selected event.
   function chooseQuote(selection) {
     if (!editable) return;
-    const row = deal.ledger?.rows?.find(item => item.uid === selectedUid);
-    if (!row) { setError({ title: 'Select a ledger event before using filing text.' }); return; }
+    const ev = (deal?.doc?.events || []).find(item => item.id === selectedEventId);
+    if (!ev) { setError({ title: 'Select an event before using filing text.' }); return; }
     const quote = selection.quote.replace(/\s+/g, ' ').trim();
-    editValue('Deal ledger', row.uid, 'Quote and page', `“${quote}”${selection.pageLabel ? ` (${selection.pageLabel})` : ''}`);
+    const patch = { quote };
+    if (selection.page) patch.page = selection.page;
+    editEntity('events', ev.id, patch);
     setMobilePane('workspace');
   }
-  function showRowEvidence(uid) { selectRow(uid); setFilingScrollRequest(value => value + 1); setMobilePane('filing'); }
-  function openQuestion(uid) { setSelectedBySheet(current => ({ ...current, Questions: uid })); setTab('questions'); setMobilePane('workspace'); }
+  function showEventEvidence(id) { selectEvent(id); setFilingScrollRequest(v => v + 1); setMobilePane('filing'); }
+  function openQuestion(id) { selectSection('questions', id); setTab('questions'); setMobilePane('workspace'); }
 
   if (!slug) {
     const activity = route.page === 'activity', settings = route.page === 'settings', instructions = route.page === 'instructions';
@@ -688,15 +780,12 @@ function App() {
     </>;
   }
 
-  const ledgerRows = deal?.ledger?.rows || [];
-  const selected = ledgerRows.find(row => row.uid === selectedUid);
   const baseLabel = deal?.versions?.find(item => item.id === deal.workspace?.base_version)?.label || deal?.workspace?.base_version || 'base';
   const orderedVersions = orderVersions(deal?.versions, { baseId, showHidden, selected: version });
   const allVersions = orderVersions(deal?.versions, { baseId, showHidden: true });
   const compareState = deal && {
     from: compareFrom, to: compareTo, isDefault: compareDefault,
     options: [...allVersions.working, ...allVersions.originals].map(item => ({ id: item.id, label: item.id === 'working' ? 'Working copy' : versionOptionLabel(item) }))
-      // Past revisions of the working copy, newest first, read only (the latest is the working copy itself).
       .concat(Array.from({ length: deal.workspace?.revision || 0 }, (_, i) => deal.workspace.revision - 1 - i).map(n => ({ id: `rev:${n}`, label: `Revision ${n} · read only` }))),
   };
   const shownVersion = orderedVersions.originals.find(item => item.id === version);
@@ -712,18 +801,16 @@ function App() {
       </MenuList>
     </MenuPopover>
   </Menu>;
+
   const lastSaved = deal?.workspace?.updated_by ? `Last saved by ${deal.workspace.updated_by}${deal.workspace.updated_at ? ` · ${friendlyDate(deal.workspace.updated_at)}` : ''}` : '';
   const immutable = deal?.workspace?.selected_version !== 'working';
   const versionActions = Boolean(canRun && immutable && shownVersion && !shownVersion.is_base && !versionLoading);
   const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, 'No extraction yet']
     : deal ? [deal.filing?.form_type, deal.filing?.date_filed, ...(immutable
-    ? ['Original extraction, read only']
-    : [`Working copy from ${baseLabel}`, `Revision ${deal.workspace?.revision}`])] : [];
+      ? ['Original extraction, read only']
+      : [`Working copy from ${baseLabel}`, `Revision ${deal.workspace?.revision}`])] : [];
   const showDock = dirty && session.can_edit && deal?.workspace?.editable;
-  const staged = stagedCount(ops);
-  const bulkCheck = bulkPrompt && bulkValues(bulkPrompt.process, bulkPrompt.round);
-  const bulkBlank = bulkPrompt && !text(bulkPrompt.process).trim() && !text(bulkPrompt.round).trim();
-  const bulkRows = bulkCheck && !bulkCheck.error ? bulkChanges(ledgerRows, new Set(bulkPrompt.uids), bulkCheck.values) : [];
+  const staged = ops.length;
   const workState = versionLoading ? { tone: 'muted', label: 'Loading version' }
     : dirty
     ? { tone: 'warning', label: `${staged} unsaved ${count(staged, 'change').split(' ').slice(1).join(' ')}` }
@@ -736,6 +823,8 @@ function App() {
     counts: threads ? countThreads(threads) : deal.thread_counts || {},
     authors: deal.field_authors || {}, seenRevision: deal.seen?.revision,
   };
+  const blockFlags = (deal?.derived?.audit_flags || []).filter(flag => text(flag.code).startsWith('block.'));
+  const blockCodes = [...new Set(blockFlags.map(f => f.code))];
 
   return <>
     <Header onNavigate={navigate} session={session} page={route.page}/>
@@ -754,7 +843,7 @@ function App() {
         <header className="deal-toolbar">
           <div className="deal-identity">
             <Button appearance="subtle" className="back-link" icon={<ArrowLeftIcon size={16}/>} onClick={() => navigate('/')}>All deals</Button>
-            <h1>{deal.name || deal.facts?.find(f => f.field === 'Target')?.value || slug}</h1>
+            <h1>{deal.name || deal.doc?.deal?.target_name || slug}</h1>
             <div className="deal-subline mono">
               {sublineParts.map((part, i) => <React.Fragment key={i}>{i > 0 && ' '}<span>{i > 0 && '· '}{part}</span></React.Fragment>)}
             </div>
@@ -765,59 +854,63 @@ function App() {
               {canRun && !deal.hidden && <Button appearance="primary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
               {dealMenu}
             </> : <>
-            <label className="version-control">
-              <span>Version</span>
-              {immutable && <LockSimpleIcon size={14} className="tone-muted" aria-hidden="true"/>}
-              <Select aria-label="Version" title={immutable ? 'Read only version' : undefined} value={version} onChange={(_, data) => switchVersion(data.value)} disabled={saveState === 'saving'}>
-                {orderedVersions.working.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
-                {orderedVersions.originals.length > 0 && <optgroup label="Originals · read only">
-                  {orderedVersions.originals.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
-                </optgroup>}
-              </Select>
-            </label>
-            {!immutable && deal.deal_review && <label className="version-control review-control" title={dirty ? 'Save or discard your edits before changing the review status' : reviewByline(deal.deal_review) || undefined}>
-              <span>Review</span>
-              <Select aria-label="Review status" value={deal.deal_review.status} onChange={(_, data) => changeReview(data.value)}
-                disabled={!canRun || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
-                {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
-              </Select>
-              {deal.deal_review.status === 'reviewed' && deal.deal_review.edited_since && <span className="tone-warning">at revision {deal.deal_review.revision}; edited since</span>}
-            </label>}
-            {versionActions && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Use as working-copy base…</Button>}
-            {versionActions && isImported(shownVersion) && <Button appearance="secondary" icon={shownVersion.hidden ? <EyeIcon size={16}/> : <EyeSlashIcon size={16}/>} disabled={versionBusy} onClick={() => setVersionHidden(shownVersion, !shownVersion.hidden)}>{shownVersion.hidden ? 'Unhide' : 'Hide'}</Button>}
-            <RunBadge jobs={jobs} onOpen={openRuns}/>
-            {canRun && !deal.hidden && <Button appearance="secondary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
-            <span className="export-group">
-              <Button as="a" appearance="secondary" className="export-button" href={exportLink.href} title={exportLink.title} download icon={<DownloadSimpleIcon size={16}/>}>Export Excel</Button>
-              <Menu positioning="below-end">
-                <MenuTrigger disableButtonEnhancement>
-                  <Button appearance="secondary" className="icon-button export-options" aria-label="Excel download options" title="Excel download options" icon={<CaretDownIcon size={14}/>}/>
-                </MenuTrigger>
-                <MenuPopover>
-                  <MenuList>
-                    <MenuItemLink href={exportLink.other.href} download icon={<DownloadSimpleIcon size={16}/>}>{exportLink.other.label}</MenuItemLink>
-                  </MenuList>
-                </MenuPopover>
-              </Menu>
-            </span>
-            <div className="save-line">
-              <span className={`work-state ${dirty ? 'unsaved' : ''}`} aria-live="polite" title={lastSaved || undefined}><Dot tone={workState.tone}/>{workState.label}</span>
-              {saveState === 'saved' && <span className="save-feedback">Revision saved</span>}
-            </div>
-            <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || !editable || saveState === 'saving' || conflict} onClick={save}>{saveState === 'saving' ? 'Saving…' : 'Save changes'}</Button>
-            {dealMenu}
+              <label className="version-control">
+                <span>Version</span>
+                {immutable && <LockSimpleIcon size={14} className="tone-muted" aria-hidden="true"/>}
+                <Select aria-label="Version" title={immutable ? 'Read only version' : undefined} value={version} onChange={(_, data) => switchVersion(data.value)} disabled={saveState === 'saving'}>
+                  {orderedVersions.working.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
+                  {orderedVersions.originals.length > 0 && <optgroup label="Originals · read only">
+                    {orderedVersions.originals.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
+                  </optgroup>}
+                </Select>
+              </label>
+              {!immutable && deal.deal_review && <label className="version-control review-control" title={dirty ? 'Save or discard your edits before changing the review status' : reviewByline(deal.deal_review) || undefined}>
+                <span>Review</span>
+                <Select aria-label="Review status" value={deal.deal_review.status} onChange={(_, data) => changeReview(data.value)}
+                  disabled={!canRun || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
+                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+                </Select>
+                {deal.deal_review.status === 'reviewed' && deal.deal_review.edited_since && <span className="tone-warning">at revision {deal.deal_review.revision}; edited since</span>}
+              </label>}
+              {versionActions && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Use as working-copy base…</Button>}
+              {versionActions && isImported(shownVersion) && <Button appearance="secondary" icon={shownVersion.hidden ? <EyeIcon size={16}/> : <EyeSlashIcon size={16}/>} disabled={versionBusy} onClick={() => setVersionHidden(shownVersion, !shownVersion.hidden)}>{shownVersion.hidden ? 'Unhide' : 'Hide'}</Button>}
+              <RunBadge jobs={jobs} onOpen={openRuns}/>
+              {canRun && !deal.hidden && <Button appearance="secondary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
+              <span className="export-group">
+                <Button as="a" appearance="secondary" className="export-button" href={exportLink.json.href} title={exportLink.json.title} download icon={<DownloadSimpleIcon size={16}/>}>Download JSON</Button>
+                <Button as="a" appearance="secondary" className="export-button" href={exportLink.xlsx.href} title={exportLink.xlsx.title} download icon={<DownloadSimpleIcon size={16}/>}>Download Excel</Button>
+              </span>
+              <div className="save-line">
+                <span className={`work-state ${dirty ? 'unsaved' : ''}`} aria-live="polite" title={lastSaved || undefined}><Dot tone={workState.tone}/>{workState.label}</span>
+                {saveState === 'saved' && <span className="save-feedback">Revision saved</span>}
+              </div>
+              <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || !editable || saveState === 'saving' || conflict} onClick={save}>{saveState === 'saving' ? 'Saving…' : 'Save changes'}</Button>
+              {dealMenu}
             </>}
           </div>
         </header>
+
+        {deal.blocked && !deal.pending && <div className="block-banner" role="alert">
+          <XCircleIcon size={18} aria-hidden="true"/>
+          <span className="block-banner-text">
+            <strong>Hard block — excluded from estimation store.</strong>{' '}
+            {deal.derived?.error
+              ? <span className="mono">{deal.derived.error}</span>
+              : <span className="mono">{count(blockFlags.length, 'blocker')}: {blockCodes.join(', ')}</span>}
+          </span>
+          <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
+        </div>}
+
         {deal.hidden && <Message type="info" className="hidden-banner" title={<>{hiddenLine(deal)}{canRun && <><span aria-hidden="true">·</span>
           <Button appearance="subtle" className="link-button" icon={<EyeIcon size={16}/>} disabled={dealBusy} onClick={unhideDeal}>Unhide</Button></>}</>}/>}
+
         <div className="mobile-switch" role="group" aria-label="Visible pane">
           <Button appearance={mobilePane === 'filing' ? 'primary' : 'secondary'} aria-pressed={mobilePane === 'filing'} onClick={() => setMobilePane('filing')}>Filing</Button>
           <Button appearance={mobilePane === 'workspace' ? 'primary' : 'secondary'} aria-pressed={mobilePane === 'workspace'} onClick={() => setMobilePane('workspace')}>Workspace</Button>
         </div>
         <SplitPane className="workbench" name="Filing and workspace" storageKey="workbench" collapsible defaultSize={width => width * 0.47} minStart={280} minEnd={400}>
           <div className={`filing-column ${mobilePane === 'filing' ? 'mobile-active' : ''}`}>
-            <Filing filing={filing} loading={filingLoading} error={filingError} deal={deal} selectedUid={selectedUid} scrollRequest={filingScrollRequest} onSelectRow={selectRow} onQuoteSelection={editable ? chooseQuote : null}/>
+            <Filing filing={filing} loading={filingLoading} error={filingError} deal={deal} selectedId={selectedEventId} scrollRequest={filingScrollRequest} onSelectEvent={selectEvent} onQuoteSelection={editable ? chooseQuote : null}/>
           </div>
           {deal.pending ? <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''}`} aria-label="Deal workspace">
             <div className="workspace-scroll">
@@ -833,18 +926,23 @@ function App() {
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
             <TabScroller activeTab={tab}>
               {TABS.map(([key, label]) => {
-                const tabCount = ['ledger', 'rounds', 'questions'].includes(key) ? sheetRows(deal, SHEETS[key]).length : key === 'runs' && jobsActive ? jobs.filter(isActive).length : null;
+                const tabCount = ['events', 'parties', 'rounds', 'questions'].includes(key) ? sectionItems(deal, key).length
+                  : key === 'runs' && jobsActive ? jobs.filter(isActive).length
+                  : null;
                 return <button key={key} id={`tab-${key}`} role="tab" aria-selected={tab === key} aria-controls="workspace-panel" tabIndex={tab === key ? 0 : -1} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>
                   {label}{tabCount != null && <span className="tab-count mono">{tabCount}</span>}
                 </button>;
               })}
             </TabScroller>
-            <div id="workspace-panel" className={`workspace-scroll ${['ledger', 'rounds', 'questions', 'facts'].includes(tab) ? 'editor-scroll' : ''}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
+            <div id="workspace-panel" className={`workspace-scroll ${['events', 'parties', 'rounds', 'questions'].includes(tab) ? 'editor-scroll' : ''}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
               {versionLoading && <Loading label="Loading version"/>}
               {!versionLoading && <>
-                {tab === 'ledger' && <LedgerTab deal={deal} selectedUid={selectedUid} onSelect={selectRow} onShowFiling={showRowEvidence} onOpenQuestion={openQuestion} onStep={stepRow} onAdd={addRow} onMove={moveRow} onDelete={requestDelete} onEdit={editValue} onReview={setReview} onBulk={uids => setBulkPrompt({ uids, process: '', round: '' })} editable={editable} selection={selected} dirtyFor={dirtyFor} reviewDirty={reviewDirty} trace={trace}/>}
-                {['rounds', 'questions', 'facts'].includes(tab) && <SheetTab deal={deal} sheet={SHEETS[tab]} selectedUid={selectedBySheet[SHEETS[tab]]} onSelect={selectOther} onAdd={addRow} onMove={moveRow} onDelete={requestDelete} onEdit={editValue} editable={editable} onJumpRow={selectRow} dirtyFor={dirtyFor} trace={trace}/>}
-                {tab === 'review' && <ReviewTab deal={deal} onJumpRow={selectRow} trace={trace}/>}
+                {tab === 'events' && <EventsTab deal={deal} selectedId={selectedEventId} onSelect={selectEvent} onShowFiling={showEventEvidence} onOpenQuestion={openQuestion} onStep={stepEvent} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} onReview={setReview} editable={editable} dirtyFor={dirtyFor} reviewDirty={reviewDirty} trace={trace}/>}
+                {tab === 'parties' && <PartiesTab deal={deal} selectedId={selectedBySection.parties} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'rounds' && <RoundsTab deal={deal} selectedId={selectedBySection.rounds} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'questions' && <QuestionsTab deal={deal} selectedId={selectedBySection.questions} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'deal' && <DealTab deal={deal} editable={editable} onEditDeal={editDeal} onEditProcess={editEntity} onAddProcess={() => addEntity('processes')} onDeleteProcess={requestDelete} dirtyDeal={dirtyDeal} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'review' && <ReviewTab deal={deal} onJumpEvent={selectEvent} trace={trace}/>}
                 {tab === 'changes' && <ChangesTab data={changesData} loading={auxLoading} compare={compareState} onCompare={setCompare}/>}
                 {tab === 'history' && <HistoryTab data={historyData} loading={auxLoading} editable={editable} onRestore={restore} lastSaved={lastSaved} focus={focusRevision}
                   slug={slug} onCompareRevision={revision => { setCompare({ from: `rev:${revision}`, to: 'working' }); setTab('changes'); }}/>}
@@ -862,53 +960,21 @@ function App() {
         </SplitPane>
       </>}
     </main>
+
     {deletePrompt && <div className="modal-backdrop" role="presentation">
       <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Delete record">
         <div className="modal-head">
-          <h2>Delete {deletePrompt.idLabel && <><span className="mono">{deletePrompt.idLabel}</span> </>}{deletePrompt.label}?</h2>
+          <h2>Delete <span className="mono">{deletePrompt.id}</span> · {deletePrompt.label}?</h2>
           <Button appearance="subtle" className="icon-button" onClick={() => setDeletePrompt(null)} aria-label="Close" icon={<XIcon size={16}/>}/>
         </div>
-        <p>This deletion is staged until you save. The record can be recovered from history after saving.</p>
-        {deletePrompt.sheet === 'Deal ledger' && deletePrompt.hasReferences && <Field label="Replacement event" hint="This event has explicit references. Choose the event they should point to before deleting.">
-          <Select value={deletePrompt.replacement} onChange={(_, data) => setDeletePrompt(value => ({ ...value, replacement: data.value }))}>
-            <option value="">Choose a replacement</option>
-            {ledgerRows.filter(row => row.uid !== deletePrompt.uid).map(row => <option key={row.uid} value={row.uid}>{row.uid.startsWith('new-') ? 'New event' : `#${rowId(row)}`} · {compact(row.cells?.Event, 35)}</option>)}
-          </Select>
-        </Field>}
+        <p>This deletion is staged until you save. If other records still reference <span className="mono">{deletePrompt.id}</span>, the server will list them so you can update references first.</p>
         <div className="modal-actions">
           <Button appearance="secondary" onClick={() => setDeletePrompt(null)}>Cancel</Button>
-          <Button appearance="secondary" className="danger-outline" disabled={deletePrompt.hasReferences && !deletePrompt.replacement} onClick={deleteRow}>Stage deletion</Button>
+          <Button appearance="secondary" className="danger-outline" onClick={confirmDelete}>Stage deletion</Button>
         </div>
       </div>
     </div>}
-    {bulkPrompt && <div className="modal-backdrop" role="presentation">
-      <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Set Process and Round">
-        <div className="modal-head">
-          <h2>Set Process and Round on {count(bulkPrompt.uids.length, 'selected event')}</h2>
-          <Button appearance="subtle" className="icon-button" onClick={() => setBulkPrompt(null)} aria-label="Close" icon={<XIcon size={16}/>}/>
-        </div>
-        <p>Leave a box blank to keep each event’s own value. The change is staged until you save, and then saved with your other edits as one revision.</p>
-        <div className="bulk-fields">
-          <Field label="Process" hint="1 or more">
-            <Input data-autofocus value={bulkPrompt.process} inputMode="numeric" input={{ className: 'mono' }} onChange={(_, data) => setBulkPrompt(current => ({ ...current, process: data.value }))}/>
-          </Field>
-          <Field label="Round" hint="0 or more, or post">
-            <Input value={bulkPrompt.round} input={{ className: 'mono' }} onChange={(_, data) => setBulkPrompt(current => ({ ...current, round: data.value }))}/>
-          </Field>
-        </div>
-        <p className="bulk-summary" role="status">
-          {bulkBlank ? 'Enter a Process, a Round, or both.'
-            : bulkCheck.error ? <span className="tone-error">{bulkCheck.error}</span>
-            : bulkRows.length ? <>This changes <strong>{count(bulkRows.length, 'event')}</strong>: <span className="mono">{eventList(bulkRows)}</span>.
-                {bulkRows.length < bulkPrompt.uids.length && ` ${count(bulkPrompt.uids.length - bulkRows.length, 'other selected event')} already ${bulkPrompt.uids.length - bulkRows.length === 1 ? 'has' : 'have'} these values.`}</>
-            : 'No selected event changes: all already have these values.'}
-        </p>
-        <div className="modal-actions">
-          <Button appearance="secondary" onClick={() => setBulkPrompt(null)}>Cancel</Button>
-          <Button appearance="primary" disabled={!editable || !bulkRows.length} onClick={applyBulk}>{bulkRows.length ? `Stage for ${count(bulkRows.length, 'event')}` : 'Stage'}</Button>
-        </div>
-      </div>
-    </div>}
+
     {rebasePrompt && <div className="modal-backdrop" role="presentation">
       <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Use as working-copy base">
         <div className="modal-head">
@@ -929,6 +995,7 @@ function App() {
         </div>
       </div>
     </div>}
+
     {hidePrompt && <div className="modal-backdrop" role="presentation">
       <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Hide deal">
         <div className="modal-head">
@@ -943,6 +1010,7 @@ function App() {
         </div>
       </div>
     </div>}
+
     {extract && <ExtractDialog user={session.user} account={extract.account} accountError={extract.accountError} instructions={extract.instructions} instructionsError={extract.instructionsError} busy={extract.busy} error={extract.error} dialogRef={modalRef}
       working={deal && !deal.pending ? deal.workspace : null}
       onStart={startExtract} onClose={() => setExtract(null)} onSettings={() => { setExtract(null); navigate('/settings'); }}/>}

@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Button, Field, Select } from '@fluentui/react-components';
-import { ArrowClockwiseIcon, CaretRightIcon, DownloadSimpleIcon, MinusIcon, PlusIcon } from '@phosphor-icons/react';
+import { ArrowClockwiseIcon, CaretRightIcon, DownloadSimpleIcon, MinusIcon, PlusIcon, XCircleIcon } from '@phosphor-icons/react';
 import Comments from './Comments';
-import { count, rowId, text } from './api';
+import { count, text } from './api';
 import { exportLinks } from './downloads';
-import { Dot, Empty, Loading, Message, SeverityGlyph } from './ui';
+import { Dot, Empty, Loading, SeverityGlyph } from './ui';
 import { importCheckText, liveCheckText } from './runs';
 
 function labelStatus(value) { return text(value).replaceAll('_', ' '); }
@@ -14,148 +14,161 @@ export function friendlyDate(value) {
   return Number.isNaN(d.getTime()) ? text(value) : d.toLocaleString();
 }
 
-const VERDICT_TONE = { pass: 'success', pass_with_warnings: 'warning', fail: 'error' };
+const VERDICT_TONE = { pass: 'success', pass_with_warnings: 'warning', fail: 'error', error: 'error' };
 const CHANGE_TYPE = { update: 'Update', insert: 'Insert', delete: 'Delete', move: 'Move', decision: 'Review mark' };
 
-function IssueRow({ issue, location }) {
-  return <li className={`issue ${issue.severity || 'info'}`}>
-    <SeverityGlyph severity={issue.severity} size={16}/>
-    <code className="issue-code">{location && <span className="issue-location">{location} · </span>}{issue.code || issue.severity}</code>
-    <span className="issue-message">{issue.message}</span>
-  </li>;
+function HardBlocksPanel({ deal, onJumpEvent }) {
+  const blockFlags = (deal.derived?.audit_flags || []).filter(flag => text(flag.code).startsWith('block.'));
+  const deriveError = deal.derived?.error;
+  if (!deal.blocked && !blockFlags.length && !deriveError) {
+    return <section className="review-status-line" aria-label="Hard blocks">
+      <Dot tone="success"/>
+      <strong>Hard blocks</strong>
+      <span className="mono tone-muted">0 blocking issues · eligible for estimation store</span>
+    </section>;
+  }
+  return <section className="hard-blocks-panel" role="alert" aria-label="Hard blocks">
+    <div className="hard-blocks-head">
+      <XCircleIcon size={18} className="tone-error" aria-hidden="true"/>
+      <h3>Hard blocks — excluded from estimation store</h3>
+      <span className="mono tone-error">{count(blockFlags.length + (deriveError ? 1 : 0), 'blocker')}</span>
+    </div>
+    <p className="fine-print">This ledger has unresolved accounting or derivation hard blocks. Resolve them in the editor and save to clear the block.</p>
+    {deriveError && <div className="hard-block-error mono">DeriveError: {deriveError}</div>}
+    {blockFlags.length > 0 && <ul className="flag-list">
+      {blockFlags.map((flag, idx) => <li key={flag.flag_id || idx}>
+        <code className="issue-code tone-error">{flag.code}</code>
+        {flag.event_id && onJumpEvent && <Button appearance="subtle" className="link-button mono" onClick={() => onJumpEvent(flag.event_id)}>{flag.event_id}</Button>}
+        <span className="flag-detail">{[flag.who, flag.message].filter(Boolean).join(' · ')}</span>
+      </li>)}
+    </ul>}
+  </section>;
 }
 
-function MechanicalPanel({ deal }) {
-  const check = deal.check || {}, summary = check.summary || {}, warnings = deal.workspace?.reference_warnings || [];
-  const errors = summary.errors ?? check.errors ?? 0, warningCount = summary.warnings ?? check.warnings ?? 0;
-  const status = check.status || 'not checked';
-  // Which checker made the result on screen, and for an original what the checker found when it was imported.
+function ValidationPanel({ deal, onJumpEvent }) {
+  const validation = deal.validation || {};
+  const check = deal.check || {};
+  const errors = validation.mechanical_errors || [];
+  const warnings = validation.semantic_warnings || [];
+  const quoteStats = validation.quote_stats || {};
+  const status = validation.status || check.status || 'not checked';
   const selected = deal.workspace?.selected_version;
   const original = selected && selected !== 'working' ? deal.versions?.find(version => version.id === selected) : null;
-  const allIssues = [
-    ...(deal.ledger?.rows || []).flatMap(row => (row.issues || []).map(issue => ({ ...issue, sheet: 'Deal ledger', row: rowId(row) }))),
-    ...(deal.rounds?.rows || []).flatMap(row => (row.issues || []).map(issue => ({ ...issue, sheet: 'Rounds', row: row.excel_row }))),
-    ...(deal.questions?.rows || []).flatMap(row => (row.issues || []).map(issue => ({ ...issue, sheet: 'Questions', row: rowId(row) }))),
-    ...(check.other_issues || []),
-  ];
-  return <details className="mechanical-panel">
+  const eventsById = new Set((deal.doc?.events || []).map(ev => ev.id));
+
+  return <details className="mechanical-panel" open={errors.length > 0 || undefined}>
     <summary title={liveCheckText(check)}>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
-      <span className="summary-title">Mechanical check</span>
+      <span className="summary-title">Validation (validate.py)</span>
       <span className="summary-meta mono">
-        <span className={errors > 0 ? 'tone-error' : ''}>{count(errors, 'error')}</span>
-        {' · '}{count(warningCount, 'warning')}{' · '}
+        <span className={errors.length > 0 ? 'tone-error' : ''}>{count(errors.length, 'error')}</span>
+        {' · '}{count(warnings.length, 'warning')}
+        {quoteStats.checked && <> · {quoteStats.matched}/{quoteStats.total_events} quotes matched</>}
+        {' · '}
         <span className={`verdict tone-${VERDICT_TONE[status] || 'muted'}`}><Dot tone={VERDICT_TONE[status] || 'muted'}/> {labelStatus(status)}</span>
       </span>
     </summary>
     <div className="mechanical-content">
       <p className="checker-lines mono">{liveCheckText(check)}{original && <><br/>{importCheckText(original.checker)}</>}</p>
-      <p className="fine-print">Automated checks cover workbook structure and selected consistency rules. They do not establish source completeness or human review.{check.scope_note ? ` ${check.scope_note}` : ''}</p>
-      {warnings.length > 0 && <>
-        <h4 className="block-label">Reference warnings</h4>
+      {quoteStats.checked && <p className="fine-print mono">Verbatim quotes: {quoteStats.matched} matched, {quoteStats.unmatched} unmatched out of {quoteStats.total_events}.</p>}
+      {errors.length > 0 && <>
+        <h4 className="block-label tone-error">Mechanical errors ({errors.length})</h4>
         <ul className="issue-list">
-          {warnings.map((warning, i) => <IssueRow key={i} issue={{ severity: 'warning', code: warning.question || 'reference', message: warning.message || text(warning) }}/>)}
+          {errors.map((issue, i) => <li key={i} className="issue error">
+            <SeverityGlyph severity="error" size={16}/>
+            <code className="issue-code">
+              {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
+                ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
+                : issue.path && <span className="issue-location">{issue.path} · </span>}
+              {issue.code}
+            </code>
+            <span className="issue-message">{issue.message}</span>
+          </li>)}
         </ul>
       </>}
-      {allIssues.length > 0
-        ? <ul className="issue-list">
-            {allIssues.map((issue, i) => <IssueRow key={i} issue={issue} location={`${issue.sheet || 'Workbook'}${issue.row ? ` · ${issue.row}` : ''}`}/>)}
-          </ul>
-        : <p>No mechanical issues listed for this version.</p>}
+      {warnings.length > 0 && <>
+        <h4 className="block-label">Semantic warnings ({warnings.length})</h4>
+        <ul className="issue-list">
+          {warnings.map((issue, i) => <li key={i} className="issue warning">
+            <SeverityGlyph severity="warning" size={16}/>
+            <code className="issue-code">
+              {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
+                ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
+                : issue.path && <span className="issue-location">{issue.path} · </span>}
+              {issue.code}
+            </code>
+            <span className="issue-message">{issue.message}</span>
+          </li>)}
+        </ul>
+      </>}
+      {!errors.length && !warnings.length && <p>No validation errors or warnings.</p>}
     </div>
   </details>;
 }
 
-// Alex's must-flag list (voice notes ¶169–187) plus non-overlapping derive() reconciliation checks,
-// ordered highest-impact first to match review_list.CATEGORIES.
-const FLAG_CATEGORIES = {
-  participation_reconciliation: ['Participation reconciliation', ''],
-  round_reconciliation: ['Rounds reconciliation', ''],
-  multi_process: ['More than one process', '186'],
-  initiation_differs: ['Initiation differs from first event', '38–39, 68'],
-  deadline_outcome: ['Deadline outcome', '174'],
-  inferred_exit: ['Inferred exit', '178'],
-  conditions_unclear: ['Formal bid with Conditions Unclear', '179'],
-  none_on_silence: ['Formal bid with Conditions None on silent columns', '179'],
-  round_opened: ['Round start', '173'],
-  non_per_share_price: ['Price not per share', '185'],
-  non_dollar_price: ['Currency not dollars', '185'],
-  partial_only: ['Only partial bids', '184'],
-  unknown_type: ['Unknown type on a winner or Formal bidder', '175–176'],
-  qualified_count: ['Count qualified or unsized in the Note', '177'],
-  unexplained_exit: ['Exit with no stated reason', '178'],
-  type_unsplit_count: ['Count that does not split bidder types', '177'],
-};
-
-function FlagGroups({ categories, items, ledgerRows, onJumpRow }) {
-  const groups = categories
-    .map(category => [category, items.filter(item => item.category === category)])
-    .filter(([, list]) => list.length);
-  return groups.map(([category, list]) => {
-    const [label, paragraphs] = FLAG_CATEGORIES[category] || [category, ''];
-    return <section key={category} className="flag-group">
-      <h4 className="block-label">{label}{paragraphs ? ` · ¶${paragraphs}` : ''} <span className="mono">({list.length})</span></h4>
-      <ul className="flag-list">
-        {list.map((item, i) => {
-          const row = item.sheet === 'Deal ledger' ? ledgerRows.get(text(item.row)) : null;
-          return <li key={i}>
-            {row?.uid && onJumpRow
-              ? <Button appearance="subtle" className="link-button" onClick={() => onJumpRow(row.uid)}><span className="mono">#{rowId(row)}</span>&nbsp;{row.cells?.Event}</Button>
-              : <span className="flag-location mono">{[item.sheet, item.row].filter(Boolean).join(' · ')}</span>}
-            <span className="flag-detail">{[item.who, item.detail].filter(Boolean).join(' · ')}</span>
-          </li>;
-        })}
-      </ul>
-    </section>;
-  });
+function AuditFlagList({ flags, eventsById, onJumpEvent }) {
+  return <ul className="flag-list">
+    {flags.map((flag, i) => <li key={flag.flag_id || i}>
+      <code className={`issue-code ${flag.priority === 'high' ? 'tone-warning' : ''}`}>{flag.code}</code>
+      {flag.event_id && eventsById.has(flag.event_id) && onJumpEvent
+        ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(flag.event_id)}>{flag.event_id}</Button>
+        : flag.event_id && <span className="flag-location mono">{flag.event_id}</span>}
+      <span className="flag-detail">{[flag.who, flag.message].filter(Boolean).join(' · ')}</span>
+    </li>)}
+  </ul>;
 }
 
-function MustFlagPanel({ deal, onJumpRow }) {
+function AuditFlagsPanel({ deal, onJumpEvent }) {
   const [showLow, setShowLow] = useState(false);
   useEffect(() => { setShowLow(false); }, [deal?.slug, deal?.workspace?.selected_version]);
-  const queue = deal.review_queue;
-  if (!queue) return null;
-  const items = queue.items || [];
-  const categories = queue.categories || Object.keys(FLAG_CATEGORIES);
-  const highItems = items.filter(item => item.priority !== 'low');
-  const lowItems = items.filter(item => item.priority === 'low');
-  const ledgerRows = new Map((deal.ledger?.rows || []).map(row => [rowId(row), row]));
-  const summaryText = queue.error
-    ? 'not available'
-    : lowItems.length
-      ? `${count(highItems.length, 'priority item')} · ${lowItems.length} lower-impact${showLow ? '' : ' hidden'}`
-      : count(items.length, 'item');
-  return <details className="mechanical-panel must-flag-panel">
+  const allFlags = (deal.derived?.audit_flags || []).filter(flag => !text(flag.code).startsWith('block.'));
+  const highFlags = allFlags.filter(flag => flag.priority === 'high');
+  const medFlags = allFlags.filter(flag => flag.priority === 'medium');
+  const lowFlags = allFlags.filter(flag => flag.priority !== 'high' && flag.priority !== 'medium');
+  const eventsById = new Set((deal.doc?.events || []).map(ev => ev.id));
+  const summaryParts = [
+    highFlags.length ? count(highFlags.length, 'high') : '',
+    medFlags.length ? count(medFlags.length, 'medium') : '',
+    lowFlags.length ? `${lowFlags.length} low${showLow ? '' : ' hidden'}` : '',
+  ].filter(Boolean);
+
+  return <details className="mechanical-panel must-flag-panel" open={highFlags.length > 0 || medFlags.length > 0 || undefined}>
     <summary>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
-      <span className="summary-title">Must-flag list</span>
-      <span className="summary-meta mono">{summaryText}</span>
+      <span className="summary-title">Audit flags (derive.py)</span>
+      <span className="summary-meta mono">{summaryParts.length ? summaryParts.join(' · ') : '0 flags'}</span>
     </summary>
     <div className="mechanical-content">
-      <p className="fine-print">High-impact items that can move headline numbers appear first. Lower-impact checks (Round 1 start dates, unstated exit reasons, unsplit buyer-type cohorts, and contact counts) are hidden by default. Read from workbook cells; does not check them against the filing.</p>
-      {queue.error && <Message type="warning" title="The must-flag list could not be built for this version." detail={queue.error}/>}
-      {!queue.error && !highItems.length && !lowItems.length && <p>No must-flag items in this version.</p>}
-      {!queue.error && !highItems.length && lowItems.length > 0 && <p>No high-impact flags in this version.</p>}
-      <FlagGroups categories={categories} items={highItems} ledgerRows={ledgerRows} onJumpRow={onJumpRow}/>
-      {!queue.error && lowItems.length > 0 && <div className="flag-low-wrap">
+      <p className="fine-print">High- and medium-priority flags from deterministic derivation appear open by default. Lower-priority flags stay collapsed until expanded.</p>
+      {!allFlags.length && <p>No non-blocking audit flags in this version.</p>}
+      {highFlags.length > 0 && <section className="flag-group">
+        <h4 className="block-label tone-warning">High priority <span className="mono">({highFlags.length})</span></h4>
+        <AuditFlagList flags={highFlags} eventsById={eventsById} onJumpEvent={onJumpEvent}/>
+      </section>}
+      {medFlags.length > 0 && <section className="flag-group">
+        <h4 className="block-label">Medium priority <span className="mono">({medFlags.length})</span></h4>
+        <AuditFlagList flags={medFlags} eventsById={eventsById} onJumpEvent={onJumpEvent}/>
+      </section>}
+      {lowFlags.length > 0 && <div className="flag-low-wrap">
         <Button appearance="subtle" className="link-button flag-toggle" onClick={() => setShowLow(v => !v)}>
-          {showLow ? `Hide ${count(lowItems.length, 'lower-impact flag')}` : `Show ${count(lowItems.length, 'lower-impact flag')}`}
+          {showLow ? `Hide ${count(lowFlags.length, 'low-priority flag')}` : `Show ${count(lowFlags.length, 'low-priority flag')}`}
         </Button>
         {showLow && <div className="flag-low-section">
-          <FlagGroups categories={categories} items={lowItems} ledgerRows={ledgerRows} onJumpRow={onJumpRow}/>
+          <AuditFlagList flags={lowFlags} eventsById={eventsById} onJumpEvent={onJumpEvent}/>
         </div>}
       </div>}
     </div>
   </details>;
 }
 
-export function ReviewTab({ deal, onJumpRow, trace }) {
+export function ReviewTab({ deal, onJumpEvent, trace }) {
   return <div className="review-tab paper-column">
     <div className="section-head">
       <h2>Review</h2>
     </div>
-    <MechanicalPanel deal={deal}/>
-    <MustFlagPanel deal={deal} onJumpRow={onJumpRow}/>
+    <HardBlocksPanel deal={deal} onJumpEvent={onJumpEvent}/>
+    <ValidationPanel deal={deal} onJumpEvent={onJumpEvent}/>
+    <AuditFlagsPanel deal={deal} onJumpEvent={onJumpEvent}/>
     {trace && <div className="discussion"><Comments trace={trace} target={{ kind: 'deal' }} heading="Discussion"/></div>}
   </div>;
 }
@@ -167,7 +180,7 @@ function ChangeValue({ value, tone }) {
       {entries.map(([key, item]) => <div key={key}>
         <dt className="mono">{key}</dt>
         {item && typeof item === 'object'
-          ? <dd>{JSON.stringify(item)}</dd>
+          ? <dd className="mono">{JSON.stringify(item)}</dd>
           : text(item) ? <dd>{text(item)}</dd> : <dd className="blank">—</dd>}
       </div>)}
     </dl>;
@@ -178,9 +191,11 @@ function ChangeValue({ value, tone }) {
 function Change({ change }) {
   const hasBefore = change.before != null && change.before !== '';
   const hasAfter = change.after != null && change.after !== '';
+  const section = change.section || change.sheet || 'Record';
+  const ident = change.id || change.uid;
   return <div className="change">
     <div className="change-head">
-      <strong>{change.sheet || 'Record'}{change.record_label ? ` · ${change.record_label}` : change.uid ? ` · ${change.uid}` : ''}{change.field ? ` · ${change.field}` : ''}</strong>
+      <strong>{section}{change.record_label ? ` · ${change.record_label}` : ident ? ` · ${ident}` : ''}{change.field ? ` · ${change.field}` : ''}</strong>
       <span className="change-type mono">{CHANGE_TYPE[change.type] || text(change.type)}</span>
     </div>
     {(hasBefore || hasAfter) && <div className="change-body">
@@ -196,7 +211,6 @@ function Change({ change }) {
   </div>;
 }
 
-// Changes: the working copy against its base by default; "Compare" picks any two versions (rows matched by sheet key).
 export function ChangesTab({ data, loading, compare, onCompare }) {
   const custom = compare && !compare.isDefault;
   const heading = custom ? 'Compare versions' : 'Changes from base';
@@ -226,17 +240,14 @@ export function ChangesTab({ data, loading, compare, onCompare }) {
   </div>;
 }
 
-// A past revision downloads like the working copy: with the Source sheet, or its four sheets. The server names
-// the file {slug}-working-r{N}.xlsx.
 function RevisionDownloads({ slug, revision }) {
   const links = exportLinks(slug, `rev:${revision}`);
   return <>
-    <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.href} title={links.title} download>Download</Button>
-    <Button as="a" appearance="subtle" className="link-button" href={links.other.href} title={links.other.label} download>Four sheets</Button>
+    <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.json.href} title={links.json.title} download>JSON</Button>
+    <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.xlsx.href} title={links.xlsx.title} download>Excel</Button>
   </>;
 }
 
-// A past revision can be downloaded or compared with the working copy without restoring it (read only).
 export function HistoryTab({ data, loading, editable, onRestore, lastSaved, focus, slug, onCompareRevision }) {
   useEffect(() => {
     if (!focus || !data) return;

@@ -18,18 +18,28 @@ Standard library only. SEC asks for a named User-Agent and at most 10 requests
 a second; this script makes at most 4.
 """
 import argparse
+import contextlib
 import csv
+import gzip
 import hashlib
 import html
+import http.client
 import io
 import os
 import re
 import sys
-import time
 import tempfile
+import threading
+import time
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 ROOT = Path(__file__).resolve().parents[2]
 SEED = ROOT / "ref" / "seed.csv"
@@ -46,16 +56,39 @@ class FetchError(Exception):
     pass
 
 
+def _decompress_body(raw, encoding):
+    enc = (encoding or "").strip().lower()
+    if not enc or enc == "identity":
+        return raw
+    if enc in ("gzip", "x-gzip"):
+        return gzip.decompress(raw)
+    if enc == "deflate":
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            return zlib.decompress(raw, -zlib.MAX_WBITS)
+    return raw
+
+
 def get(url):
     wait = _last_request[0] + MIN_GAP - time.monotonic()
     if wait > 0:
         time.sleep(wait)
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Encoding": "gzip, deflate",
+        },
+    )
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
-                return resp.read()
-        except OSError as e:  # URLError and HTTPError included
+                raw = resp.read()
+                headers = getattr(resp, "headers", None)
+                encoding = headers.get("Content-Encoding", "") if headers is not None else ""
+            return _decompress_body(raw, encoding)
+        except (OSError, http.client.HTTPException, EOFError, zlib.error) as e:
             code = getattr(e, "code", None)
             if attempt == 2 or (code is not None and code not in (429, 500, 502, 503)):
                 raise FetchError("%s: %s" % (url, e))
@@ -64,7 +97,7 @@ def get(url):
             _last_request[0] = time.monotonic()
 
 
-DOCUMENT_RE = re.compile(rb"<DOCUMENT>\n<TYPE>([^\n]*)\n.*?</DOCUMENT>", re.S)
+DOCUMENT_RE = re.compile(rb"<DOCUMENT>[ \t]*\r?\n<TYPE>([^\r\n]*)\r?\n.*?</DOCUMENT>", re.S)
 ARCHIVE = r"https://www\.sec\.gov/Archives/edgar/data/(\d+)/"
 INDEX_LINK = re.compile(ARCHIVE + r"(?:\d{18}/)?(\d{10}-\d{2}-\d{6})-index\.html?$")
 SUBMISSION_LINK = re.compile(ARCHIVE + r"(?:\d{18}/)?(\d{10}-\d{2}-\d{6})\.txt$")
@@ -101,9 +134,53 @@ def index_link(url):
     return "https://www.sec.gov/Archives/edgar/data/%s/%s-index.htm" % match.groups()
 
 
+_OTP_PRIMARY_TYPE_RE = re.compile(
+    r"^EX[-.\s_]*(?:99[-.\s_]*)?(?:\(A\)|A)[-.\s_]*(?:\(1\)|1)[-.\s_]*(?:\(A\)|A|\(I\)|I|\(1\)|1)$",
+    re.I,
+)
+_OTP_A1_TYPE_RE = re.compile(
+    r"^EX[-.\s_]*(?:99[-.\s_]*)?(?:\(A\)|A)[-.\s_]*(?:\(1\)|1)$",
+    re.I,
+)
+_OTP_GENERIC_EX_TYPE_RE = re.compile(
+    r"^EX[-.\s_]*(?:99(?:[-.\s_]*(?:1|\(A\)|A))?|\(A\)|A)$",
+    re.I,
+)
+_OTP_ANY_EX_TYPE_RE = re.compile(r"^EX[-.\s_]*(?:99|\(A\)|A)\b", re.I)
+_OTP_PRIMARY_FILE_RE = re.compile(
+    r"(?:ex(?:hibit)?[-._]*99[-._]*|ex(?:hibit)?[-._]*)\(?a\)?[-._]*\(?1\)?[-._]*\(?(?:a|i|1)\)?(?=[._-]|$)",
+    re.I,
+)
+_OTP_FILE_WORDS_RE = re.compile(r"offer[-._]*to[-._]*purchase", re.I)
+_OTP_DESC_RE = re.compile(r"\boffer\s+to\s+purchase\b", re.I)
+_NON_OTP_DESC_RE = re.compile(
+    r"\b(?:letter\s+of\s+transmittal|notice\s+of\s+guaranteed\s+delivery|"
+    r"letter\s+to\s+(?:brokers|clients|dealers)|summary\s+advertisement|press\s+release|"
+    r"guidelines\s+for\s+certification|form\s+w-?9|supplement\s+to\s+offer)\b",
+    re.I,
+)
+_NON_OTP_FILE_RE = re.compile(
+    r"(?:ex(?:hibit)?[-._]*(?:99[-._]*)?)\(?a\)?[-._]*\(?1\)?[-._]*"
+    r"\(?(?:[b-hj-z]|ii+|iv|v|vi+|2|3|4|5|6|7|8|9)\)?(?=[._-]|$)"
+    r"|transmittal|guaranteed[-._]*delivery|summary[-._]*ad",
+    re.I,
+)
+_MANIFEST_THREAD_LOCK = threading.Lock()
+
+
 def _header_value(header, key):
     m = re.search(r"^\s*" + re.escape(key) + r":\s*(.+?)\s*$", header, re.M)
     return m.group(1) if m else ""
+
+
+def _tag_value(block, tag, encoding="latin-1"):
+    m = re.search(rb"<" + tag + rb">([^\r\n]*)\r?\n", block)
+    return m.group(1).decode(encoding, "replace").strip() if m else ""
+
+
+def _has_background(block):
+    text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", block.decode("utf-8", "replace"))).split())
+    return bool(BACKGROUND.search(text))
 
 
 def parse_submission(data):
@@ -112,18 +189,18 @@ def parse_submission(data):
     filed = _header_value(head, "FILED AS OF DATE")
     names = {}
     for section in ("SUBJECT COMPANY", "FILER", "FILED BY"):
-        m = re.search(r"^" + section + r":\s*$(.*?)(?=^\S|\Z)", head, re.M | re.S)
+        m = re.search(r"^" + section + r":[ \t]*\r?$(.*?)(?=^\S|\Z)", head, re.M | re.S)
         if m:
             names[section] = _header_value(m.group(1), "COMPANY CONFORMED NAME")
     documents = []
     for m in DOCUMENT_RE.finditer(data):
         block = m.group(0)
-        field = lambda tag: (re.search(rb"<" + tag + rb">([^\n]*)\n", block) or [None, b""])[1].decode("latin-1").strip()
-        name = field(b"FILENAME")
+        name = _tag_value(block, b"FILENAME")
         is_html = name.lower().endswith((".htm", ".html"))
-        text = " ".join(html.unescape(re.sub(r"<[^>]*>", " ", block.decode("utf-8", "replace"))).split()) if is_html else ""
-        documents.append({"type": m.group(1).decode("latin-1").strip(), "filename": name, "description": field(b"DESCRIPTION"),
-                          "bytes": len(block) + 1, "html": is_html, "background": bool(BACKGROUND.search(text))})
+        documents.append({"type": m.group(1).decode("latin-1").strip(), "filename": name,
+                          "description": _tag_value(block, b"DESCRIPTION"),
+                          "bytes": len(block) + 1, "html": is_html,
+                          "background": _has_background(block) if is_html else False})
     return {
         "form_type": _header_value(head, "CONFORMED SUBMISSION TYPE"),
         "date_filed": "%s-%s-%s" % (filed[:4], filed[4:6], filed[6:8]) if re.fullmatch(r"\d{8}", filed) else "",
@@ -133,17 +210,83 @@ def parse_submission(data):
     }
 
 
+def _is_non_otp(doc):
+    desc = doc.get("description") or ""
+    stem = Path(doc.get("filename") or "").stem
+    return bool(_NON_OTP_DESC_RE.search(desc) or _NON_OTP_FILE_RE.search(stem))
+
+
+def _narrow_sc_to_t(candidates, *, require_positive=False):
+    clean = [d for d in candidates if not _is_non_otp(d)]
+    pool = clean or ([] if require_positive else candidates)
+    if not pool:
+        return None
+    if len(pool) == 1 and not require_positive:
+        return pool[0]
+
+    def has_desc(d):
+        return bool(_OTP_DESC_RE.search(d.get("description") or ""))
+
+    def has_file(d):
+        stem = Path(d.get("filename") or "").stem
+        return bool(_OTP_PRIMARY_FILE_RE.search(stem) or _OTP_FILE_WORDS_RE.search(stem))
+
+    def has_bg(d):
+        if "background" in d:
+            return bool(d["background"])
+        return _has_background(d["_block"]) if "_block" in d else False
+
+    for predicate in (
+        lambda d: has_desc(d) and has_file(d),
+        has_desc,
+        has_file,
+        has_bg,
+    ):
+        hits = [d for d in pool if predicate(d)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            pool = hits
+    return None
+
+
+def _select_sc_to_t_exhibit(documents):
+    """Select the primary Offer to Purchase HTML exhibit for an SC TO-T submission."""
+    html_docs = [d for d in documents if d.get("html")]
+    tier1 = [d for d in html_docs if _OTP_PRIMARY_TYPE_RE.match((d.get("type") or "").strip())]
+    if len(tier1) == 1:
+        return tier1[0]
+    if len(tier1) > 1:
+        return _narrow_sc_to_t(tier1)
+
+    tier2 = [d for d in html_docs if _OTP_A1_TYPE_RE.match((d.get("type") or "").strip()) and not _is_non_otp(d)]
+    if len(tier2) == 1:
+        return tier2[0]
+    if len(tier2) > 1:
+        return _narrow_sc_to_t(tier2, require_positive=True)
+
+    tier3 = [d for d in html_docs if _OTP_GENERIC_EX_TYPE_RE.match((d.get("type") or "").strip()) and not _is_non_otp(d)]
+    if tier3:
+        return _narrow_sc_to_t(tier3, require_positive=True)
+    return None
+
+
 def default_document(documents, form_type):
     """The main document by the seed rule, or None when the rule does not pick exactly one."""
-    wanted = "EX-99.(A)(1)(A)" if form_type == "SC TO-T" else form_type if form_type in ("DEFM14A", "PREM14A") else None
-    hits = [d["filename"] for d in documents if wanted and d["type"] == wanted and d["html"]]
-    return hits[0] if len(hits) == 1 else None
+    form = (form_type or "").strip().upper()
+    if form == "SC TO-T":
+        chosen = _select_sc_to_t_exhibit(documents)
+        return chosen["filename"] if chosen else None
+    if form in ("DEFM14A", "PREM14A"):
+        hits = [d["filename"] for d in documents if (d.get("type") or "").strip().upper() == form and d.get("html")]
+        return hits[0] if len(hits) == 1 else None
+    return None
 
 
 def document_bytes(data, filename):
     """The saved bytes of one named document: its <DOCUMENT> block and a newline."""
     hits = [m.group(0) + b"\n" for m in DOCUMENT_RE.finditer(data)
-            if (re.search(rb"<FILENAME>([^\n]*)\n", m.group(0)) or [None, b""])[1].decode("latin-1").strip() == filename]
+            if _tag_value(m.group(0), b"FILENAME") == filename]
     if len(hits) != 1:
         raise FetchError("expected one document named %s, found %d" % (filename, len(hits)))
     return hits[0]
@@ -159,24 +302,47 @@ def main_document(index_url, form_type, document=None):
     that script. Tender offers use the offer-to-purchase exhibit. If a manifest
     filename is supplied, require that exact document as well as its type.
     """
-    document_type = "EX-99.(A)(1)(A)" if form_type == "SC TO-T" else form_type
+    form = (form_type or "").strip().upper()
     url = re.sub(r"-index\.html?$", ".txt", index_url)
     text = get(url)
-    hits = []
+    entries = []
     for m in DOCUMENT_RE.finditer(text):
-        if m.group(1).decode("ascii", "replace").strip() != document_type:
-            continue
-        name = re.search(rb"<FILENAME>([^\n]*)\n", m.group(0))
-        name = name.group(1).decode("ascii", "replace").strip() if name else ""
-        if not document or name == document:
-            hits.append((name, m.group(0) + b"\n"))
-    if len(hits) != 1:
-        wanted = document_type + (" named " + document if document else "")
-        raise FetchError("%s: expected one %s document, found %d" % (url, wanted, len(hits)))
-    name, data = hits[0]
-    if not name.lower().endswith((".htm", ".html")):
+        block = m.group(0)
+        doc_type = m.group(1).decode("ascii", "replace").strip()
+        name = _tag_value(block, b"FILENAME", encoding="ascii")
+        entries.append({
+            "type": doc_type,
+            "filename": name,
+            "description": _tag_value(block, b"DESCRIPTION", encoding="ascii"),
+            "html": name.lower().endswith((".htm", ".html")),
+            "_block": block,
+        })
+
+    if document:
+        hits = [
+            d for d in entries
+            if d["filename"] == document
+            and (_OTP_ANY_EX_TYPE_RE.match(d["type"]) if form == "SC TO-T" else d["type"].upper() == form)
+        ]
+        if len(hits) != 1:
+            wanted = ("SC TO-T exhibit" if form == "SC TO-T" else form_type) + " named " + document
+            raise FetchError("%s: expected one %s document, found %d" % (url, wanted, len(hits)))
+        chosen = hits[0]
+    elif form == "SC TO-T":
+        chosen = _select_sc_to_t_exhibit(entries)
+        if chosen is None:
+            ex_count = sum(1 for d in entries if d["html"] and _OTP_ANY_EX_TYPE_RE.match(d["type"]))
+            raise FetchError("%s: expected one SC TO-T Offer to Purchase exhibit, found %d candidate(s)" % (url, ex_count))
+    else:
+        hits = [d for d in entries if d["type"].upper() == form]
+        if len(hits) != 1:
+            raise FetchError("%s: expected one %s document, found %d" % (url, form_type, len(hits)))
+        chosen = hits[0]
+
+    name = chosen["filename"]
+    if not chosen["html"]:
         raise FetchError("%s: main document is not HTML (%s)" % (url, name or "no name"))
-    return url, name, data
+    return url, name, chosen["_block"] + b"\n"
 
 
 def read_csv(path):
@@ -187,33 +353,84 @@ def read_csv(path):
 
 
 def atomic_write(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix="." + path.name, delete=False) as handle:
         temporary = Path(handle.name)
         try:
             handle.write(data)
             handle.close()
             temporary.chmod(0o644)  # NamedTemporaryFile makes 0600
-            temporary.replace(path)
+            for attempt in range(5):
+                try:
+                    temporary.replace(path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
         finally:
             temporary.unlink(missing_ok=True)
 
 
-def write_manifest(rows, manifest_path=MANIFEST):
+@contextlib.contextmanager
+def manifest_lock(manifest_path, timeout=30.0):
+    """Cross-platform sidecar lock guarding concurrent MANIFEST.csv updates."""
+    manifest_path = Path(manifest_path)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = manifest_path.with_name(manifest_path.name + ".lock")
+    with _MANIFEST_THREAD_LOCK:
+        with open(lock_path, "a+b") as handle:
+            if os.name == "nt":
+                deadline = time.monotonic() + timeout
+                while True:
+                    handle.seek(0)
+                    try:
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise FetchError("%s: timed out waiting for manifest lock" % manifest_path)
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    handle.seek(0)
+                    with contextlib.suppress(OSError):
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _write_manifest_unlocked(rows, manifest_path):
     rows.sort(key=lambda r: r["file"])
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
     writer.writeheader()
     writer.writerows(rows)
+    manifest_path = Path(manifest_path)
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write(manifest_path, buffer.getvalue().encode("utf-8"))
 
 
+def write_manifest(rows, manifest_path=MANIFEST):
+    with manifest_lock(manifest_path):
+        _write_manifest_unlocked(rows, manifest_path)
+
+
 def upsert_manifest(manifest_path, entry):
     """Add or update one manifest row (keyed by file/deal) atomically in manifest_path."""
-    rows = read_csv(manifest_path)
-    rows = [r for r in rows if r.get("file") != entry["file"] and r.get("deal") != entry["deal"]]
-    rows.append({k: entry[k] for k in MANIFEST_FIELDS})
-    write_manifest(rows, manifest_path)
+    manifest_path = Path(manifest_path)
+    with manifest_lock(manifest_path):
+        rows = read_csv(manifest_path)
+        rows = [r for r in rows if r.get("file") != entry["file"] and r.get("deal") != entry["deal"]]
+        rows.append({k: entry[k] for k in MANIFEST_FIELDS})
+        _write_manifest_unlocked(rows, manifest_path)
+        return rows
 
 
 def filing_path_for(raw_dir, deal, filename, *, nested=None):
@@ -222,7 +439,9 @@ def filing_path_for(raw_dir, deal, filename, *, nested=None):
     return (Path(raw_dir) / deal / filename) if use_nested else (Path(raw_dir) / filename)
 
 
-def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST, *, nested=None):
+def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=None, *, nested=None):
+    raw_dir = Path(raw_dir)
+    manifest_path = (raw_dir / "MANIFEST.csv") if manifest_path is None else Path(manifest_path)
     deal = seed_row["deal"]
     if seed_row["status"] != "ok":
         raise FetchError("%s: seed row needs review first (%s)" % (deal, seed_row["status"]))
@@ -230,6 +449,8 @@ def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST, *, nes
     path = filing_path_for(raw_dir, deal, name, nested=nested)
     path.parent.mkdir(parents=True, exist_ok=True)
     recorded = next((r for r in manifest if r["file"] == name), None)
+    if recorded is None and manifest_path.exists():
+        recorded = next((r for r in read_csv(manifest_path) if r["file"] == name), None)
     if path.exists() and recorded and not force:
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != recorded["sha256"] or len(data) != int(recorded["bytes"]):
@@ -244,13 +465,12 @@ def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=MANIFEST, *, nes
     else:
         atomic_write(path, data)
         note = "%s: saved, %d bytes" % (name, len(data))
-    manifest[:] = [r for r in manifest if r["file"] != name and r.get("deal") != deal]
-    manifest.append({
+    entry = {
         "file": name, "deal": deal, "form_type": seed_row["form_type"], "date_filed": seed_row["date_filed"],
         "source_url": url, "document": document, "fetched_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-    })
-    write_manifest(manifest, manifest_path)
+    }
+    manifest[:] = upsert_manifest(manifest_path, entry)
     return note
 
 
@@ -278,7 +498,8 @@ def main():
     ap.add_argument("--list", metavar="TEXT", help="show seed rows whose short or target name contains TEXT")
     ap.add_argument("--verify", action="store_true", help="re-download every manifest entry and compare hashes")
     ap.add_argument("--force", action="store_true", help="replace files that are already present")
-    ap.add_argument("--dir", type=Path, default=RAW, help="target filing directory (default: raw_filing/; external/RDSS dirs use nested <dir>/<deal>/<file> layout)")
+    default_dir = Path(os.environ["SEC_FILINGS_DIR"]) if os.environ.get("SEC_FILINGS_DIR") else RAW
+    ap.add_argument("--dir", type=Path, default=default_dir, help="target filing directory (default: $SEC_FILINGS_DIR or raw_filing/; external/RDSS dirs use nested <dir>/<deal>/<file> layout)")
     layout = ap.add_mutually_exclusive_group()
     layout.add_argument("--nested", action="store_true", help="force nested <dir>/<deal>/<file> layout")
     layout.add_argument("--flat", action="store_true", help="force flat <dir>/<file> layout")

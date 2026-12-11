@@ -11,7 +11,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -29,15 +29,18 @@ if str(BASE.parent) not in sys.path:
     sys.path.insert(0, str(BASE.parent))
 
 import models  # noqa: E402
-import schema  # noqa: E402
 from sandbox import agy_hook  # noqa: E402
 
 HOME_HOST = Path.home()
 SANDBOX_USER = os.environ.get("USER") or HOME_HOST.name or "sandbox"
-SANDBOX_HOME = Path("/home") / SANDBOX_USER
+SANDBOX_HOME = PurePosixPath("/home") / SANDBOX_USER
 WORK = SANDBOX_HOME / "work"
 RDSS_FILINGS = Path("/mnt/rdss/austin/data/sec-auction/sec_filings")
 INSTRUCTION_NAME = "SEC_Deal_Ledger_Extraction_Instruction.md"
+SCHEMA_NAME = "schema.json"
+OUTPUT_FORMATS = ("json",)
+DEFAULT_PROVIDER = models.ENGINES[models.DEFAULT_ENGINE]["provider"]
+TERMINAL_STATES = frozenset({"completed", "failed", "timed_out", "cancelled"})
 CODEX_BIN = Path(os.environ.get("SEC_CODEX_BIN") or shutil.which("codex") or "/missing/codex").resolve()
 CODEX_RELEASE = CODEX_BIN.parent.parent
 CLAUDE_BIN = Path(os.environ.get("SEC_CLAUDE_BIN") or shutil.which("claude") or "/missing/claude").resolve()
@@ -108,11 +111,10 @@ CODEX_TOKEN_MARGIN_HOURS = 7  # longer than the longest run, so a sandboxed Code
 SAFEGUARD_BLOCK = "safeguards flagged"
 CODEX_USAGE_LIMIT = "hit your usage limit"
 AGY_USAGE_LIMIT_MARKERS = ("quota_exhausted", "resource_exhausted", "model_quota_exhausted", "quota exceeded", "usage limit")
-MAX_CONTINUATIONS = 2  # Opus 5.5 or Gemini can end a turn with a progress report before saving the workbook
-SHEETS = schema.SHEETS
-CODEX_SANDBOX = Path("/opt/codex")
-CLAUDE_SANDBOX = Path("/opt/claude")
-AGY_SANDBOX = Path("/opt/agy")
+MAX_CONTINUATIONS = 2  # providers can end a turn with a progress report before saving the JSON ledger
+CODEX_SANDBOX = PurePosixPath("/opt/codex")
+CLAUDE_SANDBOX = PurePosixPath("/opt/claude")
+AGY_SANDBOX = PurePosixPath("/opt/agy")
 AGY_HOOK = BASE / "agy_hook.py"
 AGY_HOOK_SANDBOX = "/opt/sec-agy-hook.py"
 AGY_SETTINGS_SANDBOX = "/opt/sec-agy-settings.json"
@@ -124,10 +126,10 @@ AGY_SETTINGS = {
     "artifactReviewPolicy": "always-proceed",
     "permissions": {"deny": ["read_url(*)", "execute_url(*)", "mcp(*)"]},
 }
-import openpyxl as _openpyxl
-PYLIB_HOST = Path(_openpyxl.__file__).resolve().parents[1]  # site-packages that holds openpyxl
-PYLIB = Path("/opt/pylib")
-REPORT_NAME = "checker_report.md"
+import bs4 as _bs4
+PYLIB_HOST = Path(_bs4.__file__).resolve().parents[1]  # site-packages that holds beautifulsoup4
+PYLIB = PurePosixPath("/opt/pylib")
+REPAIR_REPORT_NAME = "mechanical_errors.json"
 TIMEOUT_SECONDS = models.TIMEOUT_MINUTES_DEFAULT * 60
 TIMEOUT_BOUNDS = (models.TIMEOUT_MINUTES_BOUNDS[0] * 60, models.TIMEOUT_MINUTES_BOUNDS[1] * 60)
 RUNS = PROJECT / "_dev" / "runs"
@@ -181,14 +183,14 @@ def sha256(path: Path) -> str:
 def write_json(path: Path, value: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     os.replace(tmp, path)
 
 
 def library_versions() -> dict[str, str | None]:
     """Installed versions of the pinned libraries the extracting agent can import."""
     versions: dict[str, str | None] = {}
-    for name in ("openpyxl", "beautifulsoup4"):
+    for name in ("beautifulsoup4",):
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -297,6 +299,37 @@ def agy_usage_limit(run_dir: Path) -> str | None:
     return None
 
 
+def count_agy_subagents(sub_info: object) -> int:
+    """Count spawned Antigravity subagents from a step_update/subagent_info payload.
+
+    Empty structures such as {"subagents": []} return 0 rather than triggering a false violation.
+    """
+    if not sub_info:
+        return 0
+    if isinstance(sub_info, list):
+        return len(sub_info)
+    if isinstance(sub_info, int) and not isinstance(sub_info, bool):
+        return max(0, sub_info)
+    if not isinstance(sub_info, dict):
+        return 0
+    if "step_update" in sub_info and isinstance(sub_info["step_update"], dict) and "subagents" not in sub_info and "subagent_info" not in sub_info:
+        sub_info = sub_info["step_update"]
+    if "subagent_info" in sub_info and "subagents" not in sub_info:
+        return count_agy_subagents(sub_info["subagent_info"])
+    if "subagents" in sub_info:
+        subs = sub_info["subagents"]
+        if isinstance(subs, (list, dict)):
+            return len(subs)
+        if isinstance(subs, int) and not isinstance(subs, bool):
+            return max(0, subs)
+        return 1 if subs else 0
+    for key in ("spawned", "count"):
+        val = sub_info.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return max(0, val)
+    return 1 if any(bool(v) for v in sub_info.values()) else 0
+
+
 def agy_summary(events_path: Path) -> dict[str, object] | None:
     """What the Antigravity CLI reported about a run and its continuations; None if empty."""
     init: dict | None = None
@@ -318,10 +351,7 @@ def agy_summary(events_path: Path) -> dict[str, object] | None:
                 served_models.append(model)
         elif kind == "step_update":
             su = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
-            sub_info = su.get("subagent_info")
-            if isinstance(sub_info, dict) and sub_info:
-                subs = sub_info.get("subagents")
-                subagents_spawned += len(subs) if isinstance(subs, list) and subs else 1
+            subagents_spawned += count_agy_subagents(su.get("subagent_info"))
             if su.get("step_type") == "tool" and su.get("state") == "DONE":
                 tool_name = str(su.get("tool_name") or "")
                 if tool_name and tool_name not in AGY_ALLOWED_TOOLS:
@@ -440,34 +470,165 @@ def claude_summary(events_path: Path) -> dict[str, object] | None:
     }
 
 
-def revision_schema(workbook: Path) -> str:
-    """Check that a revision workbook has the four sheets and the Version 1 Deal ledger header."""
+RESERVED_WORK_NAMES = frozenset({"raw_filing", "extraction", SCHEMA_NAME, REPAIR_REPORT_NAME})
+
+
+def _validate_bare_filename(value: object, label: str, *, reserved: frozenset[str] = frozenset()) -> str:
+    if (
+        not isinstance(value, str)
+        or value in ("", ".", "..")
+        or "/" in value
+        or "\\" in value
+        or Path(value).name != value
+        or PurePosixPath(value).name != value
+    ):
+        raise SystemExit(f"{label} must be a bare name, not a path")
+    if value in reserved:
+        raise SystemExit(f"{label} cannot use reserved sandbox name: {value}")
+    return value
+
+
+def _load_json_object(path: Path, label: str) -> dict:
     try:
-        book = _openpyxl.load_workbook(workbook, read_only=True)
-    except Exception as exc:
-        raise SystemExit(f"cannot read the revision workbook: {type(exc).__name__}: {exc}") from exc
-    try:
-        if book.sheetnames != SHEETS:
-            raise SystemExit(f"the revision workbook must have exactly the sheets {', '.join(SHEETS)}; "
-                             f"it has {', '.join(book.sheetnames)}")
-        header = list(next(book["Deal ledger"].iter_rows(min_row=1, max_row=1, values_only=True), ()))
-    finally:
-        book.close()
-    while header and header[-1] in (None, ""):
-        header.pop()
-    if header != schema.LEDGER_COLUMNS:
-        raise SystemExit("the revision workbook's Deal ledger header is not the Version 1 ledger's")
-    return schema.LEDGER_SCHEMA
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cannot read {label} as JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise SystemExit(f"{label} must be a JSON object")
+    return doc
+
+
+def _is_positive_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_repair_record(doc: dict, deal: str) -> bool:
+    if doc.get("mode") == "repair":
+        return True
+    if _is_positive_int(doc.get("repair_depth")):
+        return True
+    if doc.get("repaired_from_sha256") or doc.get("pre_repair_output") or doc.get("pre_repair_sha256"):
+        return True
+    nested = doc.get("repair")
+    if isinstance(nested, dict):
+        if (
+            _is_positive_int(nested.get("depth"))
+            or _is_positive_int(nested.get("repair_depth"))
+            or nested.get("performed")
+            or nested.get("is_repair")
+            or nested.get("repaired")
+            or nested.get("attempted")
+            or nested.get("pre_repair_sha256")
+        ):
+            return True
+    deals = doc.get("deals")
+    if isinstance(deals, dict) and isinstance(deals.get(deal), dict):
+        return _is_repair_record(deals[deal], deal)
+    return False
+
+
+def check_repair_source(repair_src: Path, deal: str) -> None:
+    """Validate Pass 1 JSON repair input and refuse any chained repair (max depth 1)."""
+    if not repair_src.is_file():
+        raise SystemExit(f"repair source JSON is missing: {repair_src}")
+    if repair_src.name.endswith(".pre_repair.json"):
+        raise SystemExit(f"refusing chained repair: source is already a pre-repair backup ({repair_src.name})")
+    siblings = {
+        repair_src.parent / f"{deal}.pre_repair.json",
+        repair_src.with_name(f"{repair_src.stem}.pre_repair.json"),
+    }
+    for marker in sorted(siblings):
+        if marker.exists():
+            raise SystemExit(f"refusing chained repair: pre-repair backup already exists ({marker})")
+    candidate_dirs = [(repair_src.parent, True)]
+    if repair_src.parent.parent != repair_src.parent:
+        candidate_dirs.append((repair_src.parent.parent, repair_src.parent.name == "extraction"))
+    for folder, always_match in candidate_dirs:
+        for name in ("metadata.json", "manifest.json", "receipt.json"):
+            meta_path = folder / name
+            if not meta_path.is_file():
+                continue
+            try:
+                doc = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            cell_doc = doc.get("cell")
+            cell_deal = cell_doc.get("deal") if isinstance(cell_doc, dict) else None
+            deals_doc = doc.get("deals")
+            has_deal_entry = isinstance(deals_doc, dict) and deal in deals_doc
+            if (
+                not always_match
+                and doc.get("deal") != deal
+                and cell_deal != deal
+                and not has_deal_entry
+                and doc.get("expected_output") != repair_src.name
+            ):
+                continue
+            if _is_repair_record(doc, deal):
+                raise SystemExit(
+                    f"refusing chained repair: source run/manifest {meta_path} is already a repair pass (max repair depth is 1)"
+                )
+    _load_json_object(repair_src, "repair source JSON")
+
+
+def _extract_mounts(bwrap_cmd: list[str]) -> dict[str, list[dict[str, str]]]:
+    ro_bind: list[dict[str, str]] = []
+    bind: list[dict[str, str]] = []
+    idx = 0
+    while idx < len(bwrap_cmd):
+        flag = bwrap_cmd[idx]
+        if flag == "--ro-bind" and idx + 2 < len(bwrap_cmd):
+            ro_bind.append({"source": bwrap_cmd[idx + 1], "target": bwrap_cmd[idx + 2]})
+            idx += 3
+        elif flag == "--bind" and idx + 2 < len(bwrap_cmd):
+            bind.append({"source": bwrap_cmd[idx + 1], "target": bwrap_cmd[idx + 2]})
+            idx += 3
+        else:
+            idx += 1
+    return {"ro_bind": ro_bind, "bind": bind}
 
 
 def prepare(args: argparse.Namespace) -> None:
-    if bool(args.revise_from) != bool(args.report):
-        raise SystemExit("--revise-from and --report must be supplied together")
-    if Path(args.filing).name != args.filing or Path(args.deal).name != args.deal or args.deal in ("", ".", ".."):
-        raise SystemExit("--filing and --deal must be bare names, not paths")
-    if args.revise_from and (not Path(args.revise_from).is_file() or not Path(args.report).is_file()):
-        raise SystemExit("revision workbook or findings report is missing")
-    revised_schema = revision_schema(Path(args.revise_from)) if args.revise_from else None
+    repair_from = getattr(args, "repair_from", None)
+    report_arg = getattr(args, "report", None)
+    schema_arg = getattr(args, "schema_file", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    if bool(repair_from) != bool(report_arg):
+        raise SystemExit("--repair-from and --report must be supplied together")
+
+    output_format = getattr(args, "output_format", "json") or "json"
+    if output_format not in OUTPUT_FORMATS:
+        raise SystemExit(f"--output-format must be one of {', '.join(OUTPUT_FORMATS)}")
+
+    _validate_bare_filename(args.filing, "--filing")
+    _validate_bare_filename(args.deal, "--deal")
+    instruction_name = getattr(args, "instruction_name", None) or INSTRUCTION_NAME
+    _validate_bare_filename(instruction_name, "--instruction-name", reserved=RESERVED_WORK_NAMES)
+
+    repair_src: Path | None = None
+    if repair_from:
+        repair_src = Path(repair_from).resolve()
+        check_repair_source(repair_src, args.deal)
+        report_src = Path(report_arg).resolve()
+        if not report_src.is_file():
+            raise SystemExit(f"mechanical errors report is missing: {report_src}")
+        try:
+            parsed_report = json.loads(report_src.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"cannot read mechanical errors report as JSON: {exc}") from exc
+        if not isinstance(parsed_report, (dict, list)):
+            raise SystemExit("mechanical errors report must be a JSON object or array")
+
+    schema_src: Path | None = None
+    if schema_arg:
+        schema_src = Path(schema_arg).resolve()
+        if not schema_src.is_file():
+            raise SystemExit(f"schema file is missing: {schema_src}")
+        _load_json_object(schema_src, "schema file")
+
     model = args.model or models.default_model(args.provider)
     effort = args.effort or models.default_effort(args.provider, model)
     efforts = allowed_efforts(args.provider, model) if model in MODELS[args.provider] else EFFORTS[args.provider]
@@ -484,7 +645,14 @@ def prepare(args: argparse.Namespace) -> None:
     run_dir = Path(args.run_dir).resolve()
     if run_dir.exists() and any(run_dir.iterdir()):
         raise SystemExit(f"refusing to overwrite non-empty run directory: {run_dir}")
-    instruction_src = Path(args.instruction).resolve() if args.instruction else PROJECT / INSTRUCTION_NAME
+
+    if args.instruction:
+        instruction_src = Path(args.instruction).resolve()
+        instruction_source = str(instruction_src)
+    else:
+        instruction_src = PROJECT / INSTRUCTION_NAME
+        instruction_source = "working instruction"
+
     filing_dir_input = Path(args.filing_dir) if args.filing_dir else (PROJECT / "raw_filing")
     if not allowed_filing_dir(filing_dir_input):
         raise SystemExit("--filing-dir must be raw_filing/, a deal folder in _dev/cockpit/state/filings/, or an RDSS/SEC_FILINGS_DIR folder")
@@ -494,50 +662,98 @@ def prepare(args: argparse.Namespace) -> None:
     if not allowed_filing_file(filing_src):
         raise SystemExit("filing symlink target is outside allowed filing directories")
 
-    input_dir = run_dir / "input"
-    raw_dir = input_dir / "raw_filing"
-    output_dir = run_dir / "extraction"
-    raw_dir.mkdir(parents=True)
-    output_dir.mkdir()
-    shutil.copy2(instruction_src, input_dir / INSTRUCTION_NAME)
-    shutil.copy2(filing_src, raw_dir / args.filing)
+    mode = "repair" if repair_from else "extract"
+    expected_output = f"{args.deal}.json"
+    pre_repair_name = f"{args.deal}.pre_repair.json" if mode == "repair" else None
+    report_name = REPAIR_REPORT_NAME if mode == "repair" else None
 
-    prompt = (
-        f"Read {INSTRUCTION_NAME} in this folder and follow it. "
-        f"Extract the deal whose filing is in raw_filing/ and save the finished workbook "
-        f"in extraction/ as {args.deal}.xlsx. Work only from this instruction and this filing."
-    )
-    if args.revise_from:
-        # Revision pass: the agent starts from a finished workbook and the checker's findings on it.
-        shutil.copy2(args.revise_from, output_dir / f"{args.deal}.xlsx")
-        shutil.copy2(args.report, input_dir / REPORT_NAME)
+    if mode == "repair":
         prompt = (
-            f"extraction/{args.deal}.xlsx is a finished ledger for the filing in raw_filing/, made by following "
-            f"{INSTRUCTION_NAME} in this folder. {REPORT_NAME} lists what an automatic checker found in it. "
-            f"Read the instruction, then go through the findings one by one against the filing. Mechanical errors "
-            f"identify failed checks. Mechanical review leads are warnings, not necessarily errors; do not discard "
-            f"required evidence just to silence one. Change the workbook only where a "
-            f"finding shows a real error under the instruction; do not add rows the instruction would fold into a "
-            f"note, and do not change anything no finding points to. Save the revised workbook under the same name, "
-            f"and write extraction/revision_notes.md listing each finding, what you decided and why. "
-            f"Work only from the instruction, the filing, the workbook and the findings."
+            f"extraction/{pre_repair_name} is a Pass 1 JSON ledger for the filing in raw_filing/, made by following "
+            f"{instruction_name} and {SCHEMA_NAME} in this folder. {REPAIR_REPORT_NAME} lists the mechanical validation "
+            f"errors found in it. Read {instruction_name}, {SCHEMA_NAME}, and {REPAIR_REPORT_NAME}, then fix only "
+            f"the reported mechanical errors against the filing without altering unrelated economic facts or "
+            f"discarding valid evidence. Save the repaired JSON ledger to extraction/{expected_output} and leave "
+            f"extraction/{pre_repair_name} untouched. Work only from {instruction_name}, {SCHEMA_NAME}, the filing, "
+            f"extraction/{pre_repair_name}, and {REPAIR_REPORT_NAME}."
         )
-    (run_dir / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
+    else:
+        prompt = (
+            f"Read {instruction_name} and {SCHEMA_NAME} in this folder and follow them strictly. "
+            f"Extract the deal whose filing is in raw_filing/ and save the finished JSON ledger "
+            f"in extraction/ as {expected_output} conforming strictly to {SCHEMA_NAME}. "
+            f"Work only from this instruction, {SCHEMA_NAME}, and this filing."
+        )
+
+    if dry_run:
+        inst_hash_path = instruction_src
+        filing_hash_path = filing_src
+        if schema_src:
+            schema_sha = sha256(schema_src)
+            schema_source = str(schema_src)
+        else:
+            from ledger import spec as ledger_spec
+
+            schema_sha = ledger_spec.schema_sha256()
+            schema_source = "canonical ledger.spec"
+        pre_repair_hash_path = repair_src
+        report_hash_path = Path(report_arg).resolve() if report_arg else None
+    else:
+        input_dir = run_dir / "input"
+        raw_dir = input_dir / "raw_filing"
+        output_dir = run_dir / "extraction"
+        raw_dir.mkdir(parents=True)
+        output_dir.mkdir()
+        shutil.copy2(instruction_src, input_dir / instruction_name)
+        shutil.copy2(filing_src, raw_dir / args.filing)
+        staged_schema = input_dir / SCHEMA_NAME
+        if schema_src:
+            shutil.copy2(schema_src, staged_schema)
+            schema_source = str(schema_src)
+        else:
+            from ledger import spec as ledger_spec
+
+            ledger_spec.write_schema_file(staged_schema)
+            schema_source = "canonical ledger.spec"
+        schema_sha = sha256(staged_schema)
+        if mode == "repair":
+            # 1-pass bounded mechanical repair: preserve Pass 1 JSON untouched alongside repaired output.
+            assert repair_src is not None and pre_repair_name is not None
+            pre_repair_dst = output_dir / pre_repair_name
+            if pre_repair_dst.exists():
+                raise SystemExit(f"refusing to overwrite existing pre-repair backup: {pre_repair_dst}")
+            shutil.copy2(repair_src, pre_repair_dst)
+            shutil.copy2(report_arg, input_dir / REPAIR_REPORT_NAME)
+        (run_dir / "prompt.txt").write_text(prompt + "\n", encoding="utf-8", newline="\n")
+        inst_hash_path = input_dir / instruction_name
+        filing_hash_path = raw_dir / args.filing
+        pre_repair_hash_path = output_dir / pre_repair_name if pre_repair_name else None
+        report_hash_path = input_dir / report_name if report_name else None
+
+    pre_repair_hash = sha256(pre_repair_hash_path) if pre_repair_hash_path else None
     metadata = {
         "prepared_at": now_iso(),
         "provider": args.provider,
         "deal": args.deal,
         "filing_name": args.filing,
-        "instruction_name": INSTRUCTION_NAME,
-        "instruction_sha256": sha256(input_dir / INSTRUCTION_NAME),
-        "instruction_source": str(instruction_src) if args.instruction else "working instruction",
-        "filing_sha256": sha256(raw_dir / args.filing),
+        "output_format": output_format,
+        "instruction_name": instruction_name,
+        "instruction_sha256": sha256(inst_hash_path),
+        "instruction_source": instruction_source,
+        "schema_name": SCHEMA_NAME,
+        "schema_sha256": schema_sha,
+        "schema_source": schema_source,
+        "filing_sha256": sha256(filing_hash_path),
         "prompt_sha256": hashlib.sha256((prompt + "\n").encode()).hexdigest(),
-        "expected_output": f"{args.deal}.xlsx",
-        "mode": "revise" if args.revise_from else "extract",
-        "revised_from_sha256": sha256(output_dir / f"{args.deal}.xlsx") if args.revise_from else None,
-        "revised_from_ledger_schema": revised_schema,
-        "report_sha256": sha256(input_dir / REPORT_NAME) if args.revise_from else None,
+        "expected_output": expected_output,
+        "mode": mode,
+        "repair_depth": 1 if mode == "repair" else 0,
+        "repaired_from_sha256": pre_repair_hash,
+        "repaired_from_source": str(repair_src) if repair_src else None,
+        "pre_repair_output": pre_repair_name,
+        "pre_repair_sha256": pre_repair_hash,
+        "report_name": report_name,
+        "report_sha256": sha256(report_hash_path) if report_hash_path else None,
         "model": model,
         "effort": effort,
         "service_tier": service_tier,
@@ -546,8 +762,31 @@ def prepare(args: argparse.Namespace) -> None:
         "python_version": sys.version,
         "library_versions": library_versions(),
         "sandbox": ("bubblewrap fresh home/state/tmp; no network except HTTPS to the provider's API hosts "
-                    "through an allowlist proxy; one instruction; one filing; one output directory"),
+                    "through an allowlist proxy; one instruction; one schema; one filing; one output directory"),
     }
+    if dry_run:
+        ro_mounts = [
+            {"source": str(instruction_src), "target": str(WORK / instruction_name)},
+            {"source": str(schema_src) if schema_src else "<canonical ledger.spec>", "target": str(WORK / SCHEMA_NAME)},
+            {"source": str(filing_src), "target": str(WORK / "raw_filing" / args.filing)},
+        ]
+        if report_name and report_hash_path:
+            ro_mounts.append({"source": str(report_hash_path), "target": str(WORK / report_name)})
+        if pre_repair_name and repair_src:
+            ro_mounts.append({"source": str(repair_src), "target": str(WORK / "extraction" / pre_repair_name)})
+        print(json.dumps({
+            "dry_run": True,
+            "action": "prepare",
+            "executed": False,
+            "run_dir": str(run_dir),
+            "metadata": metadata,
+            "mounts": {
+                "ro_bind": ro_mounts,
+                "bind": [{"source": str(run_dir / "extraction"), "target": str(WORK / "extraction")}],
+            },
+            "planned_provider_argv": provider_command(run_dir, args.provider, metadata, prompt=prompt),
+        }, sort_keys=True))
+        return
     write_json(run_dir / "metadata.json", metadata)
     print(json.dumps(metadata, sort_keys=True))
 
@@ -559,7 +798,8 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
     finds the working files its session made; the worker deletes them with the provider state.
     """
     metadata = prepared_metadata(run_dir, provider)
-    instruction = run_dir / "input" / INSTRUCTION_NAME
+    instruction_name = metadata["instruction_name"]
+    instruction = run_dir / "input" / instruction_name
     filings = list((run_dir / "input" / "raw_filing").glob("*"))
     if len(filings) != 1:
         raise SystemExit(f"expected exactly one filing in {run_dir}")
@@ -588,11 +828,11 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
         "--proc", "/proc", "--dev", "/dev", "--bind", str(scratch / "tmp"), "/tmp", "--tmpfs", "/run",
         "--dir", "/home", "--bind", str(scratch / "home"), h,
         "--dir", work,
-        "--dir", f"{work}/raw_filing",
-        "--dir", f"{work}/extraction",
-        "--ro-bind", str(instruction), f"{work}/{INSTRUCTION_NAME}",
-        "--ro-bind", str(filing), f"{work}/raw_filing/{filing.name}",
-        "--bind", str(output), f"{work}/extraction",
+        "--dir", str(WORK / "raw_filing"),
+        "--dir", str(WORK / "extraction"),
+        "--ro-bind", str(instruction), str(WORK / instruction_name),
+        "--ro-bind", str(filing), str(WORK / "raw_filing" / filing.name),
+        "--bind", str(output), str(WORK / "extraction"),
         "--setenv", "HOME", h,
         "--setenv", "USER", SANDBOX_USER,
         "--setenv", "LANG", "C.UTF-8",
@@ -611,11 +851,27 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
         if Path(certs).exists():
             command += ["--ro-bind", certs, certs]
     command += ["--setenv", "PATH", "/usr/bin:/bin"]
-    report = run_dir / "input" / REPORT_NAME
-    if metadata.get("mode") == "revise":
+
+    schema_name = metadata.get("schema_name")
+    if schema_name:
+        schema_path = run_dir / "input" / schema_name
+        if not schema_path.is_file():
+            raise SystemExit(f"staged schema file is missing: {schema_path}")
+        command += ["--ro-bind", str(schema_path), str(WORK / schema_name)]
+
+    mode = metadata.get("mode", "extract")
+    if mode == "repair":
+        report_name = metadata.get("report_name") or REPAIR_REPORT_NAME
+        report = run_dir / "input" / report_name
         if not report.is_file():
-            raise SystemExit(f"revision findings are missing: {report}")
-        command += ["--ro-bind", str(report), f"{work}/{REPORT_NAME}"]
+            raise SystemExit(f"mechanical errors report is missing: {report}")
+        command += ["--ro-bind", str(report), str(WORK / report_name)]
+        pre_repair_name = metadata.get("pre_repair_output")
+        pre_repair = run_dir / "extraction" / pre_repair_name if pre_repair_name else None
+        if not pre_repair or not pre_repair.is_file():
+            raise SystemExit(f"pre-repair JSON backup is missing: {pre_repair}")
+        # Overmount Pass 1 JSON read-only inside {work}/extraction so the sandbox cannot modify or unlink it.
+        command += ["--ro-bind", str(pre_repair), str(WORK / "extraction" / pre_repair_name)]
 
     if provider == "sol":
         command += [
@@ -641,8 +897,8 @@ def bwrap_base(run_dir: Path, provider: str, state: Path, scratch: Path) -> list
             }
         }
         settings_cfg = {**AGY_SETTINGS, "trustedWorkspaces": [work]}
-        (scratch / "agy-hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
-        (scratch / "agy-settings.json").write_text(json.dumps(settings_cfg, indent=2) + "\n", encoding="utf-8")
+        (scratch / "agy-hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
+        (scratch / "agy-settings.json").write_text(json.dumps(settings_cfg, indent=2) + "\n", encoding="utf-8", newline="\n")
         command += [
             "--ro-bind", str(AGY_BIN), str(AGY_SANDBOX),
             "--ro-bind", str(AGY_HOOK), AGY_HOOK_SANDBOX,
@@ -702,7 +958,7 @@ class AllowlistProxy:
             threading.Thread(target=self._serve, args=(client,), daemon=True).start()
 
     def _record(self, request: str, allowed: bool) -> None:
-        with self.lock, self.log.open("a", encoding="utf-8") as stream:
+        with self.lock, self.log.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps({"at": now_iso(), "request": request[:200], "allowed": allowed}) + "\n")
 
     def _refuse(self, client: socket.socket, status: bytes) -> None:
@@ -792,50 +1048,62 @@ def provider_command(run_dir: Path, provider: str, metadata: dict,
 
 
 def unfinished(run_dir: Path, metadata: dict) -> bool:
-    """Whether a run still owes its deliverable: revision notes, or a readable four-sheet workbook."""
-    if metadata.get("mode") == "revise":
-        return not (run_dir / "extraction" / "revision_notes.md").is_file()
-    validation = validate_workbook(run_dir)
-    return not validation.get("valid_xlsx") or validation.get("sheet_names") != SHEETS
+    """Whether a run still owes its valid JSON ledger (and untouched pre-repair backup on repair)."""
+    validation = validate_json_output(run_dir)
+    if not validation.get("valid_json"):
+        return True
+    if metadata.get("mode", "extract") == "repair" and not validation.get("pre_repair_intact"):
+        return True
+    return False
 
 
 def continuation_prompt(metadata: dict) -> str:
-    if metadata.get("mode") == "revise":
-        owed = "extraction/revision_notes.md has not been written. Continue until the revised workbook and its notes are saved."
-    else:
-        owed = (f"extraction/{metadata['expected_output']} is not yet saved as the finished four-sheet workbook. "
-                f"Continue until it is.")
+    mode = metadata.get("mode", "extract")
+    label = "repaired JSON ledger" if mode == "repair" else "finished JSON ledger"
+    owed = f"extraction/{metadata['expected_output']} is not yet saved as a valid {label}. Continue until it is."
     return f"The task is not finished: {owed} If something blocks you, say what it is."
 
 
-def validate_workbook(run_dir: Path) -> dict[str, object]:
+def validate_json_output(run_dir: Path) -> dict[str, object]:
     metadata = json.loads((run_dir / "metadata.json").read_text(encoding="utf-8"))
-    workbook = run_dir / "extraction" / metadata["expected_output"]
-    result: dict[str, object] = {"path": str(workbook), "exists": workbook.is_file()}
-    if not workbook.is_file():
-        result["valid_xlsx"] = False
-        result["error"] = "expected workbook missing"
+    target = run_dir / "extraction" / metadata["expected_output"]
+    result: dict[str, object] = {
+        "output_format": "json",
+        "path": str(target),
+        "exists": target.is_file(),
+    }
+    if metadata.get("mode") == "repair":
+        pre_name = metadata.get("pre_repair_output")
+        pre_path = run_dir / "extraction" / pre_name if isinstance(pre_name, str) and pre_name else None
+        pre_exists = bool(pre_path and pre_path.is_file())
+        pre_intact = bool(pre_exists and pre_path is not None and sha256(pre_path) == metadata.get("pre_repair_sha256"))
+        result["pre_repair_exists"] = pre_exists
+        result["pre_repair_intact"] = pre_intact
+    if not target.is_file():
+        result["valid_json"] = False
+        result["error"] = "expected json output missing"
         return result
     try:
-        from openpyxl import load_workbook
-
-        result["bytes"] = workbook.stat().st_size
-        result["sha256"] = sha256(workbook)
-        opened = load_workbook(workbook, read_only=True, data_only=False)
-        try:
-            # Read-only worksheets are lazy: opening the ZIP alone misses broken sheet XML.
-            for sheet in opened:
-                sheet.reset_dimensions()
-                for _ in sheet.iter_rows(values_only=True):
-                    pass
-            result["sheet_names"] = opened.sheetnames
-            result["valid_xlsx"] = True
-        finally:
-            opened.close()
-    except Exception as exc:  # validation evidence, not repair
-        result["valid_xlsx"] = False
+        raw = target.read_text(encoding="utf-8")
+        result["bytes"] = target.stat().st_size
+        result["sha256"] = sha256(target)
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            result["valid_json"] = False
+            result["error"] = f"expected JSON object, got {type(parsed).__name__}"
+        else:
+            result["valid_json"] = True
+            result["top_level_keys"] = sorted(parsed.keys())
+            if isinstance(parsed.get("schema_version"), str):
+                result["schema_version"] = parsed["schema_version"]
+    except (OSError, UnicodeDecodeError, ValueError) as exc:  # validation evidence, not repair
+        result["valid_json"] = False
         result["error"] = f"{type(exc).__name__}: {exc}"
     return result
+
+
+def validate_output(run_dir: Path) -> dict[str, object]:
+    return validate_json_output(run_dir)
 
 
 @contextlib.contextmanager
@@ -924,12 +1192,7 @@ def preflight(provider: str) -> Path:
 
 
 def prepared_metadata(run_dir: Path, provider: str) -> dict:
-    """Verify the prepared bytes before launch and again inside the worker.
-
-    Old extraction metadata already records all necessary hashes. Old revisions
-    lacking the report hash must be prepared again; silently trusting them would
-    leave a model-visible input outside the integrity check.
-    """
+    """Verify the prepared bytes before launch and again inside the worker."""
     path = run_dir / "metadata.json"
     if not path.is_file():
         raise SystemExit(f"run is not prepared: {run_dir}")
@@ -941,8 +1204,12 @@ def prepared_metadata(run_dir: Path, provider: str) -> dict:
         raise SystemExit("prepared metadata must be a JSON object")
     if metadata.get("provider") != provider:
         raise SystemExit(f"prepared provider is {metadata.get('provider')}, not {provider}")
-    if metadata.get("instruction_name") != INSTRUCTION_NAME:
-        raise SystemExit("prepared instruction name does not match the runner")
+    output_format = metadata.get("output_format", "json")
+    if output_format not in OUTPUT_FORMATS:
+        raise SystemExit(f"unknown prepared output_format: {output_format}")
+    instruction_name = _validate_bare_filename(
+        metadata.get("instruction_name"), "prepared instruction_name", reserved=RESERVED_WORK_NAMES
+    )
     model = metadata.get("model")
     efforts = allowed_efforts(provider, model) if model in MODELS[provider] else EFFORTS[provider]
     if model not in MODELS[provider] or metadata.get("effort") not in efforts:
@@ -954,24 +1221,39 @@ def prepared_metadata(run_dir: Path, provider: str) -> dict:
     if type(timeout) is not int or not TIMEOUT_BOUNDS[0] <= timeout <= TIMEOUT_BOUNDS[1]:
         raise SystemExit("prepared timeout_seconds is missing or out of range; prepare a new run directory")
     for key in ("filing_name", "expected_output"):
-        name = metadata.get(key)
-        if not isinstance(name, str) or name in ("", ".", "..") or Path(name).name != name:
-            raise SystemExit(f"prepared {key} must be a bare filename")
+        _validate_bare_filename(metadata.get(key), f"prepared {key}")
+    if not metadata["expected_output"].endswith(".json"):
+        raise SystemExit(f"prepared expected_output {metadata['expected_output']!r} does not end with .json")
     mode = metadata.get("mode", "extract")
-    if mode not in ("extract", "revise"):
+    if mode not in ("extract", "repair"):
         raise SystemExit(f"unknown prepared mode: {mode}")
+    repair_depth = metadata.get("repair_depth", 1 if mode == "repair" else 0)
+    expected_depth = 1 if mode == "repair" else 0
+    if type(repair_depth) is not int or repair_depth != expected_depth:
+        raise SystemExit(f"prepared repair_depth {repair_depth!r} is invalid for mode {mode!r} (max 1)")
     filing = run_dir / "input" / "raw_filing" / metadata["filing_name"]
     if not filing.parent.is_dir() or list(filing.parent.iterdir()) != [filing]:
         raise SystemExit(f"expected exactly the recorded filing in {filing.parent}")
     inputs = [
-        ("instruction_sha256", run_dir / "input" / INSTRUCTION_NAME),
+        ("instruction_sha256", run_dir / "input" / instruction_name),
         ("filing_sha256", filing),
         ("prompt_sha256", run_dir / "prompt.txt"),
     ]
-    if mode == "revise":
+    if metadata.get("schema_name") or metadata.get("schema_sha256"):
+        schema_name = _validate_bare_filename(metadata.get("schema_name"), "prepared schema_name")
+        if schema_name != SCHEMA_NAME:
+            raise SystemExit(f"prepared schema_name must be {SCHEMA_NAME}, not {schema_name}")
+        inputs.append(("schema_sha256", run_dir / "input" / schema_name))
+    if mode == "repair":
+        report_name = _validate_bare_filename(metadata.get("report_name", REPAIR_REPORT_NAME), "prepared report_name")
+        pre_repair_name = _validate_bare_filename(metadata.get("pre_repair_output"), "prepared pre_repair_output")
+        if not pre_repair_name.endswith(".pre_repair.json"):
+            raise SystemExit("prepared pre_repair_output must end with .pre_repair.json")
+        if metadata.get("repaired_from_sha256") and metadata.get("pre_repair_sha256") != metadata.get("repaired_from_sha256"):
+            raise SystemExit("prepared pre_repair_sha256 disagrees with repaired_from_sha256")
         inputs += [
-            ("revised_from_sha256", run_dir / "extraction" / metadata["expected_output"]),
-            ("report_sha256", run_dir / "input" / REPORT_NAME),
+            ("pre_repair_sha256", run_dir / "extraction" / pre_repair_name),
+            ("report_sha256", run_dir / "input" / report_name),
         ]
     for key, source in inputs:
         if not metadata.get(key):
@@ -1005,8 +1287,53 @@ def run_worker(args: argparse.Namespace, state: Path, scratch: Path) -> int:
         proxy.close()
 
 
+def classify_outcome(
+    run_dir: Path,
+    metadata: dict,
+    provider: str,
+    *,
+    validation: dict[str, object],
+    summary: dict[str, object] | None,
+    exit_code: int,
+    timed_out: bool,
+    cancelled: bool,
+    usage_limited: bool,
+) -> tuple[str, str | None]:
+    """Classify a JSON extraction or repair run's terminal state and failure_reason."""
+    finished = not unfinished(run_dir, metadata)
+    expected_agy_model = re.sub(r"[^a-z0-9]+", "-", f"{metadata['model']}-{metadata['effort']}".lower()).strip("-")
+    if cancelled:
+        return "cancelled", "cancelled"
+    if timed_out:
+        return "timed_out", "timeout"
+    if provider == "opus" and summary and summary.get("refusal"):
+        return "failed", "provider_refusal"
+    if provider == "agy" and summary and (summary.get("forbidden_tools") or summary.get("subagents_spawned")):
+        return "failed", "isolation_violation"
+    if usage_limited and not finished:
+        return "failed", "usage_limit"
+    if exit_code != 0:
+        return "failed", "provider_exit"
+    if provider == "opus" and summary is not None and (summary.get("subtype") != "success" or summary.get("is_error")):
+        return "failed", "provider_error"
+    if provider == "agy" and summary is not None and summary.get("status") != "SUCCESS":
+        return "failed", "provider_error"
+    if provider == "opus" and summary is not None and summary["served_models"] != [metadata["model"]]:
+        return "failed", "model_mismatch"
+    if (provider == "agy" and summary is not None and summary.get("served_models")
+            and [re.sub(r"[^a-z0-9]+", "-", str(m).lower()).strip("-") for m in summary["served_models"]] != [expected_agy_model]):
+        return "failed", "model_mismatch"
+    if metadata.get("mode") == "repair" and not validation.get("pre_repair_intact"):
+        return "failed", "pre_repair_modified"
+    if not validation.get("exists"):
+        return "failed", "json_missing"
+    if not validation.get("valid_json"):
+        return "failed", "json_unreadable"
+    return "completed", None
+
+
 def _run_in_sandbox(args: argparse.Namespace, run_dir: Path, metadata: dict, binary: Path,
-                           state: Path, scratch: Path) -> int:
+                    state: Path, scratch: Path) -> int:
     base = bwrap_base(run_dir, args.provider, state, scratch)
     bridge = [SANDBOX_PYTHON, "-I", "-S", NETBRIDGE_SANDBOX, PROXY_SOCKET, str(PROXY_PORT)]
     started = time.monotonic()
@@ -1062,7 +1389,7 @@ def _run_in_sandbox(args: argparse.Namespace, run_dir: Path, metadata: dict, bin
                 break
             prompt, resume = continuation_prompt(metadata), last["conversation_id"]
 
-    validation = validate_workbook(run_dir)
+    validation = validate_output(run_dir)
     write_json(run_dir / "validation.json", validation)
     summary = None
     if args.provider == "opus":
@@ -1075,43 +1402,23 @@ def _run_in_sandbox(args: argparse.Namespace, run_dir: Path, metadata: dict, bin
     plan_usage, rejected = rate_limits(stdout_path) if args.provider == "opus" else (None, None)
     codex_limit = codex_usage_limit(run_dir) if args.provider == "sol" else None
     agy_limit = agy_usage_limit(run_dir) if args.provider == "agy" else None
-    finished = validation.get("valid_xlsx") and validation.get("sheet_names") == SHEETS
-    expected_agy_model = re.sub(r"[^a-z0-9]+", "-", f"{metadata['model']}-{metadata['effort']}".lower()).strip("-")
-    if _PROVIDER["cancelled"]:
-        outcome, failure_reason = "cancelled", "cancelled"
-    elif timed_out:
-        outcome, failure_reason = "timed_out", "timeout"
-    elif args.provider == "opus" and summary and summary.get("refusal"):
-        outcome, failure_reason = "failed", "provider_refusal"
-    elif args.provider == "agy" and summary and (summary.get("forbidden_tools") or summary.get("subagents_spawned")):
-        outcome, failure_reason = "failed", "isolation_violation"
-    elif (rejected is not None or codex_limit or agy_limit) and not finished:
-        outcome, failure_reason = "failed", "usage_limit"
-    elif exit_code != 0:
-        outcome, failure_reason = "failed", "provider_exit"
-    elif args.provider == "opus" and summary is not None and (summary.get("subtype") != "success" or summary.get("is_error")):
-        outcome, failure_reason = "failed", "provider_error"
-    elif args.provider == "agy" and summary is not None and summary.get("status") != "SUCCESS":
-        outcome, failure_reason = "failed", "provider_error"
-    elif args.provider == "opus" and summary is not None and summary["served_models"] != [metadata["model"]]:
-        outcome, failure_reason = "failed", "model_mismatch"
-    elif (args.provider == "agy" and summary is not None and summary.get("served_models")
-          and [re.sub(r"[^a-z0-9]+", "-", str(m).lower()).strip("-") for m in summary["served_models"]] != [expected_agy_model]):
-        outcome, failure_reason = "failed", "model_mismatch"
-    elif not validation.get("exists"):
-        outcome, failure_reason = "failed", "workbook_missing"
-    elif not validation.get("valid_xlsx"):
-        outcome, failure_reason = "failed", "workbook_unreadable"
-    elif validation.get("sheet_names") != SHEETS:
-        outcome, failure_reason = "failed", "workbook_incomplete"
-    elif metadata.get("mode") == "revise" and not (run_dir / "extraction" / "revision_notes.md").is_file():
-        outcome, failure_reason = "failed", "revision_notes_missing"
-    else:
-        outcome, failure_reason = "completed", None
+    output_format = metadata.get("output_format", "json")
+    outcome, failure_reason = classify_outcome(
+        run_dir,
+        metadata,
+        args.provider,
+        validation=validation,
+        summary=summary,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        cancelled=bool(_PROVIDER["cancelled"]),
+        usage_limited=bool(rejected is not None or codex_limit or agy_limit),
+    )
     result = {
         # Completion is execution success only; no checker or substantive review runs here.
         "state": outcome,
         "failure_reason": failure_reason,
+        "output_format": output_format,
         "worker_pid": os.getpid(),
         "client_pid": client_pid,
         "started_at": started_at,
@@ -1120,8 +1427,9 @@ def _run_in_sandbox(args: argparse.Namespace, run_dir: Path, metadata: dict, bin
         "exit_code": exit_code,
         "timed_out": timed_out,
         "continuations": len(record["continuation_argv"]),
-        "workbook_exists": validation.get("exists", False),
-        "workbook_valid_xlsx": validation.get("valid_xlsx", False),
+        "output_exists": validation.get("exists", False),
+        "json_exists": validation.get("exists", False),
+        "json_valid": validation.get("valid_json", False),
         "usage": run_usage(stdout_path),
         "plan_usage": plan_usage,
     }
@@ -1158,35 +1466,38 @@ def run_provider(command: list[str], run_dir: Path, started_at: str, timeout: fl
             pass_fds=pass_fds,
         )
         _PROVIDER["pgid"] = proc.pid
-        write_json(run_dir / "status.json", {
-            "state": "running", "worker_pid": os.getpid(), "client_pid": proc.pid,
-            "started_at": started_at,
-        })
-        if _PROVIDER["cancelled"]:
-            _terminate(proc.pid)
         try:
-            return proc.wait(timeout=timeout), False, proc.pid
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGTERM)
+            write_json(run_dir / "status.json", {
+                "state": "running", "worker_pid": os.getpid(), "client_pid": proc.pid,
+                "started_at": started_at,
+            })
+            if _PROVIDER["cancelled"]:
+                _terminate(proc.pid)
             try:
-                return proc.wait(timeout=20), True, proc.pid
+                return proc.wait(timeout=timeout), False, proc.pid
             except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                return proc.wait(), True, proc.pid
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    return proc.wait(timeout=20), True, proc.pid
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    return proc.wait(), True, proc.pid
+        finally:
+            _PROVIDER["pgid"] = None
 
 
 def _terminate(pgid: int) -> None:
     """Stop a provider process group: SIGTERM, then SIGKILL if it outlives a grace period."""
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return
     def kill_later() -> None:
         time.sleep(20)
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
     threading.Thread(target=kill_later, daemon=True).start()
 
 
@@ -1220,15 +1531,58 @@ def worker(args: argparse.Namespace) -> int:
 
 
 def launch(args: argparse.Namespace) -> None:
+    dry_run = bool(getattr(args, "dry_run", False))
+    approve_paid = bool(getattr(args, "approve_paid", False))
+    if not dry_run and not approve_paid:
+        raise SystemExit(
+            "refusing paid extraction launch without --approve-paid "
+            "(explicit approval is required; pass --dry-run to validate without launching)"
+        )
     run_dir = Path(args.run_dir).resolve()
-    prepared_metadata(run_dir, args.provider)
-    preflight(args.provider)
+    metadata = prepared_metadata(run_dir, args.provider)
     status_path = run_dir / "status.json"
     if status_path.exists():
         old = json.loads(status_path.read_text(encoding="utf-8"))
         if old.get("state") == "running":
             raise SystemExit(f"run already marked running: {run_dir}")
         raise SystemExit(f"refusing to overwrite prior run status: {run_dir}")
+    if dry_run:
+        with tempfile.TemporaryDirectory(prefix="sec-dry-run-") as tmp:
+            tmp_path = Path(tmp)
+            state = tmp_path / "state"
+            scratch = tmp_path / "scratch"
+            state.mkdir()
+            scratch.mkdir()
+            planned_bwrap = bwrap_base(run_dir, args.provider, state, scratch)
+        planned_provider = provider_command(run_dir, args.provider, metadata)
+        hashes = {k: v for k, v in metadata.items() if k.endswith("_sha256") and v is not None}
+        print(json.dumps({
+            "dry_run": True,
+            "action": "launch",
+            "executed": False,
+            "approved_paid": approve_paid,
+            "run_dir": str(run_dir),
+            "provider": args.provider,
+            "mode": metadata.get("mode", "extract"),
+            "output_format": metadata.get("output_format", "json"),
+            "deal": metadata.get("deal"),
+            "filing_name": metadata.get("filing_name"),
+            "instruction_name": metadata.get("instruction_name"),
+            "schema_name": metadata.get("schema_name"),
+            "expected_output": metadata.get("expected_output"),
+            "repair_depth": metadata.get("repair_depth", 0),
+            "model": metadata.get("model"),
+            "effort": metadata.get("effort"),
+            "service_tier": metadata.get("service_tier"),
+            "timeout_seconds": metadata.get("timeout_seconds"),
+            "hashes": hashes,
+            "mounts": _extract_mounts(planned_bwrap),
+            "network_allowed_hosts": list(NETWORK_HOSTS[args.provider]),
+            "planned_bwrap": planned_bwrap,
+            "planned_provider_argv": planned_provider,
+        }, sort_keys=True))
+        return
+    preflight(args.provider)
     launcher_log = (run_dir / "launcher.log").open("ab")
     argv = [sys.executable, str(Path(__file__).resolve()), "worker", "--provider", args.provider, "--run-dir", str(run_dir)]
     proc = subprocess.Popen(
@@ -1241,7 +1595,12 @@ def launch(args: argparse.Namespace) -> None:
         cwd=str(BASE),
     )
     launcher_log.close()
-    write_json(run_dir / "launch.json", {"launcher_pid": proc.pid, "launched_at": now_iso(), "argv": argv})
+    write_json(run_dir / "launch.json", {
+        "launcher_pid": proc.pid,
+        "launched_at": now_iso(),
+        "approved_paid": True,
+        "argv": argv,
+    })
     print(json.dumps({"run_dir": str(run_dir), "worker_pid": proc.pid, "provider": args.provider}, sort_keys=True))
 
 
@@ -1260,23 +1619,32 @@ def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser()
     sub = root.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare")
-    p.add_argument("--provider", choices=["sol", "opus", "agy"], default="opus", help="transport (default: opus, for Claude Opus 5.5)")
+    default_engine = models.ENGINES[models.DEFAULT_ENGINE]
+    p.add_argument("--provider", choices=["sol", "opus", "agy"], default=DEFAULT_PROVIDER,
+                   help=f"transport (default: {DEFAULT_PROVIDER}, for {default_engine['name']})")
     p.add_argument("--run-dir", required=True)
     p.add_argument("--deal", required=True)
     p.add_argument("--filing", required=True)
     p.add_argument("--filing-dir", help="folder holding the filing: raw_filing/ (default), _dev/cockpit/state/filings/<deal>/, or an RDSS/SEC_FILINGS_DIR folder")
     p.add_argument("--instruction", help="candidate instruction file to test (default: the working instruction)")
-    p.add_argument("--model", help="model to run (default: claude-opus-5-5 for opus, gpt-6.2-sol for sol, gemini-4-neon for agy)")
-    p.add_argument("--effort", help="effort: low, medium, high, xhigh or max (model-dependent; default: high)")
+    p.add_argument("--instruction-name", help=f"instruction filename inside sandbox (default: {INSTRUCTION_NAME})")
+    p.add_argument("--output-format", choices=list(OUTPUT_FORMATS), default="json",
+                   help="expected extraction output format (default: json)")
+    p.add_argument("--schema-file", help=f"optional JSON schema file override staged read-only as {SCHEMA_NAME} (default: canonical ledger.spec schema)")
+    p.add_argument("--model", help="model to run (default: gemini-4-neon for agy, claude-opus-5-5 for opus, gpt-6.2-sol for sol)")
+    p.add_argument("--effort", help="effort: low, medium, high, xhigh or max (model-dependent; default: xhigh for neon4, high otherwise)")
     p.add_argument("--service-tier", choices=["priority", "standard"],
                    help="service tier for this Codex run ('standard' default, or 'priority' for Fast)")
     p.add_argument("--timeout-minutes", type=int, help="wall-clock limit for the run, 10-360 (default: 90)")
-    p.add_argument("--revise-from", help="finished workbook to revise (revision pass)")
-    p.add_argument("--report", help="checker findings in plain text, required with --revise-from")
+    p.add_argument("--repair-from", help="prior Pass 1 <deal>.json to mechanically repair (1-pass bounded JSON repair)")
+    p.add_argument("--report", help="mechanical_errors.json report (required with --repair-from)")
+    p.add_argument("--dry-run", action="store_true", help="validate arguments, hashes, mounts, and planned command without writing or executing")
     p.set_defaults(func=prepare)
     p = sub.add_parser("launch")
     p.add_argument("--provider", choices=["sol", "opus", "agy"], required=True)
     p.add_argument("--run-dir", required=True)
+    p.add_argument("--dry-run", action="store_true", help="validate prepared inputs, hashes, mounts, and planned command without launching")
+    p.add_argument("--approve-paid", action="store_true", help="explicitly approve paid CLI extraction launch (required unless --dry-run)")
     p.set_defaults(func=launch)
     p = sub.add_parser("worker")
     p.add_argument("--provider", choices=["sol", "opus", "agy"], required=True)

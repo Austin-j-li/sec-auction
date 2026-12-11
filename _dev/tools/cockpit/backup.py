@@ -101,10 +101,10 @@ def comment_rows(conn: sqlite3.Connection | None, slug: str) -> dict[str, list[d
 
 
 def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
-    """Per deal: the working revision, its base and a hash of its sheets; thread and comment counts and a hash of the comment rows."""
+    """Per deal: the working revision, its base and a hash of its JSON doc; thread and comment counts and a hash of the comment rows."""
     ws = cockpit.workspace
     summary: dict[str, Any] = {}
-    conn = ws._connect()
+    conn = ws.readonly_connection()
     try:
         for slug in slugs(cockpit):
             try:
@@ -113,7 +113,7 @@ def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
                     entry: dict[str, Any] = {"revision": 0, "base": None, "content_sha256": None}
                 else:
                     state, row, base = ws._state(slug, item, conn)
-                    entry = {"revision": row["revision"] if row else 0, "base": base["id"], "content_sha256": _digest(state["sheets"])}
+                    entry = {"revision": row["revision"] if row else 0, "base": base["id"], "content_sha256": _digest(state["doc"])}
             except Exception as exc:  # noqa: BLE001 - one unreadable deal is recorded, not fatal
                 entry = _error(exc)
             rows = comment_rows(conn, slug)
@@ -123,7 +123,7 @@ def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
     return summary
 
 
-WORKING_KEYS = ("pending", "ledger", "rounds", "questions", "facts", "row_review", "versions")
+WORKING_KEYS = ("pending", "doc", "row_review", "versions")
 WORKSPACE_KEYS = ("revision", "base_version", "base_sha256", "updated_at", "updated_by")
 
 
@@ -135,7 +135,7 @@ def _working(cockpit: data.Cockpit, slug: str) -> dict[str, Any]:
 def snapshot(cockpit: data.Cockpit) -> dict[str, Any]:
     """Everything a restore must reproduce, read only through the cockpit's read paths."""
     ws = cockpit.workspace
-    conn = ws._connect()
+    conn = ws.readonly_connection()
     try:
         deals = {}
         added = _rows(conn, "SELECT * FROM added_deals ORDER BY added_at, slug")
@@ -345,14 +345,14 @@ def _git_head(root: Path) -> str | None:
 
 
 def _code_on_disk(root: Path) -> dict[str, str | None]:
-    """The code on disk beside `git_head`, which misses uncommitted changes: the checker's version
+    """The code on disk beside `git_head`, which misses uncommitted changes: the derive version
     and the hash of the served `dist/index.html`, which names the frontend's hashed assets."""
-    checker, index = root / "_dev/tools/check_lean.py", root / "_dev/tools/cockpit/dist/index.html"
+    derive_path, index = root / "_dev/tools/ledger/derive.py", root / "_dev/tools/cockpit/dist/index.html"
     try:
-        found = re.search(r'^CHECKER_VERSION = "([^"]+)"', checker.read_text(encoding="utf-8"), re.M)
+        found = re.search(r'^DERIVE_VERSION = "([^"]+)"', derive_path.read_text(encoding="utf-8"), re.M)
     except OSError:
         found = None
-    return {"checker_version": found.group(1) if found else None, "dist_index_sha256": _sha(index) if index.is_file() else None}
+    return {"derive_version": found.group(1) if found else None, "dist_index_sha256": _sha(index) if index.is_file() else None}
 
 
 def _copy_database(source: Path, target: Path) -> dict[str, int]:
@@ -528,7 +528,7 @@ def restore(backup: Path, target: Path, replace: bool = False, repo_root: Path =
 def stage_root(repo_root: Path, backup: Path, root: Path) -> data.Cockpit:
     """A repository root holding the restored state and the checkout's other inputs.
 
-    Catalog workbooks are copied, not linked: the workspace refuses a path that resolves outside its root."""
+    Catalog ledgers are copied, not linked: the workspace refuses a path that resolves outside its root."""
     repo_root = Path(repo_root).resolve()
     for relative in INPUTS:
         source = repo_root / relative
@@ -536,7 +536,7 @@ def stage_root(repo_root: Path, backup: Path, root: Path) -> data.Cockpit:
             (root / relative).parent.mkdir(parents=True, exist_ok=True)
             (root / relative).symlink_to(source)
     catalog = data.Cockpit(repo_root).workspace.catalog()
-    paths = {f"extraction/{slug}.xlsx" for slug in catalog["deals"]}
+    paths = {f"extraction/{slug}.json" for slug in catalog["deals"]}
     paths |= {version["path"] for item in catalog["deals"].values() if isinstance(item, dict) for version in item.get("versions", []) if isinstance(version.get("path"), str)}
     for relative in sorted(paths):
         source = (repo_root / relative).resolve()

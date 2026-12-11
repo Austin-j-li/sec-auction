@@ -1,14 +1,18 @@
-// Excel download links: pure functions shared by the deal page.
-// The working copy and a past revision ("rev:N", from History) download with a Source sheet (EDGAR links and
-// provenance) unless asked for their four sheets; the server names them {slug}-working-r{N}.xlsx. A version
-// downloads as its stored bytes unless asked for the Source sheet.
+// Download links for canonical JSON and read-only Excel audit workbooks.
+// The server serves GET /api/deal/<slug>/export?version=<working|rev:N|version_id>&format=<json|xlsx>.
 
 export function exportLinks(slug, version) {
-  const href = `/api/deal/${slug}/export?version=${encodeURIComponent(version)}`;
+  const base = `/api/deal/${encodeURIComponent(slug)}/export?version=${encodeURIComponent(version)}`;
   const past = /^rev:\d+$/.test(version);
-  return version === 'working' || past
-    ? { href, title: `${past ? `Revision ${version.slice(4)}’s` : 'The working copy’s'} four sheets and a Source sheet with the EDGAR link and provenance`,
-      other: { href: `${href}&source=0`, label: 'Four sheets only (checker format)' } }
-    : { href, title: 'The stored workbook, unchanged',
-      other: { href: `${href}&source=1`, label: 'With Source sheet' } };
+  const subject = past ? `Revision ${version.slice(4)}` : version === 'working' ? 'Working copy' : `Version ${version}`;
+  return {
+    json: {
+      href: `${base}&format=json`,
+      title: `${subject} as canonical ledger-json-v1 JSON`,
+    },
+    xlsx: {
+      href: `${base}&format=xlsx`,
+      title: `${subject} as a read-only Excel audit workbook (projected from JSON with EDGAR Source sheet)`,
+    },
+  };
 }

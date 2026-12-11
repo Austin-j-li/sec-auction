@@ -193,10 +193,10 @@ class Handler(BaseHTTPRequestHandler):
                     except ValueError: return self._json({"error": "invalid limit"}, 400)
                     return self._json(self.cockpit.trace.activity(actor, slug, limit=limit))
                 version = query.get("version", ["working"])[0]
-                source = (query.get("source") or [""])[0]  # "0": the working copy's (or a past revision's) four sheets; "1": a version with the Source sheet
-                if source not in ("", "0", "1"): return self._json({"error": "invalid source"}, 400)
-                content, name = provenance.download(self.cockpit, slug, version, source == "1" if source else None)
-                return self._send(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Content_Disposition=f'attachment; filename="{name}"')
+                fmt = (query.get("format") or ["json"])[0]
+                if fmt not in ("json", "xlsx"): return self._json({"error": "invalid format"}, 400)
+                content, name, content_type = provenance.download(self.cockpit, slug, version, fmt)
+                return self._send(content, content_type, Content_Disposition=f'attachment; filename="{name}"')
             if DEAL_VISIBILITY_RE.fullmatch(path): return self._not_allowed()
             if path.startswith("/api/"): return self._json({"error": "not found"}, 404)
             if path.startswith("/assets/"):

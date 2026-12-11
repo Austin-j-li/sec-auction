@@ -1,124 +1,396 @@
-"""Catalog-backed, transactional editable copies of SEC ledgers."""
+"""Catalog-backed, transactional editable copies of ledger-json-v1 deal ledgers."""
 from __future__ import annotations
 
 import copy
 import datetime as dt
 import hashlib
-import io
 import json
 import math
 import re
 import sqlite3
-import tempfile
-import uuid
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
-import openpyxl
-
 from cockpit import data
-import check_lean
-import diff_workbooks
-import schema
+from ledger import derive, spec, validate
 
-SHEETS = tuple(schema.SHEETS)
-DATE_FIELDS = {"Sort date", "Date from", "Date to", "Opened"}
-NUMBER_FIELDS = {"#", "Process", "Round", "Price low", "Price high", "Count", "CVR/earnout value"}
-# The only ledger columns one bulk_update sets across many rows, as when a deal's rounds are renumbered.
-BULK_FIELDS = ("Process", "Round")
-QID = re.compile(r"[QR][1-9][0-9]*\Z")
-REF_EXPR = re.compile(r"(?<![\w])#\s*(\d+)(?:\s*[-–—−]\s*#?\s*(\d+))?\b")
-ROW_RANGE = re.compile(r"(\d+)(?:\s*[-–—−]\s*(\d+))?")
-ROW_LIST = re.compile(r"(\s*(?:rows?\s*:?\s*)?)(\d+(?:\s*[-–—−]\s*\d+)?(?:\s*,\s*\d+(?:\s*[-–—−]\s*\d+)?)*)(\s*)", re.I)
-QREF = re.compile(r"(?<![\w])[QR][1-9][0-9]*\b")
+SECTIONS = ("processes", "rounds", "parties", "events", "questions")
+SHEETS = SECTIONS
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
-# A past working revision, read only: "rev:0" is the catalog's starting base, "rev:N" the snapshot saved as revision N.
+# A past working revision, read only: "rev:0" is the starting base, "rev:N" is saved revision N.
 REV_ID = re.compile(r"rev:(0|[1-9][0-9]*)\Z")
-VERSION_FIELDS = ("id", "label", "instruction_version", "kind", "sha256", "review_status", "engine", "effort", "started_by", "started_at", "hidden", "checker")
+VERSION_FIELDS = (
+    "id",
+    "label",
+    "instruction_version",
+    "kind",
+    "sha256",
+    "review_status",
+    "engine",
+    "effort",
+    "started_by",
+    "started_at",
+    "hidden",
+    "checker",
+)
+
+# Guardrail #1: the 19 sparse booleans emitted ONLY when True (strip False).
+TRUE_ONLY_FLAGS = frozenset({
+    "non_us",
+    "scope_only_partial",
+    "sort_date_raised",
+    "inferred",
+    "reused_nda",
+    "has_agreement_markup",
+    "in_definitive_negotiation",
+    "uninvited",
+    "markup_withdrawn",
+    "mixed_cohort_formality",
+    "antitrust",
+    "diligence_2wk_plus",
+    "reprice_or_walkaway",
+    "docs_only_remaining",
+    "cohort_conditions_vary",
+    "unquantified",
+    "cohort_partial",
+    "scope_pivot_partial",
+    "outside_cohorts",
+})
+# whole_company_signing defaults to True and is emitted ONLY when False (strip True, preserve False!).
+FALSE_ONLY_FLAGS = frozenset({"whole_company_signing"})
+
 
 class WorkspaceError(ValueError):
     status = 400
+
+
 class Conflict(WorkspaceError):
     status = 409
+
+
 class Missing(WorkspaceError):
     status = 404
-
-
-def _encode(value: Any) -> Any:
-    if isinstance(value, dt.datetime):
-        return {"$type": "datetime", "value": value.isoformat()}
-    if isinstance(value, dt.date):
-        return {"$type": "date", "value": value.isoformat()}
-    return value
-
-
-def _decode(value: Any) -> Any:
-    if isinstance(value, dict) and value.get("$type") == "datetime":
-        return dt.datetime.fromisoformat(value["value"])
-    if isinstance(value, dict) and value.get("$type") == "date":
-        return dt.date.fromisoformat(value["value"])
-    if isinstance(value, dict) and value.get("$type") == "formula":
-        return value["value"]
-    return value
-
-
-def _affected(value: Any) -> tuple[set[int], bool]:
-    """Call the checker parser only for bounded ranges."""
-    if isinstance(value, str):
-        for start, end in re.findall(r"(?:#\s*)?(\d+)\s*[-–—−]\s*(?:#\s*)?(\d+)", value):
-            if abs(int(end) - int(start)) > 10000:
-                raise WorkspaceError("Rows affected range is too large")
-    return check_lean.parse_affected_rows(value)
 
 
 def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def render_json(doc: dict[str, Any]) -> bytes:
+    """Canonical UTF-8 pretty-printed LF JSON bytes for ledger-json-v1."""
+    return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def has_column(conn: sqlite3.Connection | None, table: str, column: str) -> bool:
+    """Return True iff ``table`` exists and already has ``column``."""
+    if conn is None:
+        return False
+    return column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def add_column(conn: sqlite3.Connection, table: str, column: str, kind: str) -> None:
     """Add a column once; two connections migrating a fresh database at the same moment must not fail."""
-    if column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}: return
-    try: conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+    if has_column(conn, table, column):
+        return
+    try:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     except sqlite3.OperationalError as exc:
-        if "duplicate column name" not in str(exc): raise
+        if "duplicate column name" not in str(exc):
+            raise
 
 
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def record_label(sheet: str, previous: dict[str, Any] | None, current: dict[str, Any] | None) -> str:
-    """A readable label for a sheet record, as used in change lists and comment targets."""
+def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
+    if conn is None:
+        return []
+    try:
+        return conn.execute(query, params).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def all_entity_ids(doc: dict[str, Any] | None) -> set[str]:
+    """Every entity ID present across processes, rounds, parties, events, and questions."""
+    if not isinstance(doc, dict):
+        return set()
+    ids: set[str] = set()
+    for section in SECTIONS:
+        for item in doc.get(section) or []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]:
+                ids.add(item["id"])
+    return ids
+
+
+def record_label(section: str, previous: dict[str, Any] | None, current: dict[str, Any] | None) -> str:
+    """A readable label for a JSON ledger entity, used in change lists and comment targets."""
     record = current or previous
-    if record is None: return sheet
-    values = {key: data.display_value(_decode(value)) for key, value in record["values"].items()}
-    if sheet == data.LEDGER_SHEET:
-        earlier = data.display_value(_decode(previous["values"].get("#"))) if previous else ""
-        later = data.display_value(_decode(current["values"].get("#"))) if current else ""
-        number = f"#{earlier} → #{later}" if earlier and later and earlier != later else f"#{later or earlier or '?'}"
-        details = [values.get(field, "") for field in ("When", "Who", "Event")]
-        return " · ".join([f"Event {number}"] + [part for part in details if part])
-    if sheet == data.QUESTIONS_SHEET:
-        return f"Review item {values.get('Q') or '?'}"
-    if sheet == data.ROUNDS_SHEET:
-        return f"Process {values.get('Process') or '?'} / Round {values.get('Round') or '?'}"
-    return f"Deal fact {values.get('Field') or '?'}"
+    if record is None:
+        return section
+    if section == "deal":
+        return "Deal facts"
+    ident = str(record.get("id") or "?")
+    if section == "events":
+        when = str(record.get("date") or record.get("when") or "")
+        party = str(record.get("party_id") or "")
+        ev_type = spec.EVENT_TYPE_TO_EXCEL.get(str(record.get("event_type") or ""), str(record.get("event_type") or ""))
+        parts = [f"Event {ident}"] + [p for p in (when, party, ev_type) if p]
+        return " · ".join(parts)
+    if section == "parties":
+        name = str(record.get("name") or "").strip()
+        return f"Party {ident} · {name}" if name else f"Party {ident}"
+    if section == "rounds":
+        proc = record.get("process_id") or "?"
+        num = record.get("round_num")
+        return f"Round {ident} ({proc} / R{num if num is not None else '?'})"
+    if section == "processes":
+        num = record.get("process_num")
+        return f"Process {ident} (#{num if num is not None else '?'})"
+    if section == "questions":
+        return f"Question {ident}"
+    return f"{section} {ident}"
 
 
-def _engine(version: dict[str, Any]) -> dict[str, Any]:
-    """Engine and effort for catalog versions, read from labels such as "Opus 5.5 medium extraction"."""
-    if version.get("engine"):
-        return {}
-    found = re.match(r"(Opus \d(?:\.\d)?) (low|medium|high|xhigh|max)\b", version.get("label") or "")
-    return {"engine": found.group(1), "effort": found.group(2)} if found else {}
+def _check_json_value(value: Any, depth: int = 0) -> None:
+    if depth > 12:
+        raise WorkspaceError("nested value too deep")
+    if value is None or isinstance(value, (bool, int, str)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise WorkspaceError("non-finite number is not allowed")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _check_json_value(item, depth + 1)
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise WorkspaceError("object keys must be strings")
+            _check_json_value(v, depth + 1)
+        return
+    raise WorkspaceError(f"unsupported value type: {type(value).__name__}")
 
 
-COMPARE_KEYS = diff_workbooks.KEYS
+def _prune_sparse(obj: Any, *, is_root: bool = False, is_event: bool = False) -> Any:
+    """Enforce ledger-json-v1 sparsity recursively.
+
+    Strips None, whitespace-only strings, False on the 19 true-only flags,
+    True (preserving False!) on whole_company_signing, empty arrays (except
+    top-level 'questions'), and empty nested dicts. On events with exact 'date',
+    drops 'when', 'date_from', 'date_to' (and 'sort_date' unless sort_date_raised is True).
+    """
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for key, value in obj.items():
+            if value is None:
+                continue
+            if isinstance(value, str):
+                if not value.strip():
+                    continue
+                cleaned[key] = value
+                continue
+            if isinstance(value, bool):
+                if key in TRUE_ONLY_FLAGS:
+                    if value is True:
+                        cleaned[key] = True
+                    continue
+                if key in FALSE_ONLY_FLAGS:
+                    if value is False:
+                        cleaned[key] = False
+                    continue
+                cleaned[key] = value
+                continue
+            if isinstance(value, dict):
+                sub = _prune_sparse(value)
+                if sub:
+                    cleaned[key] = sub
+                continue
+            if isinstance(value, list):
+                child_is_event = is_root and key == "events"
+                items = []
+                for item in value:
+                    if item is None:
+                        continue
+                    if isinstance(item, str):
+                        if not item.strip():
+                            continue
+                        items.append(item)
+                    elif isinstance(item, dict):
+                        sub = _prune_sparse(item, is_event=child_is_event)
+                        if sub:
+                            items.append(sub)
+                    elif isinstance(item, list):
+                        sub = _prune_sparse(item)
+                        if sub:
+                            items.append(sub)
+                    else:
+                        items.append(item)
+                if items or (is_root and key == "questions"):
+                    cleaned[key] = items
+                continue
+            cleaned[key] = value
+        if is_event and isinstance(cleaned.get("date"), str) and cleaned["date"].strip():
+            cleaned.pop("when", None)
+            cleaned.pop("date_from", None)
+            cleaned.pop("date_to", None)
+            if cleaned.get("sort_date_raised") is not True:
+                cleaned.pop("sort_date", None)
+        if is_root and "questions" not in cleaned:
+            cleaned["questions"] = []
+        return cleaned
+    if isinstance(obj, list):
+        out = []
+        for item in obj:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                if not item.strip():
+                    continue
+                out.append(item)
+            elif isinstance(item, (dict, list)):
+                sub = _prune_sparse(item)
+                if sub:
+                    out.append(sub)
+            else:
+                out.append(item)
+        return out
+    return obj
+
+
+prune_sparse = _prune_sparse
+
+
+def schema_choices() -> dict[str, Any]:
+    """Controlled vocabularies and display labels sourced directly from ledger.spec."""
+    return {
+        "price_unit": list(spec.PRICE_UNITS),
+        "restart_basis": list(spec.RESTART_BASES),
+        "opening_trigger": list(spec.ROUND_OPENING_TRIGGERS),
+        "finality": list(spec.FINALITIES),
+        "role": list(spec.PARTY_ROLES),
+        "bidder_type": list(spec.BIDDER_TYPES),
+        "ownership": list(spec.OWNERSHIP_TYPES),
+        "stage": list(spec.EVENT_STAGES),
+        "event_type": list(spec.EVENT_TYPES),
+        "count_kind": list(spec.COUNT_KINDS),
+        "upfront_kind": list(spec.UPFRONT_KINDS),
+        "unpriced_basis": list(spec.UNPRICED_BASES),
+        "stock_kind": list(spec.STOCK_KINDS),
+        "due_diligence": list(spec.DUE_DILIGENCE_VALUES),
+        "financing": list(spec.FINANCING_VALUES),
+        "regulatory": list(spec.REGULATORY_VALUES),
+        "exclusivity": list(spec.EXCLUSIVITY_VALUES),
+        "due_date_status": list(spec.DUE_DATE_STATUSES),
+        "deadline_outcome": list(spec.DEADLINE_OUTCOMES),
+        "exit_reason": list(spec.EXIT_REASONS),
+        "inferred_basis": list(spec.INFERRED_BASES),
+        "group_change_action": list(spec.GROUP_CHANGE_ACTIONS),
+        "activist_stance": list(spec.ACTIVIST_STANCES),
+        "exclusivity_action": list(spec.EXCLUSIVITY_ACTIONS),
+        "info_kind": list(spec.INFO_KINDS),
+        "material_kind": list(spec.MATERIAL_KINDS),
+        "question_kind": list(spec.QUESTION_KINDS),
+        "cohort_link_event_types": sorted(spec.COHORT_LINK_EVENT_TYPES),
+        "aggregate_cohort_link_event_types": sorted(spec.AGGREGATE_COHORT_LINK_EVENT_TYPES),
+        "event_type_labels": dict(spec.EVENT_TYPE_TO_EXCEL),
+        "finality_labels": dict(spec.FINALITY_TO_EXCEL),
+        "bidder_type_labels": dict(spec.BIDDER_TYPE_TO_EXCEL),
+        "exit_reason_labels": dict(spec.EXIT_REASON_TO_EXCEL),
+        "deadline_outcome_labels": dict(spec.DEADLINE_OUTCOME_TO_EXCEL),
+        "due_diligence_labels": dict(spec.DUE_DILIGENCE_TO_EXCEL),
+        "financing_labels": dict(spec.FINANCING_TO_EXCEL),
+        "regulatory_labels": dict(spec.REGULATORY_TO_EXCEL),
+        "exclusivity_labels": dict(spec.EXCLUSIVITY_TO_EXCEL),
+    }
+
+
+def _next_id(used: set[str], section: str, values: dict[str, Any]) -> str:
+    """One past the highest number ever used with the prefix, so a deleted record's id is never handed out again."""
+    if section == "parties":
+        prefix = spec.PARTY_ROLE_PREFIXES.get(str(values.get("role") or ""), "b")
+    else:
+        prefix = {"processes": "p", "rounds": "r", "events": "e", "questions": "q"}[section]
+    number = re.compile(re.escape(prefix) + r"([0-9]+)\Z")
+    top = max((int(found.group(1)) for found in map(number.match, used) if found), default=0)
+    return f"{prefix}{top + 1}"
+
+
+def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[str]:
+    """Return sorted referencing IDs blocking deletion of target_id across all 17 schema FK fields."""
+    refs: set[str] = set()
+    deal = doc.get("deal")
+    if section == "parties":
+        if isinstance(deal, dict) and deal.get("acquirer_id") == target_id:
+            refs.add("deal.acquirer_id")
+        for ev in doc.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            eid = str(ev.get("id") or "event")
+            if ev.get("party_id") == target_id or ev.get("from_cohort_id") == target_id:
+                refs.add(eid)
+                continue
+            hit = False
+            for list_field in (
+                "from_cohort_ids",
+                "invited_party_ids",
+                "explicit_exclusion_ids",
+                "recipient_party_ids",
+                "excluded_party_ids",
+            ):
+                val = ev.get(list_field)
+                if isinstance(val, list) and target_id in val:
+                    hit = True
+                    break
+            if not hit:
+                count_obj = ev.get("count")
+                if isinstance(count_obj, dict):
+                    for list_field in ("excluding_ids", "includes_ids"):
+                        val = count_obj.get(list_field)
+                        if isinstance(val, list) and target_id in val:
+                            hit = True
+                            break
+            if not hit:
+                gc = ev.get("group_change")
+                if isinstance(gc, dict):
+                    for list_field in ("from_party_ids", "to_party_ids"):
+                        val = gc.get(list_field)
+                        if isinstance(val, list) and target_id in val:
+                            hit = True
+                            break
+            if hit:
+                refs.add(eid)
+    elif section == "processes":
+        for rnd in doc.get("rounds") or []:
+            if isinstance(rnd, dict) and rnd.get("process_id") == target_id:
+                refs.add(str(rnd.get("id") or "round"))
+        for ev in doc.get("events") or []:
+            if isinstance(ev, dict) and ev.get("process_id") == target_id:
+                refs.add(str(ev.get("id") or "event"))
+    elif section == "rounds":
+        for ev in doc.get("events") or []:
+            if isinstance(ev, dict) and ev.get("round_id") == target_id:
+                refs.add(str(ev.get("id") or "event"))
+    elif section == "events":
+        for ev in doc.get("events") or []:
+            if not isinstance(ev, dict) or ev.get("id") == target_id:
+                continue
+            if ev.get("same_offer_as") == target_id or ev.get("alternative_to") == target_id:
+                refs.add(str(ev.get("id") or "event"))
+        for q in doc.get("questions") or []:
+            if not isinstance(q, dict):
+                continue
+            ev_ids = q.get("event_ids")
+            if isinstance(ev_ids, list) and target_id in ev_ids:
+                refs.add(str(q.get("id") or "question"))
+    return sorted(refs)
 
 
 class Workspace:
@@ -127,7 +399,7 @@ class Workspace:
         self.root = cockpit.repo_root.resolve()
         self.catalog_path = self.root / "_dev/cockpit/catalog.json"
         self.db_path = self.root / "_dev/cockpit/state/workspace.sqlite3"
-        self._checks: dict[str, tuple[tuple, dict[str, Any]]] = {}  # slug -> (key, check of its working revision)
+        self._checks: dict[str, tuple[tuple, dict[str, Any]]] = {}  # slug -> (key, check summary)
         self._receipts: dict[tuple[str, int], Any] = {}
 
     @property
@@ -148,32 +420,39 @@ class Workspace:
             raise data.DealNotFound("unknown deal")
         item = self.catalog()["deals"].get(slug)
         from cockpit import runs  # imported here: runs builds on this module
+
         imported = runs.imported_versions(self, slug)
         first_import = self._first_import(slug)
         if item is None:
-            # A deal added in the cockpit receives its base at the first successful import.
             added = self.cockpit.deals.added(slug)
             if not added:
                 raise data.DealNotFound("unknown deal")
-            return {"name": added[0]["name"], "added": added[0], "versions": imported, "pending": not imported,
-                    "default_base": first_import or (imported[0]["id"] if imported else None)}
+            return {
+                "name": added[0]["name"],
+                "added": added[0],
+                "versions": imported,
+                "pending": not imported,
+                "default_base": first_import or (imported[0]["id"] if imported else None),
+            }
         if not isinstance(item, dict):
             raise data.DealNotFound("unknown deal")
-        item.pop("findings", None)
-        item.pop("documents", None)
         versions = [*item.get("versions", []), *imported]
-        return {**item, "versions": versions,
-                "default_base": item.get("default_base") or first_import or (versions[0]["id"] if versions else None),
-                "pending": not versions}
+        return {
+            **item,
+            "versions": versions,
+            "default_base": item.get("default_base") or first_import or (versions[0]["id"] if versions else None),
+            "pending": not versions,
+        }
 
     def _first_import(self, slug: str) -> str | None:
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             row = conn.execute("SELECT version_id FROM deal_bases WHERE slug=?", (slug,)).fetchone() if conn else None
-        except sqlite3.OperationalError:  # a synthetic root with no runs yet
+        except sqlite3.OperationalError:
             row = None
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
         return row["version_id"] if row else None
 
     def _path(self, relative: str) -> Path:
@@ -190,20 +469,17 @@ class Workspace:
             raise Missing("unknown version")
         path = self._path(found.get("path"))
         if not path.is_file() or _hash(path) != found.get("sha256"):
-            raise Conflict("catalog workbook hash does not match")
+            raise Conflict("catalog ledger hash does not match")
         return found
 
     def base(self, item: dict[str, Any]) -> dict[str, Any]:
         """The first successful run is the starting base of revision 0."""
         ident = item.get("default_base")
-        if item.get("pending"):
-            raise Conflict("this deal has no extraction yet")
-        if not isinstance(ident, str) or not ident:
+        if item.get("pending") or not isinstance(ident, str) or not ident:
             raise Conflict("this deal has no extraction yet")
         return self.version(item, ident)
 
     def _revision_base(self, item: dict[str, Any], row: sqlite3.Row | None) -> dict[str, Any]:
-        """A revision's base: the version it was saved against (rebases change it), else the catalog's."""
         if row is None:
             return self.base(item)
         base = self.version(item, row["base_id"])
@@ -212,11 +488,12 @@ class Workspace:
         return base
 
     def working_base(self, slug: str, item: dict[str, Any]) -> dict[str, Any]:
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             return self._revision_base(item, self._latest(conn, slug))
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def readonly_connection(self) -> sqlite3.Connection | None:
         """Return a read-only SQLite connection iff workspace.sqlite3 exists, never creating it."""
@@ -236,16 +513,20 @@ class Workspace:
         conn.row_factory = sqlite3.Row
         if write:
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("CREATE TABLE IF NOT EXISTS revisions (slug TEXT NOT NULL, revision INTEGER NOT NULL, base_id TEXT NOT NULL, base_sha256 TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, summary TEXT NOT NULL, changes TEXT NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY (slug, revision))")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS revisions ("
+                "slug TEXT NOT NULL, revision INTEGER NOT NULL, base_id TEXT NOT NULL, "
+                "base_sha256 TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, "
+                "reason TEXT NOT NULL, summary TEXT NOT NULL, changes TEXT NOT NULL, "
+                "snapshot TEXT NOT NULL, PRIMARY KEY (slug, revision))"
+            )
             conn.execute("CREATE TABLE IF NOT EXISTS deal_bases (slug TEXT PRIMARY KEY, version_id TEXT NOT NULL)")
-            from cockpit import trace  # imported here: trace builds on this module
-            from cockpit import runs
+            from cockpit import deals, instructions, runs, trace
+
             try:
                 trace.ensure_schema(conn)
                 runs.ensure_schema(conn)
-                from cockpit import deals
                 deals.ensure_schema(conn)
-                from cockpit import instructions
                 instructions.ensure_schema(conn)
             except Exception:
                 conn.close()
@@ -257,164 +538,165 @@ class Workspace:
             return None
         try:
             if revision is None:
-                return conn.execute("SELECT * FROM revisions WHERE slug=? ORDER BY revision DESC LIMIT 1", (slug,)).fetchone()
-            return conn.execute("SELECT * FROM revisions WHERE slug=? AND revision=?", (slug, revision)).fetchone()
+                return conn.execute(
+                    "SELECT * FROM revisions WHERE slug=? ORDER BY revision DESC LIMIT 1", (slug,)
+                ).fetchone()
+            return conn.execute(
+                "SELECT * FROM revisions WHERE slug=? AND revision=?", (slug, revision)
+            ).fetchone()
         except sqlite3.OperationalError:
             return None
 
     def _base_state(self, slug: str, item: dict[str, Any], ver: dict[str, Any]) -> dict[str, Any]:
-        wb = openpyxl.load_workbook(io.BytesIO(self._path(ver["path"]).read_bytes()), data_only=False)
-        sheets = {}
-        for sheet in SHEETS:
-            ws = wb[sheet]
-            columns = [data.display_value(cell.value) for cell in ws[1]]
-            while columns and not columns[-1]: columns.pop()
-            body = []
-            for excel_row in range(2, ws.max_row + 1):
-                cells = [ws.cell(excel_row, column + 1) for column in range(len(columns))]
-                if all(check_lean.is_blank(cell.value) for cell in cells): continue
-                body.append((excel_row, [_encode(cell.value) if cell.data_type != "f" else {"$type": "formula", "value": cell.value} for cell in cells]))
-            sheets[sheet] = {"columns": columns, "rows": [
-                {"uid": hashlib.sha256(f"{slug}|{ver['sha256']}|{sheet}|{excel_row}".encode()).hexdigest()[:24],
-                 "excel_row": excel_row,
-                 "source_row": excel_row,
-                 "values": {col: value for col, value in zip(columns, values) if col}}
-                for excel_row, values in body]}
-        wb.close()
-        return {"sheets": sheets, "row_review": {}, "reference_warnings": []}
+        raw = self._path(ver["path"]).read_bytes()
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise Conflict(f"base ledger JSON cannot be parsed: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise Conflict("base ledger JSON root must be an object")
+        return {"doc": doc, "row_review": {}}
 
-    def _state(self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None, revision: int | None = None) -> tuple[dict[str, Any], sqlite3.Row | None, dict[str, Any]]:
+    def _state(
+        self,
+        slug: str,
+        item: dict[str, Any],
+        conn: sqlite3.Connection | None,
+        revision: int | None = None,
+    ) -> tuple[dict[str, Any], sqlite3.Row | None, dict[str, Any]]:
         row = self._latest(conn, slug, revision)
         if revision is not None and row is None and revision != 0:
             raise Missing("unknown revision")
         if row:
-            return json.loads(row["snapshot"]), row, self._revision_base(item, row)
+            state = json.loads(row["snapshot"])
+            if not isinstance(state, dict) or not isinstance(state.get("doc"), dict):
+                raise Conflict("saved revision snapshot is not a JSON ledger state")
+            state.setdefault("row_review", {})
+            return state, row, self._revision_base(item, row)
         base = self.base(item)
         if revision == 0 and self._latest(conn, slug):
             raise Missing("unknown revision")
         return self._base_state(slug, item, base), None, base
 
-    def _tables(self, state: dict[str, Any]) -> dict[str, Any]:
-        return {sheet: (part["columns"], [(row.get("excel_row") or i + 2, [_decode(row["values"].get(col)) for col in part["columns"]]) for i, row in enumerate(part["rows"])]) for sheet, part in state["sheets"].items()}
+    def _past(
+        self,
+        slug: str,
+        item: dict[str, Any],
+        conn: sqlite3.Connection | None,
+        ident: str,
+    ) -> tuple[dict[str, Any], dict[str, Any], str]:
+        """A past revision ('rev:N'), read only: its snapshot, its own base, and a label."""
+        match = REV_ID.fullmatch(ident or "")
+        if not match:
+            raise Missing("unknown revision")
+        number = int(match.group(1))
+        if number == 0:
+            base = self.base(item)
+            return self._base_state(slug, item, base), base, "Revision 0 (starting base)"
+        row = self._latest(conn, slug, number)
+        if row is None:
+            raise Missing("unknown revision")
+        state = json.loads(row["snapshot"])
+        state.setdefault("row_review", {})
+        return state, self._revision_base(item, row), f"Revision {number}"
 
-    def _render_xlsx(self, base: dict[str, Any], state: dict[str, Any]) -> bytes:
-        raw = self._path(base["path"]).read_bytes()
-        wb = openpyxl.load_workbook(io.BytesIO(raw))
-        original = self._base_state("_style_only", {}, base)
-        for sheet in SHEETS:
-            ws = wb[sheet]
-            part = state["sheets"][sheet]
-            base_part = original["sheets"][sheet]
-            if ([r["values"] for r in part["rows"]] == [r["values"] for r in base_part["rows"]]
-                    and [r.get("excel_row") for r in part["rows"]] == [r.get("excel_row") for r in base_part["rows"]]):
-                continue
-            columns = part["columns"]
-            original_cells = {}
-            original_dims = {}
-            for record in base_part["rows"]:
-                source_row = record["excel_row"]
-                original_cells[source_row] = [copy.copy(ws.cell(source_row, col)) for col in range(1, len(columns) + 1)]
-                original_dims[source_row] = copy.copy(ws.row_dimensions[source_row])
-            template = next(iter(original_cells.values()), None)
-            if ws.max_row > 1:
-                ws.delete_rows(2, ws.max_row - 1)
-            for key in list(ws.row_dimensions):
-                if key >= 2: del ws.row_dimensions[key]
-            for row_number, record in enumerate(part["rows"], 2):
-                source_row = record.get("source_row")
-                source_cells = original_cells.get(source_row, template)
-                if source_row in original_dims:
-                    dim = copy.copy(original_dims[source_row])
-                    dim.index = row_number
-                    ws.row_dimensions[row_number] = dim
-                for col_number, field in enumerate(columns, 1):
-                    cell = ws.cell(row_number, col_number)
-                    value = record["values"].get(field)
-                    cell.value = _decode(value)
-                    if isinstance(value, str) and value.startswith("="):
-                        cell.data_type = "s"
-                    if source_cells:
-                        source = source_cells[col_number - 1]
-                        cell._style = copy.copy(source._style)
-                        cell.comment = copy.copy(source.comment)
-                        cell.hyperlink = copy.copy(source.hyperlink)
-                        cell.number_format = source.number_format
-                    if field in DATE_FIELDS and isinstance(cell.value, (dt.date, dt.datetime)):
-                        cell.number_format = "mm/dd/yyyy"
-                    if not check_lean.is_blank(cell.value) and cell.alignment.wrap_text is not True:
-                        alignment = copy.copy(cell.alignment)
-                        alignment.wrap_text = True
-                        cell.alignment = alignment
-            if ws.auto_filter.ref:
-                ws.auto_filter.ref = f"A1:{openpyxl.utils.get_column_letter(len(columns))}{len(part['rows']) + 1}"
-            if ws.freeze_panes is None:
-                ws.freeze_panes = "A2"
-        out = io.BytesIO()
-        wb.save(out)
-        wb.close()
-        return out.getvalue()
-
-    def _payload(self, slug: str, item: dict[str, Any], state: dict[str, Any], row: sqlite3.Row | None, base: dict[str, Any], selected: str, conn: sqlite3.Connection | None, working_row: sqlite3.Row | None = None) -> dict[str, Any]:
+    def _payload(
+        self,
+        slug: str,
+        item: dict[str, Any],
+        state: dict[str, Any],
+        row: sqlite3.Row | None,
+        base: dict[str, Any],
+        selected: str,
+        conn: sqlite3.Connection | None,
+        working_row: sqlite3.Row | None = None,
+    ) -> dict[str, Any]:
         _, filing_path, entry = self.cockpit.resolve(slug)
         filing = self.cockpit.filing(filing_path)
-        if row is None:
-            source_path = self._path(base["path"])
-            report = self.cockpit.check(source_path, filing_path)
-        else:  # a saved revision never changes, so its check is kept until its inputs or checker change
-            check_key = (row["revision"], row["at"], base["sha256"], data._stat_key(filing_path), check_lean.CHECKER_VERSION)
-            cached = self._checks.get(slug)
-            if cached and cached[0] == check_key:
-                report = cached[1]
-            else:
-                content = self._render_xlsx(base, state)
-                with tempfile.TemporaryDirectory(prefix="cockpit-check-") as folder:
-                    path = Path(folder) / "working.xlsx"
-                    path.write_bytes(content)
-                    report = check_lean.LeanChecker(path, filing_path).run()
-                self._checks[slug] = (check_key, report)
-        payload = data.build_deal_payload(slug, entry, self._tables(state), filing, report)
+        payload = data.build_deal_payload(slug, entry, state["doc"], filing)
         payload["name"] = item.get("name", slug)
-        for sheet, key in ((data.LEDGER_SHEET, "ledger"), (data.ROUNDS_SHEET, "rounds"), (data.QUESTIONS_SHEET, "questions")):
-            for shown, stored in zip(payload[key]["rows"], state["sheets"][sheet]["rows"]):
-                shown["uid"] = stored["uid"]
-        for shown, stored in zip(payload["facts"], state["sheets"][data.FACTS_SHEET]["rows"]):
-            shown["uid"] = stored["uid"]
-        for shown in payload["ledger"]["rows"]:
-            number = shown["id"]
-            shown["has_references"] = self._references(state, number, shown["uid"])
+
+        if selected == "working":
+            check_key = (
+                row["revision"] if row else 0,
+                row["at"] if row else None,
+                base["sha256"],
+                data._stat_key(filing_path),
+                spec.SCHEMA_VERSION,
+                derive.DERIVE_VERSION,
+            )
+            self._checks[slug] = (check_key, payload["check"])
+
         from cockpit import trace
+
         working_base = base if selected == "working" else self._revision_base(item, working_row)
-        # The working copy's latest revision, also while an original is shown: a rebase from that view saves against it.
         latest = row if selected == "working" else working_row
-        payload["versions"] = [{"id": "working", "label": "Working copy", "instruction_version": working_base.get("instruction_version"), "kind": "working", "sha256": working_base["sha256"], "review_status": trace._deal_review(conn, slug)["status"]}] + [
-            {**{key: version.get(key) for key in VERSION_FIELDS}, **_engine(version), "is_base": version.get("id") == working_base["id"], "checker": self.import_check(slug, version)}
-            for version in item.get("versions", [])]
-        payload["workspace"] = {"revision": latest["revision"] if latest else 0, "base_version": working_base["id"], "base_sha256": working_base["sha256"], "updated_at": latest["at"] if latest else None, "updated_by": latest["actor"] if latest else None, "editable": selected == "working", "selected_version": selected}
-        payload["workspace"]["reference_warnings"] = state.get("reference_warnings", [])
-        # What the Extract dialog compares a new run with: the working copy's instruction and columns (its base's).
-        payload["workspace"].update({
-            "base_ledger_schema": check_lean.CHECKER_VERSION,
-            "base_instruction_version": working_base.get("instruction_version"), "base_instruction_sha256": self._instruction_hash(working_base)})
-        payload["row_review"] = state["row_review"]
-        payload["choices"] = check_lean.choice_lists()
+        payload["versions"] = [
+            {
+                "id": "working",
+                "label": "Working copy",
+                "instruction_version": working_base.get("instruction_version"),
+                "kind": "working",
+                "sha256": working_base["sha256"],
+                "review_status": trace._deal_review(conn, slug)["status"],
+            }
+        ] + [
+            {
+                **{key: version.get(key) for key in VERSION_FIELDS},
+                "is_base": version.get("id") == working_base["id"],
+                "checker": self.import_check(slug, version),
+            }
+            for version in item.get("versions", [])
+        ]
+        payload["workspace"] = {
+            "revision": latest["revision"] if latest else 0,
+            "base_version": working_base["id"],
+            "base_sha256": working_base["sha256"],
+            "updated_at": latest["at"] if latest else None,
+            "updated_by": latest["actor"] if latest else None,
+            "editable": selected == "working",
+            "selected_version": selected,
+            "base_schema_version": spec.SCHEMA_VERSION,
+            "base_derive_version": derive.DERIVE_VERSION,
+            "base_instruction_version": working_base.get("instruction_version"),
+            "base_instruction_sha256": self.instruction_hash(working_base),
+        }
+        payload["row_review"] = state.get("row_review", {})
+        payload["choices"] = schema_choices()
         return payload
 
     def import_check(self, slug: str, version: dict[str, Any]) -> dict[str, Any] | None:
-        """The check summary stored with a run, or its immutable receipt."""
+        """The validation/derivation check summary stored with an imported run or its receipt."""
         stored = version.get("checker") if isinstance(version.get("checker"), dict) else {}
-        if stored.get("checker_version"):
-            return {key: stored.get(key) for key in ("checker_version", "ledger_schema", "errors", "warnings")}
+        if stored.get("schema_version"):
+            return {
+                "schema_version": stored.get("schema_version"),
+                "derive_version": stored.get("derive_version"),
+                "errors": stored.get("errors", 0),
+                "warnings": stored.get("warnings", 0),
+                "block_flags": stored.get("block_flags", 0),
+                "high_flags": stored.get("high_flags", 0),
+                "repaired": bool(stored.get("repaired", False)),
+                "pass1_errors": stored.get("pass1_errors", 0),
+            }
         receipt = None
         if isinstance(version.get("receipts"), str) and version["receipts"]:
             receipt = self._receipt(f"{version['receipts']}/check.json")
-        counts = receipt.get("summary") if receipt and isinstance(receipt.get("summary"), dict) else stored
         if not receipt and "errors" not in stored:
             return None
-        return {"checker_version": receipt.get("checker_version") if receipt else None, "ledger_schema": receipt.get("ledger_schema") if receipt else None,
-                "errors": counts.get("errors", 0), "warnings": counts.get("warnings", 0)}
+        src = receipt if isinstance(receipt, dict) else stored
+        return {
+            "schema_version": src.get("schema_version") or spec.SCHEMA_VERSION,
+            "derive_version": src.get("derive_version") or derive.DERIVE_VERSION,
+            "errors": src.get("errors", 0),
+            "warnings": src.get("warnings", 0),
+            "block_flags": src.get("block_flags", 0),
+            "high_flags": src.get("high_flags", 0),
+            "repaired": bool(src.get("repaired", False)),
+            "pass1_errors": src.get("pass1_errors", 0),
+        }
 
     def _receipt(self, relative: str) -> dict[str, Any] | None:
-        """A stored JSON receipt, cached by modification time; None if it is missing or unreadable."""
         try:
             path = self._path(relative)
             key = (str(path), path.stat().st_mtime_ns)
@@ -434,17 +716,51 @@ class Workspace:
         filing_entry = added or item.get("filing")
         if not isinstance(filing_entry, dict):
             raise WorkspaceError("pending deal has no filing metadata")
-        empty = {"columns": [], "rows": []}
         _, filing_path, _ = self.cockpit.resolve(slug)
         filing = self.cockpit.filing(filing_path)
-        return {"slug": slug, "name": item["name"], "pending": True, "ledger_schema": None,
-                "filing": {key: filing_entry.get(key, "") for key in ("file", "form_type", "date_filed", "source_url")},
-                "added": {key: added.get(key) for key in ("added_by", "added_at", "source_kind", "seed_deal", "index_url", "document")} if added else None,
-                "facts": [], "ledger": empty, "rounds": empty, "questions": empty,
-                "check": {"status": "pending", "summary": {}, "scope_note": "", "checker_version": None, "other_issues": []},
-                "background_block": filing.background_block, "pages_reliable": filing.pages_reliable, "versions": [], "row_review": {}, "choices": {},
-                "workspace": {"revision": 0, "base_version": None, "base_sha256": None, "updated_at": None, "updated_by": None,
-                              "editable": False, "selected_version": "working", "reference_warnings": []}}
+        return {
+            "slug": slug,
+            "name": item["name"],
+            "pending": True,
+            "schema_version": None,
+            "filing": {key: filing_entry.get(key, "") for key in ("file", "form_type", "date_filed", "source_url")},
+            "added": {
+                key: added.get(key)
+                for key in ("added_by", "added_at", "source_kind", "seed_deal", "index_url", "document")
+            }
+            if added
+            else None,
+            "doc": None,
+            "derived": None,
+            "blocked": False,
+            "block_flags": [],
+            "validation": None,
+            "check": {
+                "status": "pending",
+                "errors": 0,
+                "warnings": 0,
+                "block_flags": 0,
+                "high_flags": 0,
+                "schema_version": None,
+                "derive_version": None,
+                "source": None,
+            },
+            "event_quotes": {},
+            "background_block": filing.background_block,
+            "pages_reliable": filing.pages_reliable,
+            "versions": [],
+            "row_review": {},
+            "choices": {},
+            "workspace": {
+                "revision": 0,
+                "base_version": None,
+                "base_sha256": None,
+                "updated_at": None,
+                "updated_by": None,
+                "editable": False,
+                "selected_version": "working",
+            },
+        }
 
     def deal(self, slug: str, version: str = "working") -> dict[str, Any]:
         item = self.item(slug)
@@ -452,7 +768,7 @@ class Workspace:
             if version != "working":
                 raise Missing("unknown version")
             return self.pending_payload(slug, item)
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             working_row = None
             if version == "working":
@@ -466,51 +782,82 @@ class Workspace:
                 raise Missing("unknown version")
             return self._payload(slug, item, state, row, base, version, conn, working_row)
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def export(self, slug: str, version: str = "working") -> bytes:
+        """Pure ledger-json-v1 UTF-8 bytes for working, rev:N, or a stored version."""
         item = self.item(slug)
         if REV_ID.fullmatch(version or ""):
-            conn = self._connect()
+            conn = self.readonly_connection()
             try:
                 state, base, _ = self._past(slug, item, conn, version)
             finally:
-                if conn: conn.close()
-            return self._path(base["path"]).read_bytes() if version == "rev:0" else self._render_xlsx(base, state)
+                if conn:
+                    conn.close()
+            return self._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
         if version != "working":
+            if not SAFE_ID.fullmatch(version or ""):
+                raise Missing("unknown version")
             return self._path(self.version(item, version)["path"]).read_bytes()
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             state, row, base = self._state(slug, item, conn)
-            return self._render_xlsx(base, state) if row else self._path(base["path"]).read_bytes()
+            return render_json(state["doc"]) if row else self._path(base["path"]).read_bytes()
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def history(self, slug: str) -> dict[str, Any]:
         self.item(slug)
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
-            rows = [] if conn is None else conn.execute("SELECT revision,at,actor,reason,summary,changes FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)).fetchall()
-            history = [{"revision": r["revision"], "at": r["at"], "actor": r["actor"], "reason": r["reason"], "summary": r["summary"], "changes": json.loads(r["changes"])} for r in rows]
-            history.append({"revision": 0, "at": None, "actor": None, "reason": "Original working base", "summary": "Base workbook", "changes": []})
+            rows = _query_rows(
+                conn,
+                "SELECT revision,at,actor,reason,summary,changes FROM revisions WHERE slug=? ORDER BY revision DESC",
+                (slug,),
+            )
+            history = [
+                {
+                    "revision": r["revision"],
+                    "at": r["at"],
+                    "actor": r["actor"],
+                    "reason": r["reason"],
+                    "summary": r["summary"],
+                    "changes": json.loads(r["changes"]),
+                }
+                for r in rows
+            ]
+            history.append(
+                {
+                    "revision": 0,
+                    "at": None,
+                    "actor": None,
+                    "reason": "Original working base",
+                    "summary": "Base ledger",
+                    "changes": [],
+                }
+            )
             return {"history": history}
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def changes(self, slug: str) -> dict[str, Any]:
         item = self.item(slug)
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             state, _, base = self._state(slug, item, conn)
             original = self._base_state(slug, item, base)
             return {"base_label": base.get("label", base["id"]), "changes": self._diff(original, state)}
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
 
     def compare(self, slug: str, left: str, right: str) -> dict[str, Any]:
-        """Differences between two versions (or the working copy), matching rows by sheet key, not uid."""
+        """JSON object diff between two versions (or working/past revisions) matched by stable entity ID."""
         item = self.item(slug)
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
             def load(ident: str) -> tuple[dict[str, Any], dict[str, Any], str]:
                 if ident == "working":
@@ -518,482 +865,423 @@ class Workspace:
                     return state, base, "Working copy"
                 if REV_ID.fullmatch(ident or ""):
                     return self._past(slug, item, conn, ident)
-                if not SAFE_ID.fullmatch(ident or ""): raise Missing("unknown version")
-                version = self.version(item, ident)
-                return self._base_state(slug, item, version), version, version.get("label", ident)
+                if not SAFE_ID.fullmatch(ident or ""):
+                    raise Missing("unknown version")
+                ver = self.version(item, ident)
+                return self._base_state(slug, item, ver), ver, ver.get("label", ident)
+
             before, before_base, before_label = load(left)
             after, after_base, after_label = load(right)
         finally:
-            if conn: conn.close()
-        after = copy.deepcopy(after)
-        for sheet, keys in COMPARE_KEYS.items():
-            def key(record: dict[str, Any]) -> tuple:
-                return tuple(schema.text(data.display_value(_decode(record["values"].get(field)))) for field in keys)
-            before_counts: Counter = Counter()
-            before_map: dict[tuple, dict[str, Any]] = {}
-            for record in before["sheets"][sheet]["rows"]:
-                k = key(record)
-                before_counts[k] += 1
-                before_map[(k, before_counts[k])] = record
-            after_counts: Counter = Counter()
-            after_map: dict[tuple, dict[str, Any]] = {}
-            for record in after["sheets"][sheet]["rows"]:
-                k = key(record)
-                after_counts[k] += 1
-                after_map[(k, after_counts[k])] = record
-            # Pass 1: align rows by semantic key + occurrence order (matching diff_workbooks.py).
-            pairs = {k: k for k in before_map if k in after_map}
-            # Pass 2: align leftover Deal ledger rows by unique quoted passage / containment.
-            if sheet == data.LEDGER_SHEET:
-                def passage(record: dict[str, Any]) -> str:
-                    return schema.text(data.display_value(_decode(record["values"].get("Quote and page"))))
-                quotes_before = {k: passage(before_map[k]) for k in before_map if k not in pairs}
-                quotes_after = {k: passage(after_map[k]) for k in after_map if k not in pairs.values()}
-                pairs.update(diff_workbooks.pair_quotes(quotes_before, quotes_after))
-            matched_after = {after_k: before_map[before_k]["uid"] for before_k, after_k in pairs.items()}
-            for after_k, record in after_map.items():
-                record["uid"] = matched_after.get(after_k) or f"right-{record['uid']}"
-        for part in (before, after):
-            part["row_review"] = {}
-        hashes = (self._instruction_hash(before_base), self._instruction_hash(after_base))
+            if conn:
+                conn.close()
+        before_clean = {"doc": before["doc"], "row_review": {}}
+        after_clean = {"doc": after["doc"], "row_review": {}}
+        hashes = (self.instruction_hash(before_base), self.instruction_hash(after_base))
         same = hashes[0] == hashes[1] if all(hashes) else None
-        return {"from_label": before_label, "to_label": after_label, "same_instruction": same, "changes": self._diff(before, after)}
-
-    def _past(self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None, ident: str) -> tuple[dict[str, Any], dict[str, Any], str]:
-        """A past revision ("rev:N"), read only: its snapshot, its own base and a label. Nothing is restored."""
-        number = int(REV_ID.fullmatch(ident).group(1))
-        if number == 0:
-            base = self.base(item)
-            return self._base_state(slug, item, base), base, "Revision 0 (starting base)"
-        row = self._latest(conn, slug, number)
-        if row is None:
-            raise Missing("unknown revision")
-        return json.loads(row["snapshot"]), self._revision_base(item, row), f"Revision {number}"
+        return {
+            "from_label": before_label,
+            "to_label": after_label,
+            "same_instruction": same,
+            "changes": self._diff(before_clean, after_clean),
+        }
 
     def rebase_preview(self, slug: str, ident: str) -> dict[str, Any]:
-        """What stops applying if the working copy is rebased onto a version, with counts. Nothing is saved.
-
-        A rebase replaces the rows, so every row mark and row thread stays with the old base (both come back with
-        a restore of the pre-rebase revision)."""
+        """What stops applying if the working copy is rebased onto a version, with counts. Nothing is saved."""
         item = self.item(slug)
-        if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident): raise WorkspaceError("invalid target_version")
+        if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
+            raise WorkspaceError("invalid target_version")
         target = self.version(item, ident)
         from cockpit import trace
-        conn = self._connect()
+
+        conn = self.readonly_connection()
         try:
             state, row, base = self._state(slug, item, conn)
             revisions = 0
-            for past in trace._rows(conn, "SELECT base_id FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)):
-                if past["base_id"] != base["id"]: break
+            for past in _query_rows(conn, "SELECT base_id FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)):
+                if past["base_id"] != base["id"]:
+                    break
                 revisions += 1
-            live = {record["uid"] for part in state["sheets"].values() for record in part["rows"]}
+            live = all_entity_ids(state["doc"])
             threads = {"total": 0, "open": 0, "resolved": 0}
-            for thread in trace._rows(conn, "SELECT target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='row'", (slug,)):
+            for thread in _query_rows(
+                conn,
+                "SELECT target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='row' AND base_id=?",
+                (slug, base["id"]),
+            ):
                 if thread["target_uid"] in live:
                     threads["total"] += 1
                     threads["resolved" if thread["resolved_at"] else "open"] += 1
             review = trace._deal_review(conn, slug)
         finally:
-            if conn: conn.close()
-        if target.get("hidden"): raise WorkspaceError("a hidden version cannot become the base")
-        if target["id"] == base["id"]: raise WorkspaceError("that version is already the base")
-        edits = [change for change in self._diff(self._base_state(slug, item, base), state) if change["type"] != "decision"]
+            if conn:
+                conn.close()
+        if target.get("hidden"):
+            raise WorkspaceError("a hidden version cannot become the base")
+        if target["id"] == base["id"]:
+            raise WorkspaceError("that version is already the base")
+        edits = [
+            change
+            for change in self._diff(self._base_state(slug, item, base), state)
+            if change["type"] != "decision"
+        ]
         marks = {"total": 0, "reviewed": 0, "needs_decision": 0, "unreviewed": 0}
-        for mark in state["row_review"].values():
+        for mark in state.get("row_review", {}).values():
             marks["total"] += 1
             status = (mark or {}).get("status")
-            if status in marks: marks[status] += 1
+            if status in marks:
+                marks[status] += 1
 
         def describe(version: dict[str, Any]) -> dict[str, Any]:
-            return {"id": version["id"], "label": version.get("label", version["id"]), "instruction_version": version.get("instruction_version"),
-                    "ledger_schema": check_lean.CHECKER_VERSION}
-        return {"current": {**describe(base), "revision": row["revision"] if row else 0}, "target": describe(target), "deal_review": review,
-                "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads}}
+            return {
+                "id": version["id"],
+                "label": version.get("label", version["id"]),
+                "instruction_version": version.get("instruction_version"),
+                "schema_version": spec.SCHEMA_VERSION,
+            }
 
-    def earlier_bases(self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None, uids: set[str]) -> dict[str, int]:
-        """For rows gone from the working copy: the last revision that held each one, where the revision after it
-        stood on another base (a rebase, or a restore across bases, replaced the rows). A row deleted by an ordinary
-        edit is not listed."""
-        found: dict[str, int] = {}
-        remaining = set(uids)
-        later = None  # the base of the revision after the one being read
-        if conn is not None and remaining:
-            try:
-                for row in conn.execute("SELECT revision, base_id, snapshot FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)):
-                    if later is not None and any(uid in row["snapshot"] for uid in remaining):
-                        snapshot = json.loads(row["snapshot"])
-                        held = remaining & {record["uid"] for part in snapshot["sheets"].values() for record in part["rows"]}
-                        remaining -= held
-                        if row["base_id"] != later:
-                            found.update(dict.fromkeys(held, row["revision"]))
-                    later = row["base_id"]
-                    if not remaining: break
-            except sqlite3.OperationalError:
-                pass
-        if remaining and later is not None:  # rows of the starting base that the first revision replaced
-            start = self.base(item)
-            if start["id"] != later:
-                initial = self._base_state(slug, item, start)
-                found.update(dict.fromkeys(remaining & {record["uid"] for part in initial["sheets"].values() for record in part["rows"]}, 0))
-        return found
+        return {
+            "current": {**describe(base), "revision": row["revision"] if row else 0},
+            "target": describe(target),
+            "deal_review": review,
+            "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads},
+        }
 
-    def _instruction_hash(self, version: dict[str, Any]) -> str | None:
-        """A version's instruction hash; catalog versions name a published instruction instead."""
+    def instruction_hash(self, version: dict[str, Any]) -> str | None:
+        """A version's instruction SHA-256; falls back to looking up published name."""
         if version.get("instruction_sha256") or not version.get("instruction_version"):
             return version.get("instruction_sha256")
-        conn = self._connect()
+        conn = self.readonly_connection()
         try:
-            row = conn.execute("SELECT sha256 FROM instructions WHERE status='published' AND name=?", (version["instruction_version"],)).fetchone() if conn else None
+            row = (
+                conn.execute(
+                    "SELECT sha256 FROM instructions WHERE status='published' AND name=?",
+                    (version["instruction_version"],),
+                ).fetchone()
+                if conn
+                else None
+            )
         except sqlite3.OperationalError:
             row = None
         finally:
-            if conn: conn.close()
+            if conn:
+                conn.close()
         return row["sha256"] if row else None
 
+    _instruction_hash = instruction_hash
+
     def _diff(self, before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
-        changes = []
-        for sheet in SHEETS:
-            old = {r["uid"]: r for r in before["sheets"][sheet]["rows"]}
-            new = {r["uid"]: r for r in after["sheets"][sheet]["rows"]}
-            # Compared versions may differ in schema: walk the after-version's columns, then those only the before-version has.
-            columns = after["sheets"][sheet]["columns"] + [c for c in before["sheets"][sheet]["columns"] if c not in after["sheets"][sheet]["columns"]]
-            for uid in old.keys() | new.keys():
-                a, b = old.get(uid), new.get(uid)
-                row_label = record_label(sheet, a, b)
+        changes: list[dict[str, Any]] = []
+        old_doc = before.get("doc") or {}
+        new_doc = after.get("doc") or {}
+
+        old_deal = old_doc.get("deal") if isinstance(old_doc.get("deal"), dict) else {}
+        new_deal = new_doc.get("deal") if isinstance(new_doc.get("deal"), dict) else {}
+        for field in sorted(old_deal.keys() | new_deal.keys()):
+            if old_deal.get(field) != new_deal.get(field):
+                changes.append({
+                    "section": "deal",
+                    "id": "deal",
+                    "record_label": "Deal facts",
+                    "field": field,
+                    "before": old_deal.get(field),
+                    "after": new_deal.get(field),
+                    "type": "update",
+                })
+
+        entity_labels: dict[str, str] = {}
+        for section in SECTIONS:
+            old_list = [r for r in (old_doc.get(section) or []) if isinstance(r, dict) and r.get("id")]
+            new_list = [r for r in (new_doc.get(section) or []) if isinstance(r, dict) and r.get("id")]
+            old_map = {r["id"]: r for r in old_list}
+            new_map = {r["id"]: r for r in new_list}
+            ordered_ids = list(dict.fromkeys([r["id"] for r in new_list] + [r["id"] for r in old_list]))
+            for eid in ordered_ids:
+                a, b = old_map.get(eid), new_map.get(eid)
+                label = record_label(section, a, b)
+                entity_labels[eid] = label
                 if a is None or b is None:
-                    changes.append({"sheet": sheet, "uid": uid, "record_label": row_label, "field": None, "before": None if a is None else {k: data.display_value(_decode(v)) for k,v in a["values"].items()}, "after": None if b is None else {k: data.display_value(_decode(v)) for k,v in b["values"].items()}, "type": "insert" if a is None else "delete"})
+                    changes.append({
+                        "section": section,
+                        "id": eid,
+                        "record_label": label,
+                        "field": None,
+                        "before": a,
+                        "after": b,
+                        "type": "insert" if a is None else "delete",
+                    })
                 else:
-                    for field in columns:
-                        va, vb = a["values"].get(field), b["values"].get(field)
-                        if va != vb:
-                            changes.append({"sheet": sheet, "uid": uid, "record_label": row_label, "field": field, "before": data.display_value(_decode(va)), "after": data.display_value(_decode(vb)), "type": "update"})
-            old_order = [r["uid"] for r in before["sheets"][sheet]["rows"] if r["uid"] in new]
-            new_order = [r["uid"] for r in after["sheets"][sheet]["rows"] if r["uid"] in old]
+                    for field in sorted(a.keys() | b.keys()):
+                        if a.get(field) != b.get(field):
+                            changes.append({
+                                "section": section,
+                                "id": eid,
+                                "record_label": label,
+                                "field": field,
+                                "before": a.get(field),
+                                "after": b.get(field),
+                                "type": "update",
+                            })
+            old_order = [r["id"] for r in old_list if r["id"] in new_map]
+            new_order = [r["id"] for r in new_list if r["id"] in old_map]
             if old_order != new_order:
-                changes.append({"sheet": sheet, "uid": None, "record_label": f"{sheet} order", "field": "order", "before": [{"uid": uid, "label": record_label(sheet, old[uid], None)} for uid in old_order], "after": [{"uid": uid, "label": record_label(sheet, None, new[uid])} for uid in new_order], "type": "move"})
-        old_marks, new_marks = before["row_review"], after["row_review"]
-        for uid in old_marks.keys() | new_marks.keys():
-            if old_marks.get(uid) != new_marks.get(uid):
-                row_label = f"Row {uid}"
-                for sheet in SHEETS:
-                    previous = next((r for r in before["sheets"][sheet]["rows"] if r["uid"] == uid), None)
-                    current = next((r for r in after["sheets"][sheet]["rows"] if r["uid"] == uid), None)
-                    if previous or current:
-                        row_label = record_label(sheet, previous, current)
-                        break
-                changes.append({"sheet": "row_review", "uid": uid, "record_label": row_label, "field": None, "before": old_marks.get(uid), "after": new_marks.get(uid), "type": "decision"})
+                changes.append({
+                    "section": section,
+                    "id": None,
+                    "record_label": f"{section} order",
+                    "field": "order",
+                    "before": old_order,
+                    "after": new_order,
+                    "type": "move",
+                })
+
+        old_marks = before.get("row_review") or {}
+        new_marks = after.get("row_review") or {}
+        for eid in sorted(old_marks.keys() | new_marks.keys()):
+            if old_marks.get(eid) != new_marks.get(eid):
+                changes.append({
+                    "section": "row_review",
+                    "id": eid,
+                    "record_label": entity_labels.get(eid, f"Record {eid}"),
+                    "field": None,
+                    "before": old_marks.get(eid),
+                    "after": new_marks.get(eid),
+                    "type": "decision",
+                })
         return changes
 
-    def _coerce(self, sheet: str, field: str, value: Any) -> Any:
-        if value is None or value == "": return None
-        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
-            raise WorkspaceError("invalid cell value")
-        if isinstance(value, str):
-            if len(value.encode("utf-16-le")) // 2 > 32767:
-                raise WorkspaceError("cell text exceeds Excel's 32767-character limit")
-        if field in DATE_FIELDS:
-            if not isinstance(value, str): raise WorkspaceError("date must be text")
-            try:
-                parsed = dt.datetime.fromisoformat(value) if "T" in value else dt.datetime.strptime(value, "%Y-%m-%d")
-            except ValueError:
-                try: parsed = dt.datetime.strptime(value, "%m/%d/%Y")
-                except ValueError as exc: raise WorkspaceError("invalid date") from exc
-            return _encode(parsed)
-        if field == "Round" and sheet == data.LEDGER_SHEET and value == "post":
-            return "post"
-        if field == "Stock %" and isinstance(value, str):
-            # A figure is stored as a number; a range belongs in the Note with Part stock.
-            try: number = float(value)
-            except ValueError:
-                if check_lean.STOCK_RANGE_RE.fullmatch(value.strip()):
-                    raise WorkspaceError("Stock % takes no range: enter Part stock and give the range in the Note (E13)")
-                return value.strip()
-            if not math.isfinite(number): raise WorkspaceError("invalid number")
-            return int(number) if number.is_integer() else number
-        if field in NUMBER_FIELDS:
-            try:
-                number = float(value)
-            except (TypeError, ValueError) as exc: raise WorkspaceError("invalid number") from exc
-            if not -1e12 < number < 1e12: raise WorkspaceError("number out of range")
-            if field in {"#", "Process", "Round", "Count"}:
-                if not number.is_integer(): raise WorkspaceError("whole number required")
-                if field == "Round" and ((sheet == data.ROUNDS_SHEET and number < 1) or (sheet == data.LEDGER_SHEET and number < 0)):
-                    raise WorkspaceError("invalid round number")
-                return int(number)
-            return number
-        return value
+    def _clear_reviewed_if_changed(self, state: dict[str, Any], entity_id: str, before: dict[str, Any], after: dict[str, Any]) -> None:
+        if before != after and state.get("row_review", {}).get(entity_id, {}).get("status") == "reviewed":
+            state["row_review"].pop(entity_id, None)
 
-    def _row(self, state: dict[str, Any], sheet: str, uid: str) -> dict[str, Any]:
-        if sheet not in SHEETS: raise WorkspaceError("unknown sheet")
-        return next((r for r in state["sheets"][sheet]["rows"] if r["uid"] == uid), None) or self._missing_row()
-
-    @staticmethod
-    def _missing_row() -> Any:
-        raise WorkspaceError("unknown row uid")
-
-    def _renumber(self, state: dict[str, Any], deleted: dict[str, str | None] | None = None, old_override: dict[int, str] | None = None) -> None:
-        ledger = state["sheets"][data.LEDGER_SHEET]["rows"]
-        old = old_override or {int(r["values"].get("#")): r["uid"] for r in ledger if str(r["values"].get("#", "")).isdigit()}
-        new = {r["uid"]: i for i, r in enumerate(ledger, 1)}
-        deleted = deleted or {}
-        warnings = []
-        def destination(uid: str) -> str | None:
-            seen = set()
-            while uid in deleted:
-                if uid in seen: raise WorkspaceError("cyclic replacement references")
-                seen.add(uid)
-                uid = deleted[uid]
-                if uid is None: return None
-            return uid
-        def mapref(match: re.Match, prefix: str = "#", context: str = "remaining text") -> str:
-            first, last = int(match.group(1)), int(match.group(2) or match.group(1))
-            if abs(last - first) > 10000: raise WorkspaceError("ledger reference range is too large")
-            numbers = range(first, last + (1 if last >= first else -1), 1 if last >= first else -1)
-            mapped = []
-            for number in numbers:
-                uid = old.get(number)
-                if uid is None:
-                    mapped.append(number)
-                    continue
-                dest = destination(uid)
-                if dest is None: raise WorkspaceError(f"{context} references a deleted event without replacement")
-                if new[dest] not in mapped: mapped.append(new[dest])
-            return ", ".join(f"{prefix}{n}" for n in mapped)
-        for sheet in SHEETS:
-            for row in state["sheets"][sheet]["rows"]:
-                for field, val in list(row["values"].items()):
-                    if field in ("#", data.QUOTE_COLUMN) or not isinstance(val, str): continue
-                    if sheet == data.QUESTIONS_SHEET and field == "Rows affected":
-                        if "#" in val:
-                            rewritten, count = REF_EXPR.subn(lambda m: mapref(m, "#", field), val)
-                        else:
-                            segments = val.split(";")
-                            count = 0
-                            for index, segment in enumerate(segments):
-                                match = ROW_LIST.fullmatch(segment)
-                                if match:
-                                    prefix, numbers, suffix = match.groups()
-                                    segments[index] = prefix + ROW_RANGE.sub(lambda m: mapref(m, "", field), numbers) + suffix
-                                    count += 1
-                            rewritten = ";".join(segments)
-                        row["values"][field] = rewritten
-                        if not count and val.strip():
-                            warnings.append({"uid": row["uid"], "question": row["values"].get("Q"), "message": "Narrative Rows affected needs manual review after ledger reorder"})
-                        continue
-                    row["values"][field] = REF_EXPR.sub(mapref, val)
-        for i, row in enumerate(ledger, 1): row["values"]["#"] = i
-        state["reference_warnings"] = warnings
-
-    def _apply(self, state: dict[str, Any], op: dict[str, Any], actor: str, deleted: dict[str, str | None]) -> str | None:
-        def update(row: dict[str, Any], values: dict[str, Any]) -> None:
-            if any(row["values"].get(field) != value for field, value in values.items()):
-                if state["row_review"].get(row["uid"], {}).get("status") == "reviewed":
-                    del state["row_review"][row["uid"]]
-                row["values"].update(values)
-
+    def _apply(self, state: dict[str, Any], op: dict[str, Any], actor: str, used: set[str]) -> str | None:
         typ = op.get("type")
-        if typ == "restore": raise WorkspaceError("restore must be the only operation")
-        if typ in ("update", "insert", "delete", "move"):
-            sheet = op.get("sheet")
-            if sheet not in SHEETS: raise WorkspaceError("unknown sheet")
-            rows = state["sheets"][sheet]["rows"]
-            columns = state["sheets"][sheet]["columns"]
-            if typ in ("update", "insert"):
+        doc = state["doc"]
+        if typ == "update_deal":
+            values = op.get("values")
+            if not isinstance(values, dict) or not values:
+                raise WorkspaceError("values object required for update_deal")
+            unknown = set(values) - spec.DEAL_FIELDS
+            if unknown:
+                raise WorkspaceError(f"unknown deal field(s): {', '.join(sorted(unknown))}")
+            _check_json_value(values)
+            deal = dict(doc.get("deal") or {})
+            for k, v in values.items():
+                deal[k] = copy.deepcopy(v)
+            doc["deal"] = _prune_sparse(deal)
+            return None
+
+        if typ in ("update", "insert", "move", "delete"):
+            section = op.get("section")
+            if section not in SECTIONS:
+                raise WorkspaceError("unknown section")
+            items = doc.get(section)
+            if not isinstance(items, list):
+                items = []
+                doc[section] = items
+
+            if typ == "update":
+                eid = op.get("id")
                 values = op.get("values")
-                if not isinstance(values, dict) or not values or any(k not in columns for k in values): raise WorkspaceError("invalid columns")
-                if sheet == data.LEDGER_SHEET and "#" in values: raise WorkspaceError("ledger number is managed")
-                if typ == "update":
-                    row = self._row(state, sheet, op.get("uid"))
-                    previous_q = row["values"].get("Q") if sheet == data.QUESTIONS_SHEET else None
-                    update(row, {k: self._coerce(sheet, k, v) for k, v in values.items()})
-                    if previous_q != row["values"].get("Q"):
-                        self._rename_question(state, previous_q, row["values"].get("Q"))
+                if not isinstance(eid, str) or not eid:
+                    raise WorkspaceError("entity id required")
+                if not isinstance(values, dict) or not values:
+                    raise WorkspaceError("values object required")
+                if "id" in values and values["id"] != eid:
+                    raise WorkspaceError("entity id cannot be renamed in place")
+                _check_json_value(values)
+                idx = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == eid), None)
+                if idx is None:
+                    raise WorkspaceError(f"unknown {section} id {eid!r}")
+                before_item = copy.deepcopy(items[idx])
+                updated = copy.deepcopy(items[idx])
+                for k, v in values.items():
+                    updated[k] = copy.deepcopy(v)
+                if section == "events":
+                    if isinstance(values.get("round_id"), str) and values["round_id"].strip():
+                        updated.pop("stage", None)
+                    elif isinstance(values.get("stage"), str) and values["stage"].strip():
+                        updated.pop("round_id", None)
+                    if isinstance(values.get("when"), str) and values["when"].strip() and not (
+                        isinstance(values.get("date"), str) and values["date"].strip()
+                    ):
+                        updated.pop("date", None)
+                updated["id"] = eid
+                cleaned = _prune_sparse(updated, is_event=(section == "events"))
+                items[idx] = cleaned
+                self._clear_reviewed_if_changed(state, eid, before_item, cleaned)
+                return None
+
+            if typ == "insert":
+                values = op.get("values")
+                if not isinstance(values, dict):
+                    raise WorkspaceError("values object required for insert")
+                _check_json_value(values)
+                record = copy.deepcopy(values)
+                eid = record.get("id")
+                if eid is None or (isinstance(eid, str) and not eid.strip()):
+                    eid = _next_id(used, section, record)
+                elif not isinstance(eid, str):
+                    raise WorkspaceError("entity id must be a string")
+                if any(isinstance(item, dict) and item.get("id") == eid for item in items):
+                    raise WorkspaceError(f"duplicate {section} id {eid!r}")
+                used.add(eid)
+                record["id"] = eid
+                cleaned = _prune_sparse(record, is_event=(section == "events"))
+                if "after_id" not in op:
+                    items.append(cleaned)
+                elif op["after_id"] is None:
+                    items.insert(0, cleaned)
                 else:
-                    after = op.get("after_uid")
-                    if after is not None and not any(r["uid"] == after for r in rows): raise WorkspaceError("unknown after_uid")
-                    row = {"uid": uuid.uuid4().hex, "source_row": None, "values": {k: None for k in columns}}
-                    row["values"].update({k: self._coerce(sheet,k,v) for k,v in values.items()})
-                    index = next((i + 1 for i,r in enumerate(rows) if r["uid"] == after), 0)
-                    rows.insert(index, row)
-                    return row["uid"]
-            elif typ == "move":
-                uid, after = op.get("uid"), op.get("after_uid")
-                if uid == after: return
-                row = self._row(state, sheet, uid)
-                if after is not None and not any(r["uid"] == after for r in rows): raise WorkspaceError("unknown after_uid")
-                rows.remove(row)
-                index = next((i + 1 for i,r in enumerate(rows) if r["uid"] == after), 0)
-                rows.insert(index, row)
-            else:
-                uid = op.get("uid")
-                row = self._row(state, sheet, uid)
-                if sheet == data.LEDGER_SHEET:
-                    number = row["values"].get("#")
-                    refs = self._references(state, number, uid)
-                    if refs and not op.get("replacement_uid"): raise WorkspaceError("referenced row needs a live replacement_uid or prior reference edits")
-                    replacement = op.get("replacement_uid")
-                    if replacement is not None and (replacement == uid or not any(r["uid"] == replacement for r in rows)):
-                        raise WorkspaceError("invalid replacement_uid")
-                    rows.remove(row)
-                    deleted[uid] = replacement
+                    after_idx = next(
+                        (i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == op["after_id"]),
+                        None,
+                    )
+                    if after_idx is None:
+                        raise WorkspaceError(f"unknown after_id {op['after_id']!r}")
+                    items.insert(after_idx + 1, cleaned)
+                return eid
+
+            if typ == "move":
+                eid = op.get("id")
+                after_id = op.get("after_id")
+                if eid == after_id:
+                    return None
+                idx = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == eid), None)
+                if idx is None:
+                    raise WorkspaceError(f"unknown {section} id {eid!r}")
+                if after_id is not None and not any(
+                    isinstance(item, dict) and item.get("id") == after_id for item in items
+                ):
+                    raise WorkspaceError(f"unknown after_id {after_id!r}")
+                record = items.pop(idx)
+                if after_id is None:
+                    items.insert(0, record)
                 else:
-                    if sheet == data.QUESTIONS_SHEET and self._question_referenced(state, row["values"].get("Q"), uid):
-                        raise WorkspaceError("question ID is referenced elsewhere")
-                    rows.remove(row)
-                state["row_review"].pop(uid, None)
-            return
+                    after_idx = next(i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == after_id)
+                    items.insert(after_idx + 1, record)
+                return None
+
+            # delete
+            eid = op.get("id")
+            idx = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == eid), None)
+            if idx is None:
+                raise WorkspaceError(f"unknown {section} id {eid!r}")
+            refs = _find_references(doc, section, eid)
+            if refs:
+                raise WorkspaceError(f"cannot delete {eid}: still referenced by {', '.join(refs)}")
+            items.pop(idx)
+            state.setdefault("row_review", {}).pop(eid, None)
+            return None
+
         if typ == "review":
-            uid = op.get("uid")
-            if not any(uid == r["uid"] for part in state["sheets"].values() for r in part["rows"]): raise WorkspaceError("unknown row uid")
-            if op.get("status") not in ("unreviewed", "reviewed", "needs_decision"): raise WorkspaceError("invalid review status")
-            note = op.get("note", "")
-            if not isinstance(note, str) or len(note) > 100000: raise WorkspaceError("invalid note")
-            state["row_review"][uid] = {"status": op["status"], "note": note, "actor": actor, "at": _now()}
-            return
-        if typ == "bulk_update":
-            # One operation, however many rows: each row changes as under its own update, so the diff, history,
-            # attribution and row marks are those of ordinary updates. Values must be ones the checker accepts.
-            uids, values = op.get("uids"), op.get("values")
-            if op.get("sheet") != data.LEDGER_SHEET: raise WorkspaceError("a bulk update applies to the Deal ledger only")
-            if not isinstance(values, dict) or not values or any(k not in BULK_FIELDS or k not in state["sheets"][data.LEDGER_SHEET]["columns"] for k in values): raise WorkspaceError("a bulk update sets only Process and Round")
-            if not isinstance(uids, list) or not uids or any(not isinstance(uid, str) for uid in uids) or len(set(uids)) != len(uids): raise WorkspaceError("a bulk update needs distinct row uids")
-            coerced = {k: self._coerce(data.LEDGER_SHEET, k, v) for k, v in values.items()}
-            if "Process" in coerced and (not isinstance(coerced["Process"], int) or coerced["Process"] < 1): raise WorkspaceError("Process must be a positive whole number")
-            if "Round" in coerced and coerced["Round"] is None: raise WorkspaceError("Round must be a whole number or post")
-            rows = {r["uid"]: r for r in state["sheets"][data.LEDGER_SHEET]["rows"]}
-            if any(uid not in rows for uid in uids): self._missing_row()
-            for uid in uids:
-                update(rows[uid], coerced)
-            return
+            eid = op.get("id") or op.get("uid")
+            if not isinstance(eid, str) or eid not in all_entity_ids(doc):
+                raise WorkspaceError("unknown entity id")
+            status = op.get("status")
+            if status not in ("unreviewed", "reviewed", "needs_decision"):
+                raise WorkspaceError("invalid review status")
+            state.setdefault("row_review", {})[eid] = {"status": status, "actor": actor, "at": _now()}
+            return None
+
         raise WorkspaceError("unknown operation")
-
-    def _references(self, state: dict[str, Any], number: Any, uid: str) -> bool:
-        if not isinstance(number, int): return False
-        for sheet in SHEETS:
-            for row in state["sheets"][sheet]["rows"]:
-                if row["uid"] == uid: continue
-                for field, value in row["values"].items():
-                    if not isinstance(value, str) or field == data.QUOTE_COLUMN: continue
-                    for match in REF_EXPR.finditer(value):
-                        first, last = int(match.group(1)), int(match.group(2) or match.group(1))
-                        if abs(last - first) > 10000: raise WorkspaceError("ledger reference range is too large")
-                        if min(first, last) <= number <= max(first, last): return True
-                    if sheet == data.QUESTIONS_SHEET and field == "Rows affected":
-                        refs, parseable = _affected(value)
-                        if parseable and number in refs: return True
-        return False
-
-    def _question_referenced(self, state: dict[str, Any], qid: Any, skip_uid: str | None = None) -> bool:
-        if not isinstance(qid, str): return False
-        for sheet in SHEETS:
-            for row in state["sheets"][sheet]["rows"]:
-                if row["uid"] == skip_uid: continue
-                for field, value in row["values"].items():
-                    if field in ("Q", data.QUOTE_COLUMN) or not isinstance(value, str): continue
-                    if qid in QREF.findall(value): return True
-        return False
-
-    def _rename_question(self, state: dict[str, Any], old: Any, new: Any) -> None:
-        if not isinstance(old, str) or not QID.fullmatch(old) or not isinstance(new, str) or not QID.fullmatch(new):
-            raise WorkspaceError("review ID must be Q or R plus a positive number")
-        for sheet in SHEETS:
-            for row in state["sheets"][sheet]["rows"]:
-                for field, value in row["values"].items():
-                    if field in ("Q", data.QUOTE_COLUMN) or not isinstance(value, str): continue
-                    row["values"][field] = re.sub(rf"(?<![\w]){re.escape(old)}\b", new, value)
-
-    def _validate(self, state: dict[str, Any], removed_questions: set[str] | None = None) -> None:
-        questions = [r["values"].get("Q") for r in state["sheets"][data.QUESTIONS_SHEET]["rows"]]
-        if any(not isinstance(q, str) or not QID.fullmatch(q) for q in questions) or len(set(questions)) != len(questions):
-            raise WorkspaceError("review IDs must be unique Q or R numbers")
-        for row in state["sheets"][data.LEDGER_SHEET]["rows"]:
-            flag = row["values"].get("Flag")
-            if isinstance(flag, str) and any(q not in questions for q in QREF.findall(flag)):
-                raise WorkspaceError("ledger Flag references missing review item")
-        for sheet in SHEETS:
-            for row in state["sheets"][sheet]["rows"]:
-                for field, value in row["values"].items():
-                    if not isinstance(value, str): continue
-                    if field not in ("Q", data.QUOTE_COLUMN) and removed_questions and removed_questions.intersection(QREF.findall(value)):
-                        raise WorkspaceError("text still references a removed review ID")
-                    for match in REF_EXPR.finditer(value):
-                        if match.group(2) and abs(int(match.group(2)) - int(match.group(1))) > 10000:
-                            raise WorkspaceError("ledger reference range is too large")
-                    if sheet == data.QUESTIONS_SHEET and field == "Rows affected": _affected(value)
 
     def edit(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
         item = self.item(slug)
-        if not isinstance(request, dict) or type(request.get("revision")) is not int or not isinstance(request.get("base_sha256"), str): raise WorkspaceError("revision and base_sha256 required")
+        if (
+            not isinstance(request, dict)
+            or type(request.get("revision")) is not int
+            or not isinstance(request.get("base_sha256"), str)
+        ):
+            raise WorkspaceError("revision and base_sha256 required")
         ops = request.get("operations")
         reason = request.get("reason")
-        # At most 100 operations a save; one bulk_update covers any number of ledger rows.
-        if not isinstance(ops, list) or not ops or len(ops) > 100 or any(not isinstance(op, dict) for op in ops): raise WorkspaceError("operations required")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000: raise WorkspaceError("save reason required")
+        if not isinstance(ops, list) or not ops or len(ops) > 100 or any(not isinstance(op, dict) for op in ops):
+            raise WorkspaceError("operations required")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+            raise WorkspaceError("save reason required")
         conn = self._connect(write=True)
         assert conn is not None
         try:
             conn.execute("BEGIN IMMEDIATE")
             current, row, base = self._state(slug, item, conn)
             revision = row["revision"] if row else 0
-            if request["revision"] != revision or request["base_sha256"] != base["sha256"]: raise Conflict("stale revision or base hash")
+            if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
+                raise Conflict("stale revision or base hash")
             before = copy.deepcopy(current)
-            original_questions = {r["values"].get("Q") for r in before["sheets"][data.QUESTIONS_SHEET]["rows"]}
             whole = next((op.get("type") for op in ops if op.get("type") in ("restore", "rebase")), None)
-            if whole and len(ops) != 1: raise WorkspaceError(f"{whole} must be the only operation")
+            if whole and len(ops) != 1:
+                raise WorkspaceError(f"{whole} must be the only operation")
             if whole == "restore":
                 target = ops[0].get("target_revision")
-                if type(target) is not int or target < 0: raise WorkspaceError("invalid target_revision")
+                if type(target) is not int or target < 0:
+                    raise WorkspaceError("invalid target_revision")
                 if target == 0:
                     base = self.base(item)
                     current = self._base_state(slug, item, base)
                 else:
                     target_row = self._latest(conn, slug, target)
-                    if target_row is None: raise WorkspaceError("unknown target revision")
+                    if target_row is None:
+                        raise WorkspaceError("unknown target revision")
                     current = json.loads(target_row["snapshot"])
+                    current.setdefault("row_review", {})
                     base = self._revision_base(item, target_row)
             elif whole == "rebase":
                 ident = ops[0].get("target_version")
-                if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident): raise WorkspaceError("invalid target_version")
+                if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
+                    raise WorkspaceError("invalid target_version")
                 target_version = self.version(item, ident)
-                if target_version.get("hidden"): raise WorkspaceError("a hidden version cannot become the base")
-                if target_version["id"] == base["id"]: raise WorkspaceError("that version is already the base")
+                if target_version.get("hidden"):
+                    raise WorkspaceError("a hidden version cannot become the base")
+                if target_version["id"] == base["id"]:
+                    raise WorkspaceError("that version is already the base")
                 base = target_version
                 current = self._base_state(slug, item, base)
             else:
-                client_uids: dict[str, str] = {}
-                old_ledger = {int(r["values"].get("#")): r["uid"] for r in current["sheets"][data.LEDGER_SHEET]["rows"] if str(r["values"].get("#", "")).isdigit()}
-                deleted: dict[str, str | None] = {}
-                structural = False
+                client_ids: dict[str, str] = {}
+                def remap(val: Any) -> Any:
+                    if isinstance(val, str):
+                        return client_ids.get(val, val)
+                    if isinstance(val, list):
+                        return [remap(x) for x in val]
+                    if isinstance(val, dict):
+                        return {k: remap(v) for k, v in val.items()}
+                    return val
+
+                # Every id ever held on this base: its document plus each record a revision on it inserted.
+                used = all_entity_ids(self._base_state(slug, item, base)["doc"])
+                for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
+                    used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
                 for source_op in ops:
                     op = dict(source_op)
-                    for field in ("uid", "after_uid", "replacement_uid"):
-                        if isinstance(op.get(field), str) and op[field] in client_uids: op[field] = client_uids[op[field]]
-                    if isinstance(op.get("uids"), list): op["uids"] = [client_uids.get(uid, uid) if isinstance(uid, str) else uid for uid in op["uids"]]
-                    if op.get("type") == "insert" and "client_uid" in op:
-                        client_uid = op["client_uid"]
-                        if not isinstance(client_uid, str) or not re.fullmatch(r"new-[a-zA-Z0-9-]{1,80}", client_uid) or client_uid in client_uids:
-                            raise WorkspaceError("invalid or duplicate client_uid")
-                    if op.get("sheet") == data.LEDGER_SHEET and op.get("type") in ("insert", "delete", "move"):
-                        structural = True
-                    created = self._apply(current, op, actor, deleted)
-                    if created is not None and "client_uid" in op:
-                        client_uids[op["client_uid"]] = created
-                if structural:
-                    self._renumber(current, deleted, old_ledger)
-            final_questions = {r["values"].get("Q") for r in current["sheets"][data.QUESTIONS_SHEET]["rows"]}
-            self._validate(current, original_questions - final_questions)
-            for sheet in SHEETS:
-                old_rows = before["sheets"][sheet]["rows"]
-                new_rows = current["sheets"][sheet]["rows"]
-                if [(r["uid"], r["values"]) for r in old_rows] != [(r["uid"], r["values"]) for r in new_rows]:
-                    for index, record in enumerate(new_rows, 2): record["excel_row"] = index
-            current.pop("findings", None)  # Earlier snapshots included this retired field.
+                    for field in ("id", "uid", "after_id"):
+                        if isinstance(op.get(field), str) and op[field] in client_ids:
+                            op[field] = client_ids[op[field]]
+                    if client_ids and isinstance(op.get("values"), dict):
+                        op["values"] = remap(op["values"])
+                    client_id = op.get("client_id")
+                    if op.get("type") == "insert" and client_id is not None:
+                        if (
+                            not isinstance(client_id, str)
+                            or not re.fullmatch(r"new-[a-zA-Z0-9-]{1,80}", client_id)
+                            or client_id in client_ids
+                        ):
+                            raise WorkspaceError("invalid or duplicate client_id")
+                    created = self._apply(current, op, actor, used)
+                    if created is not None and client_id is not None:
+                        client_ids[client_id] = created
+                current["doc"] = _prune_sparse(current["doc"], is_root=True)
             changes = self._diff(before, current)
-            if not changes: raise WorkspaceError("no changes to save")
+            if not changes:
+                raise WorkspaceError("no changes to save")
             at = _now()
             summary = f"{len(changes)} change{'s' if len(changes) != 1 else ''}"
-            conn.execute("INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)", (slug, revision + 1, base["id"], base["sha256"], at, actor, reason.strip(), summary, _dump(changes), _dump(current)))
+            conn.execute(
+                "INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (slug, revision + 1, base["id"], base["sha256"], at, actor, reason.strip(), summary, _dump(changes), _dump(current)),
+            )
             from cockpit import trace
+
             trace.record_revision(conn, slug, actor, revision + 1, reason.strip(), kind=whole or "revision", at=at)
             saved = self._latest(conn, slug)
             payload = self._payload(slug, item, current, saved, base, "working", conn)

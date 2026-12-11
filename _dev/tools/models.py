@@ -107,7 +107,7 @@ ENGINES: dict[str, EngineSpec] = {
         "legacy": False,
         "fast_mode": None,
         "efforts": AGY_EFFORTS,
-        "default_effort": "high",
+        "default_effort": "xhigh",
         "experimental": False,
         "note": None,
     },
@@ -169,8 +169,8 @@ ENGINES: dict[str, EngineSpec] = {
     },
 }
 
-DEFAULT_ENGINE = "opus55"
-LEGACY_ENGINE = "opus55"
+DEFAULT_ENGINE = "neon4"
+LEGACY_ENGINE = "neon4"
 DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
 BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
 MODELS: dict[Provider, tuple[str, ...]] = {

@@ -1,29 +1,154 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Button, Field, Input, Select, Textarea } from '@fluentui/react-components';
-import { ArrowDownIcon, ArrowsSplitIcon, ArrowUpIcon, ChatCircleIcon, CheckSquareIcon, InfoIcon, ListChecksIcon, PlusIcon, QuotesIcon, SquareIcon, TrashIcon, WarningIcon } from '@phosphor-icons/react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Button, Checkbox, Field, Input, Select, Textarea } from '@fluentui/react-components';
+import { ArrowDownIcon, ArrowsSplitIcon, ArrowUpIcon, ChatCircleIcon, InfoIcon, PlusIcon, QuotesIcon, TrashIcon, WarningIcon } from '@phosphor-icons/react';
 import SplitPane from './SplitPane';
 import Comments from './Comments';
-import { count, recordValues, rowId, sheetColumns, sheetRows, text } from './api';
-import { addPart, listControl, offListValue, OTHER } from './choices';
-import { pickRows } from './bulk';
+import { count, text } from './api';
 import { changedByOther, displayName, initials, shortTime } from './trace';
 import { Dot, Empty, SeverityGlyph } from './ui';
 
-const LONG_FIELDS = new Set(['Note', 'Quote and page', 'Reviewer note', 'Question', 'Recommended answer', 'Why, with page', 'Rows affected', 'What changes if answered differently', 'How opened', 'Who was in', 'Due dates', 'Deadline outcome', 'Bids received', 'How it ended', 'Value']);
-const DATE_FIELDS = new Set(['Sort date', 'Date from', 'Date to', 'Opened']);
-const NUMERIC_FIELDS = new Set(['#', 'Process', 'Count', 'Price low', 'Price high', 'CVR/earnout value']);
-const MONO_FIELDS = new Set(['#', 'When', 'Sort date', 'Date from', 'Date to', 'Opened', 'Process', 'Round', 'Price low', 'Price high', 'CVR/earnout value', 'Count', 'Page', 'Q']);
-const EVIDENCE_FIELD = 'Quote and page';
-const SEVERITY_RANK = { error: 0, warning: 1, info: 2 };
-const ISSUE_CAP = 5;
+const SEVERITY_RANK = { error: 0, warning: 1, high: 1, medium: 2, low: 3, info: 3 };
+const ISSUE_CAP = 6;
+const EXIT_TYPES = new Set(['dropped_by_target', 'withdrew', 'did_not_submit', 'not_selected_at_signing']);
+const WHOLE_BID_TYPES = new Set(['bid', 'bid_reaffirmed']);
+const BID_TYPES = new Set(['bid', 'bid_reaffirmed', 'other_scope_bid']);
+const INFERRED_TYPES = new Set(['dropped_by_target', 'withdrew', 'did_not_submit', 'not_selected_at_signing', 'round_opened', 'process_restarted']);
 
 export function compact(value, length = 118) {
   const s = text(value);
   return s.length > length ? `${s.slice(0, length - 1)}…` : s;
 }
 
-function isMonoField(field) {
-  return field !== EVIDENCE_FIELD && (MONO_FIELDS.has(field) || /date|price|count|page/i.test(field));
+function formatRange(lo, hi) {
+  if (lo == null && hi == null) return '—';
+  if (lo != null && hi != null) return lo === hi ? String(lo) : `${lo}–${hi}`;
+  if (lo != null) return `≥${lo}`;
+  return `≤${hi}`;
+}
+
+function parseNumber(raw, { integer = false } = {}) {
+  const s = text(raw).trim();
+  if (!s) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return raw;
+  return integer ? Math.trunc(n) : n;
+}
+
+function CsvInput({ value, disabled, placeholder, mono = false, onCommit }) {
+  const joined = Array.isArray(value) ? value.join(', ') : '';
+  const [draft, setDraft] = useState(joined);
+  const focused = useRef(false);
+  useEffect(() => { if (!focused.current) setDraft(joined); }, [joined]);
+  function commit(raw, { normalize = false } = {}) {
+    const items = raw.split(',').map(part => part.trim()).filter(Boolean);
+    const next = items.length ? items : null;
+    if (normalize) setDraft(items.join(', '));
+    const cur = Array.isArray(value) && value.length ? value : null;
+    const same = cur === next || (Array.isArray(cur) && Array.isArray(next) && cur.length === next.length && cur.every((v, i) => v === next[i]));
+    if (!same) onCommit(next);
+  }
+  return <Input
+    value={draft}
+    disabled={disabled}
+    placeholder={placeholder}
+    input={mono ? { className: 'mono' } : undefined}
+    onFocus={() => { focused.current = true; }}
+    onChange={(_, data) => { setDraft(data.value); commit(data.value); }}
+    onBlur={() => { focused.current = false; commit(draft, { normalize: true }); }}
+    onKeyDown={event => { if (event.key === 'Enter') commit(draft, { normalize: true }); }}
+  />;
+}
+
+// Holds the typed text while focused so partial numbers such as "12." survive; commits valid numbers live and normalizes on blur or Enter.
+function NumberInput({ value, integer = false, disabled, onCommit }) {
+  const shown = text(value);
+  const [draft, setDraft] = useState(shown);
+  const focused = useRef(false);
+  useEffect(() => { if (!focused.current) setDraft(shown); }, [shown]);
+  function commit(raw = draft, { normalize = true } = {}) {
+    const parsed = parseNumber(raw, { integer });
+    if (normalize) setDraft(text(parsed));
+    if (parsed !== (value ?? null)) onCommit(parsed);
+  }
+  return <Input
+    value={draft}
+    disabled={disabled}
+    inputMode={integer ? undefined : 'decimal'}
+    input={{ className: 'mono' }}
+    onFocus={() => { focused.current = true; }}
+    onChange={(_, data) => {
+      setDraft(data.value);
+      const trimmed = data.value.trim();
+      if (!trimmed || Number.isFinite(Number(trimmed))) commit(data.value, { normalize: false });
+    }}
+    onBlur={() => { focused.current = false; commit(draft, { normalize: true }); }}
+    onKeyDown={event => { if (event.key === 'Enter') commit(draft, { normalize: true }); }}
+  />;
+}
+
+// Each group pairs the condition under which the form shows some fields with those fields. The forms render
+// from these conditions, and a selector change clears (sets to null) any present field that is no longer shown.
+function shownFields(groups) {
+  return new Set(groups.filter(([on]) => on).flatMap(([, fields]) => fields));
+}
+
+function hiddenFieldClears(record, groups) {
+  const shown = shownFields(groups);
+  return Object.fromEntries(groups.flatMap(([, fields]) => fields)
+    .filter(field => !shown.has(field) && record[field] != null)
+    .map(field => [field, null]));
+}
+
+function eventFieldGroups(et, role, choices) {
+  const cohortLinkTypes = new Set(choices?.cohort_link_event_types || []);
+  const aggCohortLinkTypes = new Set(choices?.aggregate_cohort_link_event_types || []);
+  return [
+    [INFERRED_TYPES.has(et), ['inferred']],
+    [et === 'nda_signed', ['reused_nda']],
+    [et === 'withdrew', ['scope_pivot_partial']],
+    [et === 'merger_agreement_signed', ['whole_company_signing']],
+    [role === 'cohort', ['count']],
+    [role === 'bidder' && cohortLinkTypes.has(et), ['from_cohort_id', 'outside_cohorts']],
+    [role === 'cohort' && aggCohortLinkTypes.has(et), ['from_cohort_ids']],
+    [et === 'round_opened', ['invited_party_ids', 'explicit_exclusion_ids']],
+    [et === 'round_opened', ['sets_due_date', 'sets_due_date_text', 'due_date_status']],
+    [et === 'deadline_set' || et === 'deadline_revised', ['due_date', 'due_date_text', 'prior_due_date', 'due_date_status']],
+    [et === 'deadline', ['deadline_outcome', 'last_late_bid_date']],
+    [EXIT_TYPES.has(et), ['exit_reason', 'inferred_basis']],
+    [BID_TYPES.has(et), ['alternative_to', 'stock', 'cvr', 'has_agreement_markup', 'in_definitive_negotiation', 'uninvited', 'markup_withdrawn', 'conditions']],
+    [WHOLE_BID_TYPES.has(et), ['same_offer_as']],
+    [et === 'other_scope_bid', ['other_scope']],
+    [BID_TYPES.has(et) && et !== 'other_scope_bid', ['upfront', 'unpriced_basis']],
+    [role === 'cohort' && (et === 'bid' || et === 'other_scope_bid'), ['mixed_cohort_formality']],
+    [et === 'bidding_group_changed', ['group_change']],
+    [et === 'activist', ['activist_stance']],
+    [et === 'exclusivity_changed', ['exclusivity_action', 'exclusivity_days']],
+    [et === 'differential_info', ['info_kind', 'recipient_party_ids', 'excluded_party_ids']],
+    [et === 'other_material_event', ['material_kind']],
+  ];
+}
+
+function partyFieldGroups(role, bidderType) {
+  const bidderRole = role === 'bidder' || role === 'cohort';
+  const adviserRole = role === 'financial_adviser' || role === 'legal_adviser';
+  return [
+    [bidderRole, ['bidder_type', 'scope_only_partial']],
+    [role === 'cohort' && bidderType === 'unknown', ['type_bound_note']],
+    [!adviserRole, ['advisers']],
+    [adviserRole, ['adviser_client_note']],
+  ];
+}
+
+function processFieldGroups(processNum) {
+  return [[processNum >= 2, ['restart_basis', 'last_acquirer_contact_date']]];
+}
+
+const COUNT_KINDS_WITHOUT_N = ['several', 'some', 'unknown', 'cohort_remainder'];
+function countFieldGroups(kind) {
+  return [
+    [kind === 'range', ['lo', 'hi']],
+    [Boolean(kind) && kind !== 'range' && !COUNT_KINDS_WITHOUT_N.includes(kind), ['n']],
+  ];
 }
 
 function revealSelectedListItem(container, selector, horizontalChild = null) {
@@ -54,49 +179,11 @@ function useRevealSelected(listRef, selector, horizontalChild, selectedKey) {
   }, [selectedKey]);
 }
 
-function sortedIssues(issues) {
-  return [...(issues || [])].sort((a, b) => (SEVERITY_RANK[a.severity] ?? 2) - (SEVERITY_RANK[b.severity] ?? 2));
+export function fieldLabel(label, dirty = false) {
+  if (!dirty) return label;
+  return { children: <>{label}<span className="edited-mark" aria-hidden="true"> · edited</span></> };
 }
 
-function worstSeverityByField(issues) {
-  const map = new Map();
-  for (const issue of sortedIssues(issues)) if (issue.column && !map.has(issue.column)) map.set(issue.column, issue.severity || 'info');
-  return map;
-}
-
-// One ruled list: severity glyph, checker code in mono, message. Errors first; capped at five rows.
-function Issues({ issues, pageHint }) {
-  const [expanded, setExpanded] = useState(false);
-  const list = sortedIssues(issues);
-  if (pageHint) list.push({ severity: 'info', message: pageHint });
-  if (!list.length) return null;
-  const shown = expanded ? list : list.slice(0, ISSUE_CAP);
-  return <div className="issues">
-    <ul>
-      {shown.map((issue, i) => <li key={i} className={`issue ${issue.severity || 'info'}`} data-field={issue.column || undefined}>
-        <SeverityGlyph severity={issue.severity} size={16}/>
-        <code className="issue-code">{issue.code || issue.severity || 'info'}</code>
-        <span className="issue-message">{issue.column && <span className="issue-column">{issue.column} · </span>}{issue.message}</span>
-      </li>)}
-    </ul>
-    {list.length > ISSUE_CAP && <Button appearance="subtle" className="text-button" onClick={() => setExpanded(value => !value)}>
-      {expanded ? 'Show fewer' : `Show ${list.length - ISSUE_CAP} more`}
-    </Button>}
-  </div>;
-}
-
-export function fieldLabel(field, severity, dirty) {
-  if (!severity && !dirty) return field;
-  return {
-    children: <>
-      {field}
-      {severity && <span className="label-glyph" aria-hidden="true"><SeverityGlyph severity={severity} size={12}/></span>}
-      {dirty && <span className="edited-mark" aria-hidden="true"> · edited</span>}
-    </>,
-  };
-}
-
-// Last changed by: hidden until the field is hovered or focused; links to that revision in History.
 function FieldAuthor({ author, field, onOpenRevision }) {
   if (!author?.actor) return null;
   const label = [displayName(author.actor), author.at && shortTime(author.at), author.revision != null && `revision ${author.revision}`].filter(Boolean).join(' · ');
@@ -105,7 +192,6 @@ function FieldAuthor({ author, field, onOpenRevision }) {
   </span>;
 }
 
-// Initials of the other person who changed this row since the reader's last visit, and its open-thread count.
 function RowMarks({ trace, uid }) {
   const other = changedByOther(trace?.authors?.[uid], trace?.user, trace?.seenRevision);
   const open = trace?.counts?.[uid]?.open || 0;
@@ -116,139 +202,23 @@ function RowMarks({ trace, uid }) {
   </span>;
 }
 
-function RecordForm({ sheet, columns, row, choices, editable, onEdit, dirtyFields, authors, onOpenRevision }) {
-  const values = recordValues(row, sheet);
-  // Listed fields the reader switched to free text with Other… ('other') or back with "Choose from the list"
-  // ('list'), for this record only.
-  const [modes, setModes] = useState(() => new Map());
-  useEffect(() => setModes(new Map()), [row.uid]);
-  const setMode = (field, mode) => setModes(current => new Map(current).set(field, mode));
-  const severities = worstSeverityByField(row.issues);
-  const ordered = columns.includes(EVIDENCE_FIELD) ? [EVIDENCE_FIELD, ...columns.filter(field => field !== EVIDENCE_FIELD)] : columns;
-  return <div className="field-grid">
-    {ordered.map(field => {
-      const rawChoices = sheet === 'Deal facts' && field === 'Value'
-        ? choices?.[row.field]
-        : (choices?.[field] || choices?.[sheet]?.[field]);
-      const options = Array.isArray(rawChoices) ? rawChoices : null;
-      const value = text(values[field]);
-      const isDate = DATE_FIELDS.has(field);
-      const isNumber = NUMERIC_FIELDS.has(field) && field !== '#' && field !== 'Round';
-      const isEvidence = field === EVIDENCE_FIELD;
-      const isReviewerNote = field === 'Reviewer note';
-      const isLong = !options && (LONG_FIELDS.has(field) || value.length > 140);
-      const dirty = Boolean(dirtyFields?.has(field));
-      const hint = field === 'Count' ? 'Counts whole-company bidder units. Leave blank when the event has no bidder count or the figure is qualified.'
-        : field === 'Sort date' ? 'Excel date used to order events.'
-        : isEvidence ? 'Exact source wording and printed page; select filing text to fill.'
-        : isReviewerNote ? 'Reserved empty by the checker; use Comments below for review discussion.'
-        : undefined;
-      const change = (_, data) => onEdit(sheet, row.uid, field, data.value);
-      const control = listControl(field, value, options, modes.get(field));
-      const offList = control === 'select' ? offListValue(value, options) : null;
-      let input, picker = null;
-      if (isReviewerNote) {
-        input = <Textarea value={value} disabled resize="none" className="resizable-textarea" rows={2}/>;
-        if (editable && value) {
-          picker = <Button appearance="subtle" className="link-button" onClick={() => onEdit(sheet, row.uid, field, '')}>Clear reviewer note</Button>;
-        }
-      } else if (control === 'select') {
-        input = <Select value={value} disabled={!editable} onChange={(event, data) => data.value === OTHER ? setMode(field, 'other') : change(event, data)}>
-          {offList && <option value={offList}>{offList} (not on the list)</option>}
-          <option value="">Blank</option>
-          {options.map(option => <option key={option} value={option}>{option}</option>)}
-          <option value={OTHER}>Other…</option>
-        </Select>;
-      } else if (control === 'multi') {
-        // One outcome per deadline, "A; B": typed freely, or built by adding listed values (the picker sits
-        // outside the Field, so the text box alone carries the field's label).
-        input = <Input value={value} disabled={!editable} onChange={change}/>;
-        picker = <Select className="add-part" aria-label={`Add a ${field} value`} value="" disabled={!editable} onChange={(_, data) => { if (data.value) onEdit(sheet, row.uid, field, addPart(value, data.value)); }}>
-          <option value="">Add an outcome…</option>
-          {options.map(option => <option key={option} value={option}>{option}</option>)}
-        </Select>;
-      } else if (isLong) {
-        input = <Textarea value={value} disabled={!editable} resize="none" className={`resizable-textarea ${isEvidence ? 'serif-textarea' : ''}`} rows={value.length > 350 ? 5 : 3} onChange={change}/>;
-      } else {
-        input = <Input
-          type={isDate && /^\d{4}-\d{2}-\d{2}$/.test(value) ? 'date' : 'text'}
-          inputMode={isNumber ? 'decimal' : undefined}
-          value={value}
-          input={isMonoField(field) ? { className: 'mono' } : undefined}
-          disabled={!editable || (sheet === 'Deal ledger' && field === '#')}
-          onChange={change}/>;
-      }
-      const classes = ['field-cell', isLong && 'span-all', isEvidence && 'evidence-field', dirty && 'is-dirty'].filter(Boolean).join(' ');
-      const chooseFromList = <Button appearance="subtle" className="link-button" disabled={!editable} onClick={() => setMode(field, 'list')}>Choose from the list</Button>;
-      const listHint = offList ? 'Not on this version’s list; pick a listed value to replace it'
-        : control === 'text' && (modes.get(field) === 'other' ? chooseFromList : <>Not on this version’s list. {chooseFromList}</>);
-      return <div key={field} className={classes}>
-        <Field label={fieldLabel(field, severities.get(field), dirty)} hint={hint || listHint || undefined}>{input}</Field>
-        {picker}
-        <FieldAuthor author={authors?.[field]} field={field} onOpenRevision={onOpenRevision}/>
-      </div>;
-    })}
-  </div>;
-}
-
-// In select mode (picked is true or false) a click picks the event for a bulk edit instead of opening it.
-function EventSummary({ row, selected, onClick, review, trace, picked = null }) {
-  const c = row.cells || {};
-  const isNew = row.uid.startsWith('new-');
-  const date = c.When || 'Date unstated';
-  const detail = [c.Who, c.Process && `Process ${c.Process}`, c.Round !== '' && c.Round != null && `Round ${c.Round}`].filter(Boolean).join(' · ');
-  const reviewLabel = review?.status === 'reviewed' ? 'Reviewed' : review?.status === 'needs_decision' ? 'Needs decision' : '';
-  const picking = picked !== null;
-  return <button id={`row-${rowId(row)}`} className={`event-item ${selected ? 'selected' : ''} ${picked ? 'picked' : ''}`} onClick={onClick}
-    aria-pressed={picking ? picked : undefined} onMouseDown={picking ? event => { if (event.shiftKey) event.preventDefault(); } : undefined}>
-    <span className="event-line">
-      {picking && <span className="pick-mark" aria-hidden="true">{picked ? <CheckSquareIcon size={14} weight="fill"/> : <SquareIcon size={14}/>}</span>}
-      {isNew
-        ? <span className="event-number mono tone-warning"><Dot tone="warning"/> New</span>
-        : <span className="event-number mono">#{rowId(row)}</span>}
-      <span className="event-date mono" title={date}>{date}</span>
-      <RowMarks trace={trace} uid={row.uid}/>
-      {row.quote && (row.quote.located
-        ? <span className="quote-location mono">{row.quote.found_page ? `p. ${row.quote.found_page}` : 'located'}</span>
-        : <span className="quote-location missing"><WarningIcon size={12} className="tone-warning" aria-hidden="true"/> no quote</span>)}
-      {reviewLabel && <span className="event-review"><Dot tone={review.status === 'reviewed' ? 'success' : 'warning'} title={reviewLabel}/><span className="sr-only">{reviewLabel}</span></span>}
-    </span>
-    <span className="event-text" title={[c.Event, detail].filter(Boolean).join(' · ')}>
-      <strong>{c.Event || 'Untitled event'}</strong>
-      {detail && <span className="event-detail">{detail}</span>}
-    </span>
-  </button>;
-}
-
-function QuestionLinks({ flag, questions, onOpen }) {
-  const ids = [...new Set([...text(flag).matchAll(/\b[QR]\d+\b/gi)].map(match => match[0].toUpperCase()))];
-  const linked = ids.map(id => questions.find(question => text(question.id).toUpperCase() === id || text(question.cells?.Q).toUpperCase() === id)).filter(Boolean);
-  if (!linked.length) return null;
-  return <div className="reference-links">
-    <span className="reference-label">Linked questions and review items</span>
-    {linked.map(question => {
-      const id = question.id || question.cells?.Q;
-      return <Button key={question.uid} appearance="subtle" className="link-button" aria-label={`Open question ${id}`} onClick={() => onOpen(question.uid)}>
-        <span className="mono">{id}</span>{' · '}{compact(question.cells?.Question, 58)}
-      </Button>;
-    })}
-  </div>;
-}
-
-function ReferenceLinks({ value, deal, onJumpRow }) {
-  const source = text(value), numbers = new Set();
-  for (const match of source.matchAll(/#?(\d+)\s*(?:-|–|to)\s*#?(\d+)/g)) {
-    const start = Number(match[1]), end = Number(match[2]);
-    if (end >= start && end - start <= 50) for (let n = start; n <= end; n++) numbers.add(n);
-  }
-  for (const match of source.matchAll(/(?:^|[,;\s])#?(\d+)\b/g)) numbers.add(Number(match[1]));
-  const rows = deal.ledger?.rows?.filter(row => numbers.has(Number(rowId(row)))) || [];
-  if (!rows.length) return null;
-  return <div className="reference-links">
-    <span className="reference-label">Referenced events</span>
-    {rows.map(row => <Button key={row.uid} appearance="subtle" className="link-button" onClick={() => onJumpRow(row.uid, true)}>
-      <span className="mono">#{rowId(row)}</span>{' '}{row.cells?.Event}
-    </Button>)}
+function Issues({ issues, pageHint }) {
+  const [expanded, setExpanded] = useState(false);
+  const list = [...(issues || [])].sort((a, b) => (SEVERITY_RANK[a.severity] ?? 3) - (SEVERITY_RANK[b.severity] ?? 3));
+  if (pageHint) list.push({ severity: 'info', code: 'page_hint', message: pageHint });
+  if (!list.length) return null;
+  const shown = expanded ? list : list.slice(0, ISSUE_CAP);
+  return <div className="issues">
+    <ul>
+      {shown.map((issue, i) => <li key={i} className={`issue ${issue.severity || 'info'}`}>
+        <SeverityGlyph severity={issue.severity === 'high' ? 'warning' : issue.severity} size={16}/>
+        <code className="issue-code">{issue.code || issue.severity || 'info'}</code>
+        <span className="issue-message">{issue.path && <span className="issue-column">{issue.path} · </span>}{issue.message}</span>
+      </li>)}
+    </ul>
+    {list.length > ISSUE_CAP && <Button appearance="subtle" className="text-button" onClick={() => setExpanded(v => !v)}>
+      {expanded ? 'Show fewer' : `Show ${list.length - ISSUE_CAP} more`}
+    </Button>}
   </div>;
 }
 
@@ -257,148 +227,1027 @@ function RecordActions({ editable, canUp, canDown, onUp, onDown, onClone, onDele
   return <div className="record-actions">
     <Button appearance="subtle" disabled={!canUp} icon={<ArrowUpIcon size={16}/>} onClick={onUp}>Move up</Button>
     <Button appearance="subtle" disabled={!canDown} icon={<ArrowDownIcon size={16}/>} onClick={onDown}>Move down</Button>
-    {onClone && <Button appearance="subtle" icon={<ArrowsSplitIcon size={16}/>} onClick={onClone}>Clone to split</Button>}
+    {onClone && <Button appearance="subtle" icon={<ArrowsSplitIcon size={16}/>} onClick={onClone}>Clone</Button>}
     <Button appearance="subtle" className="danger" icon={<TrashIcon size={16}/>} onClick={onDelete}>Delete</Button>
   </div>;
 }
 
-function SourceSummary({ row, onShowFiling }) {
-  const quote = row.quote;
+function SourceSummary({ ev, quote, onShowFiling }) {
   return <div className="source-summary">
     {quote?.located
       ? <span className="source-status"><QuotesIcon size={16} className="tone-quote" aria-hidden="true"/>
           <span>Quote located{quote.found_page && <> · <span className="mono">p. {quote.found_page}</span></>}{quote.occurrences > 1 && <> · <span className="mono">{quote.occurrences}</span> occurrences</>}</span>
         </span>
-      : row.cells?.[EVIDENCE_FIELD]
+      : ev?.quote
         ? <span className="source-status"><WarningIcon size={16} className="tone-warning" aria-hidden="true"/><span>Quote not located in the filing</span></span>
         : <span className="source-status"><InfoIcon size={16} className="tone-muted" aria-hidden="true"/><span>No quote recorded</span></span>}
-    {quote?.located && <Button appearance="secondary" onClick={() => onShowFiling(row.uid)}>Show in filing</Button>}
+    {quote?.located && <Button appearance="secondary" onClick={() => onShowFiling(ev.id)}>Show in filing</Button>}
   </div>;
 }
 
-export function LedgerTab({ deal, selectedUid, onSelect, onShowFiling, onOpenQuestion, onStep, onAdd, onMove, onDelete, onEdit, onReview, onBulk, editable, selection, dirtyFor, reviewDirty, trace }) {
-  const rows = deal.ledger?.rows || [];
-  const index = rows.findIndex(row => row.uid === selectedUid);
-  const row = selection || rows[0];
-  const review = row ? deal.row_review?.[row.uid] || { status: 'unreviewed' } : null;
-  const reviewTouched = row ? reviewDirty(row.uid) : new Set();
-  const editorRef = useRef(null);
-  const listRef = useRef(null);
-  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [row?.uid]);
-  useRevealSelected(listRef, '.event-item.selected', '.event-list', row?.uid);
-  // Select mode picks events for a bulk Process/Round edit; null outside it. Picks of rows since removed are ignored.
-  const [picked, setPicked] = useState(null);
-  const anchor = useRef(null);
-  const picking = Boolean(editable && onBulk && picked);
-  const pickedRows = picking ? rows.filter(item => picked.has(item.uid)) : [];
-  const togglePicking = () => { setPicked(picking ? null : new Set()); anchor.current = null; };
-  function pick(uid, extend) {
-    setPicked(current => pickRows(rows.map(item => item.uid), current, anchor.current, uid, extend));
-    anchor.current = uid;
+// Compact read-only derived readout bar shown inside the event editor, recomputed on save.
+function DerivedStrip({ derivedEvent, derivedBid }) {
+  if (!derivedEvent && !derivedBid) return null;
+  const cells = [];
+  if (derivedBid) {
+    const readings = ['T0', 'T1', 'T1u', 'T2', 'T1_T2', 'T3']
+      .map(r => `${r}:${derivedBid[r] || '—'}`)
+      .join(' · ');
+    cells.push({ label: 'Formality', value: readings });
+    const triggers = [derivedBid.h1_financing && 'H1', derivedBid.h2_diligence_2wk && 'H2', derivedBid.h3_walkaway && 'H3'].filter(Boolean);
+    cells.push({ label: 'Conditions', value: `${derivedBid.conditions || '—'}${triggers.length ? ` (${triggers.join(',')})` : ''}` });
+    const obsParts = [
+      derivedBid.price_obs_terms__T1 != null && `terms:${derivedBid.price_obs_terms__T1}`,
+      derivedBid.price_obs_new__T1 != null && `new:${derivedBid.price_obs_new__T1}`,
+      derivedBid.formal_upgrade__T1 ? 'upgrade' : '',
+    ].filter(Boolean);
+    if (obsParts.length) cells.push({ label: 'Price obs (T1)', value: obsParts.join(' · ') });
+  } else if (derivedEvent?.formality || derivedEvent?.conditions) {
+    if (derivedEvent.formality) cells.push({ label: 'Formality (T0)', value: derivedEvent.formality });
+    if (derivedEvent.conditions) cells.push({ label: 'Conditions', value: derivedEvent.conditions });
+  }
+  if (derivedEvent && (derivedEvent.live_lo != null || derivedEvent.live_hi != null)) {
+    const live = formatRange(derivedEvent.live_lo, derivedEvent.live_hi);
+    const pt = derivedEvent.live_point != null && String(derivedEvent.live_point) !== live ? ` (pt ${derivedEvent.live_point})` : '';
+    cells.push({ label: 'Live rivals', value: `${live}${pt}` });
+  }
+  if (derivedEvent?.exit_actor || derivedEvent?.exit__inferred_as_dropout) {
+    const exitParts = [
+      derivedEvent.exit_actor && `actor:${derivedEvent.exit_actor}`,
+      derivedEvent.exit_source && derivedEvent.exit_source,
+      derivedEvent.exit__inferred_as_dropout && `C1:${derivedEvent.exit__inferred_as_dropout}`,
+      derivedEvent.exit__inferred_as_censoring && `C2:${derivedEvent.exit__inferred_as_censoring}`,
+    ].filter(Boolean);
+    cells.push({ label: 'Exit coding', value: exitParts.join(' · ') });
+  }
+  if (!cells.length) return null;
+  return <div className="derived-strip" aria-label="Derived econometric metrics">
+    <span className="derived-strip-tag mono">Derived</span>
+    <dl className="derived-strip-grid">
+      {cells.map(cell => <div key={cell.label}>
+        <dt>{cell.label}</dt>
+        <dd className="mono">{cell.value}</dd>
+      </div>)}
+    </dl>
+  </div>;
+}
+
+// Build interleaved event list: editable doc.events + read-only synthetic auto-exit rows from derived.events.
+function buildInterleavedEvents(docEvents, derivedEvents) {
+  const realIds = new Set((docEvents || []).map(ev => ev.id));
+  const afterMap = new Map();
+  const leading = [];
+  let lastRealId = null;
+  for (const dev of derivedEvents || []) {
+    if (!dev.is_synthetic && realIds.has(dev.event_id)) {
+      lastRealId = dev.event_id;
+    } else if (dev.is_synthetic) {
+      if (lastRealId == null) leading.push(dev);
+      else {
+        if (!afterMap.has(lastRealId)) afterMap.set(lastRealId, []);
+        afterMap.get(lastRealId).push(dev);
+      }
+    }
+  }
+  const items = [];
+  for (const syn of leading) items.push({ kind: 'synthetic', id: syn.event_id, derived: syn });
+  for (const ev of docEvents || []) {
+    items.push({ kind: 'real', id: ev.id, ev });
+    for (const syn of afterMap.get(ev.id) || []) {
+      items.push({ kind: 'synthetic', id: syn.event_id, derived: syn });
+    }
+  }
+  return items;
+}
+
+function EventSummary({ item, selected, partyMap, labels, derivedEvent, derivedBid, quote, review, hasError, trace, onClick }) {
+  if (item.kind === 'synthetic') {
+    const d = item.derived;
+    const live = d.live_lo != null || d.live_hi != null ? formatRange(d.live_lo, d.live_hi) : '';
+    return <button type="button" className={`event-item synthetic ${selected ? 'selected' : ''}`} onClick={onClick}>
+      <span className="event-line">
+        <span className="synthetic-badge mono">auto-exit</span>
+        <span className="event-date mono">{d.when || d.sort_date || '—'}</span>
+        {live && <span className="live-chip mono" title="Derived live rivals">{live} live</span>}
+      </span>
+      <span className="event-text" title={[d.event, d.who, d.inferred_basis].filter(Boolean).join(' · ')}>
+        <strong>{d.event || d.event_type}</strong>
+        <span className="event-detail">{[d.who, d.inferred_basis].filter(Boolean).join(' · ')}</span>
+      </span>
+    </button>;
   }
 
-  return <SplitPane className="ledger-layout" name="Event list and editor" storageKey="ledger" mobileStack mobileDefaultSize={128} defaultSize={250} minStart={140} minEnd={360}>
+  const ev = item.ev;
+  const isNew = text(ev.id).startsWith('new-');
+  const when = ev.date || ev.when || 'Date unstated';
+  const party = ev.party_id === 'target' ? 'Target' : (partyMap.get(ev.party_id)?.name || ev.party_id || '');
+  const evLabel = labels?.[ev.event_type] || ev.event_type || 'Untitled event';
+  const detail = [party, ev.process_id, ev.round_id || ev.stage].filter(Boolean).join(' · ');
+  const reviewLabel = review?.status === 'reviewed' ? 'Reviewed' : review?.status === 'needs_decision' ? 'Needs decision' : '';
+  const live = derivedEvent && (derivedEvent.live_lo != null || derivedEvent.live_hi != null)
+    ? formatRange(derivedEvent.live_lo, derivedEvent.live_hi)
+    : '';
+  const t1 = derivedBid?.T1;
+  const cond = derivedBid?.conditions;
+
+  return <button type="button" id={`row-${ev.id}`} className={`event-item ${selected ? 'selected' : ''}`} onClick={onClick}>
+    <span className="event-line">
+      {isNew
+        ? <span className="event-number mono tone-warning"><Dot tone="warning"/> New</span>
+        : <span className="event-number mono">{ev.id}</span>}
+      <span className="event-date mono" title={when}>{when}</span>
+      {hasError && <Dot tone="error" title="Validation error"/>}
+      <RowMarks trace={trace} uid={ev.id}/>
+      {quote && (quote.located
+        ? <span className="quote-location mono">{quote.found_page ? `p. ${quote.found_page}` : 'located'}</span>
+        : <span className="quote-location missing"><WarningIcon size={12} className="tone-warning" aria-hidden="true"/> no quote</span>)}
+      {reviewLabel && <span className="event-review"><Dot tone={review.status === 'reviewed' ? 'success' : 'warning'} title={reviewLabel}/><span className="sr-only">{reviewLabel}</span></span>}
+    </span>
+    <span className="event-text" title={[evLabel, detail].filter(Boolean).join(' · ')}>
+      <strong>{evLabel}</strong>
+      {detail && <span className="event-detail">{detail}</span>}
+    </span>
+    {(live || t1 || cond) && <span className="event-badges mono">
+      {live && <span className="live-chip">{live} live</span>}
+      {t1 && <span className="meta-chip">T1:{t1}</span>}
+      {cond && <span className={`meta-chip ${cond === 'Heavy' ? 'tone-warning' : ''}`}>{cond}</span>}
+    </span>}
+  </button>;
+}
+
+function SyntheticInspector({ derivedEvent, onJumpEvent }) {
+  const fields = [
+    ['Event type', derivedEvent.event || derivedEvent.event_type],
+    ['When', derivedEvent.when || derivedEvent.sort_date],
+    ['Sort date', derivedEvent.sort_date],
+    ['Party', `${derivedEvent.who || ''} (${derivedEvent.party_id || ''})`],
+    ['Process / Round', `${derivedEvent.process_id || '—'} · ${derivedEvent.round_id || derivedEvent.stage || '—'}`],
+    ['Inferred basis', derivedEvent.inferred_basis],
+    ['Exit actor', derivedEvent.exit_actor],
+    ['Exit reason', derivedEvent.exit_reason],
+    ['C1 (dropout)', derivedEvent.exit__inferred_as_dropout],
+    ['C2 (censoring)', derivedEvent.exit__inferred_as_censoring],
+    ['Live rivals', formatRange(derivedEvent.live_lo, derivedEvent.live_hi)],
+    ['Note', derivedEvent.note],
+  ].filter(([, v]) => v != null && text(v).trim() !== '');
+
+  return <div className="synthetic-inspector">
+    <div className="editor-head">
+      <div>
+        <h2><span className="synthetic-badge mono">auto-exit</span> {derivedEvent.event || derivedEvent.event_type}</h2>
+        <p><span className="mono">{derivedEvent.when || derivedEvent.sort_date}</span> · {derivedEvent.who}</p>
+      </div>
+    </div>
+    <p className="section-note">This read-only exit row was deterministically auto-closed by <code className="mono">derive.py</code> under the silent-exit rules. Edit the underlying JSON events (such as invitations, explicit exits, or deadlines) to change it.</p>
+    {derivedEvent.source_event_id && onJumpEvent && <p className="section-note">
+      Triggered by event <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(derivedEvent.source_event_id)}>{derivedEvent.source_event_id}</Button>
+    </p>}
+    <dl className="settings-status">
+      {fields.map(([k, v]) => <div key={k}><dt>{k}</dt><dd className="mono">{text(v)}</dd></div>)}
+    </dl>
+  </div>;
+}
+
+function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, onEdit, onOpenRevision }) {
+  const parties = deal.doc?.parties || [];
+  const processes = deal.doc?.processes || [];
+  const rounds = deal.doc?.rounds || [];
+  const events = deal.doc?.events || [];
+  const roleOf = partyId => partyId === 'target' ? 'target' : parties.find(p => p.id === partyId)?.role || '';
+  const cohorts = parties.filter(p => p.role === 'cohort');
+  const et = ev.event_type || '';
+  const set = (patch) => onEdit('events', ev.id, patch);
+  const setNested = (key, subPatch) => set({ [key]: { ...(ev[key] || {}), ...subPatch } });
+  const setClearing = patch => {
+    const next = { ...ev, ...patch };
+    const nextRole = roleOf(next.party_id);
+    const clears = hiddenFieldClears(next, eventFieldGroups(next.event_type || '', nextRole, choices));
+    if (nextRole !== 'cohort') {
+      if (next.cvr?.cohort_partial != null && !('cvr' in clears)) {
+        const { cohort_partial, ...restCvr } = next.cvr;
+        clears.cvr = Object.keys(restCvr).length ? restCvr : null;
+      }
+      if (next.conditions?.cohort_conditions_vary != null && !('conditions' in clears)) {
+        const { cohort_conditions_vary, ...restCond } = next.conditions;
+        clears.conditions = restCond;
+      }
+    }
+    set({ ...patch, ...clears });
+  };
+  const isDirty = field => dirtyFields?.has(field);
+
+  const isCohort = roleOf(ev.party_id) === 'cohort';
+  const shown = shownFields(eventFieldGroups(et, roleOf(ev.party_id), choices));
+  const show = field => shown.has(field);
+  // A stale count stays visible so it can still be cleared by hand.
+  const showCount = show('count') || Boolean(ev.count);
+
+  const countObj = ev.count || {};
+  const countShown = shownFields(countFieldGroups(countObj.kind));
+  const upfrontObj = ev.upfront || {};
+  const otherScopeObj = ev.other_scope || {};
+  const stockObj = ev.stock || {};
+  const cvrObj = ev.cvr || {};
+  const condObj = ev.conditions || {};
+  const gcObj = ev.group_change || {};
+
+  const fcell = (field, label, control, { spanAll = false, evidence = false, hint = undefined } = {}) => (
+    <div key={field} className={['field-cell', spanAll && 'span-all', evidence && 'evidence-field', isDirty(field) && 'is-dirty'].filter(Boolean).join(' ')}>
+      <Field label={fieldLabel(label, isDirty(field))} hint={hint}>{control}</Field>
+      <FieldAuthor author={authors?.[field]} field={label} onOpenRevision={onOpenRevision}/>
+    </div>
+  );
+
+  return <div className="field-grid">
+    {fcell('quote', 'Quote',
+      <Textarea value={text(ev.quote)} disabled={!editable} resize="none" className="resizable-textarea serif-textarea" rows={3} onChange={(_, d) => set({ quote: d.value })}/>,
+      { spanAll: true, evidence: true, hint: 'Exact contiguous verbatim substring (1–30 words). Select text in the filing pane to fill quote and page.' })}
+    {fcell('page', 'Page',
+      <Input value={text(ev.page)} disabled={!editable} input={{ className: 'mono' }} placeholder="e.g. 31" onChange={(_, d) => set({ page: d.value })}/>)}
+    {fcell('also_pages', 'Also pages',
+      <CsvInput value={ev.also_pages} disabled={!editable} mono placeholder="e.g. 32, 35" onCommit={val => set({ also_pages: val })}/>)}
+
+    {fcell('event_type', 'Event type',
+      <Select value={et} disabled={!editable} onChange={(_, d) => setClearing({ event_type: d.value })}>
+        <option value="">Select event type…</option>
+        {(choices?.event_type || []).map(opt => <option key={opt} value={opt}>{choices?.event_type_labels?.[opt] ? `${choices.event_type_labels[opt]} (${opt})` : opt}</option>)}
+      </Select>)}
+    {fcell('party_id', 'Party',
+      <Select value={text(ev.party_id)} disabled={!editable} onChange={(_, d) => setClearing({ party_id: d.value })}>
+        <option value="">Select party…</option>
+        <option value="target">target — Target</option>
+        {parties.map(p => <option key={p.id} value={p.id}>{p.id} — {p.name} ({p.role})</option>)}
+      </Select>)}
+
+    {fcell('process_id', 'Process',
+      <Select value={text(ev.process_id)} disabled={!editable} onChange={(_, d) => set({ process_id: d.value })}>
+        <option value="">Select process…</option>
+        {processes.map(p => <option key={p.id} value={p.id}>{p.id} (Process {p.process_num})</option>)}
+      </Select>)}
+    {fcell('round_id', 'Round (or Stage below)',
+      <Select value={text(ev.round_id)} disabled={!editable} onChange={(_, d) => set(d.value ? { round_id: d.value, stage: null } : { round_id: null })}>
+        <option value="">None (use stage)</option>
+        {rounds.map(r => <option key={r.id} value={r.id}>{r.id} ({r.process_id} / Round {r.round_num})</option>)}
+      </Select>)}
+    {fcell('stage', 'Stage (mutually exclusive with Round)',
+      <Select value={text(ev.stage)} disabled={!editable} onChange={(_, d) => set(d.value ? { stage: d.value, round_id: null } : { stage: null })}>
+        <option value="">None (use round)</option>
+        {(choices?.stage || ['pre', 'post']).map(s => <option key={s} value={s}>{s}</option>)}
+      </Select>)}
+
+    {fcell('date', 'Exact date (YYYY-MM-DD)',
+      <Input value={text(ev.date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set(d.value ? { date: d.value, when: null, date_from: null, date_to: null } : { date: null })}/>,
+      { hint: 'Exact-day shorthand; omit when/date_from/date_to.' })}
+    {fcell('when', 'Imprecise timing (when)',
+      <Input value={text(ev.when)} disabled={!editable} placeholder="e.g. Early May 2021" onChange={(_, d) => set(d.value ? { when: d.value, date: null } : { when: null })}/>)}
+    {fcell('sort_date', 'Sort date',
+      <Input value={text(ev.sort_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ sort_date: d.value || null })}/>)}
+    {fcell('date_from', 'Date from',
+      <Input value={text(ev.date_from)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ date_from: d.value || null })}/>)}
+    {fcell('date_to', 'Date to',
+      <Input value={text(ev.date_to)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ date_to: d.value || null })}/>)}
+
+    <div className="field-cell span-all checkbox-row">
+      <Checkbox label="sort_date_raised" checked={Boolean(ev.sort_date_raised)} disabled={!editable} onChange={(_, d) => set({ sort_date_raised: Boolean(d.checked) })}/>
+      {show('inferred') && <Checkbox label="inferred" checked={Boolean(ev.inferred)} disabled={!editable} onChange={(_, d) => set({ inferred: Boolean(d.checked) })}/>}
+      {show('reused_nda') && <Checkbox label="reused_nda" checked={Boolean(ev.reused_nda)} disabled={!editable} onChange={(_, d) => set({ reused_nda: Boolean(d.checked) })}/>}
+      {show('scope_pivot_partial') && <Checkbox label="scope_pivot_partial" checked={Boolean(ev.scope_pivot_partial)} disabled={!editable} onChange={(_, d) => set({ scope_pivot_partial: Boolean(d.checked) })}/>}
+      {show('whole_company_signing') && <Checkbox label="whole_company_signing (default true)" checked={ev.whole_company_signing !== false} disabled={!editable}
+        onChange={(_, d) => set({ whole_company_signing: Boolean(d.checked) })}/>}
+    </div>
+
+    {fcell('note', 'Note',
+      <Textarea value={text(ev.note)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ note: d.value || null })}/>,
+      { spanAll: true })}
+
+    {showCount && <fieldset className="payload-group span-all">
+      <legend>Cohort count</legend>
+      <div className="field-grid compact-grid">
+        {fcell('count', 'Count kind',
+          <Select value={text(countObj.kind)} disabled={!editable} onChange={(_, d) => set({ count: d.value ? { ...countObj, kind: d.value, ...hiddenFieldClears(countObj, countFieldGroups(d.value)) } : null })}>
+            <option value="">None</option>
+            {(choices?.count_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
+          </Select>)}
+        {countShown.has('lo') && <>
+          <div className="field-cell"><Field label="lo"><NumberInput integer value={countObj.lo} disabled={!editable} onCommit={val => setNested('count', { lo: val })}/></Field></div>
+          <div className="field-cell"><Field label="hi"><NumberInput integer value={countObj.hi} disabled={!editable} onCommit={val => setNested('count', { hi: val })}/></Field></div>
+        </>}
+        {countShown.has('n') && <div className="field-cell"><Field label="n"><NumberInput integer value={countObj.n} disabled={!editable} onCommit={val => setNested('count', { n: val })}/></Field></div>}
+        <div className="field-cell"><Field label="raw_phrase"><Input value={text(countObj.raw_phrase)} disabled={!editable} onChange={(_, d) => setNested('count', { raw_phrase: d.value || null })}/></Field></div>
+        <div className="field-cell"><Field label="includes_ids"><CsvInput value={countObj.includes_ids} disabled={!editable} mono placeholder="b1, b2" onCommit={val => setNested('count', { includes_ids: val })}/></Field></div>
+        <div className="field-cell"><Field label="excluding_ids"><CsvInput value={countObj.excluding_ids} disabled={!editable} mono placeholder="b1, b2" onCommit={val => setNested('count', { excluding_ids: val })}/></Field></div>
+      </div>
+    </fieldset>}
+
+    {(show('from_cohort_id') || show('from_cohort_ids')) && <fieldset className="payload-group span-all">
+      <legend>Cohort linking</legend>
+      <div className="field-grid compact-grid">
+        {show('from_cohort_id') && <>
+          {fcell('from_cohort_id', 'from_cohort_id',
+            <Select value={text(ev.from_cohort_id)} disabled={!editable} onChange={(_, d) => set({ from_cohort_id: d.value || null })}>
+              <option value="">None</option>
+              {cohorts.map(c => <option key={c.id} value={c.id}>{c.id} — {c.name}</option>)}
+            </Select>)}
+          <div className="field-cell checkbox-row">
+            <Checkbox label="outside_cohorts" checked={Boolean(ev.outside_cohorts)} disabled={!editable} onChange={(_, d) => set({ outside_cohorts: Boolean(d.checked) })}/>
+          </div>
+        </>}
+        {show('from_cohort_ids') && fcell('from_cohort_ids', 'from_cohort_ids (parent cohorts)',
+          <CsvInput value={ev.from_cohort_ids} disabled={!editable} mono placeholder="c1, c2" onCommit={val => set({ from_cohort_ids: val })}/>,
+          { spanAll: true })}
+      </div>
+    </fieldset>}
+
+    {show('invited_party_ids') && <fieldset className="payload-group span-all">
+      <legend>Stage invitations &amp; opening due date</legend>
+      <div className="field-grid compact-grid">
+        {fcell('invited_party_ids', 'invited_party_ids',
+          <CsvInput value={ev.invited_party_ids} disabled={!editable} mono placeholder="b1, b2, c1" onCommit={val => set({ invited_party_ids: val })}/>)}
+        {fcell('explicit_exclusion_ids', 'explicit_exclusion_ids',
+          <CsvInput value={ev.explicit_exclusion_ids} disabled={!editable} mono placeholder="b3" onCommit={val => set({ explicit_exclusion_ids: val })}/>)}
+        {show('sets_due_date') && <>
+          {fcell('sets_due_date', 'sets_due_date',
+            <Input value={text(ev.sets_due_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ sets_due_date: d.value || null })}/>)}
+          {fcell('sets_due_date_text', 'sets_due_date_text',
+            <Input value={text(ev.sets_due_date_text)} disabled={!editable} onChange={(_, d) => set({ sets_due_date_text: d.value || null })}/>)}
+          {fcell('due_date_status', 'due_date_status',
+            <Select value={text(ev.due_date_status)} disabled={!editable} onChange={(_, d) => set({ due_date_status: d.value || null })}>
+              <option value="">None</option>
+              {(choices?.due_date_status || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+            </Select>)}
+        </>}
+      </div>
+    </fieldset>}
+
+    {show('due_date') && <fieldset className="payload-group span-all">
+      <legend>Deadline details</legend>
+      <div className="field-grid compact-grid">
+        {fcell('due_date', 'due_date',
+          <Input value={text(ev.due_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ due_date: d.value || null })}/>)}
+        {fcell('due_date_text', 'due_date_text',
+          <Input value={text(ev.due_date_text)} disabled={!editable} onChange={(_, d) => set({ due_date_text: d.value || null })}/>)}
+        {fcell('prior_due_date', 'prior_due_date',
+          <Input value={text(ev.prior_due_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ prior_due_date: d.value || null })}/>)}
+        {fcell('due_date_status', 'due_date_status',
+          <Select value={text(ev.due_date_status)} disabled={!editable} onChange={(_, d) => set({ due_date_status: d.value || null })}>
+            <option value="">None</option>
+            {(choices?.due_date_status || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          </Select>)}
+      </div>
+    </fieldset>}
+
+    {show('deadline_outcome') && <fieldset className="payload-group span-all">
+      <legend>Deadline outcome</legend>
+      <div className="field-grid compact-grid">
+        {fcell('deadline_outcome', 'deadline_outcome',
+          <Select value={text(ev.deadline_outcome)} disabled={!editable} onChange={(_, d) => set({ deadline_outcome: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.deadline_outcome || []).map(opt => <option key={opt} value={opt}>{choices?.deadline_outcome_labels?.[opt] || opt}</option>)}
+          </Select>)}
+        {fcell('last_late_bid_date', 'last_late_bid_date',
+          <Input value={text(ev.last_late_bid_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ last_late_bid_date: d.value || null })}/>)}
+      </div>
+    </fieldset>}
+
+    {show('exit_reason') && <fieldset className="payload-group span-all">
+      <legend>Exit details</legend>
+      <div className="field-grid compact-grid">
+        {fcell('exit_reason', 'exit_reason',
+          <Select value={text(ev.exit_reason)} disabled={!editable} onChange={(_, d) => set({ exit_reason: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.exit_reason || []).map(opt => <option key={opt} value={opt}>{choices?.exit_reason_labels?.[opt] || opt}</option>)}
+          </Select>)}
+        {fcell('inferred_basis', 'inferred_basis',
+          <Select value={text(ev.inferred_basis)} disabled={!editable} onChange={(_, d) => set({ inferred_basis: d.value || null })}>
+            <option value="">None</option>
+            {(choices?.inferred_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          </Select>)}
+      </div>
+    </fieldset>}
+
+    {show('conditions') && <fieldset className="payload-group span-all">
+      <legend>Bid terms, commitment cues &amp; conditions</legend>
+      <div className="field-grid compact-grid">
+        {show('same_offer_as') && fcell('same_offer_as', 'same_offer_as',
+          <Select value={text(ev.same_offer_as)} disabled={!editable} onChange={(_, d) => set({ same_offer_as: d.value || null })}>
+            <option value="">None</option>
+            {events.filter(other => other.id !== ev.id && WHOLE_BID_TYPES.has(other.event_type)).map(other => (
+              <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
+            ))}
+          </Select>)}
+        {fcell('alternative_to', 'alternative_to',
+          <Select value={text(ev.alternative_to)} disabled={!editable} onChange={(_, d) => set({ alternative_to: d.value || null })}>
+            <option value="">None</option>
+            {events.filter(other => other.id !== ev.id && BID_TYPES.has(other.event_type)).map(other => (
+              <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
+            ))}
+          </Select>)}
+
+        {show('other_scope') && <>
+          <div className="field-cell"><Field label="other_scope.scope"><Input value={text(otherScopeObj.scope)} disabled={!editable} onChange={(_, d) => setNested('other_scope', { scope: d.value || null })}/></Field></div>
+          <div className="field-cell"><Field label="other_scope.consideration"><Input value={text(otherScopeObj.consideration)} disabled={!editable} onChange={(_, d) => setNested('other_scope', { consideration: d.value || null })}/></Field></div>
+        </>}
+        {show('upfront') && <>
+          {fcell('upfront', 'Upfront price kind',
+            <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null })}>
+              <option value="">None (unpriced / inherited)</option>
+              {(choices?.upfront_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
+            </Select>)}
+          {upfrontObj.kind === 'point' && <div className="field-cell"><Field label="upfront.val"><NumberInput value={upfrontObj.val} disabled={!editable} onCommit={val => setNested('upfront', { val })}/></Field></div>}
+          {(upfrontObj.kind === 'range' || upfrontObj.kind === 'lower_bound') && <div className="field-cell"><Field label="upfront.lo"><NumberInput value={upfrontObj.lo} disabled={!editable} onCommit={val => setNested('upfront', { lo: val })}/></Field></div>}
+          {(upfrontObj.kind === 'range' || upfrontObj.kind === 'upper_bound') && <div className="field-cell"><Field label="upfront.hi"><NumberInput value={upfrontObj.hi} disabled={!editable} onCommit={val => setNested('upfront', { hi: val })}/></Field></div>}
+          {fcell('unpriced_basis', 'unpriced_basis',
+            <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null })}>
+              <option value="">None</option>
+              {(choices?.unpriced_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+            </Select>)}
+        </>}
+
+        {fcell('stock', 'Stock kind',
+          <Select value={text(stockObj.kind)} disabled={!editable} onChange={(_, d) => set({ stock: d.value ? { kind: d.value } : null })}>
+            <option value="">None (inherited)</option>
+            {(choices?.stock_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
+          </Select>)}
+        {stockObj.kind === 'exact' && <div className="field-cell"><Field label="stock.pct (0–100)"><NumberInput value={stockObj.pct} disabled={!editable} onCommit={val => setNested('stock', { pct: val })}/></Field></div>}
+        {stockObj.kind === 'range' && <>
+          <div className="field-cell"><Field label="stock.lo"><NumberInput value={stockObj.lo} disabled={!editable} onCommit={val => setNested('stock', { lo: val })}/></Field></div>
+          <div className="field-cell"><Field label="stock.hi"><NumberInput value={stockObj.hi} disabled={!editable} onCommit={val => setNested('stock', { hi: val })}/></Field></div>
+        </>}
+
+        <div className="field-cell"><Field label="cvr.max_value"><NumberInput value={cvrObj.max_value} disabled={!editable} onCommit={val => setNested('cvr', { max_value: val, unquantified: null })}/></Field></div>
+        <div className="field-cell"><Field label="cvr.terms"><Input value={text(cvrObj.terms)} disabled={!editable} onChange={(_, d) => setNested('cvr', { terms: d.value || null })}/></Field></div>
+        <div className="field-cell span-all checkbox-row">
+          <Checkbox label="cvr.unquantified" checked={Boolean(cvrObj.unquantified)} disabled={!editable} onChange={(_, d) => setNested('cvr', { unquantified: Boolean(d.checked), ...(d.checked ? { max_value: null } : {}) })}/>
+          {isCohort && <Checkbox label="cvr.cohort_partial" checked={Boolean(cvrObj.cohort_partial)} disabled={!editable} onChange={(_, d) => setNested('cvr', { cohort_partial: Boolean(d.checked) })}/>}
+        </div>
+
+        <div className="field-cell span-all checkbox-row">
+          <Checkbox label="has_agreement_markup" checked={Boolean(ev.has_agreement_markup)} disabled={!editable} onChange={(_, d) => set({ has_agreement_markup: Boolean(d.checked) })}/>
+          <Checkbox label="in_definitive_negotiation" checked={Boolean(ev.in_definitive_negotiation)} disabled={!editable} onChange={(_, d) => set({ in_definitive_negotiation: Boolean(d.checked) })}/>
+          <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked) })}/>
+          <Checkbox label="markup_withdrawn" checked={Boolean(ev.markup_withdrawn)} disabled={!editable} onChange={(_, d) => set({ markup_withdrawn: Boolean(d.checked) })}/>
+          {show('mixed_cohort_formality') && <Checkbox label="mixed_cohort_formality" checked={Boolean(ev.mixed_cohort_formality)} disabled={!editable} onChange={(_, d) => set({ mixed_cohort_formality: Boolean(d.checked) })}/>}
+        </div>
+
+        <div className="field-cell"><Field label="conditions.due_diligence">
+          <Select value={text(condObj.due_diligence)} disabled={!editable} onChange={(_, d) => setNested('conditions', { due_diligence: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.due_diligence || []).map(v => <option key={v} value={v}>{choices?.due_diligence_labels?.[v] || v} ({v})</option>)}
+          </Select>
+        </Field></div>
+        <div className="field-cell"><Field label="conditions.financing">
+          <Select value={text(condObj.financing)} disabled={!editable} onChange={(_, d) => setNested('conditions', { financing: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.financing || []).map(v => <option key={v} value={v}>{choices?.financing_labels?.[v] || v} ({v})</option>)}
+          </Select>
+        </Field></div>
+        <div className="field-cell"><Field label="conditions.regulatory">
+          <Select value={text(condObj.regulatory)} disabled={!editable} onChange={(_, d) => setNested('conditions', { regulatory: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.regulatory || []).map(v => <option key={v} value={v}>{choices?.regulatory_labels?.[v] || v} ({v})</option>)}
+          </Select>
+        </Field></div>
+        <div className="field-cell"><Field label="conditions.exclusivity">
+          <Select value={text(condObj.exclusivity)} disabled={!editable} onChange={(_, d) => setNested('conditions', { exclusivity: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.exclusivity || []).map(v => <option key={v} value={v}>{choices?.exclusivity_labels?.[v] || v} ({v})</option>)}
+          </Select>
+        </Field></div>
+        <div className="field-cell span-all checkbox-row">
+          <Checkbox label="antitrust" checked={Boolean(condObj.antitrust)} disabled={!editable} onChange={(_, d) => setNested('conditions', { antitrust: Boolean(d.checked) })}/>
+          <Checkbox label="diligence_2wk_plus" checked={Boolean(condObj.diligence_2wk_plus)} disabled={!editable} onChange={(_, d) => setNested('conditions', { diligence_2wk_plus: Boolean(d.checked) })}/>
+          <Checkbox label="reprice_or_walkaway" checked={Boolean(condObj.reprice_or_walkaway)} disabled={!editable} onChange={(_, d) => setNested('conditions', { reprice_or_walkaway: Boolean(d.checked) })}/>
+          <Checkbox label="docs_only_remaining" checked={Boolean(condObj.docs_only_remaining)} disabled={!editable} onChange={(_, d) => setNested('conditions', { docs_only_remaining: Boolean(d.checked) })}/>
+          {isCohort && <Checkbox label="cohort_conditions_vary" checked={Boolean(condObj.cohort_conditions_vary)} disabled={!editable} onChange={(_, d) => setNested('conditions', { cohort_conditions_vary: Boolean(d.checked) })}/>}
+        </div>
+      </div>
+    </fieldset>}
+
+    {show('group_change') && <fieldset className="payload-group span-all">
+      <legend>Bidding group change</legend>
+      <div className="field-grid compact-grid">
+        <div className="field-cell"><Field label="action">
+          <Select value={text(gcObj.action)} disabled={!editable} onChange={(_, d) => setNested('group_change', { action: d.value || null })}>
+            <option value="">Select…</option>
+            {(choices?.group_change_action || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          </Select>
+        </Field></div>
+        <div className="field-cell"><Field label="from_party_ids"><CsvInput value={gcObj.from_party_ids} disabled={!editable} mono placeholder="b1, b2" onCommit={val => setNested('group_change', { from_party_ids: val })}/></Field></div>
+        <div className="field-cell"><Field label="to_party_ids"><CsvInput value={gcObj.to_party_ids} disabled={!editable} mono placeholder="b3" onCommit={val => setNested('group_change', { to_party_ids: val })}/></Field></div>
+      </div>
+    </fieldset>}
+
+    {show('activist_stance') && fcell('activist_stance', 'activist_stance',
+      <Select value={text(ev.activist_stance)} disabled={!editable} onChange={(_, d) => set({ activist_stance: d.value || null })}>
+        <option value="">Select…</option>
+        {(choices?.activist_stance || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+      </Select>)}
+
+    {show('exclusivity_action') && <>
+      {fcell('exclusivity_action', 'exclusivity_action',
+        <Select value={text(ev.exclusivity_action)} disabled={!editable} onChange={(_, d) => set({ exclusivity_action: d.value || null })}>
+          <option value="">Select…</option>
+          {(choices?.exclusivity_action || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+        </Select>)}
+      {fcell('exclusivity_days', 'exclusivity_days',
+        <NumberInput integer value={ev.exclusivity_days} disabled={!editable} onCommit={val => set({ exclusivity_days: val })}/>)}
+    </>}
+
+    {show('info_kind') && <>
+      {fcell('info_kind', 'info_kind',
+        <Select value={text(ev.info_kind)} disabled={!editable} onChange={(_, d) => set({ info_kind: d.value || null })}>
+          <option value="">Select…</option>
+          {(choices?.info_kind || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+        </Select>)}
+      {fcell('recipient_party_ids', 'recipient_party_ids',
+        <CsvInput value={ev.recipient_party_ids} disabled={!editable} mono placeholder="b1, b2" onCommit={val => set({ recipient_party_ids: val })}/>)}
+      {fcell('excluded_party_ids', 'excluded_party_ids',
+        <CsvInput value={ev.excluded_party_ids} disabled={!editable} mono placeholder="b3" onCommit={val => set({ excluded_party_ids: val })}/>)}
+    </>}
+
+    {show('material_kind') && fcell('material_kind', 'material_kind',
+      <Select value={text(ev.material_kind)} disabled={!editable} onChange={(_, d) => set({ material_kind: d.value || null })}>
+        <option value="">Select…</option>
+        {(choices?.material_kind || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+      </Select>)}
+  </div>;
+}
+
+export function EventsTab({ deal, selectedId, onSelect, onShowFiling, onOpenQuestion, onStep, onAdd, onMove, onDelete, onEdit, onReview, editable, dirtyFor, reviewDirty, trace }) {
+  const docEvents = deal.doc?.events || [];
+  const derivedEvents = deal.derived?.events || [];
+  const items = useMemo(() => buildInterleavedEvents(docEvents, derivedEvents), [docEvents, derivedEvents]);
+  const partyMap = useMemo(() => new Map((deal.doc?.parties || []).map(p => [p.id, p])), [deal.doc?.parties]);
+  const derivedById = useMemo(() => new Map(derivedEvents.map(d => [d.event_id, d])), [derivedEvents]);
+  const bidById = useMemo(() => new Map((deal.derived?.bids || []).map(b => [b.event_id, b])), [deal.derived?.bids]);
+
+  const valIssuesByEvent = useMemo(() => {
+    const map = new Map();
+    const push = (eid, issue) => {
+      if (!eid) return;
+      if (!map.has(eid)) map.set(eid, []);
+      map.get(eid).push(issue);
+    };
+    for (const err of deal.validation?.mechanical_errors || []) push(err.event_id, { ...err, severity: 'error' });
+    for (const warn of deal.validation?.semantic_warnings || []) push(warn.event_id, { ...warn, severity: 'warning' });
+    for (const flag of deal.derived?.audit_flags || []) {
+      const sev = text(flag.code).startsWith('block.') ? 'error' : flag.priority === 'high' ? 'warning' : 'info';
+      push(flag.event_id, { severity: sev, code: flag.code, message: flag.message });
+    }
+    return map;
+  }, [deal.validation, deal.derived?.audit_flags]);
+
+  const selectedItem = items.find(it => it.id === selectedId) || items[0] || null;
+  const realIndex = selectedItem?.kind === 'real' ? docEvents.findIndex(ev => ev.id === selectedItem.id) : -1;
+  const editorRef = useRef(null), listRef = useRef(null);
+  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [selectedItem?.id]);
+  useRevealSelected(listRef, '.event-item.selected', '.event-list', selectedItem?.id);
+
+  const labels = deal.choices?.event_type_labels || {};
+  const syntheticCount = items.length - docEvents.length;
+
+  return <SplitPane className="ledger-layout" name="Event list and editor" storageKey="ledger" mobileStack mobileDefaultSize={128} defaultSize={270} minStart={150} minEnd={360}>
     <div className="record-list" ref={listRef}>
-      <div className={`section-head ${picking ? 'picking' : ''}`}>
+      <div className="section-head">
         <h2>Events</h2>
-        <span className="head-count mono">{count(rows.length, 'event')}</span>
-        {editable && onBulk && rows.length > 0 && <Button appearance="subtle" className="pick-toggle" icon={<ListChecksIcon size={16}/>} aria-pressed={picking} title={picking ? 'Leave select mode' : 'Select events to set Process or Round on several at once'} onClick={togglePicking}>{picking ? 'Done' : 'Select'}</Button>}
-        {editable && !picking && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd('Deal ledger')}>Add</Button>}
-        {picking && <div className="pick-bar" role="toolbar" aria-label="Selected events">
-          <span className="pick-count mono" aria-live="polite">{pickedRows.length} selected</span>
-          <Button appearance="subtle" className="link-button" onClick={() => setPicked(new Set(rows.map(item => item.uid)))}>All</Button>
-          <Button appearance="subtle" className="link-button" disabled={!pickedRows.length} onClick={() => setPicked(new Set())}>None</Button>
-          <Button appearance="secondary" disabled={!pickedRows.length} onClick={() => onBulk(pickedRows.map(item => item.uid))}>Set Process/Round…</Button>
-          <span className="pick-hint">Shift-click selects a range</span>
-        </div>}
+        <span className="head-count mono">{count(docEvents.length, 'event')}{syntheticCount > 0 ? ` + ${syntheticCount} auto` : ''}</span>
+        {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd('events')}>Add</Button>}
       </div>
       <div className="event-list">
-        {rows.length
-          ? rows.map(item => <EventSummary key={item.uid} row={item} selected={item.uid === row?.uid} review={deal.row_review?.[item.uid]} trace={trace}
-              picked={picking ? picked.has(item.uid) : null} onClick={event => picking ? pick(item.uid, event.shiftKey) : onSelect(item.uid)}/>)
+        {items.length
+          ? items.map(item => {
+              const issues = item.kind === 'real' ? (valIssuesByEvent.get(item.id) || []) : [];
+              const hasError = issues.some(i => i.severity === 'error');
+              return <EventSummary
+                key={item.id}
+                item={item}
+                selected={item.id === selectedItem?.id}
+                partyMap={partyMap}
+                labels={labels}
+                derivedEvent={derivedById.get(item.id)}
+                derivedBid={bidById.get(item.id)}
+                quote={item.kind === 'real' ? deal.event_quotes?.[item.id] : null}
+                review={item.kind === 'real' ? deal.row_review?.[item.id] : null}
+                hasError={hasError}
+                trace={item.kind === 'real' ? trace : null}
+                onClick={() => onSelect(item.id)}
+              />;
+            })
           : <Empty>No events in this ledger. Add the first event to begin.</Empty>}
       </div>
     </div>
     <div className="record-editor" ref={editorRef}>
-      {row ? <>
-        <div className="editor-head">
-          <div>
-            <h2><span className="record-id mono">{row.uid.startsWith('new-') ? 'New' : `#${rowId(row)}`}</span> {row.cells?.Event || 'event'}</h2>
-            <p><span className="mono">{row.cells?.When || 'Date unstated'}</span>{row.cells?.Who ? ` · ${row.cells.Who}` : ''}</p>
-          </div>
-          <div className="editor-nav">
-            <Button appearance="subtle" className="icon-button" aria-label="Previous event" icon={<ArrowUpIcon size={16}/>} disabled={index <= 0} onClick={() => onStep(-1)}/>
-            <Button appearance="subtle" className="icon-button" aria-label="Next event" icon={<ArrowDownIcon size={16}/>} disabled={index < 0 || index >= rows.length - 1} onClick={() => onStep(1)}/>
-          </div>
-        </div>
-        <RecordActions editable={editable} canUp={index > 0} canDown={index >= 0 && index < rows.length - 1}
-          onUp={() => onMove('Deal ledger', row.uid, -1)} onDown={() => onMove('Deal ledger', row.uid, 1)}
-          onClone={() => onAdd('Deal ledger', row.uid)} onDelete={() => onDelete('Deal ledger', row.uid)}/>
-        <SourceSummary row={row} onShowFiling={onShowFiling}/>
-        <Issues key={row.uid} issues={row.issues} pageHint={deal.pages_reliable ? row.page_hint : null}/>
-        <RecordForm sheet="Deal ledger" columns={deal.ledger.columns} row={row} choices={deal.choices} editable={editable} onEdit={onEdit} dirtyFields={dirtyFor('Deal ledger', row.uid)} authors={trace?.authors?.[row.uid]} onOpenRevision={trace?.onOpenRevision}/>
-        <QuestionLinks flag={row.cells?.Flag} questions={deal.questions?.rows || []} onOpen={onOpenQuestion}/>
-        <section className="review-box">
-          <h3>Row review</h3>
-          <div className="review-fields">
-            <Field label={fieldLabel('Status', null, reviewTouched.has('status'))} className={reviewTouched.has('status') ? 'is-dirty' : ''} hint="Records a reader’s judgment; it does not certify that the filing is complete.">
-              <Select value={review.status || 'unreviewed'} disabled={!editable} onChange={(_, data) => onReview(row.uid, data.value)}>
-                <option value="unreviewed">Unreviewed</option>
-                <option value="reviewed">Reviewed</option>
-                <option value="needs_decision">Needs decision</option>
-              </Select>
-            </Field>
-          </div>
-        </section>
-        {trace && <Comments key={row.uid} trace={trace} target={{ kind: 'row', sheet: 'Deal ledger', uid: row.uid }}/>}
-      </> : <Empty>Select an event or add a new one.</Empty>}
+      {!selectedItem ? <Empty>Select an event or add a new one.</Empty>
+        : selectedItem.kind === 'synthetic' ? <SyntheticInspector derivedEvent={selectedItem.derived} onJumpEvent={onSelect}/>
+        : (() => {
+            const ev = selectedItem.ev;
+            const quote = deal.event_quotes?.[ev.id] || null;
+            const review = deal.row_review?.[ev.id] || { status: 'unreviewed' };
+            const reviewTouched = reviewDirty(ev.id);
+            const partyName = ev.party_id === 'target' ? 'Target' : (partyMap.get(ev.party_id)?.name || ev.party_id || '');
+            const linkedQuestions = (deal.doc?.questions || []).filter(q => Array.isArray(q.event_ids) && q.event_ids.includes(ev.id));
+            return <>
+              <div className="editor-head">
+                <div>
+                  <h2><span className="record-id mono">{ev.id}</span> {labels[ev.event_type] || ev.event_type || 'event'}</h2>
+                  <p><span className="mono">{ev.date || ev.when || 'Date unstated'}</span>{partyName ? ` · ${partyName}` : ''}</p>
+                </div>
+                <div className="editor-nav">
+                  <Button appearance="subtle" className="icon-button" aria-label="Previous event" icon={<ArrowUpIcon size={16}/>} disabled={realIndex <= 0} onClick={() => onStep(-1)}/>
+                  <Button appearance="subtle" className="icon-button" aria-label="Next event" icon={<ArrowDownIcon size={16}/>} disabled={realIndex < 0 || realIndex >= docEvents.length - 1} onClick={() => onStep(1)}/>
+                </div>
+              </div>
+              <RecordActions editable={editable} canUp={realIndex > 0} canDown={realIndex >= 0 && realIndex < docEvents.length - 1}
+                onUp={() => onMove('events', ev.id, -1)} onDown={() => onMove('events', ev.id, 1)}
+                onClone={() => onAdd('events', ev.id)} onDelete={() => onDelete('events', ev.id)}/>
+              <SourceSummary ev={ev} quote={quote} onShowFiling={onShowFiling}/>
+              <DerivedStrip derivedEvent={derivedById.get(ev.id)} derivedBid={bidById.get(ev.id)}/>
+              <Issues key={ev.id} issues={valIssuesByEvent.get(ev.id)} pageHint={deal.pages_reliable ? quote?.page_hint : null}/>
+              <EventEditorForm deal={deal} ev={ev} choices={deal.choices} editable={editable} dirtyFields={dirtyFor('events', ev.id)} authors={trace?.authors?.[ev.id]} onEdit={onEdit} onOpenRevision={trace?.onOpenRevision}/>
+              {linkedQuestions.length > 0 && <div className="reference-links">
+                <span className="reference-label">Linked questions</span>
+                {linkedQuestions.map(q => <Button key={q.id} appearance="subtle" className="link-button" onClick={() => onOpenQuestion(q.id)}>
+                  <span className="mono">{q.id}</span>{' · '}{compact(q.question, 64)}
+                </Button>)}
+              </div>}
+              <section className="review-box">
+                <h3>Event review</h3>
+                <div className="review-fields">
+                  <Field label={fieldLabel('Status', reviewTouched.has('status'))} className={reviewTouched.has('status') ? 'is-dirty' : ''} hint="Records a reader’s judgment; it does not certify that the filing is complete.">
+                    <Select value={review.status || 'unreviewed'} disabled={!editable} onChange={(_, data) => onReview(ev.id, data.value)}>
+                      <option value="unreviewed">Unreviewed</option>
+                      <option value="reviewed">Reviewed</option>
+                      <option value="needs_decision">Needs decision</option>
+                    </Select>
+                  </Field>
+                </div>
+              </section>
+              {trace && <Comments key={ev.id} trace={trace} target={{ kind: 'row', sheet: 'events', uid: ev.id }}/>}
+            </>;
+          })()}
     </div>
   </SplitPane>;
 }
 
-export function SheetTab({ deal, sheet, selectedUid, onSelect, onAdd, onMove, onDelete, onEdit, editable, onJumpRow, dirtyFor, trace }) {
-  const rows = sheetRows(deal, sheet);
-  const selected = rows.find(row => row.uid === selectedUid) || rows[0];
-  const index = rows.findIndex(row => row.uid === selected?.uid);
-  const columns = sheetColumns(deal, sheet);
+export function PartiesTab({ deal, selectedId, onSelect, onAdd, onMove, onDelete, onEdit, editable, onJumpEvent, dirtyFor, trace }) {
+  const parties = deal.doc?.parties || [];
+  const selected = parties.find(p => p.id === selectedId) || parties[0] || null;
+  const index = parties.findIndex(p => p.id === selected?.id);
+  const derivedByParty = useMemo(() => new Map((deal.derived?.parties || []).map(p => [p.party_id, p])), [deal.derived?.parties]);
   const editorRef = useRef(null), listRef = useRef(null);
-  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [selected?.uid]);
-  useRevealSelected(listRef, '.sheet-item.selected', null, selected?.uid);
-  const noun = sheet === 'Deal facts' ? 'fact' : sheet === 'Questions' ? 'question' : 'round';
+  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [selected?.id]);
+  useRevealSelected(listRef, '.sheet-item.selected', null, selected?.id);
+
+  const partyEvents = useMemo(
+    () => selected ? (deal.doc?.events || []).filter(ev => ev.party_id === selected.id) : [],
+    [deal.doc?.events, selected?.id],
+  );
+  const derivedParty = selected ? derivedByParty.get(selected.id) : null;
+  const dirty = selected ? dirtyFor('parties', selected.id) : new Set();
+  const authors = selected ? trace?.authors?.[selected.id] : null;
+  const set = patch => onEdit('parties', selected.id, patch);
+  const shown = shownFields(partyFieldGroups(selected?.role, selected?.bidder_type));
 
   return <div className="other-sheet">
     <div className="section-head">
-      <h2>{sheet}</h2>
-      <span className="head-count mono">{count(rows.length, noun)}</span>
-      {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd(sheet)}>Add row</Button>}
+      <h2>Parties</h2>
+      <span className="head-count mono">{count(parties.length, 'party')}</span>
+      {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd('parties')}>Add party</Button>}
     </div>
-    <SplitPane className="sheet-body" name={`${sheet} list and editor`} storageKey={`sheet.${sheet.toLowerCase().replaceAll(' ', '-')}`} mobileStack mobileDefaultSize={96} defaultSize={220} minStart={140} minEnd={360}>
+    <SplitPane className="sheet-body" name="Parties list and editor" storageKey="sheet.parties" mobileStack mobileDefaultSize={96} defaultSize={240} minStart={150} minEnd={360}>
       <div className="sheet-list" ref={listRef}>
-        {rows.map(row => {
-          const values = recordValues(row, sheet);
-          const title = sheet === 'Deal facts' ? values.Field : sheet === 'Questions' ? values.Q || values.Question : `Process ${values.Process || '—'} · Round ${values.Round || '—'}`;
-          const body = sheet === 'Deal facts' ? values.Value : sheet === 'Questions' ? values.Question : values['How opened'];
-          return <button key={row.uid} className={`sheet-item ${row.uid === selected?.uid ? 'selected' : ''}`} onClick={() => onSelect(sheet, row.uid)}>
-            <span className="sheet-item-head"><strong className={sheet === 'Deal facts' ? '' : 'mono'}>{title || 'New row'}</strong><RowMarks trace={trace} uid={row.uid}/></span>
-            <span className="sheet-item-body" title={text(body)}>{text(body)}</span>
+        {parties.map(party => {
+          const dp = derivedByParty.get(party.id);
+          const sub = [party.role, party.bidder_type, dp?.whole_bid_count ? `${dp.whole_bid_count} bids` : ''].filter(Boolean).join(' · ');
+          return <button key={party.id} type="button" className={`sheet-item ${party.id === selected?.id ? 'selected' : ''}`} onClick={() => onSelect('parties', party.id)}>
+            <span className="sheet-item-head"><strong className="mono">{party.id} · {party.name}</strong><RowMarks trace={trace} uid={party.id}/></span>
+            <span className="sheet-item-body">{sub}</span>
           </button>;
         })}
-        {!rows.length && <Empty>No records on this sheet.</Empty>}
+        {!parties.length && <Empty>No parties recorded.</Empty>}
       </div>
       <div className="sheet-editor" ref={editorRef}>
         {selected ? <>
           <div className="editor-head">
-            <h3>{sheet === 'Deal facts' ? selected.field || 'New fact' : sheet === 'Questions' ? selected.cells?.Q || 'New question' : `Round ${selected.cells?.Round || '—'}`}</h3>
+            <h3><span className="mono">{selected.id}</span> · {selected.name || 'New party'}</h3>
           </div>
-          <RecordActions editable={editable} canUp={index > 0} canDown={index < rows.length - 1}
-            onUp={() => onMove(sheet, selected.uid, -1)} onDown={() => onMove(sheet, selected.uid, 1)}
-            onDelete={() => onDelete(sheet, selected.uid)}/>
-          <Issues key={selected.uid} issues={selected.issues}/>
-          <RecordForm sheet={sheet} columns={columns} row={selected} choices={deal.choices} editable={editable} onEdit={onEdit} dirtyFields={dirtyFor(sheet, selected.uid)} authors={trace?.authors?.[selected.uid]} onOpenRevision={trace?.onOpenRevision}/>
-          {sheet === 'Questions' && selected.cells?.['Rows affected'] && <ReferenceLinks value={selected.cells['Rows affected']} deal={deal} onJumpRow={onJumpRow}/>}
-          {trace && <Comments key={`${sheet}:${selected.uid}`} trace={trace} target={{ kind: 'row', sheet, uid: selected.uid }}/>}
-        </> : <Empty>Select a record or add one.</Empty>}
+          <RecordActions editable={editable} canUp={index > 0} canDown={index < parties.length - 1}
+            onUp={() => onMove('parties', selected.id, -1)} onDown={() => onMove('parties', selected.id, 1)}
+            onDelete={() => onDelete('parties', selected.id)}/>
+          {derivedParty && <div className="derived-strip">
+            <span className="derived-strip-tag mono">Derived</span>
+            <dl className="derived-strip-grid">
+              <div><dt>Whole bids</dt><dd className="mono">{derivedParty.whole_bid_count ?? 0}</dd></div>
+              <div><dt>Formal (T1)</dt><dd className="mono">{derivedParty.formal_bid_count_t1 ?? 0}</dd></div>
+              <div><dt>Other-scope</dt><dd className="mono">{derivedParty.other_scope_bid_count ?? 0}</dd></div>
+              {derivedParty.is_acquirer ? <div><dt>Winner</dt><dd className="mono">Acquirer</dd></div> : null}
+            </dl>
+          </div>}
+          <div className="field-grid">
+            <div className={`field-cell ${dirty.has('name') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Name', dirty.has('name'))}><Input value={text(selected.name)} disabled={!editable} onChange={(_, d) => set({ name: d.value })}/></Field>
+              <FieldAuthor author={authors?.name} field="Name" onOpenRevision={trace?.onOpenRevision}/>
+            </div>
+            <div className={`field-cell ${dirty.has('role') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Role', dirty.has('role'))}>
+                <Select value={text(selected.role)} disabled={!editable} onChange={(_, d) => set({ role: d.value, ...hiddenFieldClears(selected, partyFieldGroups(d.value, selected.bidder_type)) })}>
+                  {(deal.choices?.role || []).map(r => <option key={r} value={r}>{r}</option>)}
+                </Select>
+              </Field>
+              <FieldAuthor author={authors?.role} field="Role" onOpenRevision={trace?.onOpenRevision}/>
+            </div>
+            {shown.has('bidder_type') && <div className={`field-cell ${dirty.has('bidder_type') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Bidder type', dirty.has('bidder_type'))}>
+                <Select value={text(selected.bidder_type)} disabled={!editable} onChange={(_, d) => { const nextType = d.value || null; set({ bidder_type: nextType, ...hiddenFieldClears(selected, partyFieldGroups(selected.role, nextType)) }); }}>
+                  <option value="">Select…</option>
+                  {(deal.choices?.bidder_type || []).map(t => <option key={t} value={t}>{deal.choices?.bidder_type_labels?.[t] || t}</option>)}
+                </Select>
+              </Field>
+            </div>}
+            <div className={`field-cell ${dirty.has('ownership') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Ownership', dirty.has('ownership'))}>
+                <Select value={text(selected.ownership)} disabled={!editable} onChange={(_, d) => set({ ownership: d.value || null })}>
+                  <option value="">Unstated</option>
+                  {(deal.choices?.ownership || []).map(o => <option key={o} value={o}>{o}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="field-cell span-all checkbox-row">
+              {shown.has('scope_only_partial') && <Checkbox label="scope_only_partial" checked={Boolean(selected.scope_only_partial)} disabled={!editable} onChange={(_, d) => set({ scope_only_partial: Boolean(d.checked) })}/>}
+              <Checkbox label="non_us" checked={Boolean(selected.non_us)} disabled={!editable} onChange={(_, d) => set({ non_us: Boolean(d.checked) })}/>
+            </div>
+            <div className="field-cell"><Field label="Aliases (comma-separated)"><CsvInput value={selected.aliases} disabled={!editable} onCommit={val => set({ aliases: val })}/></Field></div>
+            {shown.has('advisers') && <div className="field-cell"><Field label="Advisers (comma-separated)"><CsvInput value={selected.advisers} disabled={!editable} onCommit={val => set({ advisers: val })}/></Field></div>}
+            {shown.has('type_bound_note') && <div className="field-cell"><Field label="type_bound_note"><Input value={text(selected.type_bound_note)} disabled={!editable} onChange={(_, d) => set({ type_bound_note: d.value || null })}/></Field></div>}
+            {shown.has('adviser_client_note') && <div className="field-cell"><Field label="adviser_client_note"><Input value={text(selected.adviser_client_note)} disabled={!editable} onChange={(_, d) => set({ adviser_client_note: d.value || null })}/></Field></div>}
+            <div className="field-cell span-all"><Field label="Note"><Textarea value={text(selected.note)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ note: d.value || null })}/></Field></div>
+          </div>
+          {partyEvents.length > 0 && <div className="reference-links">
+            <span className="reference-label">Events ({partyEvents.length})</span>
+            {partyEvents.map(ev => <Button key={ev.id} appearance="subtle" className="link-button" onClick={() => onJumpEvent(ev.id)}>
+              <span className="mono">{ev.id}</span>{' '}{ev.date || ev.when || ''} · {deal.choices?.event_type_labels?.[ev.event_type] || ev.event_type}
+            </Button>)}
+          </div>}
+          {trace && <Comments key={`parties:${selected.id}`} trace={trace} target={{ kind: 'row', sheet: 'parties', uid: selected.id }}/>}
+        </> : <Empty>Select a party or add one.</Empty>}
       </div>
     </SplitPane>
+  </div>;
+}
+
+export function RoundsTab({ deal, selectedId, onSelect, onAdd, onMove, onDelete, onEdit, editable, dirtyFor, trace }) {
+  const rounds = deal.doc?.rounds || [];
+  const processes = deal.doc?.processes || [];
+  const selected = rounds.find(r => r.id === selectedId) || rounds[0] || null;
+  const index = rounds.findIndex(r => r.id === selected?.id);
+  const derivedByRound = useMemo(() => new Map((deal.derived?.rounds || []).map(r => [r.round_id, r])), [deal.derived?.rounds]);
+  const editorRef = useRef(null), listRef = useRef(null);
+  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [selected?.id]);
+  useRevealSelected(listRef, '.sheet-item.selected', null, selected?.id);
+
+  const dr = selected ? derivedByRound.get(selected.id) : null;
+  const dirty = selected ? dirtyFor('rounds', selected.id) : new Set();
+  const set = patch => onEdit('rounds', selected.id, patch);
+
+  return <div className="other-sheet">
+    <div className="section-head">
+      <h2>Rounds</h2>
+      <span className="head-count mono">{count(rounds.length, 'round')}</span>
+      {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd('rounds')}>Add round</Button>}
+    </div>
+    <SplitPane className="sheet-body" name="Rounds list and editor" storageKey="sheet.rounds" mobileStack mobileDefaultSize={96} defaultSize={240} minStart={150} minEnd={360}>
+      <div className="sheet-list" ref={listRef}>
+        {rounds.map(rnd => <button key={rnd.id} type="button" className={`sheet-item ${rnd.id === selected?.id ? 'selected' : ''}`} onClick={() => onSelect('rounds', rnd.id)}>
+          <span className="sheet-item-head"><strong className="mono">{rnd.id} · {rnd.process_id} / Round {rnd.round_num}</strong><RowMarks trace={trace} uid={rnd.id}/></span>
+          <span className="sheet-item-body">{deal.choices?.finality_labels?.[rnd.finality] || rnd.finality} · {rnd.how_opened_note || ''}</span>
+        </button>)}
+        {!rounds.length && <Empty>No numbered rounds in this deal.</Empty>}
+      </div>
+      <div className="sheet-editor" ref={editorRef}>
+        {selected ? <>
+          <div className="editor-head"><h3><span className="mono">{selected.id}</span> · {selected.process_id} / Round {selected.round_num}</h3></div>
+          <RecordActions editable={editable} canUp={index > 0} canDown={index < rounds.length - 1}
+            onUp={() => onMove('rounds', selected.id, -1)} onDown={() => onMove('rounds', selected.id, 1)}
+            onDelete={() => onDelete('rounds', selected.id)}/>
+          {dr && <div className="derived-strip">
+            <span className="derived-strip-tag mono">Derived</span>
+            <dl className="derived-strip-grid">
+              <div><dt>Opened</dt><dd className="mono">{dr.opened || '—'}</dd></div>
+              <div><dt>Live at open</dt><dd className="mono">{formatRange(dr.live_open_lo, dr.live_open_hi)}</dd></div>
+              <div><dt>Bids received</dt><dd className="mono">{dr.bids_received || '—'}</dd></div>
+              <div><dt>Deadline outcome</dt><dd className="mono">{dr.deadline_outcome || '—'}</dd></div>
+            </dl>
+          </div>}
+          <div className="field-grid">
+            <div className={`field-cell ${dirty.has('process_id') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Process', dirty.has('process_id'))}>
+                <Select value={text(selected.process_id)} disabled={!editable} onChange={(_, d) => set({ process_id: d.value })}>
+                  {processes.map(p => <option key={p.id} value={p.id}>{p.id} (Process {p.process_num})</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className={`field-cell ${dirty.has('round_num') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Round number', dirty.has('round_num'))}>
+                <NumberInput integer value={selected.round_num} disabled={!editable} onCommit={val => set({ round_num: val })}/>
+              </Field>
+            </div>
+            <div className={`field-cell ${dirty.has('opening_trigger') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Opening trigger', dirty.has('opening_trigger'))}>
+                <Select value={text(selected.opening_trigger)} disabled={!editable} onChange={(_, d) => set({ opening_trigger: d.value })}>
+                  {(deal.choices?.opening_trigger || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className={`field-cell ${dirty.has('finality') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Finality', dirty.has('finality'))}>
+                <Select value={text(selected.finality)} disabled={!editable} onChange={(_, d) => set({ finality: d.value })}>
+                  {(deal.choices?.finality || []).map(opt => <option key={opt} value={opt}>{deal.choices?.finality_labels?.[opt] || opt}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="field-cell span-all"><Field label="How opened note"><Textarea value={text(selected.how_opened_note)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ how_opened_note: d.value })}/></Field></div>
+            <div className="field-cell span-all"><Field label="How ended note"><Textarea value={text(selected.how_ended_note)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ how_ended_note: d.value })}/></Field></div>
+            <div className="field-cell span-all"><Field label="Reported admitted note (optional)"><Input value={text(selected.reported_admitted_note)} disabled={!editable} onChange={(_, d) => set({ reported_admitted_note: d.value || null })}/></Field></div>
+          </div>
+          {trace && <Comments key={`rounds:${selected.id}`} trace={trace} target={{ kind: 'row', sheet: 'rounds', uid: selected.id }}/>}
+        </> : <Empty>Select a round or add one.</Empty>}
+      </div>
+    </SplitPane>
+  </div>;
+}
+
+export function QuestionsTab({ deal, selectedId, onSelect, onAdd, onMove, onDelete, onEdit, editable, onJumpEvent, dirtyFor, trace }) {
+  const questions = deal.doc?.questions || [];
+  const eventsById = useMemo(() => new Map((deal.doc?.events || []).map(ev => [ev.id, ev])), [deal.doc?.events]);
+  const selected = questions.find(q => q.id === selectedId) || questions[0] || null;
+  const index = questions.findIndex(q => q.id === selected?.id);
+  const editorRef = useRef(null), listRef = useRef(null);
+  useEffect(() => { if (editorRef.current) editorRef.current.scrollTop = 0; }, [selected?.id]);
+  useRevealSelected(listRef, '.sheet-item.selected', null, selected?.id);
+
+  const dirty = selected ? dirtyFor('questions', selected.id) : new Set();
+  const set = patch => onEdit('questions', selected.id, patch);
+
+  return <div className="other-sheet">
+    <div className="section-head">
+      <h2>Questions</h2>
+      <span className="head-count mono">{count(questions.length, 'question')}</span>
+      {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={() => onAdd('questions')}>Add question</Button>}
+    </div>
+    <SplitPane className="sheet-body" name="Questions list and editor" storageKey="sheet.questions" mobileStack mobileDefaultSize={96} defaultSize={240} minStart={150} minEnd={360}>
+      <div className="sheet-list" ref={listRef}>
+        {questions.map(q => <button key={q.id} type="button" className={`sheet-item ${q.id === selected?.id ? 'selected' : ''}`} onClick={() => onSelect('questions', q.id)}>
+          <span className="sheet-item-head"><strong className="mono">{q.id} · {q.kind || 'substantive'}</strong><RowMarks trace={trace} uid={q.id}/></span>
+          <span className="sheet-item-body" title={text(q.question)}>{text(q.question)}</span>
+        </button>)}
+        {!questions.length && <Empty>No open questions recorded.</Empty>}
+      </div>
+      <div className="sheet-editor" ref={editorRef}>
+        {selected ? <>
+          <div className="editor-head"><h3><span className="mono">{selected.id}</span> · {selected.kind || 'question'}</h3></div>
+          <RecordActions editable={editable} canUp={index > 0} canDown={index < questions.length - 1}
+            onUp={() => onMove('questions', selected.id, -1)} onDown={() => onMove('questions', selected.id, 1)}
+            onDelete={() => onDelete('questions', selected.id)}/>
+          <div className="field-grid">
+            <div className={`field-cell ${dirty.has('kind') ? 'is-dirty' : ''}`}>
+              <Field label={fieldLabel('Kind', dirty.has('kind'))}>
+                <Select value={text(selected.kind)} disabled={!editable} onChange={(_, d) => set({ kind: d.value })}>
+                  {(deal.choices?.question_kind || ['substantive', 'process']).map(k => <option key={k} value={k}>{k}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="field-cell"><Field label="Pages (comma-separated)"><CsvInput value={selected.pages} disabled={!editable} mono onCommit={val => set({ pages: val })}/></Field></div>
+            <div className="field-cell"><Field label="Event IDs (comma-separated)"><CsvInput value={selected.event_ids} disabled={!editable} mono placeholder="e1, e2" onCommit={val => set({ event_ids: val })}/></Field></div>
+            <div className="field-cell"><Field label="Omitted source ref"><Input value={text(selected.omitted_source_ref)} disabled={!editable} onChange={(_, d) => set({ omitted_source_ref: d.value || null })}/></Field></div>
+            <div className="field-cell span-all"><Field label="Question"><Textarea value={text(selected.question)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ question: d.value })}/></Field></div>
+            <div className="field-cell span-all"><Field label="Recommended answer"><Textarea value={text(selected.recommended_answer)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ recommended_answer: d.value })}/></Field></div>
+            <div className="field-cell span-all"><Field label="Rationale"><Textarea value={text(selected.rationale)} disabled={!editable} resize="none" className="resizable-textarea" rows={3} onChange={(_, d) => set({ rationale: d.value })}/></Field></div>
+            <div className="field-cell span-all"><Field label="Impact"><Textarea value={text(selected.impact)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, d) => set({ impact: d.value })}/></Field></div>
+          </div>
+          {Array.isArray(selected.event_ids) && selected.event_ids.length > 0 && <div className="reference-links">
+            <span className="reference-label">Referenced events</span>
+            {selected.event_ids.map(eid => {
+              const ev = eventsById.get(eid);
+              return <Button key={eid} appearance="subtle" className="link-button" onClick={() => onJumpEvent(eid)}>
+                <span className="mono">{eid}</span>{ev ? ` · ${deal.choices?.event_type_labels?.[ev.event_type] || ev.event_type}` : ''}
+              </Button>;
+            })}
+          </div>}
+          {trace && <Comments key={`questions:${selected.id}`} trace={trace} target={{ kind: 'row', sheet: 'questions', uid: selected.id }}/>}
+        </> : <Empty>Select a question or add one.</Empty>}
+      </div>
+    </SplitPane>
+  </div>;
+}
+
+export function DealTab({ deal, editable, onEditDeal, onEditProcess, onAddProcess, onDeleteProcess, dirtyDeal, dirtyFor, trace }) {
+  const d = deal.doc?.deal || {};
+  const derivedDeal = deal.derived?.deal || null;
+  const processes = deal.doc?.processes || [];
+  const derivedProcs = useMemo(() => new Map((deal.derived?.processes || []).map(p => [p.process_id, p])), [deal.derived?.processes]);
+  const bidders = (deal.doc?.parties || []).filter(p => p.role === 'bidder');
+  const setD = patch => onEditDeal(patch);
+  const authors = trace?.authors?.deal || {};
+
+  return <div className="deal-tab paper-column">
+    <div className="section-head">
+      <h2>Deal &amp; processes</h2>
+      <span className="head-count mono">{deal.schema_version || 'ledger-json-v1'}</span>
+    </div>
+    {derivedDeal && <div className="derived-strip">
+      <span className="derived-strip-tag mono">Derived</span>
+      <dl className="derived-strip-grid">
+        <div><dt>Initiation</dt><dd className="mono">{derivedDeal.initiation_excel || derivedDeal.initiation || '—'}</dd></div>
+        <div><dt>Auction screen</dt><dd className="mono">{derivedDeal.auction_screen || '—'}</dd></div>
+        <div><dt>Whole bids</dt><dd className="mono">{derivedDeal.whole_bid_count ?? 0} ({derivedDeal.formal_bid_count_t1 ?? 0} T1)</dd></div>
+        <div><dt>Est. sample</dt><dd className="mono">{derivedDeal.estimation_sample ? 'Yes' : 'No'}</dd></div>
+        {derivedDeal.target_financial_advisers && <div><dt>Fin. advisers</dt><dd>{derivedDeal.target_financial_advisers}</dd></div>}
+        {derivedDeal.target_legal_advisers && <div><dt>Legal advisers</dt><dd>{derivedDeal.target_legal_advisers}</dd></div>}
+      </dl>
+    </div>}
+    <div className="field-grid">
+      <div className={`field-cell ${dirtyDeal.has('target_name') ? 'is-dirty' : ''}`}>
+        <Field label={fieldLabel('Target name', dirtyDeal.has('target_name'))}><Input value={text(d.target_name)} disabled={!editable} onChange={(_, v) => setD({ target_name: v.value })}/></Field>
+        <FieldAuthor author={authors.target_name} field="Target name" onOpenRevision={trace?.onOpenRevision}/>
+      </div>
+      <div className="field-cell">
+        <Field label={fieldLabel('Target short name', dirtyDeal.has('target_short_name'))}><Input value={text(d.target_short_name)} disabled={!editable} placeholder="Target" onChange={(_, v) => setD({ target_short_name: v.value || null })}/></Field>
+      </div>
+      <div className={`field-cell ${dirtyDeal.has('acquirer_id') ? 'is-dirty' : ''}`}>
+        <Field label={fieldLabel('Acquirer', dirtyDeal.has('acquirer_id'))}>
+          <Select value={text(d.acquirer_id)} disabled={!editable} onChange={(_, v) => setD({ acquirer_id: v.value || null })}>
+            <option value="">None (no signed merger)</option>
+            {bidders.map(p => <option key={p.id} value={p.id}>{p.id} — {p.name}</option>)}
+          </Select>
+        </Field>
+      </div>
+      <div className="field-cell">
+        <Field label="Acquirer type note"><Input value={text(d.acquirer_type_note)} disabled={!editable} onChange={(_, v) => setD({ acquirer_type_note: v.value || null })}/></Field>
+      </div>
+      <div className="field-cell span-all">
+        <Field label={fieldLabel('Agreed consideration', dirtyDeal.has('agreed_consideration'))}><Input value={text(d.agreed_consideration)} disabled={!editable} onChange={(_, v) => setD({ agreed_consideration: v.value })}/></Field>
+      </div>
+      <div className="field-cell"><Field label="Agreed upfront price"><NumberInput value={d.agreed_upfront_price} disabled={!editable} onCommit={val => setD({ agreed_upfront_price: val })}/></Field></div>
+      <div className="field-cell"><Field label="Agreed stock %"><NumberInput value={d.agreed_stock_pct} disabled={!editable} onCommit={val => setD({ agreed_stock_pct: val })}/></Field></div>
+      <div className="field-cell"><Field label="Agreed CVR max"><NumberInput value={d.agreed_cvr_max} disabled={!editable} onCommit={val => setD({ agreed_cvr_max: val })}/></Field></div>
+      <div className="field-cell"><Field label="Signed date"><Input input={{ className: 'mono' }} value={text(d.signed_date)} disabled={!editable} placeholder="YYYY-MM-DD" onChange={(_, v) => setD({ signed_date: v.value || null })}/></Field></div>
+      <div className="field-cell"><Field label="Announced date"><Input input={{ className: 'mono' }} value={text(d.announced_date)} disabled={!editable} placeholder="YYYY-MM-DD" onChange={(_, v) => setD({ announced_date: v.value || null })}/></Field></div>
+      <div className="field-cell"><Field label="Filing type"><Input input={{ className: 'mono' }} value={text(d.filing_type)} disabled={!editable} onChange={(_, v) => setD({ filing_type: v.value })}/></Field></div>
+      <div className="field-cell"><Field label="Filing date"><Input input={{ className: 'mono' }} value={text(d.filing_date)} disabled={!editable} placeholder="YYYY-MM-DD" onChange={(_, v) => setD({ filing_date: v.value })}/></Field></div>
+      <div className="field-cell"><Field label="Background pages"><Input input={{ className: 'mono' }} value={text(d.background_pages)} disabled={!editable} onChange={(_, v) => setD({ background_pages: v.value })}/></Field></div>
+      <div className="field-cell"><Field label="Currency (omit when USD)"><Input input={{ className: 'mono' }} value={text(d.currency)} disabled={!editable} placeholder="USD" onChange={(_, v) => setD({ currency: v.value || null })}/></Field></div>
+      <div className="field-cell">
+        <Field label="Price unit (omit when per_share)">
+          <Select value={text(d.price_unit)} disabled={!editable} onChange={(_, v) => setD({ price_unit: v.value || null })}>
+            <option value="">Default (per_share)</option>
+            {(deal.choices?.price_unit || []).map(u => <option key={u} value={u}>{u}</option>)}
+          </Select>
+        </Field>
+      </div>
+      <div className="field-cell span-all"><Field label="Price unit note"><Input value={text(d.price_unit_note)} disabled={!editable} onChange={(_, v) => setD({ price_unit_note: v.value || null })}/></Field></div>
+      <div className="field-cell span-all"><Field label="Earlier approaches"><Textarea value={text(d.earlier_approaches)} disabled={!editable} resize="none" className="resizable-textarea" rows={2} onChange={(_, v) => setD({ earlier_approaches: v.value || null })}/></Field></div>
+      <div className="field-cell span-all"><Field label="Non-whole scope note"><Input value={text(d.non_whole_scope_note)} disabled={!editable} onChange={(_, v) => setD({ non_whole_scope_note: v.value || null })}/></Field></div>
+      <div className="field-cell span-all"><Field label="Account (4–6 sentence summary)"><Textarea value={text(d.account)} disabled={!editable} resize="none" className="resizable-textarea" rows={4} onChange={(_, v) => setD({ account: v.value })}/></Field></div>
+    </div>
+
+    <div className="section-head processes-head">
+      <h3>Sale processes</h3>
+      <span className="head-count mono">{count(processes.length, 'process')}</span>
+      {editable && <Button appearance="secondary" icon={<PlusIcon size={16}/>} onClick={onAddProcess}>Add process</Button>}
+    </div>
+    {processes.map(proc => {
+      const dp = derivedProcs.get(proc.id);
+      const pDirty = dirtyFor('processes', proc.id);
+      const setP = patch => onEditProcess('processes', proc.id, patch);
+      return <article key={proc.id} className="process-card">
+        <div className="process-card-head">
+          <strong className="mono">{proc.id} · Process {proc.process_num}</strong>
+          {dp && <span className="mono tone-muted">{dp.initiation_excel || dp.initiation || ''} · {dp.auction_screen || ''}</span>}
+          {editable && processes.length > 1 && <Button appearance="subtle" className="danger" icon={<TrashIcon size={14}/>} onClick={() => onDeleteProcess('processes', proc.id)}>Delete</Button>}
+        </div>
+        <div className="field-grid compact-grid">
+          <div className={`field-cell ${pDirty.has('process_num') ? 'is-dirty' : ''}`}>
+            <Field label="process_num"><NumberInput integer value={proc.process_num} disabled={!editable} onCommit={val => setP({ process_num: val, ...hiddenFieldClears(proc, processFieldGroups(val)) })}/></Field>
+          </div>
+          {shownFields(processFieldGroups(proc.process_num)).has('restart_basis') && <>
+            <div className="field-cell">
+              <Field label="restart_basis">
+                <Select value={text(proc.restart_basis)} disabled={!editable} onChange={(_, v) => setP({ restart_basis: v.value || null })}>
+                  <option value="">Select…</option>
+                  {(deal.choices?.restart_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="field-cell">
+              <Field label="last_acquirer_contact_date"><Input input={{ className: 'mono' }} value={text(proc.last_acquirer_contact_date)} disabled={!editable} placeholder="YYYY-MM-DD" onChange={(_, v) => setP({ last_acquirer_contact_date: v.value || null })}/></Field>
+            </div>
+          </>}
+          <div className="field-cell span-all">
+            <Field label="initiation_note"><Input value={text(proc.initiation_note)} disabled={!editable} onChange={(_, v) => setP({ initiation_note: v.value || null })}/></Field>
+          </div>
+        </div>
+        {trace && <Comments key={`processes:${proc.id}`} trace={trace} target={{ kind: 'row', sheet: 'processes', uid: proc.id }} heading={`Comments (${proc.id})`}/>}
+      </article>;
+    })}
   </div>;
 }

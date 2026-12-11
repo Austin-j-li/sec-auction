@@ -5,10 +5,19 @@ import { displayName, shortTime } from './trace';
 // Active engines, efforts, defaults and fast_mode come from the server (GET /api/account -> models.py).
 
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-export const DEFAULT_EFFORT = 'high';
+export const DEFAULT_EFFORT = 'xhigh';
 const ACCOUNT_NAMES = { claude: 'Claude', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
-export const GROUP_LABELS = { claude: 'Claude', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
-export const DEFAULT_ENGINE = { id: 'opus55', label: 'Opus 5.5', account: 'claude', group: 'claude', legacy: false, fast_mode: null, efforts: EFFORTS, default_effort: DEFAULT_EFFORT };
+export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
+export const DEFAULT_ENGINE = {
+  id: 'neon4',
+  label: 'Gemini 4 Neon',
+  account: 'antigravity',
+  group: 'antigravity',
+  legacy: false,
+  fast_mode: null,
+  efforts: ['low', 'medium', 'high', 'xhigh'],
+  default_effort: DEFAULT_EFFORT,
+};
 export const DEFAULT_TIMEOUT = 90;
 export const TIMEOUT_RANGE = [10, 360];
 export const ACTIVE_STATES = new Set(['queued', 'preparing', 'running', 'checking', 'importing']);
@@ -25,14 +34,14 @@ export const STATE_TONES = { completed: 'success', failed: 'error', timed_out: '
 // The engines the signed-in person may choose, from GET /api/account (sourced from _dev/tools/models.py).
 export function accountEngines(account) {
   const list = Array.isArray(account?.engines) && account.engines.length ? account.engines
-    : [{ ...DEFAULT_ENGINE, connected: Boolean(account?.claude?.connected) }];
+    : [{ ...DEFAULT_ENGINE, connected: Boolean(account?.antigravity?.connected) }];
   return list.map(engine => {
     const efforts = (engine.efforts?.length ? engine.efforts : EFFORTS).filter(effort => effort !== 'ultra');
     const fallback = efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : efforts[0];
     return {
       ...engine,
       label: engine.label || engine.id,
-      group: engine.group || engine.account || 'claude',
+      group: engine.group || engine.account || 'antigravity',
       legacy: Boolean(engine.legacy),
       fast_mode: engine.fast_mode || null,
       efforts,
@@ -41,12 +50,13 @@ export function accountEngines(account) {
     };
   });
 }
+
 // Preselect the server's default engine when usable, else the first connected engine; preserve an explicit selection.
 export function pickEngine(engines, current = null, defaultId = DEFAULT_ENGINE.id) {
   const usable = (engines || []).filter(engine => engine.connected);
   return usable.find(engine => engine.id === current) || usable.find(engine => engine.id === defaultId) || usable[0] || null;
 }
-// Keep the chosen effort when the new engine offers it, else use the engine's default.
+
 export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort || DEFAULT_EFFORT;
 export const accountLabel = account => ACCOUNT_NAMES[account] || text(account);
 export const connectHint = engine => `connect your ${accountLabel(engine?.account)} account in Settings`;
@@ -54,12 +64,10 @@ export const connectHint = engine => `connect your ${accountLabel(engine?.accoun
 export const isActive = job => ACTIVE_STATES.has(job?.state);
 export const stateTone = state => ACTIVE_STATES.has(state) ? 'warning' : STATE_TONES[state] || 'muted';
 
-// Which plan a run used: "Claude plan", "ChatGPT plan", or "Google AI plan".
-export const planName = account => account === 'chatgpt' ? 'ChatGPT plan' : account === 'antigravity' ? 'Google AI plan' : 'Claude plan';
-export const jobEngineLabel = job => `${text(job?.params?.engine_label) || 'Opus 5.5'}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
+export const planName = account => account === 'chatgpt' ? 'ChatGPT plan' : account === 'claude' ? 'Claude plan' : 'Google AI plan';
+export const jobEngineLabel = job => `${text(job?.params?.engine_label) || DEFAULT_ENGINE.label}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
 export const jobInstructionLabel = job => text(job?.params?.instruction?.label) || 'instruction not recorded';
 
-// The failed or cancelled outcome of a run, in words. Null for a run that has not failed.
 export function failureText(job) {
   const reason = job?.failure_reason || (job?.state === 'timed_out' ? 'timed_out' : job?.state === 'cancelled' ? 'cancelled' : null);
   if (!reason) return job?.state === 'failed' ? 'Failed' : null;
@@ -74,14 +82,13 @@ export function failureText(job) {
     case 'login_expired': return `${name}’s ${accountLabel(account || 'chatgpt')} login has expired; reconnect in Settings`;
     case 'timeout':
     case 'timed_out': return 'Ran past the time limit';
-    case 'not_connected': return `No ${accountLabel(account || 'claude')} account connected`;
+    case 'not_connected': return `No ${accountLabel(account || 'antigravity')} account connected`;
     case 'cancelled': return `Cancelled by ${displayName(job.cancelled_by || job.actor)}`;
     case 'worker_restart': return 'Interrupted by a server restart';
     default: return `Failed (${reason})`;
   }
 }
 
-// "45 s", "12 min 05 s", "1 h 02 min".
 export function formatElapsed(seconds) {
   if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '';
   const total = Math.floor(seconds), h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
@@ -92,7 +99,7 @@ export function formatElapsed(seconds) {
 }
 
 const time = value => { const t = Date.parse(value); return Number.isNaN(t) ? null : t; };
-// Seconds a job has run: ticking from its start while active, else the recorded or measured duration.
+
 export function jobElapsed(job, now = Date.now()) {
   const start = time(job?.started_at);
   if (isActive(job)) return start == null ? null : Math.max(0, (now - start) / 1000);
@@ -101,7 +108,6 @@ export function jobElapsed(job, now = Date.now()) {
   return start == null || end == null ? null : Math.max(0, (end - start) / 1000);
 }
 
-// Header badge for a deal's active runs: "Extracting · 2 min 30 s", "Queued", or "2 extractions running".
 export function activeRunLabel(jobs, now = Date.now()) {
   const active = (jobs || []).filter(isActive);
   if (active.length === 0) return '';
@@ -112,7 +118,6 @@ export function activeRunLabel(jobs, now = Date.now()) {
   return elapsed ? `Extracting · ${elapsed}` : 'Extracting';
 }
 
-// "1.2 M tokens · $3.40" from a runner usage record ({tokens: {...}, cost_usd}); '' when absent.
 export function usageText(usage) {
   if (!usage || typeof usage !== 'object') return '';
   const raw = usage.tokens || {};
@@ -125,13 +130,11 @@ export function usageText(usage) {
   return parts.join(' · ');
 }
 
-// Utilization arrives as a fraction (0.1) or a percentage (10); show a whole percentage.
 function percent(value) {
   if (!Number.isFinite(value)) return null;
   return `${Math.round(value <= 1 ? value * 100 : value)}%`;
 }
-// "5-hour: 10% · weekly: 29% · as of 23 Sep 14:05". Accepts the account's normalised record
-// ({at, five_hour: {utilization}, seven_day: {…}}) or a raw rate_limit_info ({unifiedWindows: {…}}).
+
 export function planUsageText(plan, at) {
   if (!plan || typeof plan !== 'object') return '';
   const windows = plan.unifiedWindows || plan;
@@ -144,13 +147,11 @@ export function planUsageText(plan, at) {
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-// "23 Sep 2027": a date far enough away that the year matters.
 export function dateWithYear(value) {
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? text(value) : `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-// "Opus 5.5 · high · v1.2 · on Austin’s Claude plan"
 export function runSummary(effort, user, engine = DEFAULT_ENGINE, instructionLabel = '') {
   return [engine.label, effort, instructionLabel || 'default instruction', `on ${displayName(user)}’s ${planName(engine.account)}`].join(' · ');
 }
@@ -160,16 +161,16 @@ export function validTimeout(value) {
   return Number.isInteger(n) && n >= TIMEOUT_RANGE[0] && n <= TIMEOUT_RANGE[1];
 }
 
-// Versions produced by a cockpit run carry who started them and when; catalog versions do not.
 export const isImported = version => Boolean(version?.imported ?? version?.started_at);
 
-// The version dropdown: the working copy first, then originals newest first by started_at, catalog versions last
-// (in catalog order). Hidden versions are left out unless asked for, or unless one is the version on screen.
 export function orderVersions(versions, { baseId = null, showHidden = false, selected = null } = {}) {
-  // When the server marks the base (is_base), trust it for every version; otherwise match the workspace base id.
   const reported = (versions || []).some(version => version?.is_base != null);
-  const list = (versions || []).map((version, index) => ({ ...version, index, hidden: Boolean(version.hidden),
-    is_base: version.kind !== 'working' && (reported ? Boolean(version.is_base) : Boolean(baseId) && version.id === baseId) }));
+  const list = (versions || []).map((version, index) => ({
+    ...version,
+    index,
+    hidden: Boolean(version.hidden),
+    is_base: version.kind !== 'working' && (reported ? Boolean(version.is_base) : Boolean(baseId) && version.id === baseId),
+  }));
   const working = list.filter(version => version.kind === 'working' || version.id === 'working');
   const originals = list.filter(version => !working.includes(version) && (showHidden || !version.hidden || version.id === selected));
   originals.sort((a, b) => {
@@ -190,19 +191,25 @@ export function versionOptionLabel(version) {
   return `${label}${instruction}${checker ? ` · ${checker}` : ''}${version.hidden ? ' · hidden' : ''}${version.is_base ? ' · base' : ''}`;
 }
 
-// A version's import check is fixed when imported; the live check uses the current checker.
-export const checkerLabel = checker => checker?.checker_version ? `checker ${checker.checker_version}` : '';
+export const checkerLabel = checker => [checker?.schema_version, checker?.derive_version].filter(Boolean).join(' · ');
+
 export function liveCheckText(check) {
-  const prefix = check?.source === 'import' ? 'Import check' : 'Live check';
-  return `${prefix}: ${checkerLabel(check) || 'checker version unknown'}`;
-}
-// "At import: checker 1.6, 1 error, 16 warnings", or "At import: not recorded".
-export function importCheckText(checker) {
-  if (!checker) return 'At import: not recorded';
-  return `At import: ${[checkerLabel(checker) || 'checker version not recorded', count(checker.errors ?? 0, 'error'), count(checker.warnings ?? 0, 'warning')].join(', ')}`;
+  const prefix = check?.source === 'import' ? 'Import check' : check?.source === 'quick' ? 'Quick check' : 'Live check';
+  return `${prefix}: ${checkerLabel(check) || 'schema version unknown'}`;
 }
 
-// The Extract dialog's one line when the run's instruction differs from the working copy's.
+export function importCheckText(checker) {
+  if (!checker) return 'At import: not recorded';
+  const parts = [
+    checkerLabel(checker) || 'schema version not recorded',
+    count(checker.errors ?? 0, 'error'),
+    count(checker.warnings ?? 0, 'warning'),
+    checker.block_flags ? count(checker.block_flags, 'hard block') : '',
+    checker.repaired ? 'auto-repaired' : '',
+  ].filter(Boolean);
+  return `At import: ${parts.join(', ')}`;
+}
+
 export function extractNotice(workspace, instruction) {
   if (!workspace || !instruction) return '';
   const known = workspace.base_instruction_sha256 && instruction.sha256;
@@ -212,7 +219,6 @@ export function extractNotice(workspace, instruction) {
   return `The working copy${revision} is under ${under}. This run becomes a separate version and is not merged into it; using it as the base replaces the working copy.`;
 }
 
-// The rebase dialog's list of what stops applying, from GET /api/deal/<slug>/rebase?to=<id>.
 export function rebaseLines(preview) {
   if (!preview?.stops_applying) return [];
   const { revisions, edits, row_marks: marks, row_threads: threads } = preview.stops_applying;
@@ -220,10 +226,11 @@ export function rebaseLines(preview) {
   const revision = current.revision ?? 0;
   const agree = (n, one, many) => n === 1 ? one : many;
   const lines = [];
-  lines.push(revisions ? `${count(revisions, 'revision')} saved on the current base (${count(edits || 0, 'edit')} to its rows) ${agree(revisions, 'stops', 'stop')} applying. ${agree(revisions, 'It stays', 'They stay')} in History; restoring revision ${revision}, not revision 0, brings ${agree(revisions, 'it', 'them')} back.`
+  lines.push(revisions
+    ? `${count(revisions, 'revision')} saved on the current base (${count(edits || 0, 'edit')} to its records) ${agree(revisions, 'stops', 'stop')} applying. ${agree(revisions, 'It stays', 'They stay')} in History; restoring revision ${revision}, not revision 0, brings ${agree(revisions, 'it', 'them')} back.`
     : 'No revisions have been saved on the current base.');
-  if (marks?.total) lines.push(`${count(marks.total, 'row mark')} ${agree(marks.total, 'stops', 'stop')} applying (${[marks.reviewed && `${marks.reviewed} reviewed`, marks.needs_decision && `${marks.needs_decision} needs decision`, marks.unreviewed && `${marks.unreviewed} unreviewed`].filter(Boolean).join(', ')}).`);
-  if (threads?.total) lines.push(`${count(threads.total, 'row thread')} (${threads.open} open) ${agree(threads.total, 'stays', 'stay')} with the old rows and ${agree(threads.total, 'reads', 'read')} “on an earlier base (revision ${revision})”.`);
+  if (marks?.total) lines.push(`${count(marks.total, 'record mark')} ${agree(marks.total, 'stops', 'stop')} applying (${[marks.reviewed && `${marks.reviewed} reviewed`, marks.needs_decision && `${marks.needs_decision} needs decision`, marks.unreviewed && `${marks.unreviewed} unreviewed`].filter(Boolean).join(', ')}).`);
+  if (threads?.total) lines.push(`${count(threads.total, 'record thread')} (${threads.open} open) ${agree(threads.total, 'stays', 'stay')} with the old records and ${agree(threads.total, 'reads', 'read')} “on an earlier base (revision ${revision})”.`);
   if (preview.deal_review?.actor && preview.deal_review.status !== 'unreviewed') lines.push(`The deal’s review status stays, marked as edited since revision ${preview.deal_review.revision}.`);
   return lines;
 }

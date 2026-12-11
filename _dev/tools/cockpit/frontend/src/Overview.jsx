@@ -1,21 +1,27 @@
 import React, { useState } from 'react';
 import { Button, Checkbox, Input, Select } from '@fluentui/react-components';
-import { EyeIcon, PlusIcon, WarningCircleIcon } from '@phosphor-icons/react';
+import { EyeIcon, PlusIcon, WarningCircleIcon, WarningIcon } from '@phosphor-icons/react';
 import { count } from './api';
 import { REVIEW_STATUSES, hiddenLine, listedDeals, reviewByline, reviewText } from './deals';
 import { Empty } from './ui';
 import { displayName, tallyText } from './trace';
 import { liveCheckText } from './runs';
 
-function CheckLine({ check }) {
-  if (!check) return null;
-  if (check.status === 'unreadable') return <small className="mono tone-error">Unreadable</small>;
-  const errors = check.errors ?? 0, warnings = check.warnings ?? 0;
-  return <small className="mono" title={liveCheckText(check)}>
+function CheckLine({ check, blocked }) {
+  if (!check && !blocked) return null;
+  if (check?.status === 'unreadable') return <small className="mono tone-error">Unreadable</small>;
+  const errors = check?.errors ?? 0;
+  const warnings = check?.warnings ?? 0;
+  const blocks = check?.block_flags ?? 0;
+  const highs = check?.high_flags ?? 0;
+  const isBlocked = Boolean(blocked) || blocks > 0 || Boolean(check?.derive_error);
+  return <small className="mono overview-badges" title={check ? liveCheckText(check) : undefined}>
+    {isBlocked && <span className="status-badge badge-block"><WarningCircleIcon size={12} aria-hidden="true"/> Blocked{blocks > 0 ? ` (${blocks})` : ''}</span>}
     {errors > 0
-      ? <span className="tone-error"><WarningCircleIcon size={12} aria-hidden="true"/> {count(errors, 'error')}</span>
-      : count(errors, 'error')}
+      ? <span className="status-badge badge-error"><WarningCircleIcon size={12} aria-hidden="true"/> {count(errors, 'error')}</span>
+      : <span>{count(errors, 'error')}</span>}
     {' · '}{count(warnings, 'warning')}
+    {highs > 0 && <span className="status-badge badge-high"><WarningIcon size={12} aria-hidden="true"/> {count(highs, 'high flag')}</span>}
   </small>;
 }
 
@@ -29,7 +35,6 @@ function UnseenLine({ unseen }) {
   return <small className="unseen-line">{parts.join('; ')} since you last looked</small>;
 }
 
-// onUnhide(slug) is given to people who may unhide; it resolves when the list has been reloaded.
 export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   const [showHidden, setShowHidden] = useState(false);
   const [query, setQuery] = useState('');
@@ -43,6 +48,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
       if (!hay.includes(needle)) return false;
     }
     if (statusFilter === 'pending') return Boolean(item.pending);
+    if (statusFilter === 'blocked') return Boolean(item.blocked) || (item.check?.block_flags ?? 0) > 0;
     if (statusFilter === 'errors') return (item.check?.errors ?? 0) > 0 || item.check?.status === 'unreadable';
     if (statusFilter !== 'all') {
       const st = item.deal_review?.status || item.review_status || 'unreviewed';
@@ -51,8 +57,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
     return true;
   });
   const filtering = Boolean(needle) || statusFilter !== 'all';
-  // Plain left-click and keyboard go through the in-app navigation (unsaved-edit guard);
-  // modified clicks and middle-click keep the link's native behaviour.
+
   function onLinkClick(event, slug) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) { event.stopPropagation(); return; }
     event.preventDefault();
@@ -63,7 +68,6 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
     if (event.target !== event.currentTarget) return;
     if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(slug); }
   }
-
   async function unhide(event, slug) {
     event.stopPropagation();
     setUnhiding(slug);
@@ -73,7 +77,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   return <>
     <div className="overview-title">
       <h1>Deal ledgers</h1>
-      <p><span className="mono">{filtering ? `${filtered.length} of ${count(visible, 'deal')}` : count(visible, 'deal')}</span> · open one to inspect the filing and edit its working copy</p>
+      <p><span className="mono">{filtering ? `${filtered.length} of ${count(visible, 'deal')}` : count(visible, 'deal')}</span> · open one to inspect the filing and edit its JSON working copy</p>
       {onAdd && <Button appearance="secondary" className="add-deal-button" icon={<PlusIcon size={16}/>} onClick={onAdd}>Add deal</Button>}
     </div>
     {rows.length > 0 && <div className="overview-filters" role="search">
@@ -81,8 +85,9 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
       <Select aria-label="Filter by status" value={statusFilter} onChange={(_, d) => setStatusFilter(d.value)}>
         <option value="all">All statuses</option>
         {REVIEW_STATUSES.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
+        <option value="blocked">Blocked</option>
+        <option value="errors">Has mechanical errors</option>
         <option value="pending">No extraction yet</option>
-        <option value="errors">Has checker errors</option>
       </Select>
       {filtering && <Button appearance="subtle" className="link-button" onClick={() => { setQuery(''); setStatusFilter('all'); }}>Clear</Button>}
     </div>}
@@ -94,9 +99,10 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
             <th>Filing</th>
             <th>Working copy</th>
             <th className="number">Events</th>
+            <th className="number">Parties</th>
             <th className="number">Rounds</th>
             <th className="number">Questions</th>
-            <th>Source evidence</th>
+            <th>Validation &amp; flags</th>
             <th>Review state</th>
           </tr>
         </thead>
@@ -119,11 +125,12 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
               <small className="mono">{item.pending ? '' : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
             </td>
             <td className="number mono">{item.rows ?? '—'}</td>
+            <td className="number mono">{item.parties ?? '—'}</td>
             <td className="number mono">{item.rounds ?? '—'}</td>
             <td className="number mono">{item.questions ?? '—'}</td>
             <td>
               <span className="mono">{item.quotes_total != null ? (item.quotes_located != null ? `${item.quotes_located} / ${item.quotes_total} quotes located` : count(item.quotes_total, 'quote')) : '—'}</span>
-              {item.check ? <CheckLine check={item.check}/> : (!item.pending && item.working_revision > 0 && <small className="mono">Open to check</small>)}
+              <CheckLine check={item.check} blocked={item.blocked}/>
             </td>
             <td>
               <span className={`status-text${item.deal_review?.edited_since && item.deal_review.status === 'reviewed' ? ' tone-warning' : ''}`}>{item.deal_review ? reviewText(item.deal_review) : item.review_status || 'unreviewed'}</span>
@@ -136,7 +143,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
     </div>
     {hiddenCount > 0 && <Checkbox className="hidden-toggle deal-hidden-toggle" label={`Show hidden (${hiddenCount})`} checked={showHidden} onChange={(_, data) => setShowHidden(Boolean(data.checked))}/>}
     {filtered.length > 0 && <p className="table-footnote">Quote location is a location aid, not validation.</p>}
-    {!deals.length && <Empty>No deal workbooks are available yet.</Empty>}
+    {!deals.length && <Empty>No deal ledgers are available yet.</Empty>}
     {deals.length > 0 && !rows.length && <Empty>Every deal is hidden.</Empty>}
     {rows.length > 0 && !filtered.length && <Empty>No deals match the current filter.</Empty>}
   </>;

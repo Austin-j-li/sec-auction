@@ -12,10 +12,7 @@ export async function json(path, options = {}) {
 
 const writeHeaders = session => ({ 'Content-Type': 'application/json', 'X-Cockpit-CSRF': session.csrf_token });
 const send = (path, session, payload) => json(path, { method: 'POST', headers: writeHeaders(session), body: JSON.stringify(payload) });
-// A server restart issues a new write token, so an open tab's first write is refused. The refused request changed
-// nothing: fetch the session once more and, for the same user, retry once with the new token (kept on the shared session).
-// The fresh token is compared with the one this request sent, not the session's current one, so every write refused
-// with the old token is retried, also when another write refused at the same time has already updated the session.
+
 async function post(path, session, payload) {
   const sent = session.csrf_token;
   try { return await send(path, session, payload); }
@@ -27,35 +24,24 @@ async function post(path, session, payload) {
     return send(path, session, payload);
   }
 }
+
 const dealPath = (slug, rest) => `/api/deal/${encodeURIComponent(slug)}/${rest}`;
 
 export function saveDeal(slug, session, payload) { return post(dealPath(slug, 'edit'), session, payload); }
-// One comment action (create, reply, edit, delete, resolve, reopen); the response is the deal's full thread list.
 export function commentAction(slug, session, action) { return post(dealPath(slug, 'comments'), session, action); }
-// The working copy's review status, set at the revision being viewed: {status, revision} -> {deal_review}.
 export function setDealReview(slug, session, status, revision) { return post(dealPath(slug, 'review'), session, { status, revision }); }
 export function markSeen(slug, session, activityId) { return post(dealPath(slug, 'seen'), session, { activity_id: activityId }); }
-// Leaving a deal: the request must survive navigation and page unload. Resolves (never rejects) when it lands.
 export function markSeenOnLeave(slug, session, activityId) {
   try { return fetch(dealPath(slug, 'seen'), { method: 'POST', keepalive: true, headers: writeHeaders(session), body: JSON.stringify({ activity_id: activityId }) }).catch(() => {}); }
   catch { return Promise.resolve(); }
 }
-// Phase 2. Claude account: {action: connect | code | cancel | token | disconnect, ...}; the response is GET /api/account.
 export function accountAction(session, action) { return post('/api/account/claude', session, action); }
-// Extraction jobs: {action: 'extract', engine, effort, timeout_minutes, instruction_id} or {action: 'cancel', job_id}; the response is the jobs list.
 export function jobAction(slug, session, action) { return post(dealPath(slug, 'jobs'), session, action); }
-// Imported versions: {action: 'hide' | 'unhide', version_id}.
 export function versionAction(slug, session, action) { return post(dealPath(slug, 'versions'), session, action); }
-// Phase 3. Add a deal: {action: 'lookup', url, seed_deal?} -> {lookup}; {action: 'add', lookup_id, document, slug, name} -> {slug}.
 export function dealsAction(session, action) { return post('/api/deals', session, action); }
-// Phase 5. Hide a deal for both users: {action: 'hide' | 'unhide'} -> {slug, hidden, hidden_by, hidden_at}.
 export function dealVisibility(slug, session, action) { return post(`/api/deals/${encodeURIComponent(slug)}/visibility`, session, { action }); }
-// Phase 4. ChatGPT account: {action: connect | cancel (job_id) | disconnect}; the response is GET /api/account.
 export function chatgptAction(session, action) { return post('/api/account/chatgpt', session, action); }
-// Antigravity account: {action: connect | code | cancel | disconnect, ...}; the response is GET /api/account.
 export function antigravityAction(session, action) { return post('/api/account/antigravity', session, action); }
-// Instruction versions: {action: 'draft', from} | {action: 'save', id, text, base_sha256} | {action: 'publish', id, name, note}
-// return the detail payload; {action: 'default', id} returns the list payload.
 export function instructionsAction(session, action) { return post('/api/instructions', session, action); }
 export function instructionPath(id, seq = null) { return `/api/instructions/${encodeURIComponent(id)}${seq != null ? `?seq=${encodeURIComponent(seq)}` : ''}`; }
 export function compareQuery(slug, from, to) { return `${dealPath(slug, 'compare')}?${new URLSearchParams({ from, to })}`; }
@@ -64,26 +50,15 @@ export function activityQuery({ actor = '', slug = '', kind = '', before = '', l
   return `/api/activity?${params}`;
 }
 
+export const SECTIONS = ['processes', 'rounds', 'parties', 'events', 'questions'];
 export const text = value => value == null ? '' : String(value);
-export const rowId = row => text(row?.id || row?.cells?.['#'] || row?.cells?.Q || row?.excel_row);
-// The id for a new Questions row: the first free R number when it copies a review item (R1, R2, …),
-// otherwise the first free Q number.
-export function nextQuestionId(rows, copied = null) {
-  const prefix = /^R\d+$/i.test(text(copied?.cells?.Q).trim()) ? 'R' : 'Q';
-  const used = new Set(rows.map(item => text(item.cells?.Q).trim().toUpperCase()));
-  let number = 1;
-  while (used.has(`${prefix}${number}`)) number++;
-  return `${prefix}${number}`;
-}
 export const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
-export const sheetRows = (deal, sheet) => sheet === 'Deal facts' ? deal.facts || [] : ({ 'Deal ledger': deal.ledger, Rounds: deal.rounds, Questions: deal.questions }[sheet]?.rows || []);
-export const sheetColumns = (deal, sheet) => sheet === 'Deal facts' ? ['Field', 'Value'] : ({ 'Deal ledger': deal.ledger, Rounds: deal.rounds, Questions: deal.questions }[sheet]?.columns || []);
-export const recordValues = (row, sheet) => sheet === 'Deal facts' ? { Field: text(row.field), Value: text(row.value) } : { ...row.cells };
+export const sectionItems = (deal, section) => (Array.isArray(deal?.doc?.[section]) ? deal.doc[section] : []);
 
-export function filingRanges(rows, blocks) {
+export function filingRanges(events, eventQuotes, blocks) {
   const ranges = new Map();
-  rows.forEach((row, rowIndex) => {
-    const quote = row.quote;
+  (events || []).forEach((ev, rowIndex) => {
+    const quote = eventQuotes?.[ev.id];
     if (!quote?.located || !quote.start || !quote.end) return;
     const begin = quote.start.block, end = quote.end.block;
     if (!Number.isInteger(begin) || !Number.isInteger(end) || begin < 0 || end >= blocks.length || begin > end) return;
@@ -118,6 +93,12 @@ export function segments(value, quoteRanges = [], search = '', allowedMatches = 
   const points = [...cuts].sort((a, b) => a - b);
   return points.slice(0, -1).map((from, i) => {
     const to = points[i + 1];
-    return { from, to, text: valueText.slice(from, to), rows: [...new Set(quoteRanges.filter(r => r.from <= from && r.to >= to).map(r => r.rowIndex))], search: matches.some(r => r.from <= from && r.to >= to) };
+    return {
+      from,
+      to,
+      text: valueText.slice(from, to),
+      rows: [...new Set(quoteRanges.filter(r => r.from <= from && r.to >= to).map(r => r.rowIndex))],
+      search: matches.some(r => r.from <= from && r.to >= to),
+    };
   }).filter(part => part.text);
 }
