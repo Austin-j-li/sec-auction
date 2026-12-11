@@ -84,7 +84,7 @@ Every coding rule measures one or more of five structural objects:
 | `adviser_engaged`; `adviser_ended` | First sale/review appearance (or end) of a target financial/legal adviser | Adviser (`adv*`) | None |
 | `contact` | First contact at or after Round 1 opens, including opening outreach | Bidder / cohort | `count` on `cohort` only |
 | `nda_signed` | Executed (or expressly reused) whole-company confidentiality agreement | Bidder / cohort | opt `reused_nda: true`; `count` on `cohort` only |
-| `stage_admission` | Target admits named or counted bidder(s) to diligence, presentations, or stage | Bidder / cohort | opt `invited_party_ids`, `explicit_exclusion_ids` |
+| `stage_admission` | Target admits named or counted bidder(s) to diligence, presentations, or stage | Bidder / cohort | `count` on `cohort` only |
 | `round_opened` | Opening marker of Round 1+ (always first event of its round) | `"target"` | req `round_id`; opt `inferred: true`, `invited_party_ids`, `explicit_exclusion_ids`, `sets_due_date` / `sets_due_date_text`, `due_date_status` |
 | `deadline_set`; `deadline_revised` | Bid due date set (when separate from `round_opened`) or changed/extended | `"target"` | req `due_date` or `due_date_text`; opt `prior_due_date`, `due_date_status` |
 | `deadline` | Bid due date reached while in force | `"target"` | req `deadline_outcome`; opt `last_late_bid_date` |
@@ -244,7 +244,7 @@ Close each continuous participation once. Keep reported exits as reported; never
 
 | Priority | Inferred closing event (`inferred_basis`) | Actor, `event_type`, and date | "Never left" undo |
 |---:|---|---|---|
-| 1 | Not invited into a stage when it opens (`"not_invited"`), even if told it may return | Target-side: `"dropped_by_target"` at opening (`invited_party_ids` on `round_opened`/`stage_admission` vs. `explicit_exclusion_ids`) | **Undo** (only if *not* in `explicit_exclusion_ids`, i.e. not told it was out) if, before that stage ends, target considers its bid, admits it, gives more time, or asks it for an offer. |
+| 1 | Not invited into a stage when it opens (`"not_invited"`), even if told it may return | Target-side: `"dropped_by_target"` at opening (`invited_party_ids` on `round_opened` vs. `explicit_exclusion_ids`) | **Undo** (only if *not* in `explicit_exclusion_ids`, i.e. not told it was out) if, before that stage ends, target considers its bid, admits it, gives more time, or asks it for an offer. |
 | 2 | Target executes exclusivity with a rival (`"rival_exclusivity"`; a request drops no one) | Target-side: `"dropped_by_target"` at `exclusivity_changed` (`exclusivity_action: "granted"`) execution | None. |
 | 3 | Named bidder asked to bid by a due date misses it (`"missed_deadline"`, despite "still considering") | Bidder-side: `"did_not_submit"` at due date | **Undo** if, before the next round opens, target considers its late bid, admits it, gives more time, or asks it for an offer, or if the target later considers its bid in the same process without having explicitly excluded it. |
 | 4 | Unnamed cohort members with no reported offer (`"cohort_non_submitter"`) | Bidder-side: one cohort `"did_not_submit"` event at first due date after entry, using `count: {"kind": "cohort_remainder"}` | Same as Priority 3: only admitted/asked members never left; `cohort_remainder` holds the silent rest. |

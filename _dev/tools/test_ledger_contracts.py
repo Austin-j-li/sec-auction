@@ -2477,6 +2477,71 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
         self.assertEqual(manifest["deals"], ["stec"])
         self.assertEqual([(b["slug"], b["reason"]) for b in manifest["blocked_deals"]], [("wrong-typed-role", "validation_error")])
 
+    def test_linked_cohort_inherits_announced_final_invitation_for_route2(self) -> None:
+        doc = _base_ledger(
+            slug="linked-cohort-final-round",
+            signed_date="2014-06-20",
+            rounds=[_rnd(1), {**_rnd(2, "stage_admission"), "finality": "announced_final"}],
+            parties=[
+                {"id": "b1", "name": "Buyer One", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Named From Subset", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "c1", "name": "Round 1 Strategic Cohort", "role": "cohort", "bidder_type": "strategic"},
+                {"id": "c2", "name": "Round 2 Final Bidders", "role": "cohort", "bidder_type": "strategic"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2014-03-02", round_id="r1"),
+                _ev("e3", "nda_signed", "c1", "2014-03-03", round_id="r1", count={"kind": "exact", "n": 4}),
+                _ev("e4", "round_opened", "target", "2014-04-01", round_id="r2", invited_party_ids=["b1", "c1"]),
+                _ev("e5", "bid", "b1", "2014-04-15", round_id="r2", **BID_KW),
+                _ev("e6", "bid", "c2", "2014-04-15", round_id="r2", count={"kind": "exact", "n": 2}, from_cohort_ids=["c1"], **BID_KW),
+                _ev("e7", "withdrew", "c1", "2014-04-15", round_id="r2", count={"kind": "cohort_remainder"}, exit_reason="not_stated"),
+                _ev("e8", "bid", "b2", "2014-04-20", round_id="r2", from_cohort_id="c2", **BID_KW),
+                _ev("e9", "merger_agreement_signed", "b1", "2014-06-20", round_id="r2"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc).ok)
+        derived = ledger_derive.derive_deal(doc, slug="linked-cohort-final-round")
+        self.assertEqual(_block_codes(derived), [])
+        by_eid = {b["event_id"]: b for b in derived.bids}
+        for eid in ("e6", "e8"):
+            self.assertEqual(by_eid[eid]["basis_final_round"], 1, eid)
+            self.assertEqual(by_eid[eid]["T0"], "Formal", eid)
+            self.assertEqual(by_eid[eid]["T1"], "Formal", eid)
+            self.assertEqual(by_eid[eid]["T1_T2"], "Formal", eid)
+            self.assertEqual(by_eid[eid]["T3"], "Formal", eid)
+
+    def test_route3_in_definitive_negotiation_persists_until_exit(self) -> None:
+        doc = _base_ledger(
+            slug="route3-persistence",
+            signed_date="2014-06-20",
+            rounds=[_rnd(1)],
+            parties=[
+                {"id": "b1", "name": "Buyer One", "role": "bidder", "bidder_type": "strategic"},
+                {"id": "b2", "name": "Buyer Two", "role": "bidder", "bidder_type": "strategic"},
+            ],
+            events=[
+                _ev("e1", "round_opened", "target", "2014-03-01", round_id="r1"),
+                _ev("e2", "nda_signed", "b1", "2014-03-02", round_id="r1"),
+                _ev("e3", "nda_signed", "b2", "2014-03-02", round_id="r1"),
+                _ev("e4", "bid", "b1", "2014-04-01", round_id="r1", in_definitive_negotiation=True, **BID_KW),
+                _ev("e5", "bid", "b1", "2014-04-10", round_id="r1", upfront={"kind": "point", "val": 11.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e6", "withdrew", "b1", "2014-04-15", round_id="r1", exit_reason="other_stated"),
+                _ev("e7", "re_entered", "b1", "2014-05-01", round_id="r1"),
+                _ev("e8", "bid", "b1", "2014-05-02", round_id="r1", upfront={"kind": "point", "val": 12.0}, stock={"kind": "exact", "pct": 0}, conditions=dict(DEFAULT_COND)),
+                _ev("e9", "bid", "b2", "2014-05-05", round_id="r1", **BID_KW),
+                _ev("e10", "merger_agreement_signed", "b2", "2014-06-20", round_id="r1"),
+            ],
+        )
+        self.assertTrue(ledger_validate.validate_ledger(doc).ok)
+        derived = ledger_derive.derive_deal(doc, slug="route3-persistence")
+        self.assertEqual(_block_codes(derived), [])
+        by_eid = {b["event_id"]: b for b in derived.bids}
+        self.assertEqual((by_eid["e4"]["basis_definitive_neg"], by_eid["e4"]["T1"]), (1, "Formal"))
+        self.assertEqual((by_eid["e5"]["basis_definitive_neg"], by_eid["e5"]["T1"]), (1, "Formal"))
+        # Exit + re-entry resets Route 3 so e8 requires fresh qualification.
+        self.assertEqual((by_eid["e8"]["basis_definitive_neg"], by_eid["e8"]["T1"]), (0, "Informal"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1121,6 +1121,48 @@ class BaseScopedTraceContracts(unittest.TestCase):
             self.assertEqual(ids(saved, "parties")[-1], f"{prefix}1")
             self.assertEqual(saved["doc"]["events"][-1], {**event, "id": "e10", "party_id": f"{prefix}1"})
 
+    def test_pre_migration_threads_table_without_base_id_reads_and_migrates(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sec-migrate-") as tmp:
+            ck = self._two_bases(Path(tmp))
+            db_path = ck.workspace.db_path
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, slug TEXT NOT NULL, "
+                    "target_kind TEXT NOT NULL CHECK (target_kind IN ('deal','row')), "
+                    "target_sheet TEXT, target_uid TEXT, target_label TEXT NOT NULL, "
+                    "created_by TEXT NOT NULL, created_at TEXT NOT NULL, resolved_by TEXT, resolved_at TEXT)"
+                )
+                conn.execute(
+                    "CREATE TABLE comments (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, parent_id TEXT, "
+                    "actor TEXT NOT NULL, at TEXT NOT NULL, body TEXT NOT NULL, edited_at TEXT, deleted_by TEXT, deleted_at TEXT)"
+                )
+                conn.execute("CREATE TABLE comment_edits (comment_id TEXT NOT NULL, at TEXT NOT NULL, previous_body TEXT NOT NULL)")
+                conn.execute(
+                    "INSERT INTO threads VALUES ('t-deal', 'stec', 'deal', NULL, NULL, 'Deal', 'austin', '2026-12-01T00:00:00+00:00', NULL, NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO threads VALUES ('t-row', 'stec', 'row', 'parties', 'b1', 'Party B1', 'austin', '2026-12-01T00:00:00+00:00', NULL, NULL)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Read-only endpoints must succeed before any write migrates threads.base_id.
+            extras = ck.trace.deal_extras("stec", "austin")
+            self.assertEqual(extras["thread_counts"], {"deal": {"open": 1, "resolved": 0}})
+            threads = {t["id"]: t for t in ck.trace.comments("stec")["threads"]}
+            self.assertFalse(threads["t-deal"]["target_missing"])
+            self.assertTrue(threads["t-row"]["target_missing"])
+            self.assertEqual(ck.workspace.rebase_preview("stec", "v2")["stops_applying"]["row_threads"]["total"], 0)
+
+            # First write migrates threads.base_id and scopes new row threads to the active base.
+            ck.trace.comment("stec", {"action": "create", "target": {"kind": "row", "sheet": "parties", "uid": "b1"}, "body": "Fresh note."}, "austin")
+            extras_after = ck.trace.deal_extras("stec", "austin")
+            self.assertEqual(extras_after["thread_counts"]["b1"], {"open": 1, "resolved": 0})
+            self.assertEqual(ck.workspace.rebase_preview("stec", "v2")["stops_applying"]["row_threads"]["total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

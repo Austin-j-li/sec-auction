@@ -3680,6 +3680,12 @@ def derive_deal(
                     in_def_neg_state[(proc_id, inv_pid)] = True
             continue
 
+        # Propagate cross-cohort subset links (from_cohort_ids) into Pass 3 ancestors so
+        # linked cohorts (and members emerging from them) inherit parent round invitations.
+        for parent_cid in ev.get("from_cohort_ids") or ():
+            ancestors_p3[(proc_id, pid)].add(parent_cid)
+            ancestors_p3[(proc_id, pid)] |= ancestors_p3.get((proc_id, parent_cid), set())
+
         if et == "stage_admission":
             if rid:
                 if pid != spec.TARGET_PARTY_ID:
@@ -3890,7 +3896,9 @@ def derive_deal(
         rnd_finality_code = str(rnd_obj.get("finality", "")) if rnd_obj else ""
         rnd_finality_excel = spec.FINALITY_TO_EXCEL.get(rnd_finality_code, "")
         unit_cid = member_of_cohort.get((proc_id, pid))
-        unit_anc = ancestors_p3.get((proc_id, pid), set())
+        unit_anc = set(ancestors_p3.get((proc_id, pid), set()))
+        if unit_cid is not None:
+            unit_anc |= ancestors_p3.get((proc_id, unit_cid), set())
         invited_ok = True
         if rid and round_has_explicit_invite.get(rid, False):
             inv_set = round_invited_or_admitted[rid]
@@ -3906,12 +3914,14 @@ def derive_deal(
             and invited_ok
         )
 
-        # Route 3: basis_definitive_neg
+        # Route 3: basis_definitive_neg (persists within unbroken spell until any exit)
         basis_definitive_neg = (
             ev.get("in_definitive_negotiation") is True
             or et == "bid_reaffirmed"
             or in_def_neg_state.get((proc_id, pid), False)
         )
+        if ev.get("in_definitive_negotiation") is True:
+            in_def_neg_state[(proc_id, pid)] = True
 
         # Formality T0
         if is_cohort and ev.get("mixed_cohort_formality") is True:

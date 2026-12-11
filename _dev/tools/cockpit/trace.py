@@ -21,6 +21,7 @@ from cockpit.workspace import (
     _now,
     add_column,
     all_entity_ids,
+    has_column,
     record_label,
 )
 
@@ -56,6 +57,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     for statement in SCHEMA:
         conn.execute(statement)
     add_column(conn, "activity", "version_id", "TEXT")
+    add_column(conn, "threads", "base_id", "TEXT")
     conn.commit()
 
 
@@ -227,9 +229,13 @@ class Trace:
                         elif kind == "delete" and eid:
                             authors.pop(eid, None)
             counts: dict[str, dict[str, int]] = {}
-            for row in _rows(
-                conn, "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=? AND (target_kind='deal' OR base_id=?)", (slug, base_id)
-            ):
+            thread_query = (
+                "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=? AND (target_kind='deal' OR base_id=?)"
+                if has_column(conn, "threads", "base_id")
+                else "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='deal'"
+            )
+            thread_params = (slug, base_id) if has_column(conn, "threads", "base_id") else (slug,)
+            for row in _rows(conn, thread_query, thread_params):
                 key = row["target_uid"] if row["target_kind"] != "deal" else "deal"
                 entry = counts.setdefault(key, {"open": 0, "resolved": 0})
                 entry["resolved" if row["resolved_at"] else "open"] += 1
@@ -364,10 +370,11 @@ class Trace:
         last_on_base: dict[str, int],
     ) -> dict[str, Any]:
         """A row thread belongs to the record on the base it was written on; on another base it is not attached."""
-        other_base = t["target_kind"] == "row" and t["base_id"] != base_id
+        thread_base = t["base_id"] if "base_id" in t.keys() else None
+        other_base = t["target_kind"] == "row" and thread_base != base_id
         missing = other_base or (t["target_kind"] == "row" and t["target_uid"] not in live)
         context = (
-            f"on an earlier base (revision {last_on_base.get(t['base_id'], 0)})" if other_base else "record removed"
+            f"on an earlier base (revision {last_on_base.get(thread_base, 0)})" if other_base else "record removed"
         ) if missing else None
         return {
             "id": t["id"],

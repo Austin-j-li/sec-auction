@@ -357,7 +357,7 @@ Austin approved promoting cleaned Arm B (`_dev/exp/brief_arm_b.md`) to root `SEC
 
 ### Rulings of 11 December 2026 (PR #35 fix round)
 
-Austin approved three rulings after the PR #35 review and verification round. Instruction SHA-256 `82152d73459d902b0bf61ab2b8bf426f952d8843827d7c72b05840b59a823ee4` (290 lines, 7,473 words, zero em dashes; header still detects as `v2.0`).
+Austin approved three rulings after the PR #35 review and verification round. Instruction SHA-256 `549965e6f85d6f992cb0a7ea824974446b725d90ea58f6dfa98e773ab5104550` (290 lines, 7,474 words, zero em dashes; header still detects as `v2.0`).
 
 1. **Stage admission is recorded under the admitted bidder or cohort (Decision 6A, Option A1).** Removed the `"target"` with `invited_party_ids` form of `stage_admission` from the Instruction event table. Multi-party stage openings use `round_opened` with `invited_party_ids`. `validate.py` already rejected a target `stage_admission`, and the rival-count passes in `ledger/derive.py` never entered bidders from one. None of the 5 `stage_admission` events in the six pilot Arm B ledgers used the target form.
 2. **Rival exclusivity is a lockout date (Decision 6B, Option B1; amends Ruling 4.1 of 10 December).** Both target-side lockouts, stage-opening exclusion (Priority 1) and exclusivity executed with a rival (Priority 2), anchor a later reported exit at the lockout date as `dropped_by_target`, with the later report supplying `exit_reason` and `quote`, and no second exit. Reported exits are otherwise kept as reported and are never moved back to an earlier missed due date (Priority 3). `ledger/derive.py` already behaved this way; the Instruction text now matches it.

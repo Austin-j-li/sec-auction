@@ -85,9 +85,16 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
 
+def has_column(conn: sqlite3.Connection | None, table: str, column: str) -> bool:
+    """Return True iff ``table`` exists and already has ``column``."""
+    if conn is None:
+        return False
+    return column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def add_column(conn: sqlite3.Connection, table: str, column: str, kind: str) -> None:
     """Add a column once; two connections migrating a fresh database at the same moment must not fail."""
-    if column in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
+    if has_column(conn, table, column):
         return
     try:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
