@@ -1857,7 +1857,7 @@ def json_ledger_stats(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict) or not isinstance(doc.get("events"), list):
         return {}
     events = [ev for ev in doc["events"] if isinstance(ev, dict)]
-    rounds = [r for r in (doc.get("rounds") or []) if isinstance(r, dict)]
+    rounds = [ev for ev in events if ev.get("event_type") == "round_opened"]
     questions = [q for q in (doc.get("questions") or []) if isinstance(q, dict)]
     bids = [ev for ev in events if ev.get("event_type") in ledger_spec.WHOLE_BID_EVENT_TYPES]
     other_scope = [ev for ev in events if ev.get("event_type") == "other_scope_bid"]

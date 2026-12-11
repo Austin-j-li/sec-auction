@@ -228,6 +228,7 @@ def derive_bids(
     round_val_fn: Callable[[dict[str, Any]], Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """Run Pass 3 over ``unified_events`` and return ``(bids, other_scope, event_bid_meta)``."""
+    ev_dates = spec.resolve_events_dates(unified_events)
     resolved_terms = spec.resolve_bid_terms(unified_events)
 
     def _who(pid: str) -> str:
@@ -253,7 +254,7 @@ def derive_bids(
     for ev in unified_events:
         if ev["event_type"] == "round_opened" and ev.get("round_id"):
             rid = ev["round_id"]
-            inv = list(ev.get("invited_party_ids") or ())
+            inv = list(ev.get("invited_ids") or ())
             round_has_explicit_invite[rid] = bool(inv)
             if inv:
                 round_invited_or_admitted[rid].update(inv)
@@ -289,7 +290,7 @@ def derive_bids(
     bids: list[dict[str, Any]] = []
     other_scope: list[dict[str, Any]] = []
 
-    for ev in unified_events:
+    for ev_idx, ev in enumerate(unified_events):
         eid = ev["id"]
         row_num = eid_to_row[eid]
         proc_id = ev["process_id"]
@@ -302,7 +303,7 @@ def derive_bids(
         role = party.get("role") if party else None
         is_cohort = role == "cohort"
         btype_excel = spec.BIDDER_TYPE_TO_EXCEL.get(str(party.get("bidder_type", "")), "") if party else ""
-        sort_d, from_d, to_d = spec.resolve_event_dates(ev)
+        sort_d, from_d, to_d = ev_dates[ev_idx]
         when_disp = event_when_display(ev, sort_d)
 
         # ---- State transitions on non-bid events ----
@@ -359,11 +360,11 @@ def derive_bids(
                     _clear_party_bid_state(proc_id, fid)
             continue
 
-        if et == "exclusivity_changed" and ev.get("exclusivity_action") == "granted" and pid != spec.TARGET_PARTY_ID:
+        if et == "exclusivity_changed" and ev.get("exclusivity_action") in {"granted", "extended"} and pid != spec.TARGET_PARTY_ID:
             in_def_neg_state[(proc_id, pid)] = True
             continue
 
-        if et == "merger_agreement_signed" and pid != spec.TARGET_PARTY_ID and ev.get("whole_company_signing") is not False:
+        if et == "merger_agreement_signed" and pid != spec.TARGET_PARTY_ID and ev.get("partial_signing") is not True:
             in_def_neg_state[(proc_id, pid)] = True
             continue
 
@@ -373,7 +374,7 @@ def derive_bids(
 
         if et == "round_opened" and rid in round_by_id:
             if round_by_id[rid].get("opening_trigger") == "definitive_negotiation":
-                for inv_pid in ev.get("invited_party_ids") or ():
+                for inv_pid in ev.get("invited_ids") or ():
                     in_def_neg_state[(proc_id, inv_pid)] = True
             continue
 
@@ -439,12 +440,12 @@ def derive_bids(
         if et == "other_scope_bid":
             cond = ev.get("conditions") or {}
             basis_doc = bool(ev.get("has_agreement_markup") is True and ev.get("markup_withdrawn") is not True)
-            basis_def = bool(ev.get("in_definitive_negotiation") is True)
+            basis_def = False
             if is_cohort and ev.get("mixed_cohort_formality") is True:
                 t0 = ""
                 formality_excel = "Unclear"
             else:
-                t0 = "Formal" if (basis_doc or basis_def) else "Informal"
+                t0 = "Formal" if basis_doc else "Informal"
                 formality_excel = t0
             cond_level, h1, h2, h3 = derive_conditions(cond, t0=t0, is_cohort=is_cohort)
             heavy_triggers = "; ".join(tag for tag, flag in (("H1", h1), ("H2", h2), ("H3", h3)) if flag)
@@ -539,7 +540,7 @@ def derive_bids(
             })
             continue
 
-        # ---- Whole-company bid (bid or bid_reaffirmed) ----
+        # ---- Whole-company bid ----
         terms = resolved_terms.get(eid, {})
         price_low, price_high, price_point, price_kind = unpack_upfront(terms.get("upfront"))
         usable = price_kind in USABLE_PRICE_KINDS
@@ -590,14 +591,8 @@ def derive_bids(
             and invited_ok
         )
 
-        # Route 3: basis_definitive_neg (persists within unbroken spell until exit)
-        basis_definitive_neg = (
-            ev.get("in_definitive_negotiation") is True
-            or et == "bid_reaffirmed"
-            or in_def_neg_state.get((proc_id, pid), False)
-        )
-        if ev.get("in_definitive_negotiation") is True:
-            in_def_neg_state[(proc_id, pid)] = True
+        # Route 3: basis_definitive_neg (persists within unbroken spell until exit; pure structural triggers)
+        basis_definitive_neg = in_def_neg_state.get((proc_id, pid), False)
 
         if is_cohort and ev.get("mixed_cohort_formality") is True:
             t0 = ""
@@ -643,7 +638,7 @@ def derive_bids(
         price_key = (price_low, price_high, cvr_earnout, cvr_val)
         has_price = (price_low, price_high) != (None, None)
 
-        same_offer_as: str | None = ev.get("same_offer_as")
+        same_offer_as: str | None = terms.get("effective_same_offer_as") or ev.get("same_offer_as")
         same_offer_of: int | None = eid_to_row.get(same_offer_as) if same_offer_as else None
         returns_to_older = False
         after_reentry = False
@@ -651,6 +646,21 @@ def derive_bids(
         source_ev: dict[str, Any] | None = None
         source_pid = ""
         source_pk: tuple[Any, ...] | None = None
+
+        if ev.get("reaffirms_prior") is True and same_offer_as is None:
+            audit.add(
+                "high",
+                "bid.same_offer_invalid",
+                f"reaffirms_prior on {eid} has no prior standing whole-company bid of {_who(pid)} in process {pnum}.",
+                process_id=proc_id,
+                process=pnum,
+                round_id=rid,
+                round_val=rval,
+                event_id=eid,
+                row=row_num,
+                party_id=pid,
+                who=_who(pid),
+            )
 
         if same_offer_as is not None:
             source_ev = bid_by_eid.get(same_offer_as)
@@ -849,6 +859,7 @@ def derive_bids(
             "exclusivity": excl_ex,
             "other_scope_text": "",
             "other_scope_consideration": "",
+            "effective_same_offer_as": same_offer_as or "",
         }
 
         bids.append({

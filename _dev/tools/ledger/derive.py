@@ -168,9 +168,9 @@ def derive_deal(
 
     deal_slug = slug or raw_deal.get("slug") or (Path(source_path).stem if source_path else "unknown-deal")
     raw_processes = list(data.get("processes") or ())
-    raw_rounds = list(data.get("rounds") or ())
     raw_parties = list(data.get("parties") or ())
     raw_events = list(data.get("events") or ())
+    raw_rounds = spec.extract_rounds_from_events(raw_events)
     raw_questions = list(data.get("questions") or ())
 
     if not raw_processes:
@@ -382,21 +382,7 @@ def derive_deal(
     )
 
     # Pass 4: Canonical Layer-3 table builders
-    derived_events, info_access = build_events_and_info_access(
-        unified_events,
-        deal_slug=deal_slug,
-        process_num_by_id=process_num_by_id,
-        party_by_id=party_by_id,
-        party_names=party_names,
-        eid_to_row=eid_to_row,
-        live_at=part.live_at,
-        event_bid_meta=event_bid_meta,
-        event_count_meta=part.event_count_meta,
-        event_exit_meta=part.event_exit_meta,
-        flag_fn=_flag_str,
-        round_val_fn=_round_val,
-    )
-    deadlines, rounds_out = build_deadlines_and_rounds(
+    deadlines, rounds_out, due_status_by_eid = build_deadlines_and_rounds(
         unified_events,
         deal_slug=deal_slug,
         raw_processes=raw_processes,
@@ -411,8 +397,37 @@ def derive_deal(
         openings=part.openings,
         opening_reentries=part.opening_reentries,
         round_val_fn=_round_val,
+        filing_date=spec.parse_iso_date(raw_deal.get("filing_date")),
     )
-    acquirer_id = str(raw_deal.get("acquirer_id") or "")
+    derived_events, info_access = build_events_and_info_access(
+        unified_events,
+        deal_slug=deal_slug,
+        process_num_by_id=process_num_by_id,
+        party_by_id=party_by_id,
+        party_names=party_names,
+        eid_to_row=eid_to_row,
+        live_at=part.live_at,
+        event_bid_meta=event_bid_meta,
+        event_count_meta=part.event_count_meta,
+        event_exit_meta=part.event_exit_meta,
+        flag_fn=_flag_str,
+        round_val_fn=_round_val,
+        due_status_by_eid=due_status_by_eid,
+    )
+    # Derive acquirer_id, signed_date, announced_date from the LAST whole-company signing / announcement
+    ev_dates = spec.resolve_events_dates(unified_events)
+    acquirer_id = ""
+    signed_date = ""
+    announced_date = ""
+    for ev_i, ev in enumerate(unified_events):
+        et = ev["event_type"]
+        sd = ev_dates[ev_i][0]
+        if et == "merger_agreement_signed" and ev.get("partial_signing") is not True:
+            acquirer_id = str(ev["party_id"])
+            signed_date = sd.isoformat() if sd is not None else ""
+        elif et == "merger_announced":
+            announced_date = sd.isoformat() if sd is not None else ""
+
     parties_out = build_parties(
         raw_parties,
         deal_slug=deal_slug,
@@ -436,6 +451,13 @@ def derive_deal(
         round_by_id=round_by_id,
         eid_to_row=eid_to_row,
         member_of_cohort=part.member_of_cohort,
+        nda_singles=part.nda_singles,
+        nda_cohorts=part.nda_cohorts,
+        uncertain_nda_singles=part.uncertain_nda_singles,
+        uncertain_nda_cohorts=part.uncertain_nda_cohorts,
+        acquirer_id=acquirer_id,
+        signed_date=signed_date,
+        announced_date=announced_date,
         scope_uncertain=scope_uncertain,
         deal_slug=deal_slug,
         target_short=target_short,

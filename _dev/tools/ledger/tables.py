@@ -102,7 +102,7 @@ SWITCHES: list[dict[str, Any]] = [
         "default": "upgrades_only",
         "question": "Whether a same_offer_as row enters price observations.",
         "variants": {
-            "upgrades_only": "same_offer_as / bid_reaffirmed rows enter price_obs_*__R only when formal_upgrade__R == 1 or returns_to_older_price == 1",
+            "upgrades_only": "same_offer_as / reaffirms_prior rows enter price_obs_*__R only when formal_upgrade__R == 1 or returns_to_older_price == 1",
             "all_kept": "every bids row",
         },
     },
@@ -701,15 +701,18 @@ def build_events_and_info_access(
     event_exit_meta: dict[str, dict[str, Any]],
     flag_fn: Callable[[str], str],
     round_val_fn: Callable[[dict[str, Any]], Any],
+    due_status_by_eid: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Pass 4a: build unified ``events`` and ``info_access`` tables."""
+    ev_dates = spec.resolve_events_dates(unified_events)
+    due_st_map = due_status_by_eid or {}
     derived_events: list[dict[str, Any]] = []
     info_access: list[dict[str, Any]] = []
 
     def _who(pid: str) -> str:
         return party_names.get(pid, pid)
 
-    for ev in unified_events:
+    for ev_idx, ev in enumerate(unified_events):
         eid = ev["id"]
         row_num = eid_to_row[eid]
         proc_id = ev["process_id"]
@@ -725,7 +728,7 @@ def build_events_and_info_access(
             if party and role in spec.BIDDER_ROLES
             else ""
         )
-        sort_d, from_d, to_d = spec.resolve_event_dates(ev)
+        sort_d, from_d, to_d = ev_dates[ev_idx]
         when_disp = event_when_display(ev, sort_d)
         live_lo, live_hi, live_pt = live_at.get(eid, (None, None, None))
 
@@ -765,7 +768,7 @@ def build_events_and_info_access(
                 "page": str(ev.get("page") or ""),
             })
 
-        same_ref = ev.get("same_offer_as")
+        same_ref = bmeta.get("effective_same_offer_as") or ev.get("same_offer_as")
         alt_ref = ev.get("alternative_to")
         derived_events.append({
             "deal": deal_slug,
@@ -782,7 +785,7 @@ def build_events_and_info_access(
             "sort_date": iso_str(sort_d),
             "date_from": iso_str(from_d),
             "date_to": iso_str(to_d),
-            "sort_date_raised": int(ev.get("sort_date_raised") is True),
+            "sort_date_raised": 0,
             "party_id": pid,
             "who": _who(pid),
             "unit": spec.unit_key(_who(pid)),
@@ -850,16 +853,16 @@ def build_events_and_info_access(
             "deadline_outcome": str(ev.get("deadline_outcome") or ""),
             "due_date": str(ev.get("due_date") or ""),
             "due_date_text": str(ev.get("due_date_text") or ""),
-            "due_date_status": str(ev.get("due_date_status") or ""),
+            "due_date_status": due_st_map.get(eid, ""),
             "last_late_bid_date": str(ev.get("last_late_bid_date") or ""),
-            "sets_due_date": str(ev.get("sets_due_date") or ""),
-            "sets_due_date_text": str(ev.get("sets_due_date_text") or ""),
+            "sets_due_date": "",
+            "sets_due_date_text": "",
             "reused_nda": int(ev.get("reused_nda") is True),
             "scope_pivot_partial": int(ev.get("scope_pivot_partial") is True),
             "whole_company_signing": (
                 None
                 if et != "merger_agreement_signed"
-                else (0 if ev.get("whole_company_signing") is False else 1)
+                else (0 if ev.get("partial_signing") is True else 1)
             ),
             "live_lo": live_lo,
             "live_hi": live_hi,
@@ -890,8 +893,13 @@ def build_deadlines_and_rounds(
     openings: dict[tuple[str, str], dict[str, Any]],
     opening_reentries: set[tuple[str, str, int]],
     round_val_fn: Callable[[dict[str, Any]], Any],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Pass 4b: build ``deadlines`` (Decision B.2) and ``rounds`` summary tables."""
+    filing_date: Any = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
+    """Pass 4b: build ``deadlines`` (Decision B.2), ``rounds``, and derived ``due_date_status``."""
+    ev_dates = spec.resolve_events_dates(unified_events)
+    ev_sort_by_id = {ev["id"]: ev_dates[i][0] for i, ev in enumerate(unified_events)}
+    due_status_by_eid: dict[str, str] = {}
+
     def _who(pid: str) -> str:
         return party_names.get(pid, pid)
 
@@ -957,27 +965,38 @@ def build_deadlines_and_rounds(
         r_evs = events_by_rid.get(rid, [])
 
         open_ev = next((e for e in r_evs if e["event_type"] == "round_opened"), None)
-        open_sort_d = spec.resolve_event_dates(open_ev)[0] if open_ev else None
-        invited_ids = list(open_ev.get("invited_party_ids") or ()) if open_ev else []
+        open_sort_d = ev_sort_by_id.get(open_ev["id"]) if open_ev else None
+        invited_ids = list(open_ev.get("invited_ids") or ()) if open_ev else []
 
         due_date_parts: list[str] = []
         due_date_seen_iso: set[str] = set()
         unreached_statuses: list[tuple[str, str]] = []
         reached_evs: list[dict[str, Any]] = []
 
-        for ev in r_evs:
+        # Derive due_date_status automatically for deadline_set / deadline_revised events in r_evs
+        reached_iso_dates = {
+            ev_sort_by_id[e["id"]].isoformat()
+            for e in r_evs
+            if e["event_type"] == "deadline" and ev_sort_by_id.get(e["id"]) is not None
+        }
+        for r_i, ev in enumerate(r_evs):
             et = ev["event_type"]
-            if et == "round_opened" and ("sets_due_date" in ev or "sets_due_date_text" in ev):
-                d_iso, d_txt, st = ev.get("sets_due_date"), ev.get("sets_due_date_text"), ev.get("due_date_status")
-                part = _fmt_due_item(d_iso, d_txt, st)
-                if part:
-                    due_date_parts.append(part)
-                if d_iso:
-                    due_date_seen_iso.add(d_iso)
-                if st in ("superseded", "future_at_filing"):
-                    unreached_statuses.append((d_iso or d_txt or "", st))
-            elif et in {"deadline_set", "deadline_revised"}:
-                d_iso, d_txt, st = ev.get("due_date"), ev.get("due_date_text"), ev.get("due_date_status")
+            if et in {"deadline_set", "deadline_revised"}:
+                d_iso, d_txt = ev.get("due_date"), ev.get("due_date_text")
+                d_obj = spec.parse_iso_date(d_iso) if isinstance(d_iso, str) else None
+                later_revised = any(
+                    r_evs[k]["event_type"] in {"deadline_set", "deadline_revised"}
+                    for k in range(r_i + 1, len(r_evs))
+                )
+                reached_before_next_set = bool(d_iso and d_iso in reached_iso_dates)
+                if later_revised and not reached_before_next_set:
+                    st: str | None = "superseded"
+                elif filing_date is not None and d_obj is not None and d_obj > filing_date and not reached_before_next_set:
+                    st = "future_at_filing"
+                else:
+                    st = None
+                if st:
+                    due_status_by_eid[ev["id"]] = st
                 part = _fmt_due_item(d_iso, d_txt, st)
                 if part:
                     due_date_parts.append(part)
@@ -987,7 +1006,7 @@ def build_deadlines_and_rounds(
                     unreached_statuses.append((d_iso or d_txt or "", st))
             elif et == "deadline":
                 reached_evs.append(ev)
-                d_sort = spec.resolve_event_dates(ev)[0]
+                d_sort = ev_sort_by_id.get(ev["id"])
                 if d_sort is not None and d_sort.isoformat() not in due_date_seen_iso:
                     due_date_parts.append(mmddyyyy(d_sort))
                     due_date_seen_iso.add(d_sort.isoformat())
@@ -997,7 +1016,7 @@ def build_deadlines_and_rounds(
         outcome_classes: list[str] = []
 
         for d_pos, d_ev in enumerate(reached_evs, start=1):
-            d_sort = spec.resolve_event_dates(d_ev)[0]
+            d_sort = ev_sort_by_id.get(d_ev["id"])
             out_code = str(d_ev.get("deadline_outcome") or "unclear")
             out_excel = spec.DEADLINE_OUTCOME_TO_EXCEL.get(out_code, "Unclear")
             out_cls = spec.DEADLINE_OUTCOME_TO_CLASS.get(out_code, "missing")
@@ -1180,7 +1199,7 @@ def build_deadlines_and_rounds(
 
     for ev in unified_events:
         if ev["event_type"] == "deadline" and not ev.get("round_id"):
-            d_sort = spec.resolve_event_dates(ev)[0]
+            d_sort = ev_sort_by_id.get(ev["id"])
             out_code = str(ev.get("deadline_outcome") or "unclear")
             deadlines.append({
                 "deal": deal_slug,
@@ -1228,7 +1247,7 @@ def build_deadlines_and_rounds(
             "page": "",
         })
 
-    return deadlines, rounds_out
+    return deadlines, rounds_out, due_status_by_eid
 
 
 def build_parties(
@@ -1268,7 +1287,7 @@ def build_parties(
             "non_us": int(p.get("non_us") is True),
             "advisers": "; ".join(p.get("advisers") or ()),
             "type_bound_note": str(p.get("type_bound_note") or ""),
-            "adviser_client_note": str(p.get("adviser_client_note") or ""),
+            "adviser_client_note": "",
             "note": str(p.get("note") or ""),
             "whole_bid_count": whole_bid_counts.get(pid, 0),
             "other_scope_bid_count": other_bid_counts.get(pid, 0),
@@ -1288,6 +1307,8 @@ def derive_proc_initiation(
     scope_uncertain: set[tuple[str, str]],
 ) -> dict[str, Any]:
     """Derive ``Initiation`` for one process."""
+    ev_dates = spec.resolve_events_dates(unified_events)
+    ev_sort_by_id = {ev["id"]: ev_dates[i][0] for i, ev in enumerate(unified_events)}
     proc_evs = [
         ev
         for ev in unified_events
@@ -1317,11 +1338,11 @@ def derive_proc_initiation(
             and ev.get("round_id") in round_by_id
             and int(round_by_id[ev["round_id"]]["round_num"]) == 1
         ):
-            day = spec.resolve_event_dates(ev)[0]
+            day = ev_sort_by_id.get(ev["id"])
             bilateral = day is not None and any(
                 other["party_id"] in approached
-                and spec.resolve_event_dates(other)[0] == day
-                and other["event_type"] in {"nda_signed", "bid", "bid_reaffirmed"}
+                and ev_sort_by_id.get(other["id"]) == day
+                and other["event_type"] in {"nda_signed", "bid"}
                 for other in proc_evs
             )
             target_opening = None if bilateral else i
@@ -1397,64 +1418,19 @@ def derive_proc_initiation(
 def derive_proc_auction_screen(
     proc_id: str,
     pnum: int,
-    unified_events: list[dict[str, Any]],
     *,
-    party_by_id: dict[str, dict[str, Any]],
+    nda_singles: set[str],
+    nda_cohorts: dict[str, tuple[int, int | None, int | None]],
+    uncertain_nda_singles: set[str],
+    uncertain_nda_cohorts: dict[str, int | None],
     member_of_cohort: dict[tuple[str, str], str],
-    scope_uncertain: set[tuple[str, str]],
     audit: AuditCollector,
 ) -> dict[str, Any]:
-    """Derive ``Auction screen`` (supported lower bound >= 2 distinct whole-company NDA signers)."""
-    nda_cohorts: dict[str, tuple[int, int | None, int | None]] = {}
-    uncertain_nda_cohorts: dict[str, int | None] = {}
-    nda_cohort_includes: set[str] = set()
-    nda_singles: set[str] = set()
-    uncertain_nda_singles: set[str] = set()
+    """Derive ``Auction screen`` directly from ``ParticipationState`` NDA maps (zero double-subtraction)."""
     emerged_by_cid: dict[str, set[str]] = defaultdict(set)
     for (p_i, pid), cid in member_of_cohort.items():
-        if p_i == proc_id:
+        if p_i == proc_id and pid not in nda_singles:
             emerged_by_cid[cid].add(pid)
-
-    for ev in unified_events:
-        if ev["process_id"] != proc_id or ev["event_type"] != "nda_signed":
-            continue
-        pid = ev["party_id"]
-        party = party_by_id.get(pid)
-        if not party or party.get("scope_only_partial") is True or party["role"] != "cohort":
-            continue
-        cnt = ev.get("count") or {}
-        lo, hi, pt, _ = count_bounds(cnt)
-        if (proc_id, pid) in scope_uncertain:
-            prev_hi = uncertain_nda_cohorts.get(pid, 0)
-            uncertain_nda_cohorts[pid] = None if (pid in uncertain_nda_cohorts and prev_hi is None) or hi is None else max(prev_hi, hi)
-            continue
-        nda_cohort_includes.update(cnt.get("includes_ids") or ())
-        if pid in nda_cohorts:
-            prev_lo, prev_hi, prev_pt = nda_cohorts[pid]
-            nda_cohorts[pid] = (
-                max(prev_lo, lo or 0),
-                None if (prev_hi is None or hi is None) else max(prev_hi, hi),
-                None if (prev_pt is None or pt is None) else max(prev_pt, pt),
-            )
-        else:
-            nda_cohorts[pid] = (lo or 0, hi, pt)
-
-    for ev in unified_events:
-        if ev["process_id"] != proc_id or ev["event_type"] != "nda_signed":
-            continue
-        pid = ev["party_id"]
-        party = party_by_id.get(pid)
-        if not party or party.get("scope_only_partial") is True or party["role"] != "bidder":
-            continue
-        fcid = ev.get("from_cohort_id")
-        if (fcid and fcid in nda_cohorts) or pid in nda_cohort_includes:
-            continue
-        if member_of_cohort.get((proc_id, pid)) in nda_cohorts:
-            continue
-        if (proc_id, pid) in scope_uncertain:
-            uncertain_nda_singles.add(pid)
-        else:
-            nda_singles.add(pid)
 
     total_lo = len(nda_singles)
     hi_open = False
@@ -1522,6 +1498,13 @@ def build_processes_questions_and_deal(
     round_by_id: dict[str, dict[str, Any]],
     eid_to_row: dict[str, int],
     member_of_cohort: dict[tuple[str, str], str],
+    nda_singles: dict[str, set[str]],
+    nda_cohorts: dict[str, dict[str, tuple[int, int | None, int | None]]],
+    uncertain_nda_singles: dict[str, set[str]],
+    uncertain_nda_cohorts: dict[str, dict[str, int | None]],
+    acquirer_id: str,
+    signed_date: str,
+    announced_date: str,
     scope_uncertain: set[tuple[str, str]],
     deal_slug: str,
     target_short: str,
@@ -1529,7 +1512,6 @@ def build_processes_questions_and_deal(
     audit: AuditCollector,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Pass 4d-4f: build ``processes``, ``questions``, and deal-level summary dict."""
-    acquirer_id = str(raw_deal.get("acquirer_id") or "")
     acq_party = party_by_id.get(acquirer_id) if acquirer_id else None
     acquirer_name = str(acq_party["name"]) if acq_party else "None"
     acq_type_base = (
@@ -1540,8 +1522,9 @@ def build_processes_questions_and_deal(
     acq_type_note = str(raw_deal.get("acquirer_type_note") or "")
     acquirer_type_disp = f"{acq_type_base} ({acq_type_note})" if (acq_party and acq_type_note) else (acq_type_base if acq_party else "")
 
-    fin_advisers = [str(p["name"]) for p in raw_parties if p.get("role") == "financial_adviser"]
-    leg_advisers = [str(p["name"]) for p in raw_parties if p.get("role") == "legal_adviser"]
+    raw_advisers = raw_deal.get("advisers") or ()
+    fin_advisers = [str(a["name"]) for a in raw_advisers if isinstance(a, dict) and a.get("role") == "financial"]
+    leg_advisers = [str(a["name"]) for a in raw_advisers if isinstance(a, dict) and a.get("role") == "legal"]
     fin_advisers_str = "; ".join(fin_advisers) if fin_advisers else "None reported"
     leg_advisers_str = "; ".join(leg_advisers) if leg_advisers else "None reported"
 
@@ -1578,10 +1561,11 @@ def build_processes_questions_and_deal(
         scr_res = derive_proc_auction_screen(
             proc_id,
             pnum,
-            unified_events,
-            party_by_id=party_by_id,
+            nda_singles=nda_singles.get(proc_id, set()),
+            nda_cohorts=nda_cohorts.get(proc_id, {}),
+            uncertain_nda_singles=uncertain_nda_singles.get(proc_id, set()),
+            uncertain_nda_cohorts=uncertain_nda_cohorts.get(proc_id, {}),
             member_of_cohort=member_of_cohort,
-            scope_uncertain=scope_uncertain,
             audit=audit,
         )
         est_sample = int(scr_res["met"] == 1 and whole_flag == 1)
@@ -1596,8 +1580,8 @@ def build_processes_questions_and_deal(
             "acquirer": acquirer_name,
             "acquirer_type": acquirer_type_disp,
             "agreed_price": str(raw_deal["agreed_consideration"]),
-            "merger_signed": str(raw_deal.get("signed_date") or ""),
-            "merger_announced": str(raw_deal.get("announced_date") or ""),
+            "merger_signed": signed_date,
+            "merger_announced": announced_date,
             "filing": filing_disp,
             "background_pages": str(raw_deal["background_pages"]),
             "number_of_processes": len(raw_processes),
@@ -1677,8 +1661,8 @@ def build_processes_questions_and_deal(
             float(raw_deal["agreed_stock_pct"]) if raw_deal.get("agreed_stock_pct") is not None else None
         ),
         "agreed_cvr_max": valid_pos_num(raw_deal.get("agreed_cvr_max")),
-        "merger_signed": str(raw_deal.get("signed_date") or ""),
-        "merger_announced": str(raw_deal.get("announced_date") or ""),
+        "merger_signed": signed_date,
+        "merger_announced": announced_date,
         "filing_type": filing_type,
         "filing_date": filing_date,
         "filing": filing_disp,

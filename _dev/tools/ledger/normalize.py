@@ -5,8 +5,7 @@ without mutating the caller's object:
 - ``None`` values, empty/whitespace-only strings, empty dicts, and empty lists
   (preserving top-level ``questions: []`` when present).
 - ``False`` on optional true-only boolean flags (``spec.TRUE_ONLY_FLAGS``), and
-  ``True`` on false-only flags (``spec.FALSE_ONLY_FLAGS``, preserving ``False`` on
-  ``whole_company_signing: false``).
+  ``True`` on any false-only flags (``spec.FALSE_ONLY_FLAGS``).
 - Trivial deal defaults: ``deal.currency == "USD"`` and
   ``deal.price_unit == "per_share"``.
 - Trivial single-bidder count defaults: ``count: 1`` or

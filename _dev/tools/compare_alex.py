@@ -77,8 +77,7 @@ EVENT_COLUMNS = [
 ]
 # Alex's bid_note codes and the corresponding whole-company ledger events.
 CODES = {
-    "NA": ({"Bid", "Bid reaffirmed"}, None),
-    "IB": ({"Adviser"}, None), "IB Terminated": ({"Adviser ended"}, None),
+    "NA": ({"Bid"}, None),
     "NDA": ({"NDA signed"}, None),
     "Bidder Interest": ({"Bidder interest"}, None), "Bidder Sale": ({"Bid"}, None),
     "Target Interest": ({"Target interest"}, None), "Target Sale": ({"Target sale decision"}, None),
