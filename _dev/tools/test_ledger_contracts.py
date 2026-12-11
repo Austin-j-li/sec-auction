@@ -2427,6 +2427,185 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
         self.assertEqual(b2_exits[0]["exit_reason"], ledger_spec.EXIT_REASON_TO_EXCEL["other_stated"])
         self.assertEqual(_block_codes(d_lock), [])
 
+    def test_linked_cohort_closes_after_its_parent_is_closed_automatically(self) -> None:
+        kinds = {
+            "b1": ("bidder", "strategic"), "b2": ("bidder", "strategic"), "c1": ("cohort", "strategic"), "c2": ("cohort", "financial"),
+            "c3": ("cohort", "unknown"), "c4": ("cohort", "unknown"), "c5": ("cohort", "strategic"), "c6": ("cohort", "unknown"),
+        }
+
+        def exact(n: int) -> dict[str, Any]:
+            return {"kind": "exact", "n": n}
+
+        def bid(eid: str, pid: str, date: str, rid: str, **extra: Any) -> dict[str, Any]:
+            return _ev(eid, "bid", pid, date, round_id=rid, **BID_KW, **extra)
+
+        def opening(due: bool) -> list[dict[str, Any]]:
+            r1 = {"sets_due_date": "2014-02-01"} if due else {}
+            return [
+                _ev("e1", "round_opened", "target", "2014-01-01", round_id="r1", **r1),
+                _ev("e2", "nda_signed", "b1", "2014-01-05", round_id="r1"),
+            ]
+
+        def nda(eid: str, pid: str, n: int) -> dict[str, Any]:
+            return _ev(eid, "nda_signed", pid, "2014-01-06", round_id="r1", count=exact(n))
+
+        b1_bid = bid("e4", "b1", "2014-01-20", "r1")
+        due = _ev("e9", "deadline", "target", "2014-02-01", round_id="r1", deadline_outcome="enforced")
+
+        def r2(**extra: Any) -> dict[str, Any]:
+            return _ev("e13", "round_opened", "target", "2014-03-01", round_id="r2", **extra)
+
+        closing = [bid("e20", "b1", "2014-03-20", "r2"), _ev("e21", "merger_agreement_signed", "b1", "2014-04-01", round_id="r2")]
+
+        def ioi(pid: str, count: dict[str, Any], parents: list[str]) -> dict[str, Any]:
+            return bid("e11", pid, "2014-01-25", "r1", count=count, from_cohort_ids=parents)
+
+        def c1_to_c4(c4: dict[str, Any], **r2_extra: Any) -> list[dict[str, Any]]:
+            return opening(True) + [nda("e3", "c1", 4), b1_bid, ioi("c4", c4, ["c1"]), due, r2(**r2_extra)]
+
+        def c1_withdrew(date: str, rid: str) -> dict[str, Any]:
+            return _ev("e14", "withdrew", "c1", date, round_id=rid, count={"kind": "cohort_remainder"}, exit_reason="not_stated")
+
+        def c1_to_c4_no_due(*later: dict[str, Any]) -> list[dict[str, Any]]:
+            return opening(False) + [nda("e3", "c1", 4), b1_bid, ioi("c4", exact(2), ["c1"]), *later]
+
+        b2_from_c4 = bid("e19", "b2", "2014-03-15", "r2", from_cohort_id="c4")
+        c5_to_c3 = opening(False) + [nda("e3", "c5", 4), b1_bid, ioi("c3", exact(2), ["c5"])]
+        signing = ("not_selected_at_signing", "open_at_signing", "2014-04-01")
+        c1_due = ("did_not_submit", "cohort_non_submitter", "2014-02-01")
+        not_invited = ("dropped_by_target", "not_invited", "2014-03-01")
+        rival_lockout = ("dropped_by_target", "rival_exclusivity", "2014-02-10")
+        # case: (events, exits by party in stream order, live rivals at key events)
+        cases: dict[str, tuple[list[dict[str, Any]], list[tuple[str, tuple[str, str, str]]], dict[str, tuple[int, int | None, int | None]]]] = {
+            # c1 closes at the Round 1 due date; c4 is still open at signing.
+            "signing_closure": (
+                c1_to_c4(exact(2), invited_party_ids=["b1", "c4"]) + closing,
+                [("c1", c1_due), ("c4", signing)],
+                {"auto_1": (3, 3, 3), "e13": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "open_ended_count": (
+                c1_to_c4({"kind": "at_least", "n": 2}, invited_party_ids=["b1", "c4"]) + closing,
+                [("c1", c1_due), ("c4", signing)],
+                {"auto_1": (3, None, None), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "not_invited_to_next_round": (
+                c1_to_c4(exact(2), invited_party_ids=["b1"]) + closing,
+                [("c1", c1_due), ("c4", not_invited)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # Parent c5 sorts after child c3 by id; the parent's exit still comes first.
+            "parent_closed_at_signing": (
+                c5_to_c3 + [r2()] + closing,
+                [("c5", signing), ("c3", signing)],
+                {"e13": (5, 5, 5), "auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "parent_not_invited_child_omitted": (
+                c5_to_c3 + [r2(invited_party_ids=["b1"])] + closing,
+                [("c5", not_invited), ("c3", not_invited)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "parent_not_invited_child_invited": (
+                c5_to_c3 + [r2(invited_party_ids=["b1", "c3"])] + closing,
+                [("c5", not_invited), ("c3", signing)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c1 closes at the due date, c2 at signing; c4 activates only when c2 closes.
+            "two_parents_different_triggers": (
+                opening(True) + [
+                    nda("e3", "c1", 4), nda("e5", "c2", 6), b1_bid,
+                    bid("e8", "c2", "2014-01-22", "r1", count=exact(6)),
+                    ioi("c4", exact(3), ["c1", "c2"]), due, r2(),
+                ] + closing,
+                [("c1", c1_due), ("c2", signing), ("c4", signing)],
+                {"auto_1": (7, 7, 7), "e13": (7, 7, 7), "auto_2": (4, 4, 4), "auto_3": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c6 is drawn from c4, itself drawn from c1.
+            "chain": (
+                opening(True) + [
+                    nda("e3", "c1", 4), b1_bid, ioi("c4", exact(3), ["c1"]), due,
+                    r2(sets_due_date="2014-03-25"),
+                    bid("e15", "c6", "2014-03-10", "r2", count=exact(2), from_cohort_ids=["c4"]),
+                    closing[0],
+                    _ev("e17", "deadline", "target", "2014-03-25", round_id="r2", deadline_outcome="enforced"),
+                    closing[1],
+                ],
+                [("c1", c1_due), ("c4", ("did_not_submit", "cohort_non_submitter", "2014-03-25")), ("c6", signing)],
+                {"auto_1": (4, 4, 4), "auto_2": (3, 3, 3), "auto_3": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # b2 emerges from c4 after c1's closure; one unnamed member is left.
+            "emergence_with_remainder": (
+                c1_to_c4(exact(2), invited_party_ids=["b1", "c4"]) + [b2_from_c4] + closing,
+                [("c1", c1_due), ("b2", signing), ("c4", signing)],
+                {"e19": (3, 3, 3), "auto_3": (2, 2, 2), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "emergence_nothing_left": (
+                c1_to_c4(exact(1), invited_party_ids=["b1", "c4"]) + [b2_from_c4] + closing,
+                [("c1", c1_due), ("b2", signing)],
+                {"e19": (2, 2, 2), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c4 is left off the Round 2 list but b2, its member, is on it.
+            "emergence_invite_list": (
+                c1_to_c4(exact(2), invited_party_ids=["b1", "b2"]) + [b2_from_c4] + closing,
+                [("c1", c1_due), ("c4", not_invited), ("b2", signing)],
+                {"auto_2": (1, 1, 1), "e19": (2, 2, 2), "auto_3": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c1's recorded exit is moved back to the Round 2 lockout; c4 is shut out there too.
+            "recorded_parent_exit_moved_to_lockout": (
+                c1_to_c4_no_due(r2(invited_party_ids=["b1"]), c1_withdrew("2014-03-10", "r2")) + closing,
+                [("c1", not_invited), ("c4", not_invited)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "recorded_parent_exit_moved_to_lockout_child_invited": (
+                c1_to_c4_no_due(r2(invited_party_ids=["b1", "c4"]), c1_withdrew("2014-03-10", "r2")) + closing,
+                [("c1", not_invited), ("c4", signing)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "rival_exclusivity_lockout": (
+                c1_to_c4_no_due(
+                    _ev("e12", "exclusivity_changed", "b1", "2014-02-10", round_id="r1", exclusivity_action="granted", exclusivity_days=30),
+                    c1_withdrew("2014-02-20", "r1"),
+                ) + [r2()] + closing,
+                [("c1", rival_lockout), ("c4", rival_lockout)],
+                {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c4's only member b2 has already emerged from c1, so c4 activates with nothing left.
+            "nothing_left_on_activation": (
+                opening(True) + [
+                    nda("e3", "c1", 4), b1_bid,
+                    ioi("c4", {"kind": "exact", "n": 1, "includes_ids": ["b2"]}, ["c1"]),
+                    bid("e8", "b2", "2014-01-28", "r1", from_cohort_id="c1"), due, r2(),
+                ] + closing,
+                [("c1", c1_due), ("b2", signing)],
+                {"e8": (5, 5, 5), "auto_1": (2, 2, 2), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            "parent_closed_by_process_end": (
+                opening(False) + [
+                    nda("e3", "c1", 4), b1_bid, ioi("c4", exact(2), ["c1"]),
+                    _ev("e12", "process_terminated", "target", "2014-02-10", round_id="r1"),
+                ],
+                [],
+                {"e11": (5, 5, 5), "e12": (0, 0, 0)},
+            ),
+        }
+        for name, (events, exits, live_at) in cases.items():
+            with self.subTest(case=name):
+                ids = sorted({e["party_id"] for e in events} - {"target"})
+                parties = [{"id": i, "name": f"Party {i}", "role": kinds[i][0], "bidder_type": kinds[i][1]} for i in ids]
+                doc = _base_ledger(
+                    slug="linked-cohort", signed_date="2014-04-01", agreed_upfront_price=20.0,
+                    parties=parties, rounds=[_rnd(1), _rnd(2, "stage_admission")][: 2 if any(e.get("round_id") == "r2" for e in events) else 1],
+                    events=events,
+                )
+                rep = ledger_validate.validate_ledger(doc)
+                self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+                derived = ledger_derive.derive_deal(doc, slug="linked-cohort")
+                self.assertEqual([e["party_id"] for e in derived.events if e["is_synthetic"]], [p for p, _ in exits])
+                for pid in ids:
+                    self.assertEqual(_synthetic_exits(derived, pid), [x for p, x in exits if p == pid], pid)
+                live = _live_by_event(derived)
+                self.assertEqual({k: live.get(k) for k in live_at}, live_at)
+                self.assertEqual(_block_codes(derived), [])
+
     def test_wrong_typed_fields_are_reported_never_raised_and_do_not_abort_a_store_build(self) -> None:
         base = _make_pw_transfer_ledger()
         base["parties"].append({"id": "adv1", "name": "Bank", "role": "financial_adviser"})

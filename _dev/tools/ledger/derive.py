@@ -26,7 +26,7 @@ import datetime as dt
 import json
 import math
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -1417,6 +1417,7 @@ def _synthesize_auto_exits(
     party_by_id: dict[str, dict[str, Any]],
     audit: _AuditCollector,
     scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
+    known_closures: frozenset[tuple[str, str, int, int]] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]], dict[str, str]]:
     """Run Pass 1 per process to synthesize Priority 1-5 silent exits (with undo).
 
@@ -1426,6 +1427,12 @@ def _synthesize_auto_exits(
     ``dropped_by_target`` while preserving the later report's exit reason and quote,
     with no second exit. A reported exit is never moved back to a missed due date
     (Priority 3).
+
+    ``known_closures`` holds ``(proc_id, cohort_id, anchor_idx, placement)`` for synthetic
+    cohort-remainder exits (automatic, or recorded exits re-anchored at a lockout) found by
+    an earlier run on a parent of a linked cohort. Step 1 treats each such parent as closed
+    where its exit lands, for activation and member emergence only. The function reruns
+    itself until no new closure of that kind appears.
 
     Returns ``(unified_events, undo_notes, superseded_eid_map)``.
     """
@@ -1461,7 +1468,33 @@ def _synthesize_auto_exits(
                     spells.append(c_agg_sp)
                 _pass1_activate_derived(proc_id, c_agg.cohort_id, act_idx)
 
+    closures_at: dict[int, list[tuple[str, str, int]]] = defaultdict(list)
+    for c_proc, c_id, c_anchor, c_placement in sorted(known_closures):
+        closures_at[c_anchor if c_placement < 0 else c_anchor + 1].append((c_proc, c_id, c_anchor))
+    # Nesting level of cohorts activated by a known closure, so a child's exit follows
+    # its parent's exit at a shared anchor.
+    auto_depth: dict[tuple[str, str], int] = {}
+
+    def _apply_known_closures(pos: int) -> None:
+        for c_proc, c_id, c_anchor in closures_at.get(pos, ()):
+            state = open_cohorts[c_proc].get(c_id)
+            if state is None or state.remainder_closed:
+                continue
+            # Close a copy: activation and emergence see the parent closed, while its own
+            # spell keeps the original state and re-derives the same automatic exit.
+            open_cohorts[c_proc][c_id] = replace(state, remainder_closed=True)
+            pending = [c for c in open_cohorts[c_proc].values() if c.pending_activation]
+            # The child's members were inside the parent at the anchor, so the child's
+            # trigger scan starts at the anchor itself.
+            _pass1_activate_derived(c_proc, c_id, c_anchor - 1)
+            for c in pending:
+                if not c.pending_activation:
+                    auto_depth[(c_proc, c.cohort_id)] = 1 + max(
+                        auto_depth.get((c_proc, p_id), 0) for p_id in c.parent_cohort_ids
+                    )
+
     for idx, ev in enumerate(events):
+        _apply_known_closures(idx)
         proc_id = ev["process_id"]
         pid = ev["party_id"]
         et = ev["event_type"]
@@ -1736,6 +1769,7 @@ def _synthesize_auto_exits(
                         "cohort_id": None,
                     }
 
+    _apply_known_closures(len(events))
     # Flush remaining open spells at end of filing.
     for sp in active_spell.values():
         spells.append(sp)
@@ -2265,8 +2299,35 @@ def _synthesize_auto_exits(
             synth["count"] = {"kind": "cohort_remainder"}
 
         # Order cohort_remainder AFTER single-bidder exits at the same anchor so single exits run first cleanly.
-        cohort_tie = 1 if is_cohort else 0
+        cohort_tie = 1 + auto_depth.get((proc_id, pid), 0) if is_cohort else 0
         insertions.append((anchor_idx, placement, cohort_tie, synth))
+
+    # A linked cohort activates where its parent's exit lands in the unified stream, including
+    # a recorded parent exit re-anchored earlier by a lockout.
+    linked_parents = {
+        (sp["proc_id"], p_id)
+        for sp in spells
+        if sp.get("cohort_state") is not None
+        for p_id in sp["cohort_state"].parent_cohort_ids
+    }
+    found = frozenset(
+        (synth["process_id"], synth["party_id"], anchor_idx, placement)
+        for anchor_idx, placement, _, synth in insertions
+        if (synth.get("count") or {}).get("kind") == "cohort_remainder"
+        and (synth["process_id"], synth["party_id"]) in linked_parents
+    )
+    if not found <= known_closures:
+        return _synthesize_auto_exits(
+            events,
+            process_num_by_id=process_num_by_id,
+            process_id_by_num=process_id_by_num,
+            round_by_id=round_by_id,
+            rounds_by_proc_num=rounds_by_proc_num,
+            party_by_id=party_by_id,
+            audit=audit,
+            scope_uncertain=scope_uncertain,
+            known_closures=known_closures | found,
+        )
 
     # Merge synthetic exits into unified chronological event stream (dropping superseded duplicate exits).
     before_map: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
