@@ -1102,6 +1102,8 @@ class _CohortState:
     partial_hi_open: bool = False
     partial_point_open: bool = False
     remainder_closed: bool = False
+    # Pass 2 only: remaining size of the parent pool an open-ended linked cohort was drawn from.
+    pool_hi: int | None = None
 
     def remaining_bounds(self, *, as_of_pos: int | None = None) -> tuple[int, int | None, int | None]:
         """Remaining silent non-emerged cohort members (optionally restricted to ``<= as_of_pos``)."""
@@ -1125,6 +1127,15 @@ class _CohortState:
             return False
         _, rem_hi, _ = self.remaining_bounds(as_of_pos=as_of_pos)
         return rem_hi is None or rem_hi > 0
+
+    def reported_bounds(self) -> tuple[int, int | None, int | None]:
+        """``remaining_bounds()`` for the live-rival count, with an open upper bound held to ``pool_hi``."""
+        r_lo, r_hi, r_pt = self.remaining_bounds()
+        if r_hi is None and self.pool_hi is not None:
+            r_hi = max(r_lo, self.pool_hi - len(self.emerged) - self.partial_exits_lo)
+            if (r_pt is not None and r_pt > r_hi) or r_lo == r_hi:
+                r_pt = r_hi
+        return r_lo, r_hi, r_pt
 
 
 @dataclass
@@ -1235,6 +1246,8 @@ def _activate_ready_derived_cohorts(
         rest_hi = None if d_hi is None else max(0, d_hi - k_pre)
         rest_pt = None if d_pt is None else max(0, d_pt - k_pre)
         c_agg.added = (rest_lo, rest_hi, rest_pt)
+        if c_agg.pool_hi is not None:
+            c_agg.pool_hi = max(0, c_agg.pool_hi - k_pre)
         activations.append((c_agg, (rest_lo, rest_hi, rest_pt)))
     return activations
 
@@ -2620,7 +2633,7 @@ def derive_deal(
         for cid, c in open_cohorts[proc_id].items():
             if c.remainder_closed or c.pending_activation:
                 continue
-            r_lo, r_hi, r_pt = c.remaining_bounds()
+            r_lo, r_hi, r_pt = c.reported_bounds()
             s["lo"] += r_lo
             if r_hi is None:
                 s["hi_open"].add(cid)
@@ -3008,6 +3021,14 @@ def derive_deal(
                             excluding_ids=excl_ids,
                             parent_cohort_ids=frozenset(p.cohort_id for p in open_parents),
                             pending_activation=True,
+                            pool_hi=(
+                                cap_hi
+                                if drawn_hi is None
+                                and cap_hi is not None
+                                and drawn_lo <= cap_hi
+                                and {p.cohort_id for p in open_parents} == set(from_cids)
+                                else None
+                            ),
                         )
                         status[(proc_id, pid)] = "live"
                         open_units[proc_id].add(pid)

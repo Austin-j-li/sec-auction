@@ -2486,7 +2486,7 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
             "open_ended_count": (
                 c1_to_c4({"kind": "at_least", "n": 2}, invited_party_ids=["b1", "c4"]) + closing,
                 [("c1", c1_due), ("c4", signing)],
-                {"auto_1": (3, None, None), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
+                {"auto_1": (3, 5, None), "auto_2": (1, 1, 1), "e21": (0, 0, 0)},
             ),
             "not_invited_to_next_round": (
                 c1_to_c4(exact(2), invited_party_ids=["b1"]) + closing,
@@ -2605,6 +2605,111 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
                 live = _live_by_event(derived)
                 self.assertEqual({k: live.get(k) for k in live_at}, live_at)
                 self.assertEqual(_block_codes(derived), [])
+
+    def test_open_ended_linked_cohort_reports_at_most_its_parent_pool(self) -> None:
+        # b1 wins; parents c1, c2 sign NDAs; c9 bids drawn from them; the due date closes the parents.
+        def events_for(
+            child: dict[str, Any], pools: list[dict[str, Any]], before: list[dict[str, Any]], after: list[dict[str, Any]], named: bool,
+        ) -> list[dict[str, Any]]:
+            parents = [f"c{i}" for i in range(1, len(pools) + 1)]
+            # b2 and b3 emerge from c9 in Round 2 only when ``named``.
+            later = [
+                _ev("e40", "bid", "b2", "2014-03-10", round_id="r2", from_cohort_id="c9", **BID_KW),
+                _ev("e41", "bid", "b3", "2014-03-11", round_id="r2", from_cohort_id="c9", **BID_KW),
+            ]
+            return [
+                _ev("e1", "round_opened", "target", "2014-01-01", round_id="r1", sets_due_date="2014-02-01"),
+                _ev("e2", "nda_signed", "b1", "2014-01-05", round_id="r1"),
+                *(_ev(f"e1{i}", "nda_signed", c, "2014-01-06", round_id="r1", count=n) for i, (c, n) in enumerate(zip(parents, pools))),
+                *before,
+                _ev("e20", "bid", "b1", "2014-01-20", round_id="r1", **BID_KW),
+                _ev("e21", "bid", "c9", "2014-01-25", round_id="r1", count=child, from_cohort_ids=parents, **BID_KW),
+                *after,
+                _ev("e30", "deadline", "target", "2014-02-01", round_id="r1", deadline_outcome="enforced"),
+                _ev("e31", "round_opened", "target", "2014-03-01", round_id="r2"),
+                *(later if named else []),
+                _ev("e90", "bid", "b1", "2014-03-20", round_id="r2", **BID_KW),
+                _ev("e91", "merger_agreement_signed", "b1", "2014-04-01", round_id="r2"),
+            ]
+
+        def x(n: int) -> dict[str, Any]:
+            return {"kind": "exact", "n": n}
+
+        due = ("did_not_submit", "cohort_non_submitter", "2014-02-01")
+        signing = ("not_selected_at_signing", "open_at_signing", "2014-04-01")
+        # case: (child count, parent counts, events before b1's bid, events after c9's bid, b2/b3 named from c9,
+        #        exits in stream order, blocks, live rivals at key events)
+        cases: dict[str, tuple[Any, ...]] = {
+            "at_least_2_of_3": (
+                {"kind": "at_least", "n": 2}, [x(3)], [], [], False,
+                [("c1", due), ("c9", signing)], [],
+                {"auto_1": (3, 4, None), "e31": (3, 4, None), "auto_2": (1, 1, 1), "e91": (0, 0, 0)},
+            ),
+            "at_least_3_of_3": (
+                {"kind": "at_least", "n": 3}, [x(3)], [], [], False,
+                [("c1", due), ("c9", signing)], [], {"auto_1": (4, 4, 4), "auto_2": (1, 1, 1)},
+            ),
+            "several_of_two_parents": (
+                {"kind": "several"}, [x(3), x(6)], [], [], False,
+                [("c1", due), ("c2", due), ("c9", signing)], [], {"auto_2": (3, 10, None), "auto_3": (1, 1, 1)},
+            ),
+            "open_ended_parent": (
+                {"kind": "at_least", "n": 2}, [{"kind": "at_least", "n": 4}], [], [], False,
+                [("c1", due), ("c9", signing)], [], {"auto_1": (3, None, None), "auto_2": (1, 1, 1)},
+            ),
+            "one_parent_closed_at_entry": (
+                {"kind": "at_least", "n": 2}, [x(3), x(6)],
+                [_ev("e15", "withdrew", "c2", "2014-01-10", round_id="r1", count={"kind": "cohort_remainder"}, exit_reason="not_stated")],
+                [], False,
+                [("c1", due), ("c9", signing)], [], {"auto_1": (3, None, None), "auto_2": (1, 1, 1)},
+            ),
+            "approx_above_pool": (
+                {"kind": "approx", "n": 20}, [x(5)], [], [], False,
+                [("c1", due), ("c9", signing)], [], {"auto_1": (2, 6, 6), "auto_2": (1, 1, 1)},
+            ),
+            # Both members are named later: the reported share falls to 0, the signing exit is unchanged.
+            "members_named_later": (
+                {"kind": "at_least", "n": 1}, [x(2)], [], [], True,
+                [("c1", due), ("b2", signing), ("b3", signing), ("c9", signing)], [],
+                {"auto_1": (2, 3, None), "e40": (2, 3, None), "e41": (3, 3, 3), "auto_2": (1, 1, 1), "e91": (0, 0, 0)},
+            ),
+            # b2, named in c9's count, emerges from c1 before c9 activates: the pool loses it too.
+            "included_member_emerges_first": (
+                {"kind": "at_least", "n": 2, "includes_ids": ["b2"]}, [x(3)], [],
+                [_ev("e25", "nda_signed", "b2", "2014-01-28", round_id="r1", from_cohort_id="c1")], False,
+                [("c1", due), ("b2", signing), ("c9", signing)], [], {"auto_1": (3, 4, None), "e91": (0, 0, 0)},
+            ),
+            "overcount_guard": (
+                {"kind": "at_least", "n": 5}, [x(3)], [], [], False,
+                [("c1", due), ("c9", signing)], ["block.cohort_overcount"], {"auto_1": (6, None, None), "auto_2": (1, 1, 1)},
+            ),
+            "exact_guard": (
+                x(2), [x(3)], [], [], False,
+                [("c1", due), ("c9", signing)], [], {"auto_1": (3, 3, 3), "auto_2": (1, 1, 1)},
+            ),
+        }
+        for name, (child, pools, before, after, named, exits, blocks, live_at) in cases.items():
+            with self.subTest(case=name):
+                events = events_for(child, pools, before, after, named)
+                ids = sorted({e["party_id"] for e in events} - {"target"})
+                parties = [
+                    {"id": i, "name": f"Party {i}", "role": "cohort" if i[0] == "c" else "bidder",
+                     "bidder_type": "unknown" if i == "c9" else "strategic"}
+                    for i in ids
+                ]
+                doc = _base_ledger(
+                    slug="linked-pool", signed_date="2014-04-01", agreed_upfront_price=20.0,
+                    parties=parties, rounds=[_rnd(1), _rnd(2, "stage_admission")], events=events,
+                )
+                rep = ledger_validate.validate_ledger(doc)
+                self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+                derived = ledger_derive.derive_deal(doc, slug="linked-pool")
+                self.assertEqual([e["party_id"] for e in derived.events if e["is_synthetic"]], [p for p, _ in exits])
+                for pid in ids:
+                    self.assertEqual(_synthetic_exits(derived, pid), [s for p, s in exits if p == pid], pid)
+                live = _live_by_event(derived)
+                self.assertEqual({k: live.get(k) for k in live_at}, live_at)
+                self.assertEqual(_block_codes(derived), blocks)
 
     def test_wrong_typed_fields_are_reported_never_raised_and_do_not_abort_a_store_build(self) -> None:
         base = _make_pw_transfer_ledger()
