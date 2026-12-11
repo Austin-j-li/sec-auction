@@ -26,7 +26,7 @@ import datetime as dt
 import json
 import math
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1102,8 +1102,6 @@ class _CohortState:
     partial_hi_open: bool = False
     partial_point_open: bool = False
     remainder_closed: bool = False
-    # Pass 2 only: remaining size of the parent pool an open-ended linked cohort was drawn from.
-    pool_hi: int | None = None
 
     def remaining_bounds(self, *, as_of_pos: int | None = None) -> tuple[int, int | None, int | None]:
         """Remaining silent non-emerged cohort members (optionally restricted to ``<= as_of_pos``)."""
@@ -1127,15 +1125,6 @@ class _CohortState:
             return False
         _, rem_hi, _ = self.remaining_bounds(as_of_pos=as_of_pos)
         return rem_hi is None or rem_hi > 0
-
-    def reported_bounds(self) -> tuple[int, int | None, int | None]:
-        """``remaining_bounds()`` for the live-rival count, with an open upper bound held to ``pool_hi``."""
-        r_lo, r_hi, r_pt = self.remaining_bounds()
-        if r_hi is None and self.pool_hi is not None:
-            r_hi = max(r_lo, self.pool_hi - len(self.emerged) - self.partial_exits_lo)
-            if (r_pt is not None and r_pt > r_hi) or r_lo == r_hi:
-                r_pt = r_hi
-        return r_lo, r_hi, r_pt
 
 
 @dataclass
@@ -1246,8 +1235,6 @@ def _activate_ready_derived_cohorts(
         rest_hi = None if d_hi is None else max(0, d_hi - k_pre)
         rest_pt = None if d_pt is None else max(0, d_pt - k_pre)
         c_agg.added = (rest_lo, rest_hi, rest_pt)
-        if c_agg.pool_hi is not None:
-            c_agg.pool_hi = max(0, c_agg.pool_hi - k_pre)
         activations.append((c_agg, (rest_lo, rest_hi, rest_pt)))
     return activations
 
@@ -1430,8 +1417,6 @@ def _synthesize_auto_exits(
     party_by_id: dict[str, dict[str, Any]],
     audit: _AuditCollector,
     scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
-    known_closures: frozenset[tuple[str, str, int, int, int]] = frozenset(),
-    tried_closures: frozenset[frozenset[tuple[str, str, int, int, int]]] = frozenset(),
 ) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]], dict[str, str]]:
     """Run Pass 1 per process to synthesize Priority 1-5 silent exits (with undo).
 
@@ -1441,14 +1426,6 @@ def _synthesize_auto_exits(
     ``dropped_by_target`` while preserving the later report's exit reason and quote,
     with no second exit. A reported exit is never moved back to a missed due date
     (Priority 3).
-
-    ``known_closures`` holds ``(proc_id, cohort_id, anchor_idx, placement, cohort_tie)`` for
-    synthetic cohort-remainder exits (automatic, or recorded exits re-anchored at a lockout)
-    found by an earlier run. Step 1 treats each such cohort as closed where its exit lands,
-    in the unified stream's order, for linked cohort activation and member emergence only.
-    The function reruns itself with the closures each run finds until a run finds exactly
-    the closures it was given; ``tried_closures`` holds the sets already given, and a set
-    found again (a cycle) ends the reruns with the current run's exits.
 
     Returns ``(unified_events, undo_notes, superseded_eid_map)``.
     """
@@ -1484,34 +1461,7 @@ def _synthesize_auto_exits(
                     spells.append(c_agg_sp)
                 _pass1_activate_derived(proc_id, c_agg.cohort_id, act_idx)
 
-    # Apply closures in the order the merge below emits their exits, so a parent closes before its child.
-    closures_at: dict[int, list[tuple[str, str, int]]] = defaultdict(list)
-    for c_proc, c_id, c_anchor, c_placement, _ in sorted(known_closures, key=lambda c: (c[2], c[3], c[4], c[1])):
-        closures_at[c_anchor if c_placement < 0 else c_anchor + 1].append((c_proc, c_id, c_anchor))
-    # Nesting level of cohorts activated by a known closure, so a child's exit follows
-    # its parent's exit at a shared anchor.
-    auto_depth: dict[tuple[str, str], int] = {}
-
-    def _apply_known_closures(pos: int) -> None:
-        for c_proc, c_id, c_anchor in closures_at.get(pos, ()):
-            state = open_cohorts[c_proc].get(c_id)
-            if state is None or state.remainder_closed:
-                continue
-            # Close a copy: activation and emergence see the parent closed, while its own
-            # spell keeps the original state and re-derives the same automatic exit.
-            open_cohorts[c_proc][c_id] = replace(state, remainder_closed=True)
-            pending = [c for c in open_cohorts[c_proc].values() if c.pending_activation]
-            # The child's members were inside the parent at the anchor, so the child's
-            # trigger scan starts at the anchor itself.
-            _pass1_activate_derived(c_proc, c_id, c_anchor - 1)
-            for c in pending:
-                if not c.pending_activation:
-                    auto_depth[(c_proc, c.cohort_id)] = 1 + max(
-                        auto_depth.get((c_proc, p_id), 0) for p_id in c.parent_cohort_ids
-                    )
-
     for idx, ev in enumerate(events):
-        _apply_known_closures(idx)
         proc_id = ev["process_id"]
         pid = ev["party_id"]
         et = ev["event_type"]
@@ -1786,7 +1736,6 @@ def _synthesize_auto_exits(
                         "cohort_id": None,
                     }
 
-    _apply_known_closures(len(events))
     # Flush remaining open spells at end of filing.
     for sp in active_spell.values():
         spells.append(sp)
@@ -2316,31 +2265,8 @@ def _synthesize_auto_exits(
             synth["count"] = {"kind": "cohort_remainder"}
 
         # Order cohort_remainder AFTER single-bidder exits at the same anchor so single exits run first cleanly.
-        cohort_tie = 1 + auto_depth.get((proc_id, pid), 0) if is_cohort else 0
+        cohort_tie = 1 if is_cohort else 0
         insertions.append((anchor_idx, placement, cohort_tie, synth))
-
-    # Rerun with every cohort closed where its exit lands in the unified stream (including a
-    # recorded exit re-anchored earlier by a lockout), so linked cohorts activate there and
-    # unlinked named bidders emerge only from cohorts still open, as in Pass 2.
-    found = frozenset(
-        (synth["process_id"], synth["party_id"], anchor_idx, placement, cohort_tie)
-        for anchor_idx, placement, cohort_tie, synth in insertions
-        if (synth.get("count") or {}).get("kind") == "cohort_remainder"
-    )
-    # A set already tried means the closures cycle; stop there so the reruns always end.
-    if found != known_closures and found not in tried_closures:
-        return _synthesize_auto_exits(
-            events,
-            process_num_by_id=process_num_by_id,
-            process_id_by_num=process_id_by_num,
-            round_by_id=round_by_id,
-            rounds_by_proc_num=rounds_by_proc_num,
-            party_by_id=party_by_id,
-            audit=audit,
-            scope_uncertain=scope_uncertain,
-            known_closures=found,
-            tried_closures=tried_closures | {known_closures},
-        )
 
     # Merge synthetic exits into unified chronological event stream (dropping superseded duplicate exits).
     before_map: dict[int, list[tuple[int, dict[str, Any]]]] = defaultdict(list)
@@ -2633,7 +2559,7 @@ def derive_deal(
         for cid, c in open_cohorts[proc_id].items():
             if c.remainder_closed or c.pending_activation:
                 continue
-            r_lo, r_hi, r_pt = c.reported_bounds()
+            r_lo, r_hi, r_pt = c.remaining_bounds()
             s["lo"] += r_lo
             if r_hi is None:
                 s["hi_open"].add(cid)
@@ -3021,14 +2947,6 @@ def derive_deal(
                             excluding_ids=excl_ids,
                             parent_cohort_ids=frozenset(p.cohort_id for p in open_parents),
                             pending_activation=True,
-                            pool_hi=(
-                                cap_hi
-                                if drawn_hi is None
-                                and cap_hi is not None
-                                and drawn_lo <= cap_hi
-                                and {p.cohort_id for p in open_parents} == set(from_cids)
-                                else None
-                            ),
                         )
                         status[(proc_id, pid)] = "live"
                         open_units[proc_id].add(pid)
