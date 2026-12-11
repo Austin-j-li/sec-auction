@@ -2431,6 +2431,7 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
         kinds = {
             "b1": ("bidder", "strategic"), "b2": ("bidder", "strategic"), "c1": ("cohort", "strategic"), "c2": ("cohort", "financial"),
             "c3": ("cohort", "unknown"), "c4": ("cohort", "unknown"), "c5": ("cohort", "strategic"), "c6": ("cohort", "unknown"),
+            "c9": ("cohort", "strategic"),
         }
 
         def exact(n: int) -> dict[str, Any]:
@@ -2531,6 +2532,17 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
                 ],
                 [("c1", c1_due), ("c4", ("did_not_submit", "cohort_non_submitter", "2014-03-25")), ("c6", signing)],
                 {"auto_1": (4, 4, 4), "auto_2": (3, 3, 3), "auto_3": (1, 1, 1), "e21": (0, 0, 0)},
+            ),
+            # c2 is drawn from c5, itself drawn from c9; ids sort against nesting and all three close at one anchor.
+            "chain_at_one_anchor": (
+                opening(False) + [
+                    nda("e3", "c9", 6), b1_bid,
+                    bid("e5", "c5", "2014-01-22", "r1", count=exact(4), from_cohort_ids=["c9"]),
+                    bid("e6", "c2", "2014-01-25", "r1", count=exact(2), from_cohort_ids=["c5"]),
+                    r2(invited_party_ids=["b1"]),
+                ] + closing,
+                [("c9", not_invited), ("c5", not_invited), ("c2", not_invited)],
+                {"auto_1": (5, 5, 5), "auto_2": (3, 3, 3), "auto_3": (1, 1, 1), "e21": (0, 0, 0)},
             ),
             # b2 emerges from c4 after c1's closure; one unnamed member is left.
             "emergence_with_remainder": (
@@ -2710,6 +2722,67 @@ class TestSuite5LiveRivalRecountAndMalformedInput(unittest.TestCase):
                 live = _live_by_event(derived)
                 self.assertEqual({k: live.get(k) for k in live_at}, live_at)
                 self.assertEqual(_block_codes(derived), blocks)
+
+    def test_unlinked_bidder_emerges_from_the_cohort_still_open(self) -> None:
+        # c1 and c2 are both strategic; c1 closes at the Round 1 due date, c2 bid and stays open.
+        # Bidders named later without a link must count as c2's members, as with an explicit link.
+        def derive(c2_n: int, later: list[dict[str, Any]]) -> Any:
+            events = [
+                _ev("e1", "round_opened", "target", "2014-01-01", round_id="r1", sets_due_date="2014-02-01"),
+                _ev("e2", "nda_signed", "b1", "2014-01-05", round_id="r1"),
+                _ev("e3", "nda_signed", "c1", "2014-01-06", round_id="r1", count={"kind": "exact", "n": 3}),
+                _ev("e4", "nda_signed", "c2", "2014-01-07", round_id="r1", count={"kind": "exact", "n": c2_n}),
+                _ev("e5", "bid", "b1", "2014-01-20", round_id="r1", **BID_KW),
+                _ev("e6", "bid", "c2", "2014-01-21", round_id="r1", count={"kind": "exact", "n": c2_n}, **BID_KW),
+                _ev("e9", "deadline", "target", "2014-02-01", round_id="r1", deadline_outcome="enforced"),
+                *later,
+                _ev("e21", "merger_agreement_signed", "b1", "2014-04-01", round_id="r2"),
+            ]
+            ids = sorted({e["party_id"] for e in events} - {"target"})
+            parties = [
+                {"id": i, "name": f"Party {i}", "role": "cohort" if i[0] == "c" else "bidder", "bidder_type": "strategic"}
+                for i in ids
+            ]
+            doc = _base_ledger(
+                slug="unlinked-member", signed_date="2014-04-01", agreed_upfront_price=20.0,
+                parties=parties, rounds=[_rnd(1), _rnd(2, "stage_admission")], events=events,
+            )
+            rep = ledger_validate.validate_ledger(doc)
+            self.assertTrue(rep.ok, [e.to_dict() for e in rep.mechanical_errors])
+            return ledger_derive.derive_deal(doc, slug="unlinked-member")
+
+        def named_in_round_2(link: dict[str, Any]) -> list[dict[str, Any]]:
+            # b3 is named with or without a link; b4 and b5 name c2's other members.
+            return [
+                _ev("e13", "round_opened", "target", "2014-03-01", round_id="r2"),
+                _ev("e14", "bid", "b3", "2014-03-05", round_id="r2", **link, **BID_KW),
+                _ev("e17", "bid", "b4", "2014-03-10", round_id="r2", from_cohort_id="c2", **BID_KW),
+                _ev("e18", "bid", "b5", "2014-03-11", round_id="r2", from_cohort_id="c2", **BID_KW),
+                _ev("e20", "bid", "b1", "2014-03-20", round_id="r2", **BID_KW),
+            ]
+
+        def named_around_a_late_bid(link: dict[str, Any]) -> list[dict[str, Any]]:
+            # b3 is admitted, then bids after the Round 2 due date; b4 is named in between.
+            return [
+                _ev("e13", "round_opened", "target", "2014-03-01", round_id="r2", sets_due_date="2014-03-15"),
+                _ev("e14", "stage_admission", "b3", "2014-03-05", round_id="r2", **link),
+                _ev("e15", "bid", "b1", "2014-03-10", round_id="r2", **BID_KW),
+                _ev("e16", "deadline", "target", "2014-03-15", round_id="r2",
+                    deadline_outcome="extended_late_bid", last_late_bid_date="2014-03-20"),
+                _ev("e17", "bid", "b4", "2014-03-18", round_id="r2", **link, **BID_KW),
+                _ev("e18", "bid", "b3", "2014-03-20", round_id="r2", **BID_KW),
+            ]
+
+        for name, c2_n, later in (("named_in_round_2", 3, named_in_round_2), ("named_around_a_late_bid", 2, named_around_a_late_bid)):
+            with self.subTest(case=name):
+                unlinked, linked = derive(c2_n, later({})), derive(c2_n, later({"from_cohort_id": "c2"}))
+                self.assertEqual(_block_codes(unlinked), [])
+                self.assertEqual(_block_codes(linked), [])
+                self.assertEqual(_live_by_event(unlinked), _live_by_event(linked))
+                synthetic = [{(e["party_id"], e["event_type"]) for e in d.events if e["is_synthetic"]} for d in (unlinked, linked)]
+                self.assertEqual(synthetic[0], synthetic[1])
+                codes = [{f["code"] for f in d.audit_flags} for d in (unlinked, linked)]
+                self.assertEqual(codes[0], codes[1] | {"cohort.presumed_member"})
 
     def test_wrong_typed_fields_are_reported_never_raised_and_do_not_abort_a_store_build(self) -> None:
         base = _make_pw_transfer_ledger()
