@@ -438,6 +438,15 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const roleOf = partyId => partyId === 'target' ? 'target' : parties.find(p => p.id === partyId)?.role || '';
   const cohorts = parties.filter(p => p.role === 'cohort');
   const et = ev.event_type || '';
+  const roundRefEvents = useMemo(() => {
+    if (et !== 'round_opened' || !ev.round_id) return [];
+    const hasOtherOpener = events.some(
+      item => item.id !== ev.id && item.event_type === 'round_opened' && item.round_id === ev.round_id,
+    );
+    if (hasOtherOpener) return [];
+    return events.filter(item => item.id !== ev.id && item.round_id === ev.round_id).map(item => item.id);
+  }, [et, ev.id, ev.round_id, events]);
+  const roundIdLocked = roundRefEvents.length > 0;
   const set = (patch) => onEdit('events', ev.id, patch);
   const setNested = (key, subPatch) => set({ [key]: { ...(ev[key] || {}), ...subPatch } });
   const setClearing = patch => {
@@ -529,15 +538,17 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       </Select>)}
     {et === 'round_opened'
       ? fcell('round_id', 'Round ID (r1, r2, …)',
-          <Input value={text(ev.round_id)} disabled={!editable} input={{ className: 'mono' }} placeholder={nextRoundId} onChange={(_, d) => set(d.value ? { round_id: d.value.trim(), stage: null } : { round_id: null })}/>,
-          { hint: 'Round identifier defined by this round_opened event.' })
+          <Input value={text(ev.round_id)} disabled={!editable || roundIdLocked} input={{ className: 'mono' }} placeholder={nextRoundId} onChange={(_, d) => set(d.value ? { round_id: d.value.trim(), stage: null } : { round_id: null })}/>,
+          { hint: roundIdLocked
+              ? `Locked: still referenced by ${roundRefEvents.slice(0, 4).join(', ')}${roundRefEvents.length > 4 ? ` (+${roundRefEvents.length - 4} more)` : ''}. Move or remove those references first.`
+              : 'Round identifier defined by this round_opened event.' })
       : fcell('round_id', 'Round (or Stage below)',
           <Select value={text(ev.round_id)} disabled={!editable} onChange={(_, d) => set(d.value ? { round_id: d.value, stage: null } : { round_id: null })}>
             <option value="">None (use stage)</option>
             {roundOptions.map(r => <option key={r.id} value={r.id}>{r.id} ({r.process_id} / Round {r.round_num ?? '?'})</option>)}
           </Select>)}
     {fcell('stage', 'Stage (mutually exclusive with Round)',
-      <Select value={text(ev.stage)} disabled={!editable} onChange={(_, d) => set(d.value ? { stage: d.value, round_id: null } : { stage: null })}>
+      <Select value={text(ev.stage)} disabled={!editable || roundIdLocked} onChange={(_, d) => set(d.value ? { stage: d.value, round_id: null } : { stage: null })}>
         <option value="">None (use round)</option>
         {(choices?.stage || ['pre', 'post']).map(s => <option key={s} value={s}>{s}</option>)}
       </Select>)}

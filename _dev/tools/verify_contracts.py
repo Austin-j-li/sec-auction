@@ -948,6 +948,158 @@ class JsonCockpitRoundTripContracts(_HttpTestCase):
             if prev is not None:
                 os.environ["COCKPIT_REQUIRE_ACCESS"] = prev
 
+    def test_round_opened_edit_and_implicit_reaffirm_delete_guards(self) -> None:
+        stec_doc = _build_stec_json_ledger()
+        with tempfile.TemporaryDirectory(prefix="sec-cockpit-fk-") as tmp:
+            repo = _make_temp_repo_copy(Path(tmp), stec_doc=stec_doc)
+            ck = data.Cockpit(repo)
+            initial = ck.workspace.deal("stec")
+            rev = initial["workspace"]["revision"]
+            base_sha = initial["workspace"]["base_sha256"]
+
+            # A17: block all 3 reference-breaking edits on referenced round_opened e2 (r1)
+            for label, values in (
+                ("rename round_id", {"round_id": "r9"}),
+                ("change event_type", {"event_type": "stage_admission"}),
+                ("set stage (pops round_id)", {"stage": "pre"}),
+                ("clear round_id", {"round_id": ""}),
+            ):
+                with self.assertRaises(workspace.WorkspaceError, msg=label) as cm:
+                    ck.workspace.edit(
+                        "stec",
+                        {
+                            "revision": rev,
+                            "base_sha256": base_sha,
+                            "reason": f"Attempt {label} on referenced round_opened",
+                            "operations": [{"type": "update", "section": "events", "id": "e2", "values": values}],
+                        },
+                        "tester",
+                    )
+                self.assertIn("r1", str(cm.exception))
+                self.assertIn("referenced", str(cm.exception).lower())
+
+            # Non-breaking edit on referenced round_opened e2 still succeeds.
+            r1 = ck.workspace.edit(
+                "stec",
+                {
+                    "revision": rev,
+                    "base_sha256": base_sha,
+                    "reason": "Non-breaking note edit on round_opened",
+                    "operations": [{"type": "update", "section": "events", "id": "e2", "values": {"note": "Updated note."}}],
+                },
+                "tester",
+            )
+            rev = r1["workspace"]["revision"]
+
+            # Unreferenced round_opened can be renamed/changed freely.
+            r2 = ck.workspace.edit(
+                "stec",
+                {
+                    "revision": rev,
+                    "base_sha256": base_sha,
+                    "reason": "Insert unreferenced round_opened r2",
+                    "operations": [
+                        {
+                            "type": "insert",
+                            "section": "events",
+                            "after_id": "e5",
+                            "values": {
+                                "process_id": "p1",
+                                "round_id": "r2",
+                                "date": "2013-06-15",
+                                "party_id": "target",
+                                "event_type": "round_opened",
+                                "round_num": 2,
+                                "opening_trigger": "formal_round",
+                                "finality": "not_final",
+                                "page": "24",
+                                "quote": "submitted a final written proposal",
+                            },
+                        },
+                    ],
+                },
+                "tester",
+            )
+            rev = r2["workspace"]["revision"]
+            new_ro_id = next(e["id"] for e in r2["doc"]["events"] if e.get("round_id") == "r2")
+            r3 = ck.workspace.edit(
+                "stec",
+                {
+                    "revision": rev,
+                    "base_sha256": base_sha,
+                    "reason": "Rename unreferenced round_opened",
+                    "operations": [
+                        {"type": "update", "section": "events", "id": new_ro_id, "values": {"round_id": "r3"}},
+                    ],
+                },
+                "tester",
+            )
+            rev = r3["workspace"]["revision"]
+            self.assertTrue(any(e["id"] == new_ro_id and e.get("round_id") == "r3" for e in r3["doc"]["events"]))
+
+            # F5b: block deleting standing bid e5 when implicitly referenced by reaffirms_prior (no same_offer_as)
+            r4 = ck.workspace.edit(
+                "stec",
+                {
+                    "revision": rev,
+                    "base_sha256": base_sha,
+                    "reason": "Insert implicit reaffirms_prior bid after e5",
+                    "operations": [
+                        {
+                            "type": "insert",
+                            "section": "events",
+                            "after_id": "e5",
+                            "values": {
+                                "process_id": "p1",
+                                "round_id": "r1",
+                                "date": "2013-06-18",
+                                "party_id": "b1",
+                                "event_type": "bid",
+                                "reaffirms_prior": True,
+                                "formality": "formal",
+                                "page": "24",
+                                "quote": "submitted a final written proposal",
+                            },
+                        },
+                    ],
+                },
+                "tester",
+            )
+            rev = r4["workspace"]["revision"]
+            reaffirm_id = next(e["id"] for e in r4["doc"]["events"] if e.get("reaffirms_prior") is True)
+            reaffirm_ev = next(e for e in r4["doc"]["events"] if e["id"] == reaffirm_id)
+            self.assertNotIn("same_offer_as", reaffirm_ev)
+
+            with self.assertRaises(workspace.WorkspaceError) as cm:
+                ck.workspace.edit(
+                    "stec",
+                    {
+                        "revision": rev,
+                        "base_sha256": base_sha,
+                        "reason": "Attempt deleting standing bid implicitly reaffirmed",
+                        "operations": [{"type": "delete", "section": "events", "id": "e5"}],
+                    },
+                    "tester",
+                )
+            self.assertIn("e5", str(cm.exception))
+            self.assertIn(reaffirm_id, str(cm.exception))
+
+            # Removing the reaffirmation unblocks deleting e5.
+            r5 = ck.workspace.edit(
+                "stec",
+                {
+                    "revision": rev,
+                    "base_sha256": base_sha,
+                    "reason": "Remove reaffirmation then delete standing bid",
+                    "operations": [
+                        {"type": "delete", "section": "events", "id": reaffirm_id},
+                        {"type": "delete", "section": "events", "id": "e5"},
+                    ],
+                },
+                "tester",
+            )
+            self.assertFalse(any(e["id"] == "e5" for e in r5["doc"]["events"]))
+
 
 def _fake_run(run_dir: Path, status: dict[str, Any], ledger: bytes | None) -> None:
     """A finished run folder as run_model.py leaves it: metadata, frozen filing, status and the JSON ledger."""

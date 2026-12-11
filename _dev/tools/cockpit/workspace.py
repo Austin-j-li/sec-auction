@@ -358,13 +358,19 @@ def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[
             if opened_round_id
             else False
         )
+        resolved = spec.resolve_bid_terms(events)
         for ev in events:
             if ev.get("id") == target_id:
                 continue
-            if ev.get("same_offer_as") == target_id or ev.get("alternative_to") == target_id:
-                refs.add(str(ev.get("id") or "event"))
+            eid = str(ev.get("id") or "event")
+            if (
+                ev.get("same_offer_as") == target_id
+                or ev.get("alternative_to") == target_id
+                or resolved.get(str(ev.get("id") or ""), {}).get("effective_same_offer_as") == target_id
+            ):
+                refs.add(eid)
             if opened_round_id and not other_opener and ev.get("round_id") == opened_round_id:
-                refs.add(str(ev.get("id") or "event"))
+                refs.add(eid)
         for q in doc.get("questions") or []:
             if not isinstance(q, dict):
                 continue
@@ -1089,6 +1095,30 @@ class Workspace:
                         updated.pop("date", None)
                 updated["id"] = eid
                 cleaned = _prune_sparse(updated, is_event=(section == "events"))
+                if section == "events" and before_item.get("event_type") == "round_opened":
+                    old_rid = before_item.get("round_id")
+                    if (
+                        isinstance(old_rid, str)
+                        and old_rid
+                        and (cleaned.get("event_type") != "round_opened" or cleaned.get("round_id") != old_rid)
+                    ):
+                        other_opener = any(
+                            isinstance(ev, dict)
+                            and ev.get("id") != eid
+                            and ev.get("event_type") == "round_opened"
+                            and ev.get("round_id") == old_rid
+                            for ev in items
+                        )
+                        if not other_opener:
+                            refs = sorted({
+                                str(ev.get("id") or "event")
+                                for ev in items
+                                if isinstance(ev, dict) and ev.get("id") != eid and ev.get("round_id") == old_rid
+                            })
+                            if refs:
+                                raise WorkspaceError(
+                                    f"cannot rename or change round {old_rid!r}: still referenced by {', '.join(refs)}"
+                                )
                 items[idx] = cleaned
                 self._clear_reviewed_if_changed(state, eid, before_item, cleaned)
                 return None
