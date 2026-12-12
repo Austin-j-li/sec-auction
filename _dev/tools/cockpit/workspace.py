@@ -1117,10 +1117,20 @@ class Workspace:
 
         raise WorkspaceError("unknown operation")
 
+    @staticmethod
+    def remap_ids(value: Any, ids: dict[str, str]) -> Any:
+        if isinstance(value, str):
+            return ids.get(value, value)
+        if isinstance(value, list):
+            return [Workspace.remap_ids(x, ids) for x in value]
+        if isinstance(value, dict):
+            return {k: Workspace.remap_ids(v, ids) for k, v in value.items()}
+        return value
+
     def apply_operations(
         self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None,
         base: dict[str, Any], current: dict[str, Any], ops: list[dict[str, Any]], actor: str,
-    ) -> None:
+    ) -> dict[str, str]:
         """Apply record edits in memory for either a preview or a revision."""
         if not self.compatible(current["doc"], base):
             raise Conflict("The current ledger uses an older schema. Select a compatible base before you edit.")
@@ -1128,14 +1138,6 @@ class Workspace:
         watch = reviewed and any(op.get("type") != "review" for op in ops)
         prior = data.review_values(current["doc"], slug) if watch else {}
         client_ids: dict[str, str] = {}
-        def remap(val: Any) -> Any:
-            if isinstance(val, str):
-                return client_ids.get(val, val)
-            if isinstance(val, list):
-                return [remap(x) for x in val]
-            if isinstance(val, dict):
-                return {k: remap(v) for k, v in val.items()}
-            return val
 
         # Every id ever held on this base: its document plus each record a revision on it inserted.
         used = all_entity_ids(self._base_state(slug, item, base)["doc"])
@@ -1153,7 +1155,7 @@ class Workspace:
                 if isinstance(op.get(field), str) and op[field] in client_ids:
                     op[field] = client_ids[op[field]]
             if client_ids and isinstance(op.get("values"), dict):
-                op["values"] = remap(op["values"])
+                op["values"] = self.remap_ids(op["values"], client_ids)
             client_id = op.get("client_id")
             if op.get("type") == "insert" and client_id is not None:
                 if (
@@ -1168,7 +1170,7 @@ class Workspace:
         for op in deletions:
             if not isinstance(op.get("id"), str):
                 raise WorkspaceError("record id required for deletion")
-            op["id"] = remap(op["id"])
+            op["id"] = self.remap_ids(op["id"], client_ids)
         removed = {op["id"] for op in deletions}
         for op in deletions:
             refs = [ref for ref in _find_references(current["doc"], op.get("section"), op["id"]) if ref not in removed]
@@ -1183,6 +1185,7 @@ class Workspace:
                 if prior.get(eid) != updated.get(eid):
                     if current["row_review"].get(eid, {}).get("status") == "reviewed":
                         current["row_review"].pop(eid)
+        return client_ids
 
     def edit(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
         item = self.item(slug)
@@ -1209,6 +1212,7 @@ class Workspace:
             if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
                 raise Conflict("stale revision or base hash")
             before = copy.deepcopy(current)
+            previous_base = base["id"]
             whole = next((op.get("type") for op in ops if op.get("type") in ("restore", "rebase")), None)
             if whole and len(ops) != 1:
                 raise WorkspaceError(f"{whole} must be the only operation")
@@ -1242,6 +1246,9 @@ class Workspace:
             if not self.compatible(current["doc"], base):
                 raise Conflict("This historical version is read-only. Use a ledger with the current schema.")
             changes = self._diff(before, current)
+            if base["id"] != previous_base:
+                changes.insert(0, {"section": "version", "id": "base", "record_label": "Working copy base",
+                                   "before": previous_base, "after": base["id"], "type": "update"})
             if not changes:
                 raise WorkspaceError("no changes to save")
             at = _now()

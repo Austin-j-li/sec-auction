@@ -428,7 +428,7 @@ class Runs:
             if filing_sha != entry.get("sha256"):
                 raise Conflict("The filing does not match its manifest.")
             try:
-                date_filed = validate.assigned_filing_date(filing, entry.get("date_filed"))
+                date_filed = validate.assigned_filing_date(filing, entry.get("date_filed"), deal=slug, sha256=filing_sha)
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
 

@@ -25,6 +25,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+import models
 from . import bids, derive, participation, spec, tables, validate
 from .derive import DerivedDeal
 from .spec import REPO_ROOT, ensure_safe_output_path
@@ -449,6 +450,7 @@ def _code_identity() -> dict[str, Any]:
     ledger_dir = Path(__file__).resolve().parent
     return {
         "git_commit": commit,
+        "models_sha256": _sha256_file(Path(models.__file__).resolve()),
         "spec_sha256": _sha256_file(Path(spec.__file__).resolve()),
         "deadlines_sha256": _sha256_file(ledger_dir / "deadlines.py"),
         "normalize_sha256": _sha256_file(ledger_dir / "normalize.py"),
@@ -461,9 +463,27 @@ def _code_identity() -> dict[str, Any]:
     }
 
 
+def evidence_hashes(folder: Path, *, repaired: bool) -> dict[str, str]:
+    """Bind both passes to the files retained after the run directory goes away."""
+    hashes = {}
+    for prefix in ("", "pass1/") if repaired else ("",):
+        for name in ("metadata.json", "command.json", "prompt.txt", "status.json", "validation.json", "events.jsonl.gz"):
+            path = folder / (prefix + name)
+            if path.parent.is_symlink() or path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise StoreError(f"Missing run evidence: {prefix}{name}")
+            hashes[prefix + name] = _sha256_file(path)
+        meta = _read_object(folder / prefix / "metadata.json")
+        status = _read_object(folder / prefix / "status.json")
+        if hashes[prefix + "prompt.txt"] != meta.get("prompt_sha256"):
+            raise StoreError(f"The recorded prompt differs from the assignment: {prefix}prompt.txt")
+        if not models.served_model_matches(meta.get("provider"), meta.get("model"), meta.get("effort"), status.get("provider")):
+            raise StoreError(f"The served model differs from the assignment: {prefix}status.json")
+    return hashes
+
+
 def receipt_issues(
     receipt: Mapping[str, Any], cell: Mapping[str, Any], json_sha256: str | None,
-    *, folder: Path | None = None,
+    *, folder: Path,
 ) -> list[str]:
     """One decision for the sweep summary and the research store."""
     issues: list[str] = []
@@ -485,7 +505,7 @@ def receipt_issues(
     ):
         if not expected or cell.get(key) != expected or receipt.get(key) != expected:
             issues.append(f"receipt.{key}")
-    if receipt.get("date_filed") != cell.get("date_filed"):
+    if not spec.parse_iso_date(cell.get("date_filed")) or receipt.get("date_filed") != cell.get("date_filed"):
         issues.append("receipt.date_filed")
     check = receipt.get("check_summary")
     if (receipt.get("checker_version") != validate.CHECKER_VERSION or not isinstance(check, dict)
@@ -505,8 +525,10 @@ def receipt_issues(
             or (repair.get("attempted") and (repair.get("repair_state") != "completed"
                 or not repair.get("pre_repair_sha256") or repair.get("repair_depth") != 1))):
         issues.append("receipt.repair")
-    if folder is not None and not issues:
+    if not issues:
         try:
+            if evidence_hashes(folder, repaired=repair["attempted"]) != receipt.get("evidence_sha256"):
+                issues.append("receipt.evidence_changed")
             passes = [(folder, "repair" if repair["attempted"] else "extract", json_sha256)]
             if repair["attempted"]:
                 backup = folder / f"{cell['deal']}.pre_repair.json"
@@ -530,7 +552,9 @@ def receipt_issues(
                     issues.append(f"{mode}.output")
                 if mode == "repair" and metadata.get("repaired_from_sha256") != repair["pre_repair_sha256"]:
                     issues.append("repair.input")
-        except (OSError, StoreError):
+        except StoreError as exc:
+            issues.append(str(exc))
+        except OSError:
             issues.append("receipt.missing_evidence")
     return issues
 
@@ -571,6 +595,7 @@ def planned_cells(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
         requests.remove(key)
         guide = (plan.get("instructions") or {}).get(cell.get("arm_id"))
         if (not isinstance(guide, dict) or not cell.get("filing") or not cell.get("filing_sha256")
+                or not spec.parse_iso_date(cell.get("date_filed"))
                 or any(cell.get(k) != v for k, v in arms[cell["arm_id"]].items())
                 or cell.get("output_format") != "json" or not cell.get("needs_schema_file")
                 or not cell.get("instruction_sha256")
@@ -635,22 +660,12 @@ def _assigned_filing(
     sha = _sha256_file(filing)
     if cell and sha != cell["filing_sha256"]:
         raise StoreError("The assigned filing differs from the plan.")
-    if cell:
-        try:
-            assigned = validate.assigned_filing_date(filing, cell.get("date_filed"))
-        except ValueError as exc:
-            raise StoreError(str(exc)) from exc
-        if assigned != cell.get("date_filed"):
-            raise StoreError("The SEC filing date differs from the plan.")
-    # The SEC cache can be flat or have one subdirectory per deal.
-    manifest = filing.parent / "MANIFEST.csv"
-    if filing.parent.name == slug and not manifest.is_file():
-        manifest = filing.parent.parent / "MANIFEST.csv"
-    if manifest.is_file():
-        with manifest.open(encoding="utf-8-sig", newline="") as handle:
-            rows = [r for r in csv.DictReader(handle) if r.get("file") == filing.name]
-        if len(rows) != 1 or rows[0].get("deal") != slug or rows[0].get("sha256") != sha:
-            raise StoreError("The assigned filing differs from the SEC filing manifest.")
+    try:
+        assigned = validate.assigned_filing_date(filing, cell.get("date_filed"), deal=slug, sha256=sha)
+    except (ValueError, csv.Error) as exc:
+        raise StoreError(str(exc)) from exc
+    if cell and assigned != cell.get("date_filed"):
+        raise StoreError("The SEC filing date differs from the plan.")
     return filing.resolve(), sha, cell
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import gzip
 import hashlib
 import json
 import os
@@ -52,7 +53,7 @@ import fetch_filing  # noqa: E402
 import models  # noqa: E402
 from cockpit import ask, data, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
-from ledger import derive, spec, validate  # noqa: E402
+from ledger import derive, spec, store, validate  # noqa: E402
 from sandbox import run_model  # noqa: E402
 
 REPO = HERE.parents[2]
@@ -294,7 +295,7 @@ class Worker:
                 account = engine_of(params)[1]["account"]
                 if (params.get("schema_version") != spec.SCHEMA_VERSION or params.get("schema_sha256") != schema_sha
                         or (params.get("instruction") or {}).get("version") != spec.INSTRUCTION_VERSION
-                        or not params.get("filing_sha256")):
+                        or not params.get("filing_sha256") or not spec.parse_iso_date(params.get("date_filed"))):
                     raise ValueError("These inputs predate the current schema. Queue a new run.")
             except ValueError as exc:
                 self.fail(job, "stale_request", str(exc))
@@ -439,7 +440,7 @@ class Worker:
             self.fail(job, "unknown_deal", "The deal's filing is not available.")
             return False
         if (not filing.is_file() or entry.get("sha256") != params["filing_sha256"]
-                or validate.assigned_filing_date(filing, entry.get("date_filed")) != params.get("date_filed")
+                or validate.assigned_filing_date(filing, entry.get("date_filed"), deal=job["slug"]) != params.get("date_filed")
                 or hashlib.sha256(filing.read_bytes()).hexdigest() != params["filing_sha256"]):
             self.fail(job, "filing_corrupt", "The SEC filing or its date differs from the assignment.")
             return False
@@ -521,7 +522,7 @@ class Worker:
             return False
         _, filing, entry = self.cockpit.resolve(job["slug"])
         if (entry.get("sha256") != params["filing_sha256"]
-                or validate.assigned_filing_date(filing, entry.get("date_filed")) != params.get("date_filed")):
+                or validate.assigned_filing_date(filing, entry.get("date_filed"), deal=job["slug"]) != params.get("date_filed")):
             raise ValueError("The manifest changed after the first pass.")
         instruction = self.cockpit.instructions.path(params["instruction"]["sha256"])
         repair_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}-repair"
@@ -749,11 +750,13 @@ class Worker:
             staging.mkdir()
             try:
                 self._copy_receipts(job, run_dir, staging)
+                checker["evidence_sha256"] = store.evidence_hashes(staging, repaired=checker["repaired"])
                 original = json.loads((staging / "validation.json").read_text(encoding="utf-8"))
                 if run_model.sha256(staging / ledger_json.name) != digest or original.get("sha256") != digest:
                     raise ValueError("The ledger changed during import.")
                 if destination.exists():
-                    if run_model.sha256(destination / ledger_json.name) != digest:
+                    if (run_model.sha256(destination / ledger_json.name) != digest
+                            or store.evidence_hashes(destination, repaired=checker["repaired"]) != checker["evidence_sha256"]):
                         raise ValueError(f"An unrecorded version has different contents: {version_id}")
                 else:
                     staging.rename(destination)
@@ -828,6 +831,10 @@ class Worker:
             folders.append((Path(first), destination / "pass1"))
         for root, target in folders:
             target.mkdir(parents=True, exist_ok=True)
+            events = root / "events.jsonl"
+            if not failed and self._is_regular_inside(root, events):
+                with events.open("rb") as source, gzip.GzipFile(target / "events.jsonl.gz", "wb", mtime=0) as log:
+                    shutil.copyfileobj(source, log)
             for name in files:
                 source = root / name
                 if self._is_regular_inside(root, source):

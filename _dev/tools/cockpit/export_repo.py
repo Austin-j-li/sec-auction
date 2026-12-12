@@ -39,7 +39,7 @@ from cockpit import data  # noqa: E402
 from cockpit.instructions import ID_RE, REPOSITORY_INSTRUCTION  # noqa: E402
 from cockpit.trace import _deal_review  # noqa: E402
 from cockpit.workspace import WorkspaceError, render_json  # noqa: E402
-from ledger import derive, spec, validate  # noqa: E402
+from ledger import derive, spec, store, validate  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
 
@@ -162,8 +162,14 @@ def deal_plan(
         finally:
             if conn:
                 conn.close()
-        if base.get("schema_sha256") != spec.schema_sha256() or not base.get("instruction_sha256"):
+        if not ws.compatible(state["doc"], base) or not base.get("instruction_sha256"):
             raise Refused("the original run lacks a verified instruction or the current schema")
+        if base.get("receipts"):
+            checker = base.get("checker") or {}
+            archive = ws._path(base["receipts"])
+            hashes = store.evidence_hashes(archive, repaired=bool(checker.get("repaired")))
+            if checker.get("evidence_sha256") != hashes:
+                raise Refused("the original run evidence changed after import")
         if not spec.instruction_compatible(cockpit.instructions.text(base["instruction_sha256"])):
             raise Refused("the original instruction belongs to a different schema")
         _, filing_path, entry = cockpit.resolve(slug)
@@ -179,7 +185,7 @@ def deal_plan(
         blockers = derive.derive_deal(doc, slug=slug).blockers
         if blockers:
             raise Refused("resolve the blocking flags first: " + ", ".join(sorted({f["code"] for f in blockers})))
-    except (data.DealNotFound, WorkspaceError) as exc:
+    except (data.DealNotFound, WorkspaceError, store.StoreError, OSError) as exc:
         raise Refused(f"{slug} {version}: {exc}") from exc
     plan = [(f"extraction/{slug}.json", content)]
     added = cockpit.deals.added(slug)

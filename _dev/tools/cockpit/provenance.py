@@ -15,7 +15,7 @@ import fetch_filing
 from cockpit import data
 from cockpit.trace import DEAL_STATUSES, _deal_review
 from cockpit.workspace import REV_ID, SAFE_ID, Conflict, Missing, WorkspaceError, _now, render_json
-from ledger import derive, project, spec
+from ledger import derive, project
 
 NOT_RECORDED = "not recorded"
 RAW_ONLY = "not applicable: a raw version, not the working copy"
@@ -70,8 +70,7 @@ def download(
         if fmt == "json":
             return raw_bytes, f"{stem}.json", JSON_MEDIA_TYPE
 
-    if (doc.get("schema_version") != spec.SCHEMA_VERSION
-            or (base.get("schema_sha256") and base["schema_sha256"] != spec.schema_sha256())):
+    if not workspace.compatible(doc, base):
         raise Conflict("This version uses an earlier schema. Download its original JSON for review.")
     try:
         derived = derive.derive_deal(doc, slug=slug)

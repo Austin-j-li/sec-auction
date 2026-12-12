@@ -3,14 +3,14 @@
 Pure Python stdlib + BeautifulSoup4 (zero third-party ``jsonschema`` dependency).
 Executes Draft 2020-12 JSON Schema from ``spec.build_json_schema()`` directly
 for structural/type/enum/pattern rules, followed by relational FK, chronology,
-domain integrity checks, BS4 verbatim quote grounding, 5 high-signal lints, and
-4 advisory warnings.
+domain integrity checks, filing identity, verbatim quotes and advisory warnings.
 """
 
 from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
 import json
 import math
 import re
@@ -158,26 +158,39 @@ def _words(v: str) -> int:
     return len(cleaned.split()) if cleaned else 0
 
 
-def assigned_filing_date(filing_path: Path | str | None, date_filed: str | None = None) -> str | None:
-    """Use the assigned SEC metadata, including the dated filename on a frozen copy."""
+def assigned_filing_date(
+    filing_path: Path | str | None, date_filed: str | None = None, *, deal: str | None, sha256: str | None = None,
+) -> str:
+    """Match the deal, bytes and date before dispatch or use of an assigned filing."""
     dates = {date_filed} if date_filed else set()
     if filing_path:
         path = Path(filing_path)
-        match = re.fullmatch(r".+_(\d{4}-\d{2}-\d{2})_[^/]+\.(?:html?|txt)", path.name, re.I)
+        match = re.fullmatch(r"(.+)_(\d{4}-\d{2}-\d{2})_[^/]+\.(?:html?|txt)", path.name, re.I)
         if match:
-            dates.add(match[1])
-        if path.is_file():
-            for folder in (path.parent, path.parent.parent):
-                manifest = folder / "MANIFEST.csv"
-                if not manifest.is_file():
-                    continue
-                with manifest.open(encoding="utf-8-sig", newline="") as handle:
-                    dates.update(r["date_filed"] for r in csv.DictReader(handle)
-                                 if r.get("file") == path.name and r.get("date_filed"))
-                break
+            if deal and match[1] != deal:
+                raise ValueError(f"The assigned deal is {deal}. The SEC filename identifies {match[1]}.")
+            deal = match[1]
+            dates.add(match[2])
+        manifest = path.parent / "MANIFEST.csv"
+        if path.parent.name == deal and not manifest.is_file():
+            manifest = path.parent.parent / "MANIFEST.csv"
+        if path.is_file() and manifest.is_file():
+            with manifest.open(encoding="utf-8-sig", newline="") as handle:
+                rows = [r for r in csv.DictReader(handle) if Path(r.get("file") or "").name == path.name]
+            if len(rows) != 1 or (deal and rows[0].get("deal") != deal):
+                raise ValueError(f"The SEC filing assignment for {path.name} differs from the manifest.")
+            row = rows[0]
+            deal = row.get("deal")
+            digest = sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
+            if digest != (row.get("sha256") or "").strip().lower():
+                raise ValueError(f"The SEC filing hash differs from the manifest for {deal}.")
+            if row.get("date_filed"):
+                dates.add(row["date_filed"])
+    if not dates:
+        raise ValueError("The SEC filing date is missing. Supply the date from the filing assignment.")
     if len(dates) > 1 or any(spec.parse_iso_date(d) is None for d in dates):
         raise ValueError(f"Invalid or conflicting assigned SEC filing dates: {sorted(dates)}")
-    return next(iter(dates), None)
+    return next(iter(dates))
 
 
 def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
@@ -369,7 +382,9 @@ class LedgerValidator:
         deal = self.data.get("deal") if isinstance(self.data.get("deal"), dict) else {}
         filing_date = spec.parse_iso_date(deal.get("filing_date"))
         try:
-            assigned = assigned_filing_date(self.filing_path, self.date_filed)
+            assigned = assigned_filing_date(
+                self.filing_path, self.date_filed, deal=deal.get("slug"),
+            ) if self.filing_path or self.date_filed else None
         except (OSError, ValueError, csv.Error) as exc:
             self.err("input.filing_metadata", "deal.filing_date", str(exc))
         else:
@@ -714,7 +729,10 @@ class LedgerValidator:
         def deadline_error(index: int, code: str, message: str) -> None:
             self.err(code, f"events[{index}]", message, event_id=events[index]["id"])
 
-        for scope in request_schedule(events, error=deadline_error):
+        def deadline_warning(index: int, code: str, message: str) -> None:
+            self.warn(code, f"events[{index}]", message, event_id=events[index]["id"])
+
+        for scope in request_schedule(events, error=deadline_error, warn=deadline_warning):
             setting = events[scope.setting_index]
             due = spec.parse_iso_date(setting.get("due_date"))
             if scope.reached_index is not None:

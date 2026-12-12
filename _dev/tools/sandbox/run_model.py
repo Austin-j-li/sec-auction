@@ -674,13 +674,14 @@ def prepare(args: argparse.Namespace) -> None:
         raise SystemExit("instruction or filing source is missing")
     if not allowed_filing_file(filing_src):
         raise SystemExit("filing symlink target is outside allowed filing directories")
+    filing_sha = sha256(filing_src)
     try:
-        date_filed = ledger_validate.assigned_filing_date(filing_src, args.date_filed)
+        date_filed = ledger_validate.assigned_filing_date(filing_src, args.date_filed, deal=args.deal, sha256=filing_sha)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     guide_hash = instruction_sha256(instruction_src)
     if repair_src:
-        if (pass1.get("filing_sha256") != sha256(filing_src) or pass1.get("date_filed") != date_filed
+        if (pass1.get("filing_sha256") != filing_sha or pass1.get("date_filed") != date_filed
                 or pass1.get("instruction_sha256") != guide_hash
                 or pass1.get("provider") != args.provider or pass1.get("model") != model):
             raise SystemExit("repair must use the first pass filing, instruction and model")
@@ -760,8 +761,8 @@ def prepare(args: argparse.Namespace) -> None:
     if schema_sha != ledger_spec.schema_sha256() or sha256(inst_hash_path) != guide_hash:
         raise SystemExit("schema or instruction changed during preparation")
     pre_repair_hash = sha256(pre_repair_hash_path) if pre_repair_hash_path else None
-    if repair_src and (pre_repair_hash != sha256(repair_src) or sha256(filing_hash_path) != pass1["filing_sha256"]):
-        raise SystemExit("first-pass output or filing changed during repair preparation")
+    if sha256(filing_hash_path) != filing_sha or (repair_src and pre_repair_hash != sha256(repair_src)):
+        raise SystemExit("first-pass output or filing changed during preparation")
     metadata = {
         "prepared_at": now_iso(),
         "provider": args.provider,
@@ -777,7 +778,7 @@ def prepare(args: argparse.Namespace) -> None:
         "schema_version": ledger_spec.SCHEMA_VERSION,
         "schema_sha256": schema_sha,
         "schema_source": schema_source,
-        "filing_sha256": sha256(filing_hash_path),
+        "filing_sha256": filing_sha,
         "prompt_sha256": hashlib.sha256((prompt + "\n").encode()).hexdigest(),
         "expected_output": expected_output,
         "mode": mode,
@@ -1281,6 +1282,12 @@ def prepared_metadata(run_dir: Path, provider: str, *, before_launch: bool = Fal
     filing = run_dir / "input" / "raw_filing" / metadata["filing_name"]
     if not filing.parent.is_dir() or list(filing.parent.iterdir()) != [filing]:
         raise SystemExit(f"expected exactly the recorded filing in {filing.parent}")
+    try:
+        date_filed = ledger_validate.assigned_filing_date(filing, metadata.get("date_filed"), deal=metadata["deal"])
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if date_filed != metadata.get("date_filed"):
+        raise SystemExit("the prepared assignment lacks its SEC filing date")
     inputs = [
         ("instruction_sha256", run_dir / "input" / instruction_name),
         ("schema_sha256", run_dir / "input" / SCHEMA_NAME),
@@ -1334,6 +1341,8 @@ def verify_pass(run_dir: Path, expected: dict, *, completed: bool = False) -> di
             if (status.get("state") != "completed" or status.get("failure_reason")
                     or status.get("exit_code") != 0 or not status.get("json_valid")):
                 raise ValueError("Run did not finish successfully.")
+            if not models.served_model_matches(provider, meta["model"], meta["effort"], status.get("provider")):
+                raise ValueError("Provider evidence differs from the assigned model.")
             command = _load_json_object(run_dir / "command.json", "command")
             if (command.get("provider_argv") != provider_command(run_dir, provider, meta)
                     or command.get("runner_sha256") != meta["runner_sha256"]):
@@ -1383,7 +1392,6 @@ def classify_outcome(
 ) -> tuple[str, str | None]:
     """Classify a JSON extraction or repair run's terminal state and failure_reason."""
     finished = not unfinished(run_dir, metadata)
-    expected_agy_model = re.sub(r"[^a-z0-9]+", "-", f"{metadata['model']}-{metadata['effort']}".lower()).strip("-")
     if cancelled:
         return "cancelled", "cancelled"
     if timed_out:
@@ -1400,15 +1408,9 @@ def classify_outcome(
         return "failed", "provider_error"
     if provider == "agy" and summary is not None and summary.get("status") != "SUCCESS":
         return "failed", "provider_error"
-    if provider == "opus" and summary is not None and summary["served_models"] != [metadata["model"]]:
-        return "failed", "model_mismatch"
-    if provider == "sol":
-        if not summary or not summary.get("turn_completed"):
-            return "failed", "provider_error"
-        if summary.get("served_models") and summary["served_models"] != [metadata["model"]]:
-            return "failed", "model_mismatch"
-    if (provider == "agy" and summary is not None and summary.get("served_models")
-            and [re.sub(r"[^a-z0-9]+", "-", str(m).lower()).strip("-") for m in summary["served_models"]] != [expected_agy_model]):
+    if not summary or (provider == "sol" and not summary.get("turn_completed")):
+        return "failed", "provider_error"
+    if not models.served_model_matches(provider, metadata["model"], metadata["effort"], summary):
         return "failed", "model_mismatch"
     if metadata.get("mode") == "repair" and not validation.get("pre_repair_intact"):
         return "failed", "pre_repair_modified"

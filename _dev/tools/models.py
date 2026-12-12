@@ -5,6 +5,7 @@ the cockpit frontend via `GET /api/account`. Edit here to add, retire, or re-def
 """
 from __future__ import annotations
 
+import re
 from typing import Literal, TypedDict
 
 Provider = Literal["opus", "sol", "agy"]
@@ -192,6 +193,23 @@ MODELS: dict[Provider, tuple[str, ...]] = {
     for provider in ("sol", "opus", "agy")
 }
 PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
+
+
+def served_model_matches(provider: str, model: str, effort: str, summary: object) -> bool:
+    """Reject a conflicting report. Codex can omit the served ID from its event stream."""
+    if not isinstance(summary, dict):
+        return False
+    served = summary.get("served_models")
+    if not isinstance(served, list):
+        return False
+    if provider == "agy":
+        def normalized(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+
+        expected = normalized(f"{model}-{effort}")
+        names = served or [summary.get("init_model")]
+        return all(isinstance(name, str) and normalized(name) == expected for name in names)
+    return served == [model] or (provider == "sol" and not served and summary.get("turn_completed") is True)
 
 
 def default_model(provider: Provider) -> str:

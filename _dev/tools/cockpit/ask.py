@@ -50,7 +50,7 @@ def request(cockpit, slug, actor, body):
     if body.get("action") == "preview":
         deal = _current(cockpit, slug, body)
         try:
-            return preview(cockpit, deal, actor, body.get("operations"))
+            return preview(cockpit, deal, actor, body.get("operations"), draft=body.get("draft") is True)
         except WorkspaceError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
@@ -176,7 +176,7 @@ def _references(deal):
             if n in (7, 36, 53, 66, 78, 87, 106, 115):
                 section = text.partition(". ")[2].lower().replace(" ", "-")
             related = section and n < 128 and (deal["slug"] == section or deal["slug"].startswith(section + "-"))
-            if text and (related or n in (19, 30, 38, 39, 46, 47, 48, 49, 55, 60, 101, 119, 125) or 169 <= n <= 187):
+            if text and (related or n in (19, 30, 38, 39, 46, 47, 48, 49, 55, 60, 119, 125) or 169 <= n <= 187):
                 voice.append(f"Alex voice notes ¶{n} | " + " ".join(text.splitlines()))
     except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError):
         voice = []
@@ -324,7 +324,7 @@ def _changes(before, after):
                    "after": {k: right.get(k) for k in fields} if right else None}
 
 
-def preview(cockpit, deal, actor, operations):
+def preview(cockpit, deal, actor, operations, *, draft=False):
     """Run the normal edit, quote checks and derivation against an in-memory copy."""
     if not isinstance(operations, list) or not 1 <= len(operations) <= 100:
         raise WorkspaceError("Expected a list of record edits.")
@@ -343,7 +343,7 @@ def preview(cockpit, deal, actor, operations):
         if (row["revision"] if row else 0) != deal["workspace"]["revision"] or base["sha256"] != deal["workspace"]["base_sha256"]:
             raise Conflict("The working copy changed. Ask again on the latest revision.")
         proposed = copy.deepcopy(current)
-        workspace.apply_operations(slug, item, conn, base, proposed, operations, actor)
+        ids = workspace.apply_operations(slug, item, conn, base, proposed, operations, actor)
     finally:
         if conn:
             conn.close()
@@ -357,6 +357,10 @@ def preview(cockpit, deal, actor, operations):
     for issue in after["validation"]["mechanical_errors"] + after["block_flags"]:
         if issue not in deal["validation"]["mechanical_errors"] and issue not in deal["block_flags"]:
             raise WorkspaceError(f'{issue["code"]} · {issue["message"]}')
+    if draft:
+        # The editor refers to unsaved inserts by client ID until the human saves.
+        return {"doc": workspace.remap_ids(proposed["doc"], {v: k for k, v in ids.items()}),
+                "row_review": proposed["row_review"]}
     return {"operations": operations, "changes": changes, "effects": list(_changes(deal, after)),
             "warnings": after["validation"]["semantic_warnings"],
             "remaining_errors": after["check"]["errors"], "remaining_blocks": after["check"]["block_flags"]}

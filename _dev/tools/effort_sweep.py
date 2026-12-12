@@ -697,9 +697,15 @@ def plan(args: argparse.Namespace) -> None:
                 f"filing SHA-256 mismatch for deal {deal!r} ({resolved_file}): "
                 f"disk={actual_sha} != manifest={info['manifest_sha256']}"
             )
+        try:
+            date_filed = ledger_validate.assigned_filing_date(
+                resolved_file, info.get("date_filed"), deal=deal, sha256=actual_sha,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         deal_entry: dict[str, Any] = {
             "filing": resolved_file.name,
-            "date_filed": ledger_validate.assigned_filing_date(resolved_file, info.get("date_filed")),
+            "date_filed": date_filed,
             "filing_sha256": actual_sha,
             "filing_bytes": raw_size,
         }
@@ -788,12 +794,22 @@ def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
             raise SystemExit(f"filing missing for cell {cell['id']}: {fpath}")
         fkey = str(fpath)
         if fkey not in verified_filings:
+            digest = run_model.sha256(fpath)
+            try:
+                date_filed = ledger_validate.assigned_filing_date(
+                    fpath, cell.get("date_filed"), deal=cell["deal"], sha256=digest,
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             verified_filings[fkey] = {
                 "path": fkey,
-                "sha256": run_model.sha256(fpath),
-                "date_filed": ledger_validate.assigned_filing_date(fpath, cell.get("date_filed")),
+                "deal": cell["deal"],
+                "sha256": digest,
+                "date_filed": date_filed,
                 "bytes": fpath.stat().st_size,
             }
+        if verified_filings[fkey]["deal"] != cell["deal"]:
+            raise SystemExit(f"filing assigned to different deals: {fpath}")
         if verified_filings[fkey]["sha256"] != cell.get("filing_sha256"):
             raise SystemExit(f"filing SHA-256 changed for cell {cell['id']}: {fpath}")
         if verified_filings[fkey]["date_filed"] != cell.get("date_filed"):
@@ -1292,6 +1308,13 @@ def record(
     # Keep the first pass as evidence. A failed repair never becomes a completed first pass.
     completed = status.get("state") == "completed" and not status.get("failure_reason")
     use_json = json_candidate if completed and not mismatches and not any(audited.values()) else None
+    evidence = {}
+    if use_json:
+        try:
+            evidence = ledger_store.evidence_hashes(dest, repaired=is_repaired_run)
+        except (OSError, ledger_store.StoreError) as exc:
+            mismatches.append(str(exc))
+            use_json = None
 
     pre_repair_dest = dest / f"{deal}.pre_repair.json"
     receipt: dict[str, Any] = {
@@ -1305,6 +1328,7 @@ def record(
             "schema_version", "schema_sha256", "instruction_version", "instruction_sha256", "filing_sha256", "date_filed"
         )},
         "mismatches": mismatches,
+        "evidence_sha256": evidence,
         **audited,
         "json_sha256": None,
         "output_path": None,

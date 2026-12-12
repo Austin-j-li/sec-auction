@@ -114,7 +114,7 @@ function eventFieldGroups(et, role, choices) {
     [et === 'round_opened', ['round_num', 'opening_trigger', 'finality', 'invited_ids', 'excluded_ids']],
     [et === 'deadline_set' || et === 'deadline_revised', ['due_date', 'due_date_text', 'recipient_party_ids']],
     [et === 'deadline_revised', ['prior_due_date']],
-    [['deadline_revised', 'deadline', 'bid'].includes(et), ['request_id']],
+    [['deadline_revised', 'deadline', 'bid', 'stage_admission'].includes(et), ['request_id']],
     [et === 'deadline', ['deadline_outcome', 'last_late_bid_date']],
     [EXIT_TYPES.has(et), ['exit_reason']],
     [Object.values(choices?.basis_event_type || {}).includes(et), ['inferred_basis']],
@@ -651,7 +651,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
 
     {show('request_id') && (requests.length > 0 || ev.request_id) && fcell('request_id', 'Original bid request',
       <Select value={text(ev.request_id)} disabled={!editable} onChange={(_, d) => set({ request_id: d.value || null })}>
-        <option value="">Use the unique match</option>
+        <option value="">{et === 'stage_admission' || ev.uninvited ? 'No request link' : 'Use the unique match'}</option>
         {ev.request_id && !requests.some(r => r.id === ev.request_id) && <option value={ev.request_id}>{ev.request_id} · check link</option>}
         {requests.map(r => <option key={r.id} value={r.id}>{r.id} · {r.due_date || r.due_date_text} · {r.recipient_party_ids?.length === 0 ? 'recipients unknown' : r.recipient_party_ids?.join(', ') || 'all eligible'}</option>)}
       </Select>)}
@@ -764,7 +764,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
         </>}
         <div className="field-cell span-all checkbox-row">
           <Checkbox label="has_agreement_markup" checked={Boolean(ev.has_agreement_markup)} disabled={!editable} onChange={(_, d) => set({ has_agreement_markup: Boolean(d.checked) })}/>
-          <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked), ...(d.checked ? { request_id: null } : {}) })}/>
+          <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked) })}/>
           <Checkbox label="markup_withdrawn" checked={Boolean(ev.markup_withdrawn)} disabled={!editable} onChange={(_, d) => set({ markup_withdrawn: Boolean(d.checked) })}/>
           {show('mixed_cohort_formality') && <Checkbox label="mixed_cohort_formality" checked={Boolean(ev.mixed_cohort_formality)} disabled={!editable} onChange={(_, d) => set({ mixed_cohort_formality: Boolean(d.checked) })}/>}
         </div>

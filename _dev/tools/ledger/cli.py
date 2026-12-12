@@ -38,6 +38,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_val.add_argument("--input", required=True, type=Path, help="Input <deal>.json path")
     p_val.add_argument("--filing", type=Path, default=None, help="Optional SEC filing HTML path")
+    p_val.add_argument("--date-filed", help="SEC date for an undated assignment, checked against any source metadata")
     p_val.add_argument(
         "--out",
         type=Path,
@@ -114,6 +115,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     report = validate.validate_file(
         args.input,
         filing_path=args.filing,
+        date_filed=args.date_filed,
         out_dir=args.out,
         report_path=args.report,
         mechanical_errors_path=args.mechanical_errors,

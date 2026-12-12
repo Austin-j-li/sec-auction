@@ -403,7 +403,6 @@ def derive_deal(
         live_at=part.live_at,
         changed_eids=part.changed_eids,
         openings=part.openings,
-        opening_reentries=part.opening_reentries,
         admitted_at=part.admitted_at,
         round_val_fn=_round_val,
         filing_date=spec.parse_iso_date(raw_deal.get("filing_date")),
@@ -425,9 +424,10 @@ def derive_deal(
     )
     by_id = {e["event_id"]: e for e in derived_events}
     for deadline in deadlines:
-        for event_id in (deadline.get("setting_event_id"), deadline.get("event_id")):
-            if event_id:
-                by_id[event_id].update(request_id=deadline["request_id"], recipient_party_ids=deadline["recipient_party_ids"])
+        if setting_id := deadline.get("setting_event_id"):
+            by_id[setting_id]["request_id"] = deadline["request_id"]
+        if deadline["is_reached"]:
+            by_id[deadline["event_id"]].update(request_id=deadline["request_id"], recipient_party_ids=deadline["recipient_party_ids"])
     for bid in bids:
         for key in ("request_id", "response_timing", "live_lo", "live_hi", "live_point"):
             by_id[bid["event_id"]][key] = bid.get(key)

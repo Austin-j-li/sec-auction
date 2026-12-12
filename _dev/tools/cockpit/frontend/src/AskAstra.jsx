@@ -63,14 +63,15 @@ function DraftPreview({ deal, session, operations }) {
   </section>;
 }
 
-function Proposal({ turn, current, disabled, onSave }) {
+function Proposal({ turn, current, disabled, onSave, onEdit }) {
   const proposal = turn.result.proposal;
   const [reason, setReason] = useState(proposal.reason);
   const [saved, setSaved] = useState(null);
+  const { revision, base_sha256, derive_version } = turn.params;
+  const revisionRequest = { revision, base_sha256, derive_version, operations: proposal.operations,
+    reason: `Ask Astra ${turn.id.slice(0, 8)} · ${reason.trim()}` };
   async function accept() {
-    const { revision, base_sha256 } = turn.params;
-    const result = await onSave({ revision, base_sha256, operations: proposal.operations,
-      reason: `Ask Astra ${turn.id.slice(0, 8)} · ${reason.trim()}` });
+    const result = await onSave(revisionRequest);
     if (result != null) setSaved(result);
   }
   return <section className="ask-proposal" aria-label="Proposed revision">
@@ -83,9 +84,10 @@ function Proposal({ turn, current, disabled, onSave }) {
           <Textarea rows={2} maxLength={900} value={reason} onChange={(_, d) => setReason(d.value)} disabled={disabled}/>
         </Field>
         <div className="ask-actions">
+          <Button appearance="secondary" onClick={() => onEdit(revisionRequest)} disabled={disabled}>Edit proposal</Button>
           <Button appearance="primary" onClick={accept} disabled={disabled || !reason.trim()}>Accept and save revision</Button>
-          <span className="fine-print">You can still review the deal separately.</span>
         </div>
+        <p className="fine-print">Edit the proposed records in a draft or save them as shown. Review status stays separate.</p>
       </>}
   </section>;
 }
@@ -114,7 +116,7 @@ function WorkbookEvidence({ workbook, eventId, onJumpEvent }) {
   </details>;
 }
 
-function Answer({ turn, deal, onJumpEvent, onQuote, onSave, disabled }) {
+function Answer({ turn, deal, onJumpEvent, onQuote, onSave, onEdit, disabled }) {
   const { params, result } = turn;
   const current = params.revision === deal.workspace.revision && params.base_sha256 === deal.workspace.base_sha256
     && params.derive_version === deal.derived.derive_version;
@@ -134,12 +136,12 @@ function Answer({ turn, deal, onJumpEvent, onQuote, onSave, disabled }) {
         : part)}</p>
       {result.evidence.map((cite, i) => <Passage key={i} cite={cite} onQuote={onQuote} reliable={deal.pages_reliable}/>)}
       {result.warning && <Message type="warning" title={result.warning}/>}
-      {result.proposal && <Proposal turn={turn} current={current} onSave={onSave} disabled={disabled}/>}
+      {result.proposal && <Proposal turn={turn} current={current} onSave={onSave} onEdit={onEdit} disabled={disabled}/>}
     </>}
   </article>;
 }
 
-export default function AskAstra({ active, deal, selectedId, session, editable, operations, onSave, onJumpEvent, onQuote, onSettings, onWorking, onReload }) {
+export default function AskAstra({ active, deal, selectedId, session, editable, operations, onSave, onEdit, onJumpEvent, onQuote, onSettings, onWorking, onReload }) {
   const { slug, workspace } = deal;
   const dirty = operations.length > 0;
   const [chat, setChat] = useState(null);
@@ -170,8 +172,8 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
   }, [active, slug, session.can_edit, working, busy, retry, deal.compatible]);
 
   useEffect(() => {
-    if (active) latest.current?.scrollIntoView({ block: 'start' });
-  }, [active, last?.id, last?.state]);
+    if (active && !dirty) latest.current?.scrollIntoView({ block: 'start' });
+  }, [active, dirty, last?.id, last?.state]);
 
   if (!active) return null;
   if (deal.compatible === false) return <Message title="Select a current ledger to use Ask Astra."/>;
@@ -213,25 +215,20 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     <span role="status">{waiting.cancel_requested ? 'Cancellation requested' : waiting.state === 'queued' ? 'Question queued' : 'Astra is reviewing the evidence…'}</span>
     <Button appearance="secondary" disabled={busy || waiting.cancel_requested} onClick={() => send(true)}>Cancel</Button>
   </div>;
-  if (dirty) return <>
-    <DraftPreview deal={deal} session={session} operations={operations}/>
-    {progress}
-    {error && <Message type="error" title={error.message}/>}
-  </>;
-
   return <div className="ask-view">
     <div className="ask-thread paper-column">
+      {dirty && <DraftPreview deal={deal} session={session} operations={operations}/>}
       <header className="section-head">
         <h2>Ask Astra</h2>
         <span className="head-count">Revision {workspace.revision}{chat?.model && ` · ${chat.model}`}</span>
       </header>
       <p className="section-note">Astra can compare this filing, the saved ledger and the calculations with Alex’s sources and the current decisions. Only you can accept a proposal.</p>
-      <WorkbookEvidence key={event?.id || 'deal'} workbook={deal.workbook} eventId={event?.id} onJumpEvent={onJumpEvent}/>
+      {!dirty && <WorkbookEvidence key={event?.id || 'deal'} workbook={deal.workbook} eventId={event?.id} onJumpEvent={onJumpEvent}/>}
       {turns.map(turn => <div key={turn.id} ref={turn.id === last?.id ? latest : null}>
-        <Answer turn={turn} deal={deal} onJumpEvent={onJumpEvent} onQuote={onQuote} onSave={onSave} disabled={disabled}/>
+        <Answer turn={turn} deal={deal} onJumpEvent={onJumpEvent} onQuote={onQuote} onSave={onSave} onEdit={onEdit} disabled={disabled}/>
       </div>)}
       {progress}
-      {!turns.length && <>
+      {!dirty && !turns.length && <>
         {event && <section className="ask-context">
           <strong>{[eventLabel, party].filter(Boolean).join(' · ')}</strong>
           {event.quote && (source?.located
@@ -248,7 +245,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
         {error.status === 409 && <Button appearance="subtle" className="link-button" onClick={onReload}>Reload deal</Button>}
       </Message>}
     </div>
-    <form className="ask-form" onSubmit={e => { e.preventDefault(); send(); }}>
+    {!dirty && <form className="ask-form" onSubmit={e => { e.preventDefault(); send(); }}>
       {deal.hidden ? <p className="tone-warning">Unhide the deal to ask a question.</p>
         : chat && !chat.connected && <p>Connect your ChatGPT account to ask a question.
           <Button appearance="subtle" className="link-button" onClick={onSettings} type="button">Open Settings</Button>
@@ -267,6 +264,6 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
         <span className="fine-print">Each question uses your ChatGPT plan. Follow-ups use your last five answers on this base.</span>
         <Button appearance="primary" type="submit" disabled={!canSend} icon={<ArrowUpIcon size={15}/>}>Ask Astra</Button>
       </div>
-    </form>
+    </form>}
   </div>;
 }

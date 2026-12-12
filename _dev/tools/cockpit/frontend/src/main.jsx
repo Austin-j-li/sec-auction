@@ -17,7 +17,7 @@ import { compact, DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from
 import { ChangesTab, friendlyDate, HistoryTab, ReviewTab } from './Review';
 import { Dot, Loading, Message } from './ui';
 import { cockpitTheme } from './theme';
-import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
+import { askAstra, commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
 import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs.js';
 import { hiddenLine, REVIEW_STATUSES, reviewByline } from './deals';
@@ -136,7 +136,7 @@ function App() {
 
   const dirty = ops.length > 0;
   const unsaved = dirty || pageDirty;
-  const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && !versionLoading);
+  const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && saveState !== 'staging' && !versionLoading);
   const slug = route.slug;
   const hasDeal = Boolean(deal);
   const modalOpen = Boolean(deletePrompt || rebasePrompt || extract || addDeal || hidePrompt);
@@ -219,7 +219,7 @@ function App() {
     const token = ++routeSerial.current;
     setFilingSearch(null);
     const sameDeal = Boolean(currentSlug) && loadedSlug.current === currentSlug;
-    setError(null); setConflict(false); setOps([]); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null);
+    setError(null); setConflict(false); setOps([]); setReason(''); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null);
     if (sameDeal) setVersionLoading(true);
     else { setLoading(true); setDeal(null); loadedSlug.current = null; }
     try {
@@ -568,7 +568,8 @@ function App() {
     });
     setOps(previous => {
       const insertIdx = previous.findIndex(op => op.type === 'insert' && op.section === section && op.client_id === id);
-      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)) {
+      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)
+        && !previous.slice(insertIdx + 1).some(op => op.type === 'update' && op.id === id)) {
         const next = previous.slice();
         next[insertIdx] = { ...previous[insertIdx], values: { ...previous[insertIdx].values, ...patch } };
         return next.filter(op => !(op.type === 'review' && op.id === id && op.status === 'reviewed'));
@@ -688,6 +689,31 @@ function App() {
       { type: 'review', id, status },
     ]);
     setSaveState('');
+  }
+
+  async function editProposal(proposal) {
+    if (dirty || !editable || conflict) return;
+    const token = routeSerial.current;
+    const operations = proposal.operations.map(op => op.type === 'insert' && !op.client_id ? { ...op, client_id: unsavedId() } : op);
+    setSaveState('staging'); setError(null);
+    try {
+      const draft = await askAstra(slug, session, { ...proposal, operations, action: 'preview', draft: true });
+      if (token !== routeSerial.current) return;
+      setDeal(current => ({ ...current, doc: draft.doc, row_review: draft.row_review }));
+      setOps(operations); setReason(proposal.reason);
+      const first = operations.find(op => op.type !== 'delete') || operations[0];
+      const id = first.client_id || first.id;
+      const section = first.section;
+      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id);
+      else if (section === 'parties' || section === 'questions') {
+        selectSection(section, draft.doc[section]?.find(item => item.id === id)?.id || draft.doc[section]?.[0]?.id);
+        setTab(section);
+      } else setTab('deal');
+    } catch (err) {
+      if (token === routeSerial.current) setError(failure('Could not open the proposal. Check the saved revision.', err));
+    } finally {
+      if (token === routeSerial.current) setSaveState('');
+    }
   }
 
   async function save(proposal = null) {
@@ -944,7 +970,7 @@ function App() {
               {versionLoading && <Loading label="Loading version"/>}
               {!versionLoading && <>
                 <AskAstra key={slug} active={tab === 'ask'} deal={deal} selectedId={selectedEventId} session={session}
-                  editable={editable && !conflict} operations={ops} onSave={save} onJumpEvent={selectEvent}
+                  editable={editable && !conflict} operations={ops} onSave={save} onEdit={editProposal} onJumpEvent={selectEvent}
                   onQuote={quote => { setFilingSearch(quote); setMobilePane('filing'); }}
                   onSettings={() => navigate('/settings')} onWorking={() => switchVersion('working')} onReload={() => load(slug)}/>
                 {tab === 'events' && <EventsTab deal={deal} selectedId={selectedEventId} onSelect={selectEvent} onShowFiling={showEventEvidence} onOpenQuestion={openQuestion} onStep={stepEvent} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} onReview={setReview} editable={editable} dirtyFor={dirtyFor} reviewDirty={reviewDirty} trace={trace}/>}

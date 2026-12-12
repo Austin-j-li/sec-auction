@@ -106,7 +106,7 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "b4818f81fecb35ff34a51c4530ee3201a27dc494cdf5d074ff5554b5d9b428b3"
+REPOSITORY_GUIDE_SHA256 = "7ed8856dba97bc989f85e781f274bb06bcbeb66392c15b82c9b05eb537b2e256"
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 SCHEMA_ID = f"https://sec-auction.local/schemas/{SCHEMA_VERSION}.schema.json"
 
@@ -639,6 +639,7 @@ EVENT_PAYLOAD_FIELDS_BY_TYPE["round_opened"] |= frozenset({
     "excluded_ids",
 })
 EVENT_PAYLOAD_FIELDS_BY_TYPE["nda_signed"] |= frozenset({"reused_nda"})
+EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"] |= frozenset({"request_id"})
 EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_set"] |= frozenset({
     "due_date",
     "due_date_text",
@@ -1481,7 +1482,7 @@ def build_json_schema() -> dict[str, Any]:
                     "due_date": _iso_date_ref("deadline_set/deadline_revised only: exact bid due date."),
                     "due_date_text": _nonempty_str("deadline_set/deadline_revised only: imprecise due date text."),
                     "prior_due_date": _iso_date_ref("deadline_revised: previous exact due date for this request."),
-                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set event ID. Link a revision, reached deadline or response. A considered late response may answer an earlier round without admission to the open round."},
+                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set ID for a revision, deadline or bid. On stage_admission, link a later delivery of that request to this party. A late response can answer an earlier round without admission to the open round."},
                     "deadline_outcome": {"type": "string", "enum": list(DEADLINE_OUTCOMES)},
                     "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
                     "exit_reason": {"type": "string", "enum": list(EXIT_REASONS), "description": "Compare a departing bidder’s valuation with its own earlier offer. A refusal to raise a standing bid alone does not establish departure."},

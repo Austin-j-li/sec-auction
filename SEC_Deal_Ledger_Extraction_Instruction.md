@@ -133,6 +133,7 @@ A **round** seeks whole-company offers on common terms. Use target actions, not 
 Record bid due dates only. A date for documents alone is not a bid deadline.
 
 - Record `deadline_set` for each distinct request with a bid due date, even within one round. Omit `recipient_party_ids` for all eligible bidders. List the IDs for a subset. Use `[]` if the recipients are unknown. A live party need not be eligible.
+- If a later admittee receives the same request, put its original `deadline_set` ID in `request_id` on `stage_admission`. Use the actual delivery date. Keep the original notice and its recipients unchanged. An admission alone does not add a bidder to a selective request.
 - Record `deadline_revised` for a change to the same request. Give `prior_due_date` if exact. Omit the list for unchanged recipients. For a selective extension, list only its recipients. The old date still applies to the others.
 - A same-round request to improve bids by a later date before decisive action extends the current request. A due date in a new round starts a new request. A request to improve price without a due date or offer form is only price feedback.
 - Record `deadline` for each due date reached while in force. If a date was replaced before it arrived or falls after the cutoff, keep only the notice.
@@ -216,7 +217,7 @@ The target considers a bid when it replies about the offer or its board or commi
 
 - The target gives more time if it asks or permits a bidder to bid after the due date before the next round opens. That bidder stays active. Admission also preserves continuity. Mere interest does not. For a cohort, retain only members covered by that evidence.
 - An omitted invitation or missed deadline need not end a spell. A later request, a late bid the target considers in that process or an invited bid followed by a reported exit can establish continuity. Keep the actual date and round of each action. Never bridge a reported exit, explicit exclusion, rival exclusivity or new spell. An ignored unsolicited bid stays `uninvited: true` with no `request_id` and never restores eligibility. For a considered response to an earlier request, apply Section 4. Cite evidence of consideration in the quote, note or `also_pages`.
-- After an actual exit in the same process, put `re_entered` immediately before the new invitation or considered bid. A return in a new process is a fresh entry.
+- After an actual exit in the same process, put `re_entered` immediately before the new invitation or considered bid. Re-entry alone does not establish admission. Record a new invitation on the opening, admission or request. Mark a considered return bid without an invitation as `uninvited`. A return in a new process is a fresh entry.
 
 ### Bidding groups and signing
 

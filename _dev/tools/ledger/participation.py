@@ -264,7 +264,6 @@ class ParticipationResult:
     event_count_meta: dict[str, tuple[int | None, int | None, int | None, int | None, str]]
     event_exit_meta: dict[str, dict[str, Any]]
     openings: dict[tuple[str, str], dict[str, Any]]
-    opening_reentries: set[tuple[str, str, int]]
     admitted_at: dict[tuple[str, str], Bounds]
     member_of_cohort: dict[tuple[str, str], str]
     eligible_at: dict[str, bool]
@@ -329,7 +328,6 @@ class ParticipationState:
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
         self.opened_on: dict[str, tuple[tuple[str, str], int, str, str]] = {}
         self.admissions: dict[tuple[str, str], dict[str, tuple[Bounds, set[str]]]] = {}
-        self.opening_reentries: set[tuple[str, str, int]] = set()
         self.participation: list[dict[str, Any]] = []
         self.live_at: dict[str, tuple[int, int | None, int | None]] = {}
         self.status_at: dict[str, str | None] = {}
@@ -684,7 +682,7 @@ class ParticipationState:
         """Count invitations separately from live but uninvited participants."""
         admitted = self.admissions[key]
         proc_id = key[0]
-        if ev is None and self.status.get((proc_id, pid)) is None:
+        if ev is None and self.status.get((proc_id, pid)) in (None, "exited"):
             # Outreach is not admission. Fill this invitation only after an entry.
             admitted[pid] = (_ZERO, set())
             return
@@ -880,10 +878,15 @@ class ParticipationState:
                 self.openings[(proc_id, rid)] = self.recount(proc_id)
                 if rid in self.round_by_id:
                     self.opened_on[proc_id] = ((proc_id, rid), int(self.round_by_id[rid]["round_num"]), spec.exact_date(ev), eid)
-                if ev.get("invited_ids"):
-                    self.admissions[(proc_id, rid)] = {}
-                    for invited in ev["invited_ids"]:
-                        self._admit((proc_id, rid), invited)
+                self.admissions[(proc_id, rid)] = {}
+                invitees = ev.get("invited_ids", ())
+                if not invitees and self.access[rid].outreach:
+                    invitees = [
+                        unit for unit, _ in self.live_units_for_triggers(proc_id)
+                        if self.access[rid].admits(unit, self.origins.get((proc_id, unit), ()))
+                    ]
+                for invited in invitees:
+                    self._admit((proc_id, rid), invited)
                 live_now = self.live(proc_id)
                 self.live_at[eid], self.status_at[eid] = live_now, None
                 self._record_row(ev, row_num, dates, btype_excel=btype_excel, change="round opening", live_now=live_now)
@@ -1182,20 +1185,20 @@ class ParticipationState:
                 ))
             ):
                 shift_live_state(self.openings[opening_info[0]], state_before, state_after)
-                if et == "re_entered" and row_num is not None:
-                    self.opening_reentries.add((proc_id, opening_info[0][1], row_num))
 
         key = (proc_id, rid)
         earlier_request = et == "bid" and self.request_round.get(ev.get("request_id"), rid) != rid
         eligible = self.access[rid].admits(
-            pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request
+            pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request or et == "re_entered"
         )
         if et == "bid":
             self.eligible_at[eid] = eligible and not ev.get("uninvited")
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (
-                et == "stage_admission" or (change in OWN_ENTRY_CHANGES and eligible and not ev.get("uninvited"))
+                et == "stage_admission" or (eligible and not ev.get("uninvited") and (
+                    change in OWN_ENTRY_CHANGES or (et == "nda_signed" and self.access[rid].outreach)
+                ))
                 or (invited and invited[0] == _ZERO and (et in ENTRY_EVENT_TYPES or change == "win (no recorded entry)"))
             ):
                 self._admit(key, pid, ev)
@@ -1735,12 +1738,13 @@ def synthesize_exits(
             c = state.open_cohorts[proc].get(pid) if group else None
             explicit = matches(proc, pid, excluded)
             if scope:
-                if starts.get((proc, pid), 0) > scope.setting_index or matches(proc, pid, scope.extension_ids):
+                sent = scope.added_at.get(pid, scope.setting_index)
+                if starts.get((proc, pid), 0) > sent or matches(proc, pid, scope.extension_ids):
                     continue
                 if scope.recipient_ids is None:
                     if not scope.access.admits(pid, state.origins.get((proc, pid), ())):
                         continue
-                elif not matches(proc, pid, scope.recipient_ids):
+                elif not matches(proc, pid, scope.roster):
                     continue
             elif basis == "not_invited" and not explicit:
                 if not group and invited_at(ev, pid):
@@ -1938,7 +1942,7 @@ def derive_participation(
     return ParticipationResult(
         participation=state.participation, live_at=state.live_at, status_at=state.status_at,
         changed_eids=state.changed_eids, event_count_meta=state.event_count_meta, event_exit_meta=state.event_exit_meta,
-        openings=state.openings, opening_reentries=state.opening_reentries, admitted_at=state.admitted_at(),
+        openings=state.openings, admitted_at=state.admitted_at(),
         member_of_cohort=state.member_of_cohort, ancestors_at=state.ancestors_at,
         eligible_at=state.eligible_at,
         nda_singles=dict(state.nda_singles), nda_cohorts={k: dict(v) for k, v in state.nda_cohorts.items()},

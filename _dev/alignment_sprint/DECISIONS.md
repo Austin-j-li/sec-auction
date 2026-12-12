@@ -9,7 +9,7 @@ A workbook entry can reflect the original Chicago coding. Red cells identify Ale
 
 - Austin and Alex agreed after the August notes to retain due diligence, financing, regulatory risk, antitrust and exclusivity alongside overall Conditions.
   Assess material commitments with the offer. A documented indication can be formal before the final round.
-  Confirmation at the same price can change commitment (¶¶19, 30, 46–49, 101, 125).
+  Confirmation at the same price can change commitment (¶¶19, 30, 46–49, 125).
 - Separate non-submitters with unknown motives from parties the target eliminates (¶60 and rows 6030–31).
   Preserve the distinction between value at the earlier indication and value below it (rows 6097 and 6100).
 - Human review priorities include stage boundaries, board and committee action, deadlines, uncertain bidder types and NDA totals, exits and bid conditions.

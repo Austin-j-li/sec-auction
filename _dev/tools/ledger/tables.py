@@ -859,7 +859,6 @@ def build_deadlines_and_rounds(
     live_at: dict[str, tuple[int, int | None, int | None]],
     changed_eids: set[str],
     openings: dict[tuple[str, str], dict[str, Any]],
-    opening_reentries: set[tuple[str, str, int]],
     admitted_at: dict[tuple[str, str], tuple[int, int | None, int | None]],
     round_val_fn: Callable[[dict[str, Any]], Any],
     filing_date: Any = None,
@@ -884,28 +883,6 @@ def build_deadlines_and_rounds(
         hi_now = live_at.get(ev["id"], (None, None, None))[1]
         cur = max_hi.get(rkey, 0)
         max_hi[rkey] = None if (hi_now is None or cur is None) else max(cur, hi_now)
-
-    admitted_least = {k: v[0] for k, v in opening_live.items()}
-    admitted_most = {k: v[1] for k, v in opening_live.items()}
-    opened_round_keys: set[tuple[str, str]] = set()
-    for p_row in participation:
-        rid = p_row["round_id"]
-        if not rid:
-            continue
-        rkey = (p_row["process_id"], rid)
-        if p_row["change"] == "round opening":
-            opened_round_keys.add(rkey)
-        elif rkey in opened_round_keys and (
-            p_row["change"].startswith("entry")
-            or p_row["change"] == "re-entry"
-            or (p_row["change"] == "group change" and (p_row.get("delta_hi") or 0) > 0)
-        ):
-            if (p_row["process_id"], rid, p_row["row"]) in opening_reentries:
-                continue
-            admitted_least[rkey] = admitted_least.get(rkey, 0) + max(0, p_row.get("delta_lo") or 0)
-            added_hi = p_row.get("delta_hi")
-            cur_adm = admitted_most.get(rkey)
-            admitted_most[rkey] = None if (added_hi is None or cur_adm is None) else cur_adm + added_hi
 
     deadlines: list[dict[str, Any]] = []
     rounds_out: list[dict[str, Any]] = []
@@ -959,14 +936,16 @@ def build_deadlines_and_rounds(
                     high = None if any(v[1] is None for v in samples) else max(v[1] for v in samples)
                     bid.update(live_lo=low, live_hi=high, live_point=low if low == high else None)
         out_code = event.get("deadline_outcome", "")
-        recipients = sorted(scope.recipient_ids or ())
+        recipients = sorted(scope.roster or ())
+        names = [_who(x) for x in recipients]
+        if scope.recipient_ids == frozenset():
+            names.append("Original recipients not specified")
         row = {
             "deal": deal_slug, "process_id": proc_id, "process": process_num_by_id[proc_id],
             "round_id": rid, "round": round_val_fn(setting), "position": positions[key],
             "request_id": scope.request_id, "setting_event_id": setting["id"],
             "recipient_party_ids": "; ".join(recipients),
-            "recipient_names": ("; ".join(_who(x) for x in recipients)
-                                or ("All eligible bidders" if scope.recipient_ids is None else "Recipients not specified")),
+            "recipient_names": "; ".join(names) or "All eligible bidders",
             "extended_party_ids": "; ".join(sorted(scope.extension_ids or ())),
             "response_ids": "; ".join(responses),
             "late_bid_ids": "; ".join(late),
@@ -1069,7 +1048,7 @@ def build_deadlines_and_rounds(
             bids_rec_str = f"at least {bid_lo} bidders"
 
         open_lo, open_hi, open_pt = opening_live.get(rkey, (None, None, None))
-        adm_lo, adm_hi, _ = admitted_at.get(rkey, (admitted_least.get(rkey), admitted_most.get(rkey), None))
+        adm_lo, adm_hi, _ = admitted_at.get(rkey, (None, None, None))
         inv_names = [_who(x) for x in invited_ids]
         who_in_count = adm_lo if adm_lo == adm_hi else None
         if who_in_count is not None:
