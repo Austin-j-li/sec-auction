@@ -1115,7 +1115,7 @@ def build_json_schema() -> dict[str, Any]:
             "deterministically downstream. Single-bidder events omit count; bids with reaffirms_prior: true "
             "inherit standing offer terms automatically (use same_offer_as only to disambiguate alternatives). "
             "Never author downstream derived labels (Formality, summary Conditions, Initiation, Auction screen, "
-            "live rival counts, or silent P1-P5 auto-closure exits)."
+            "live bidder counts or silent exits inferred by the engine)."
         ),
         "type": "object",
         "additionalProperties": False,
@@ -1459,10 +1459,10 @@ def build_json_schema() -> dict[str, Any]:
                     "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
                     "opening_trigger": {"type": "string", "enum": list(ROUND_OPENING_TRIGGERS), "description": "round_opened only: observable target action opening the round."},
                     "finality": {"type": "string", "enum": list(FINALITIES), "description": "round_opened only: substantive finality of the round."},
-                    "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties invited/admitted to this round."),
+                    "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
                     "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
                     # Payload 3: Bid payload
-                    "reaffirms_prior": _true_flag("bid only: reaffirms bidder's standing offer in the same unbroken spell (inherits terms automatically)."),
+                    "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Assess conditions afresh."),
                     "same_offer_as": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."},
                     "alternative_to": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "FK to simultaneous alternative bid event."},
                     "upfront": {"$ref": "#/$defs/upfront"},
@@ -1470,10 +1470,10 @@ def build_json_schema() -> dict[str, Any]:
                     "other_scope": {"$ref": "#/$defs/otherScope"},
                     "stock": {"$ref": "#/$defs/stock"},
                     "cvr": {"$ref": "#/$defs/cvr"},
-                    "has_agreement_markup": _true_flag("Merger/voting agreement draft or markup accompanied this communication."),
-                    "uninvited": _true_flag("Unsolicited/uninvited offer."),
+                    "has_agreement_markup": _true_flag("Agreement draft or markup delivered with the bid, in response to a joint request, or as a qualifying document confirmation under Section 5."),
+                    "uninvited": _true_flag("Bidder outside the invited group, or unsolicited approach outside a round. An invited bidder's unrequested revision remains invited."),
                     "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
-                    "mixed_cohort_formality": _true_flag("Cohort-only: cohort members differ on formality."),
+                    "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
                     "conditions": {"$ref": "#/$defs/conditions"},
                     # Payload 4: Deadlines, exits & other payloads
                     "reused_nda": _true_flag("nda_signed only: expressly reused earlier NDA."),
@@ -1492,7 +1492,7 @@ def build_json_schema() -> dict[str, Any]:
                     "exclusivity_days": {"type": "integer", "minimum": 1, "description": "Stated exclusivity duration in calendar days (integer >= 1)."},
                     "info_kind": {"type": "string", "enum": list(INFO_KINDS)},
                     "recipient_party_ids": {
-                        **_id_array(PARTY_ID_PATTERN, "Information or bid request recipients. For bid requests only, [] means no recipients are identifiable."),
+                        **_id_array(PARTY_ID_PATTERN, "Information or bid request recipients. Omit for all eligible bidders on a new request or unchanged recipients on a revision. Use [] for unknown bid request recipients."),
                         "minItems": 0,
                     },
                     "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),

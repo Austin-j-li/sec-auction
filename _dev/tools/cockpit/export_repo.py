@@ -3,10 +3,10 @@
     export_repo.py [--repo-root STATE_ROOT] [--out-root CHECKOUT] instruction <name-or-id> [--write]
     export_repo.py [--repo-root STATE_ROOT] [--out-root CHECKOUT] deal <slug> --version working [--write]
 
---repo-root is the checkout whose _dev/cockpit/state the cockpit uses; --out-root is the
-checkout the files are written to. --write requires --out-root; a dry run without it
-compares against --repo-root. After the Version 1 switch-over the state lives in the
-deployment folder, so export into the development clone:
+--repo-root identifies the checkout with the cockpit state in _dev/cockpit/state.
+--out-root identifies the destination checkout. --write requires --out-root.
+A dry run without --out-root compares against --repo-root.
+For an approved export from the deployed cockpit, use the development clone as the destination.
 
     export_repo.py --repo-root ~/work/Projects/ledger-live --out-root ~/work/Projects/sec-auction ...
 

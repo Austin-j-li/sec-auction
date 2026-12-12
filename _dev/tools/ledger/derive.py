@@ -1,23 +1,11 @@
-"""Deterministic Layer 3 Econometric Derivation Engine for ``ledger-json-v2``.
+"""Derive the economic measures once for the store, Excel and the cockpit.
 
-Single Source of Truth for BOTH Layer 3 analysis storage (``store.py``) and
-Layer 2 deterministic audit projections (``project.py``) as well as the cockpit UI.
-Neither ``project.py`` nor ``store.py`` should re-derive econometric quantities.
-
-Pipeline architecture:
-1. Pre-validation normalization (``normalize.py``): pure, non-mutating cleanup of
-   nulls, empty strings/containers, false optional flags, and trivial defaults.
-2. Unified two-stage participation (``participation.py``):
-   - Stage 1 (``synthesize_exits``): single chronological walk driving
-     ``ParticipationState.apply(...)`` inline with spell-bounded read-only lookahead,
-     ``state.is_live()``-guarded ``deferred_after``, partial-cohort-bid remainders,
-     AI-inferred exit undo/lockout checks, and replay-idempotence enforcement.
-   - Stage 2 (``derive_participation``): pure lookahead-free replay of the exact
-     same ``ParticipationState`` over ``unified_events``, exporting the unified
-     transitive ``ancestors`` DAG to Pass 3.
-3. Pass 3 bid derivation (``bids.py``): Formality (T0-T3), Conditions (H1-H3),
-   CVR/Package separation (Decision D), and per-reading price observations (Decision F).
-4. Pass 4 canonical Layer-3 table builders (``tables.py``).
+Start with the normalized ledger in event order. The deadline schedule links
+requests to recipients and responses. Participation uses those links and later
+evidence in the same spell to infer exits. Replay the combined events to count
+live bidders and establish eligibility at each offer. The bid calculations
+resolve standing terms, assess commitment and select prices for each reading.
+The table builders assemble the results by process, round, party and event.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 import { text } from './api';
 import { displayName, shortTime } from './trace';
 
-// Pure helpers for instruction versions (phase 4): ordering, labels, validation and a line diff.
+// Order and label instruction versions, validate edits and show line differences.
 
 export const REMINDER = 'A change should be general — the objective, the work process, honesty about uncertainty, a repaired contradiction or a deletion — never a rule justified by one reviewed deal (AGENTS.md).';
 export const NAME_MAX = 40;
@@ -21,7 +21,7 @@ export function orderInstructions(items) {
 export function defaultInstructionId(payload) {
   return payload?.default_id || (payload?.items || []).find(item => item.is_default)?.id || null;
 }
-// "Version 1 · default", "draft 3f2a9c1 (Alex)"; a draft whose label does not say so is marked.
+// Keep the stored label and mark a draft if its label omits that status.
 export function instructionOptionLabel(item) {
   const label = text(item?.label || item?.name || item?.id);
   const draft = isDraft(item) && !/^draft\b/i.test(label) ? ' · draft' : '';

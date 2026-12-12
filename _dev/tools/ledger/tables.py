@@ -39,14 +39,14 @@ PRICE_UNIT_DISPLAY: dict[str, str] = {
 READINGS_MANIFEST: dict[str, Any] = {
     "computed": list(FORMALITY_READINGS),
     "all_cash_from": "stock",
-    "package": "upfront + CVR/earnout max_value; package_basis documents each sum (Decision D)",
+    "package": "Upfront price plus the stated per-share contingent maximum where available. Check package_basis before comparing sums.",
     "default": "T1",
 }
 
 SWITCHES: list[dict[str, Any]] = [
     {
         "id": "count_ranges",
-        "source": "Decision A",
+        "source": "9 December 2026, item 2",
         "default": "bounds",
         "question": "How estimation uses counts that are stated ranges or bounds.",
         "variants": {
@@ -57,60 +57,61 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "unclear",
-        "source": "Decision B.1",
+        "source": "9 December 2026, items 3 and 7",
         "default": "T1",
-        "question": "How Unclear and Not stated values are treated.",
+        "question": "How to treat Unclear conditions on an otherwise formal bid. Mixed cohort formality stays missing.",
         "variants": {
-            "T1": "Conditions Unclear stays Formal (baseline); mixed cohort Formality is missing; deadline Unclear has class missing",
-            "T1u": "Conditions Unclear downgraded to Informal (robustness)",
+            "T1": "Unclear conditions preserve T0.",
+            "T1u": "Unclear conditions remove formal status.",
         },
     },
     {
         "id": "formality_reading",
-        "source": "Decision B.1",
+        "source": "9 December 2026, item 3 and project sensitivities",
         "default": "T1",
         "question": "Which Formality reading is primary.",
         "variants": {
-            "T0": "T0 (observable commitment cues)",
-            "T1": "T1 (Conditions != Heavy)",
-            "T1u": "T1u (Conditions in {None, Light})",
-            "T2": "T2 (upfront_price_kind in {point, not_available})",
-            "T1_T2": "T1_T2 (T1 AND T2)",
-            "T3": "T3 (T0 AND numbered final round)",
+            "T0": "Qualifying documents, an invitation to the announced final round or definitive negotiation.",
+            "T1": "T0 formal with no Heavy conditions.",
+            "T1u": "T0 formal with conditions assessed as None or Light.",
+            "T2": "T0 formal with a point price or no available upfront figure. Ranges and one-sided bounds do not qualify.",
+            "T1_T2": "Formal under both T1 and T2.",
+            "T3": "T0 formal in a numbered announced or inferred final round.",
+            "T1_fin_persist": "Apply T1 with the financing persistence sensitivity.",
         },
     },
     {
         "id": "deadline_outcomes",
-        "source": "Decision B.2",
+        "source": "9 December 2026, item 4",
         "default": "de_facto_extended",
         "question": "How Deadline outcome labels map to deadline classes.",
         "variants": {
-            "de_facto_extended": "enforced -> hard; extended, extended_late_bid, passed_without_action -> extended; unclear -> missing; none -> no_deadline",
+            "de_facto_extended": "Enforced is hard. An extension, a considered late bid or passage without action is extended. Unclear is missing. A notice alone is not_reached. A round without a due date is no_deadline.",
         },
     },
     {
         "id": "same_price_revisions",
-        "source": "Decision F",
+        "source": "9 December 2026, item 8",
         "default": "terms_dedup",
         "question": "Whether a same-price revision of terms is a new price observation.",
         "variants": {
-            "terms_dedup": "price_obs_terms__R (deduplicates within-stage legal/terms tweaks at same price_key while preserving formal_upgrade__R == 1)",
-            "new_observation": "price_obs_new__R (keeps every non-same_offer priced bid plus formal_upgrade__R == 1)",
+            "terms_dedup": "price_obs_terms__R counts a new price or the first formal upgrade at a standing price under reading R. The price key includes upfront bounds and contingent value and coverage.",
+            "new_observation": "price_obs_new__R also counts priced revisions at the same price. Unpriced amendments yield no price observation.",
         },
     },
     {
         "id": "same_offer_restatements",
-        "source": "Decision F",
+        "source": "9 December 2026, item 8",
         "default": "upgrades_only",
         "question": "Whether a same_offer_as row enters price observations.",
         "variants": {
-            "upgrades_only": "same_offer_as / reaffirms_prior rows enter price_obs_*__R only when formal_upgrade__R == 1 or returns_to_older_price == 1",
-            "all_kept": "every bids row",
+            "upgrades_only": "A reaffirmation enters price_obs_*__R only for formal_upgrade__R = 1. A return to an older price after a different price is a new revision.",
+            "all_kept": "The bids table retains every whole-company bid, including reaffirmations and unpriced amendments.",
         },
     },
     {
         "id": "inferred_exits",
-        "source": "Decision C",
+        "source": "9 December 2026, item 5",
         "default": "dropout",
         "question": "Whether bidder-side inferred exits enter as dropouts or as censoring (target exclusions are always target_exclusion).",
         "variants": {
@@ -120,7 +121,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "estimation_price",
-        "source": "Decision D",
+        "source": "9 December 2026, item 6",
         "default": "upfront_plus_cvr_covariate",
         "question": "How upfront prices and contingent CVR/earnout payments enter estimation.",
         "variants": {
@@ -131,22 +132,22 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "financing_persistence",
-        "source": "Decision B.1 / Step 2 robustness",
+        "source": "Project sensitivity for financing",
         "default": "contemporaneous",
         "question": "Whether an earlier uncommitted/contingent financing disclosure persists across later silent revisions within an unbroken participation spell.",
         "variants": {
-            "contemporaneous": "financing, conditions, T1 (baseline v1.4: strictly per-communication disclosure; silence stays Not stated)",
-            "persistent_contingent": "financing_persistent, conditions_fin_persist, T1_fin_persist (robustness: carries Contingent forward across Not stated revisions until Committed/Not needed or exit/re-entry)",
+            "contemporaneous": "financing, conditions and T1 assess each communication afresh. Silence stays Not stated.",
+            "persistent_contingent": "financing_persistent, conditions_fin_persist and T1_fin_persist carry Contingent across silent revisions until another status or the end of the spell.",
         },
     },
     {
         "id": "all_cash_persistence",
-        "source": "Decision 3 / Policy 1B robustness",
+        "source": "Project sensitivity for cash and stock",
         "default": "contemporaneous",
         "question": "Whether an earlier explicit cash/stock consideration disclosure persists across later silent revisions within an unbroken participation spell.",
         "variants": {
-            "contemporaneous": "all_cash (baseline Policy 1A: strictly per-communication disclosure from stock; Not stated stays missing)",
-            "persistent_spell": "all_cash_persistent (robustness Policy 1B: carries the most recent explicit all_cash 1/0 forward across Not stated whole-company bids within an unbroken spell until revised or exit/re-entry)",
+            "contemporaneous": "all_cash uses the offer's stock share. Reaffirmations inherit the standing mix. An undisclosed mix stays missing.",
+            "persistent_spell": "all_cash_persistent carries the last cash indicator across silent revisions and condition-only changes within a spell.",
         },
     },
 ]

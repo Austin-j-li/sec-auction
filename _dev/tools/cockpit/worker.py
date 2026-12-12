@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Background worker for the cockpit: sign-ins and isolated extraction runs.
+"""Cockpit worker for sign-ins, filing lookups, blind extraction and Ask Astra.
 
 Runs as `ledger-worker.service`. It polls the jobs table in the workspace database,
 fetches filings from EDGAR for "add deal" lookups (one at a time, at SEC's pace),
-starts `run_model.py` for queued extractions (by default 4 at once, 2 per user) with the
+starts `run_model.py` for queued extractions with the
 chosen engine, the frozen instruction text and the starting user's own credential, validates
 each finished JSON ledger outside the sandbox (running at most one automatic mechanical repair
-pass when validation reports errors), derives audit flags, and imports it as an immutable version. Claude
-connect jobs drive `claude setup-token` in a pseudo-terminal; ChatGPT connect jobs drive
+pass when validation reports errors), derives audit flags, and imports it as an immutable version.
+Ask Astra gets a separate review folder. Its proposed edits require a human decision.
+Review and extraction jobs share the concurrency limits in runs.CAPS.
+Claude connect jobs drive `claude setup-token` in a pseudo-terminal. ChatGPT connect jobs drive
 `codex login --device-auth`, and the worker refreshes a login when a queued run needs it.
 Runner processes live in their own session, so they survive a worker restart; a
 restarted worker reattaches to them by pid.

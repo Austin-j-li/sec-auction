@@ -1,6 +1,82 @@
-# Alignment sprint: decision log
+# SEC auction decisions
 
-[Current decisions](#current-decisions) summarize the active rulings. The dated record below preserves earlier choices.
+## Current decisions
+
+12 December 2026 · [Instruction v2.1](../../SEC_Deal_Ledger_Extraction_Instruction.md) · `ledger-json-v2` · [Current files](#current-files)
+
+The filing governs facts. For Alex’s method, use later meetings first, then his [August voice notes](../../ref/alex_voice_notes_2026-08.docx).
+Keep compatible details from the [workbook](../../ref/deal_details_Alex_2026.xlsx) and [written instructions](../../ref/CollectionInstructions_Alex_2026.pdf).
+Paragraph numbers refer to the voice notes. Row numbers refer to the workbook.
+
+This section identifies the rulings in force. Dates and item numbers refer to the [historical record](#historical-record).
+The guide gives the general extraction rules. Keep this record and the reference files outside the blind first pass.
+
+### Alex’s method and joint decisions
+
+- Assess commitment at each bid. An indication with the relevant documents can be formal before the final round.
+  A later confirmation at the same price can change commitment. Keep material conditions with the bid (¶¶19, 30, 46–49, 101, 125).
+- After the August notes, Austin and Alex retained five fields alongside overall Conditions (1 December, item 1).
+  These cover due diligence, financing, regulatory risk, antitrust and exclusivity.
+- Separate non-submitters with no stated reason from bidders the target cuts (PetSmart ¶60, Providence & Worcester rows 6030–31).
+  Preserve a valuation at the earlier offer separately from a valuation below it (Imprivata rows 6097 and 6100).
+- Review round boundaries, board and committee actions, extensions, bidder types, NDA totals, exits, commitment, order, duplicates, scope and units (¶¶169–187).
+  The cockpit supports questions and proposed edits. A human decides and signs off.
+
+### Austin’s rulings
+
+- **Entry and competition.** Count a bidder once per spell. Contact alone gives no entry or exit. Distinguish stage admissions from live bidders.
+  Mac-Gray has four live bidders by July 24. Providence has 25 NDA signers and nine initial offers.
+  That leaves 16 non-submitters. The target then cuts two of the nine, leaving seven (12 October, items 2–3, and 11 December, items 1 and 3).
+- **Processes and rounds.** Apply the break, lapse and fresh-step criteria together. A restart of outreach after exclusivity can open a round within the same process.
+  The September questions on this point are closed. A further request inside an announced final round continues it (27 September evening, 28 September, item 2, and 12 December, item 2).
+- **Deadlines.** A same-round request to improve bids by a later date before decisive action extends the request.
+  A new round has its own due date. Feedback without a due date or offer form sets no deadline (14 October, items 4–5).
+  Passage without action counts as an extension. An unclear outcome stays missing (9 December, item 4).
+- **Continuity.** A considered late response can preserve a spell. Kraton J stays active until the July 20 target cut.
+  This replaces both September exit dates and the July 19 re-entry (10 December, item 4).
+  A stage exclusion or executed rival exclusivity locks the bidder out. Attribute a later report of stopping to that lockout once (11 December, item 2).
+  An ignored unsolicited bid cannot undo a lockout.
+- **Exit actor.** A refusal to raise a standing offer leaves it live until withdrawal or exclusion (10 December, ruling 4.2).
+  Imprivata Sponsor B withdrew on June 29 with a valuation below the earlier bid (9 October, item 5).
+  C1 counts bidder exits as dropouts. C2 censors only inferred bidder exits. Neither counts a target exclusion as a bidder exit (9 December, item 5).
+- **Commitment.** Judge the offer at communication. Keep confirmatory diligence separate from broader incomplete work (12 October, item 1).
+  The invitation matters for the announced final round, as Penford A illustrates. A separate early markup does not confer formality.
+  Qualifying documents remain effective until withdrawal or replacement. A first revised draft in definitive negotiation can confirm a standing offer (27 September, F1–F3, and 10 December, ruling 4.4).
+- **Conditions.** A formal offer can receive None when diligence or financing is silent. This convention does not prove completion.
+  Required exclusivity or regulatory risk, including antitrust risk, alone makes an otherwise clean formal offer Light.
+  Neither alone removes formal status. This settles the September F8 deferral (9 December, item 7).
+  Explicit funding shortfalls override a waiver. Draft debt letters alone do not (2 December, item 3, and 10 December, ruling 4.3).
+- **Estimation.** T1 starts from T0 and removes formal status for a financing contingency, at least two weeks of substantive diligence or a material right to reprice or withdraw.
+  T1_T2 also excludes ranges and one-sided prices from formal status. A missing price alone does not downgrade a bid.
+  Keep upfront and contingent value separate. Count the first formal upgrade at a standing price once per reading.
+  A return to an older price after an intervening price is a revision (9 October, item 2, and 9 December, items 3, 6 and 8).
+
+### Project conventions and implementation
+
+- Reconstruct live counts after each event, including the focal bidder. Later evidence can clarify earlier membership.
+  Transfer a subset from its source groups once. Keep an unknown type split unknown. A group price range gives extrema, not individual offers.
+- An exact residual can prove attrition without a stated motive. Preserve its inferred status.
+  For comparison only, Alex’s generic `Drop` can match either bidder-side exit label. It cannot match a target exclusion.
+- The event order governs same-day actions. Sort dates organize evidence only. Preserve date bounds for responses that span a deadline.
+  Match each request to its own recipients. Unknown recipients imply no automatic non-submission.
+- Apply the auction screen and whole-company bid requirement separately to each process. A failed attempt can qualify.
+  Do not assign the eventual buyer or terms to an earlier attempt. Zep illustrates this distinction.
+- Keep T0, T1u, T2, T3 and T1_fin_persist available alongside T1 and T1_T2. The store manifest explains the readings.
+  A condition-only amendment preserves the standing offer. Reassess conditions on a confirmation. Keep simultaneous alternatives distinct.
+- The [schema generator](../tools/ledger/spec.py) defines the current JSON fields. It replaces earlier field lists and workbook layouts.
+  New extractions default to `gpt-6.3-astra` through Codex. This replaces the 10 December model default. Preserve historical labels.
+  Match the exact guide, schema, filing and run result. A version label alone cannot verify compatibility.
+  Keep pending, failed and unverified work out of research releases. Excel is an audit projection.
+
+## Historical record
+
+The text below records earlier decisions in date order. Keep it for provenance.
+Past plans, open questions, approval states, commands and folder names describe their dates only.
+Some files, including the former `evidence/` folder, are absent from this checkout.
+Use the [current decisions](#current-decisions) above for superseded points and [AGENTS.md](../../AGENTS.md) for project procedures.
+
+<details>
+<summary>September to December 2026, through the v2.0 trim</summary>
 
 Started 27 September 2026. Austin and Claude go through every difference between the v0 instruction and Alex's conventions, one theme at a time, and record Austin's decision here as it is made. This file is the record; the chat is not.
 
@@ -373,50 +449,13 @@ Austin approved the Phase 2 minimalist schema cutover (`ledger-json-v1`, 30 even
 2. **Explicit general domain boundaries preserved and sharpened.** Retained all general econometric reading rules and made all four unseen-regression boundaries explicit: (a) sponsor-owned portfolio companies are `"strategic"`, (b) follow-up BAFO/improvement requests inside an `"announced_final"` round continue that round, (c) non-entrants (contacted/sounded-out parties that never entered via NDA, whole-company bid, or stage admission) never receive `withdrew` or any exit event, and (d) `reaffirms_prior` / `same_offer_as` apply only to a still-standing offer in an unbroken spell (never post-re-entry, post-expiry, after an intervening different price, or on standalone markups outside definitive negotiation). Aligned exit guidance with the Phase 1/2 ban on silent `inferred: true` + `exit_reason: "not_stated"` auto-closure boilerplate (while keeping reported exits, stated-reason `dropped_by_target`, and arithmetic-inferred `withdrew`), same-day P1 vs. P3 chronological ordering, and banning `party_id == "target"` on `exclusivity_changed(granted/extended)`.
 3. **Adversarial review wording clarifications (F3, F10, F12a, F12b).** Clarified that `definitive_negotiation` lists selected bidder(s) in `invited_ids`, `round_id` is unique across the deal while `round_num` restarts at 1 per process, `cohort_remainder` closes all remaining members of an imprecise or partially-emerged cohort on cohort exits, and `round_opened.note` summarizes how the round opened and any stated admitted count (matching contemporaneous coding and note length caps).
 
-## Current decisions
+</details>
 
-### 12 December 2026 | Instruction v2.1 and ledger-json-v2
+## Current files
 
-**Authority.** The filing governs facts. For Alex's method, use later meetings first, then his August voice notes.
-Keep compatible details from his earlier workbook and written instructions. The dates above identify exceptions and superseded choices.
-The [blind guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) gives the general extraction rules. This record stays outside the blind run.
+The earlier v2.1 text at `4730fa6` used instruction SHA-256 `3fb3a5aa3c43a0a667211d65ed8359bb5c2972daae33e1d7d36a7111e4b655b7`.
+The guide audit clarified timing, invitees, commitment evidence, standing offers, exits and units within the same v2.1 cutover.
 
-**Alex's judgments.** Record the bid and its conditions together. A document-backed indication can be formal before the final round.
-A later confirmation can change commitment at the same price. Keep material terms only (voice ¶¶19, 30, 46–49, 101, 125).
-Austin and Alex later retained all five fields alongside Conditions (1 December, item 1).
-These fields cover due diligence, financing, regulatory risk, antitrust and exclusivity.
+Instruction SHA-256 `48ea469d15a1f957a4febe0f3d95523b9f1e60686b33c6fff3c8f55ad14a36f4`
 
-A generic Drop can mean withdrawal or non-submission. Do not infer a motive.
-Separate non-submitters from bidders the target cuts (PetSmart ¶60, Providence workbook rows 6030–31, Imprivata rows 6097 and 6100).
-For human review, prioritize round boundaries, committee action, extensions, type, NDA totals, exits, commitment, order, scope and units (¶¶169–187).
-
-**Austin's rulings and project conventions.**
-
-- Keep one participation spell until an exit. Count entrants once. Contact alone does not count.
-  Mac-Gray has four live bidders by July 24. In Providence, 25 signers less nine offers imply 16 non-submitters. Two subsequent cuts leave seven.
-  Record a proved residual as inferred. C1 treats bidder exits as dropout. C2 censors only inferred bidder exits.
-  Both exclude target cuts from bidder exits (9 December, item 5).
-- A considered late response can preserve continuity. Kraton J stays active until July 20.
-  The 10 December ruling replaces the September decisions on J. An explicit exclusion or rival exclusivity still closes the spell.
-  An ignored unsolicited offer cannot reopen it. Count stage admissions separately from live bidders (12 October and 11 December).
-- Assess the evidence at communication (12 October, item 1). Invitation to an announced final round matters. Penford A illustrates the boundary.
-  A standalone markup does not confer formality. Keep confirmatory work separate from broader incomplete diligence.
-  A formal bid with silence on diligence and financing can receive None. This is a convention, not proof of completion.
-  Required exclusivity or regulatory risk alone cannot cause a downgrade.
-- T1 removes formal status for a financing contingency, at least two weeks of substantive diligence or a material right to reprice or withdraw.
-  An explicit shortfall can override a waiver. Draft debt letters alone cannot (10 December, item 4.3).
-  T1_T2 also removes it for ranges and one-sided prices. Retain T0, T1u, T2, T3 and T1_fin_persist as sensitivities.
-  Count an upgrade once per reading at the standing price. Separate upfront price from contingent value (9 December, items 3–8).
-
-**Implementation choices.** These conventions describe the measurement, without attribution to Alex.
-
-- Reconstruct live counts after each event from the whole record. They include the focal bidder. Later evidence can clarify an earlier spell.
-  Transfer a pooled subset once. Keep an unidentified type split unknown. A group price range gives extrema, not individual offers.
-- Treat the event order as evidence. A date for display alone cannot settle timing.
-  Keep bounds when offers span a deadline. A common request covers eligible participants. Unknown recipients imply no automatic non-submission.
-- Apply the auction screen and the whole-company bid requirement per process. A failed process can qualify.
-  Do not assign the eventual buyer or terms to an earlier attempt. Zep illustrates this distinction.
-- Generate the schema from `ledger.spec`. Earlier JSON and its run records remain historical.
-  Keep the exact guide, schema, filing and run result together. Ask Astra can propose a revision. A human decides and signs off.
-
-Instruction SHA-256 `3fb3a5aa3c43a0a667211d65ed8359bb5c2972daae33e1d7d36a7111e4b655b7`.
+Schema SHA-256 `621cdd16326d874f371e2df3cb881f1af2788de29d8079ebc5e382ef3060d378`
