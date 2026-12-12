@@ -29,10 +29,13 @@ A further request inside an announced final round continues that round.
 A same-round request to improve by a later date before decisive action extends the request.
 Price feedback alone sets no deadline. A new round has its own requests.
 Count continued talks without action as an extension. Leave an unclear outcome missing.
-Keep a reported departure on its actual date unless an earlier lockout ended participation. A missed deadline alone cannot move it.
+Keep the reported exit date and actor unless an earlier lockout ended participation.
+A missed deadline or an omitted invitation alone cannot move a reported exit.
+For a group, preserve only the members covered by that report.
 
 **Continuity.** Count a buyer once per spell. Contact alone gives no entry or exit.
 Stage admissions can differ from the number live. A considered late response can preserve a spell across an omitted invitation.
+Penford chose Ingredion for negotiations on October 3. Party D withdrew on October 8 ([proxy, pp. 30–31](../../raw_filing/penford_2014-12-29_DEFM14A.htm)).
 Kraton J answered the earlier request during the later round. J stayed active until the July 20 target cut.
 An explicit exclusion or executed rival exclusivity ends the spell. A later report can supply the reason for that exit.
 An ignored unsolicited offer cannot restore eligibility.
