@@ -20,14 +20,14 @@ HERE = Path(__file__).resolve().parent
 TOOLS_DIR = HERE.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
-from cockpit import access, data  # noqa: E402
+from cockpit import access, ask, data  # noqa: E402
 from cockpit import provenance  # noqa: E402
 from cockpit.workspace import WorkspaceError  # noqa: E402
 
 DEFAULT_PORT = 8778
 READER_EMAILS = {"junyu.li.24@ucl.ac.uk": "austin", "a.gorbenko@ucl.ac.uk": "alex"}
 SLUG_PATH_RE = re.compile(r"/api/(deal|filing)/([^/]*)")
-DEAL_ACTION_RE = re.compile(r"/api/deal/([^/]*)/(history|changes|export|edit|comments|activity|seen|jobs|versions|compare|review|rebase)")
+DEAL_ACTION_RE = re.compile(r"/api/deal/([^/]*)/(history|changes|export|edit|comments|activity|seen|jobs|versions|compare|review|rebase|ask)")
 LOOKUP_RE = re.compile(r"/api/lookup/([0-9a-f]{32})")
 DEAL_VISIBILITY_RE = re.compile(r"/api/deals/([^/]*)/visibility")
 INSTRUCTION_RE = re.compile(r"/api/instructions/([0-9a-f]{12})")
@@ -179,6 +179,10 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "changes": return self._json(self.cockpit.workspace.changes(slug))
                 if action in ("edit", "seen", "versions"): return self._not_allowed()
                 if action == "jobs": return self._json(self.cockpit.runs.jobs(slug))
+                if action == "ask":
+                    actor, can_edit = self._identity()
+                    if not can_edit: return self._json({"error": "Sign in to use Ask Astra."}, 403)
+                    return self._json(ask.conversation(self.cockpit, slug, actor))
                 if action == "compare":
                     workspace = self.cockpit.workspace
                     left, right = (query.get("from") or ["base"])[0], (query.get("to") or ["working"])[0]
@@ -228,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         match = DEAL_ACTION_RE.fullmatch(path)
         visibility = DEAL_VISIBILITY_RE.fullmatch(path)
-        if path not in ("/api/account/claude", "/api/account/chatgpt", "/api/account/antigravity", "/api/deals", "/api/instructions") and not visibility and (not match or match.group(2) not in ("edit", "comments", "seen", "jobs", "versions", "review")): return self._not_allowed()
+        if path not in ("/api/account/claude", "/api/account/chatgpt", "/api/account/antigravity", "/api/deals", "/api/instructions") and not visibility and (not match or match.group(2) not in ("edit", "comments", "seen", "jobs", "versions", "review", "ask")): return self._not_allowed()
         if not self.cockpit.workspace.available: return self._json({"error": "workspace unavailable"}, 404)
         actor, can_edit = self._identity()
         if not can_edit or not self._origin_ok() or not secrets.compare_digest(self.headers.get("X-Cockpit-CSRF") or "", self.csrf_token):
@@ -246,6 +250,7 @@ class Handler(BaseHTTPRequestHandler):
             if visibility: return self._json(self.cockpit.deals.visibility(unquote(visibility.group(1)), actor, body))
             if match is None: return self._json(self.cockpit.runs.account_action(actor, body))
             slug, action = unquote(match.group(1)), match.group(2)
+            if action == "ask": return self._json(ask.request(self.cockpit, slug, actor, body))
             if action == "jobs": return self._json(self.cockpit.runs.job_action(slug, actor, body))
             if action == "versions": return self._json(self.cockpit.runs.version_action(slug, actor, body))
             if action == "comments": return self._json(self.cockpit.trace.comment(slug, body, actor))
@@ -256,6 +261,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({**payload, "reader": actor})
         except (UnicodeDecodeError, json.JSONDecodeError): return self._json({"error": "invalid JSON"}, 400)
         except data.DealNotFound as exc: return self._json({"error": str(exc)}, 404)
+        except data.DealUnavailable as exc: return self._json({"error": str(exc)}, 409)
         except WorkspaceError as exc: return self._json({"error": str(exc)}, exc.status)
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)

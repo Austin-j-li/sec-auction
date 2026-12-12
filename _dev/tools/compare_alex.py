@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
-"""Set a ledger beside Alex's hand coding of the same deal: a review aid, never a target.
+"""Compare one deal with Alex's workbook for review.
 
     python3 _dev/tools/compare_alex.py LEDGER_JSON_OR_LAYER3_DIR --out DIR [--deal SLUG] [--alex XLSX] [--seed CSV]
 
-The deal is joined to `ref/deal_details_Alex_2026.xlsx` through `ref/seed.csv`'s deal_number. Each
-of Alex's labelled bids (bid_type Formal or Informal) is aligned to one whole-company Bid or Bid
-reaffirmed row by bidder, price (upfront, or upfront + CVR/earnout value) and nearest date. For
-aligned bids the output reports agreement of bid_type with each Formality reading of
-ledger.derive (T0, T1, T1u, T2, T1_T2, T3), of all_cash and of the per-share value. Input may
-be either a `ledger-json-v1` deal file (.json) or a Layer 3 derived CSV folder (containing bids.csv,
-deal.csv, participation.csv, rounds.csv, and optional deadlines.csv). Every other coded row
-(bid_note) is checked against the ledger's Event and Exit reason through the code map below. Each
-Alex row is marked as carrying his red-font correction or the earlier Chicago coding, detected
-directly from the workbook's cell fonts.
+Use a current JSON ledger or the exported store folder. The store includes the full
+event history in deals.sqlite. A CSV-only copy permits a partial comparison.
+The seed deal number links to Alex's workbook. Red cells identify Alex's edits.
+Compare whole-company bids by bidder, price (upfront or package) and nearest date.
+Compare other events by event type and any specified exit reason.
 
-Nothing here may reach an extraction run or be used to tune the instruction. On a
-held-out deal, run it only at Austin's request. It writes only to the --out folder: alex_bids.csv,
-alex_events.csv and summary.json.
+Keep these results out of blind extraction. Use a held-out deal only at Austin's request.
 """
 
 from __future__ import annotations
@@ -30,6 +23,8 @@ import json
 import re
 import sqlite3
 import sys
+import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +40,6 @@ from ledger.spec import (  # noqa: E402
     REPO_ROOT,
     UnsafeOutputPathError,
     ensure_safe_output_path,
-    is_blank,
     text,
     unit_key,
 )
@@ -53,7 +47,8 @@ from ledger.spec import (  # noqa: E402
 ALEX = REPO_ROOT / "ref/deal_details_Alex_2026.xlsx"
 SEED = REPO_ROOT / "ref/seed.csv"
 READINGS = FORMALITY_READINGS
-EXIT_EVENTS = frozenset(spec.EVENT_TYPE_TO_EXCEL[et] for et in spec.EXIT_EVENT_TYPES)
+EXIT_ACTOR = {spec.EVENT_TYPE_TO_EXCEL[et]: actor for et, actor in spec.EXIT_ACTOR_BY_EVENT_TYPE.items()}
+EXIT_EVENTS = frozenset(EXIT_ACTOR)
 WHOLE_BIDS = frozenset(spec.EVENT_TYPE_TO_EXCEL[et] for et in spec.WHOLE_BID_EVENT_TYPES)
 EVENTS = frozenset(spec.EVENT_TYPE_TO_EXCEL.values())
 EXIT_REASONS = frozenset(spec.EXIT_REASON_TO_EXCEL.values())
@@ -73,12 +68,11 @@ BID_COLUMNS = [
 EVENT_COLUMNS = [
     "deal", "alex_row", "bidder_id", "bidder_name", "alex_date", "bid_note", "provenance", "red_cells",
     "expected", "status", "ledger_row", "ledger_who", "ledger_event", "ledger_exit_reason", "ledger_round",
-    "round_finality", "date_gap_days",
+    "ledger_exit_actor", "ledger_count", "ledger_inferred", "round_finality", "date_gap_days",
 ]
 # Alex's bid_note codes and the corresponding whole-company ledger events.
 CODES = {
-    "NA": ({"Bid", "Bid reaffirmed"}, None),
-    "IB": ({"Adviser"}, None), "IB Terminated": ({"Adviser ended"}, None),
+    "NA": ({"Bid"}, None),
     "NDA": ({"NDA signed"}, None),
     "Bidder Interest": ({"Bidder interest"}, None), "Bidder Sale": ({"Bid"}, None),
     "Target Interest": ({"Target interest"}, None), "Target Sale": ({"Target sale decision"}, None),
@@ -87,7 +81,8 @@ CODES = {
     "Bid Press Release": ({"Bid announced"}, None),
     "Activist Sale": ({"Activist"}, None),
     "Terminated": ({"Process terminated"}, None), "Restarted": ({"Process restarted"}, None),
-    "Drop": ({"Withdrew"}, None), "DropM": ({"Withdrew"}, None),
+    "Drop": ({event for event, actor in EXIT_ACTOR.items() if actor == "bidder"}, None),
+    "DropM": ({"Withdrew"}, None),
     "DropBelowM": ({"Withdrew"}, None), "DropBelowInf": ({"Withdrew"}, None),
     "DropAtInf": ({"Withdrew"}, None), "DropTarget": ({"Dropped by target"}, None),
     "Executed": ({"Merger agreement signed"}, None),
@@ -99,6 +94,12 @@ CODES = {
     "Final Round Ext": ({"Deadline", "Deadline revised"}, True),
     "Final Round Inf Ext Ann": ({"Deadline set", "Round opened", "Deadline revised"}, False),
     "Final Round Inf Ext": ({"Deadline", "Deadline revised"}, False),
+}
+DROP_REASONS = {
+    "DropM": {"Value below market price", "Value at or below market price"},
+    "DropBelowM": {"Value below market price"},
+    "DropBelowInf": {"Value below earlier offer"},
+    "DropAtInf": {"Value at earlier offer"},
 }
 
 
@@ -138,7 +139,7 @@ def _number(value: Any) -> float | None:
 
 
 def _leading_integer(value: Any) -> int | None:
-    m = re.match(r"^\s*(\d+)\b", text(value))
+    m = re.match(r"^(\d+)(?=\s|$)(?!\s*(?:-|to\b|or\b))", text(value), re.IGNORECASE)
     return int(m.group(1)) if m else None
 
 
@@ -237,13 +238,21 @@ def price_basis(alex: tuple[float | None, float | None], bid: dict[str, Any]) ->
 
 
 def gap(day: dt.date | None, row: dict[str, Any]) -> int | None:
-    """Days from Alex's date to the ledger row's window (0 inside it)."""
-    ends = [as_date(row.get(k)) for k in ("date_from", "sort_date", "date_to")]
+    """Use only actual bounds. The sort date may come from an unrelated event."""
+    ends = [as_date(row.get(k)) for k in ("date_from", "date_to")]
     ends = [d for d in ends if d]
     if day is None or not ends:
         return None
     first, last = min(ends), max(ends)
     return 0 if first <= day <= last else min(abs((day - first).days), abs((day - last).days))
+
+
+def alex_date(row: dict[str, Any]) -> dt.date | None:
+    """Alex edited the rough column and sometimes left the original precise date in place."""
+    rough = as_date(row.get("bid_date_rough"))
+    if rough and "bid_date_rough" in row.get("red", ()):
+        return rough
+    return as_date(row.get("bid_date_precise")) or rough
 
 
 def seed_number(seed: Path, deal: str) -> str:
@@ -256,21 +265,29 @@ def seed_number(seed: Path, deal: str) -> str:
 
 def alex_rows(path: Path, number: str) -> list[dict[str, Any]]:
     """Alex's rows for one DealNumber, with the columns in red font."""
+    stat = path.stat()
+    return _workbook_rows(path, stat.st_mtime_ns, stat.st_size).get(number, [])
+
+
+@lru_cache(maxsize=1)
+def _workbook_rows(path: Path, mtime_ns: int, size: int) -> dict[str, list[dict[str, Any]]]:
+    """Read this workbook revision once. Recompute matches for every ledger revision."""
     wb = openpyxl.load_workbook(path, read_only=True)
     try:
         ws = wb["deal_details"] if "deal_details" in wb.sheetnames else wb.active
         header = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
         at = header.index("DealNumber")
-        out = []
+        out: dict[str, list[dict[str, Any]]] = {}
         for excel_row, row in enumerate(ws.iter_rows(min_row=2), start=2):
             value = row[at].value
-            if value is None or str(int(value) if isinstance(value, float) else value).strip() != number:
+            if value is None:
                 continue
             red = [str(h) if h is not None else "(index)" for h, c in zip(header, row)
                    if c.font is not None and c.font.color is not None and c.font.color.type == "rgb" and c.font.color.rgb in RED]
             record = {str(h): c.value for h, c in zip(header, row) if h is not None}
             record.update(excel_row=excel_row, red=red)
-            out.append(record)
+            number = str(int(value) if isinstance(value, float) else value).strip()
+            out.setdefault(number, []).append(record)
         return out
     finally:
         wb.close()
@@ -303,13 +320,14 @@ def align(bids: list[dict[str, Any]], labelled: list[dict[str, Any]]) -> dict[in
     """Alex row index -> (bid, alignment, price basis, days); one ledger row per Alex row."""
     candidates = []
     for i, row in enumerate(labelled):
-        day = as_date(row.get("bid_date_precise")) or as_date(row.get("bid_date_rough"))
+        day = alex_date(row)
         rough = as_date(row.get("bid_date_rough"))
         for j, bid in enumerate(bids):
             basis = price_basis(alex_price(row), bid)
             if basis is None:
                 continue
-            strength, days = name_strength(row.get("BidderName"), bid["who"]), gap(day, bid)
+            strength = name_strength(row.get("BidderName"), bid["who"], bid.get("count"))
+            days = gap(day, bid)
             if strength == 0 and (days is None or days > 7):
                 continue
             candidates.append((-strength, 10**6 if days is None else days, gap(rough, bid) or 0, i, j, basis, strength, days))
@@ -340,50 +358,63 @@ def match_code(row: dict[str, Any], code: str, ledger: list[dict[str, Any]], fin
         return {"expected": "(no code in the map)", "status": "not compared"}
     events, required_final = mapped
     expected = " or ".join(sorted(events))
-    days = [as_date(row.get(key)) for key in ("bid_date_precise", "bid_date_rough")]
-    days = [day for day in days if day is not None]
+    day = alex_date(row)
     name = na(row.get("BidderName"))
 
-    def date_gap(r):
-        gaps = [distance for day in days if (distance := gap(day, r)) is not None]
-        return min(gaps) if gaps else None
+    # Compare anonymous totals at one trigger. A cohort's name can describe its
+    # original size even after only a subset exits. Never use a point estimate.
+    is_exit = code.startswith("Drop")
+    n = _leading_integer(name) if is_exit else None
+    by_trigger: dict[tuple, list[dict[str, Any]]] = {}
+    matches = []
+    for r in ledger:
+        if r["event"] not in (EXIT_EVENTS if is_exit else events):
+            continue
+        if n and n > 1:
+            if r.get("count") == n:
+                matches.append([r])
+            if source := r.get("source_event_id"):
+                key = (r["process"], r["round"], source, r.get("exit_actor"))
+                by_trigger.setdefault(key, []).append(r)
+        elif name is None or name_strength(name, r["who"], r.get("count")):
+            matches.append([r])
+    for group in by_trigger.values():
+        if len(group) > 1 and all(r.get("count") for r in group) and sum(r["count"] for r in group) == n:
+            matches.append(group)
 
-    def candidates(test):
-        found = []
-        for idx, r in enumerate(ledger):
-            if not test(r): continue
-            strength = name_strength(name, r["who"], r.get("count_point")) if name is not None else 0
-            if name is not None and not strength: continue
-            distance = date_gap(r)
-            if distance is None or distance > 31: continue
-            found.append((distance, -strength, _row_sort_key(r.get("row")), idx, r))
-        return [x[-1] for x in sorted(found)]
+    # Match the occurrence before comparing labels. A later withdrawal cannot
+    # explain away a target exclusion from a different participation spell.
+    candidates = []
+    for group in matches:
+        first = group[0]
+        distance = gap(day, first)
+        if distance is None or distance > 31:
+            continue
+        strength = 1 if n and n > 1 else name_strength(name, first["who"], first.get("count"))
+        differs = any(r["event"] not in events or (
+            r.get("exit_actor") and r["exit_actor"] != EXIT_ACTOR.get(r["event"])
+        ) for r in group)
+        candidates.append(((distance, -strength, differs, _row_sort_key(first.get("row"))), group))
+    if not candidates:
+        return {"expected": expected, "status": "unaligned"}
+    (distance, _, differs, _), group = min(candidates, key=lambda pair: pair[0])
+    first = group[0]
+    recorded_finality = finality.get((first["process"], first["round"]), "")
+    status = "agree"
+    if required_final is not None and (recorded_finality in FINAL) != required_final:
+        status = "event agrees, round finality differs"
+    reasons = DROP_REASONS.get(code)
+    if differs or (reasons and any(r.get("exit_reason") not in reasons for r in group)):
+        status = "exit, other label or reason"
 
-    def describe(r, status):
-        return {"expected": expected, "status": status, "ledger_row": r["row"], "ledger_who": r["who"],
-                "ledger_event": r["event"], "ledger_exit_reason": r["exit_reason"], "ledger_round": r["round"],
-                "round_finality": finality.get((r["process"], r["round"]), ""), "date_gap_days": date_gap(r)}
+    def joined(key):
+        return "; ".join(dict.fromkeys(str(r.get(key) or "") for r in group))
 
-    matched = candidates(lambda r: r["event"] in events)
-    if matched:
-        r=matched[0]
-        if required_final is not None:
-            recorded_finality = finality.get((r["process"], r["round"]), "")
-            is_final = recorded_finality in FINAL
-            if is_final != required_final:
-                return describe(r, "event agrees, round finality differs")
-        reason = r["exit_reason"]
-        desired = {"DropM": {"Value below market price", "Value at or below market price"},
-                   "DropBelowM": {"Value below market price", "Value at or below market price"},
-                   "DropBelowInf": {"Value below earlier offer"}, "DropAtInf": {"Value at earlier offer"}}
-        if code in desired and reason not in desired[code]:
-            return describe(r, "exit, other label or reason")
-        return describe(r, "agree")
-    if code.startswith("Drop"):
-        found=candidates(lambda r: r["event"] in EXIT_EVENTS)
-        if found:
-            return describe(found[0], "exit, other label or reason")
-    return {"expected": expected, "status": "unaligned"}
+    return {"expected": expected, "status": status, "ledger_row": first["row"] if len(group) == 1 else joined("row"),
+            "ledger_who": joined("who"), "ledger_event": joined("event"), "ledger_exit_reason": joined("exit_reason"),
+            "ledger_round": first["round"], "ledger_exit_actor": joined("exit_actor"),
+            "ledger_count": first.get("count") if len(group) == 1 else sum(r["count"] for r in group),
+            "ledger_inferred": joined("inferred"), "round_finality": recorded_finality, "date_gap_days": distance}
 
 
 _EVENT_TYPE_MAP = {
@@ -401,7 +432,7 @@ _FINALITY_MAP = {
 _LAYER3_HASH_FILES = (
     "bids.csv", "deal.csv", "participation.csv", "rounds.csv", "deadlines.csv",
     "other_scope.csv", "parties.csv", "info_access.csv", "questions.csv",
-    "audit_flags.csv", "events.csv", "manifest.json",
+    "audit_flags.csv", "events.csv", "deals.sqlite", "manifest.json",
 )
 
 
@@ -422,19 +453,6 @@ def _canonical_finality(value: Any) -> str:
 
 def _canonical_formality(value: Any) -> str:
     return {"formal": "Formal", "informal": "Informal"}.get(text(value).casefold(), "")
-
-
-def _parse_id_int(value: Any, prefix: str) -> int | None:
-    num = _as_int(value)
-    if num is not None:
-        return num
-    cleaned = text(value)
-    m = re.fullmatch(rf"{re.escape(prefix)}(\d+)", cleaned, re.IGNORECASE)
-    return int(m.group(1)) if m else None
-
-
-def _parse_any_date(value: Any) -> dt.date | None:
-    return as_date(value)
 
 
 def _layer3_dir_sha256(folder: Path) -> str:
@@ -480,340 +498,84 @@ def _infer_deal_from_layer3(folder: Path, seed: Path) -> tuple[str, str | None]:
 
 
 def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
-    bids_path = folder / "bids.csv"
-    if not bids_path.is_file():
+    """Read the engine's own tables. Never reconstruct prices, dates or exits from summaries."""
+    if not (folder / "bids.csv").is_file():
         raise DeriveError(f"{folder}: Layer 3 CSV directory is missing bids.csv")
 
-    other_deals_seen: set[str] = set()
-    deal_seen = False
-
-    def read_table(name: str) -> list[dict[str, str]]:
-        nonlocal deal_seen
+    def read_table(name: str) -> list[dict[str, Any]]:
         path = folder / name
         if not path.is_file():
             return []
         with path.open(newline="", encoding="utf-8") as handle:
-            reader = csv.DictReader(handle)
-            fields = reader.fieldnames or []
-            deal_col = next((c for c in ("deal", "deal_slug", "slug") if c in fields), None)
-            rows = []
-            for row in reader:
-                if deal_col:
-                    slug = text(row.get(deal_col))
-                    if slug == deal:
-                        deal_seen = True
-                        rows.append(row)
-                    elif slug:
-                        other_deals_seen.add(slug)
-                else:
-                    rows.append(row)
-            return rows
+            return [r for r in csv.DictReader(handle) if r.get("deal") == deal]
 
     deal_rows = read_table("deal.csv")
-    parties_rows = read_table("parties.csv")
-    rounds_rows = read_table("rounds.csv")
-    bids_rows = read_table("bids.csv")
-    part_rows = read_table("participation.csv")
-    deadline_rows = read_table("deadlines.csv")
-    events_rows = read_table("events.csv")
-
-    if not deal_seen and other_deals_seen:
+    bids = read_table("bids.csv")
+    rounds = read_table("rounds.csv")
+    if not (deal_rows or bids or rounds):
         raise DeriveError(f"{deal}: no rows found in Layer 3 directory {folder}")
 
-    target_label = (
-        text(deal_rows[0].get("target_short_name") or deal_rows[0].get("target") or deal_rows[0].get("target_name"))
-        if deal_rows else ""
-    ) or "Target"
-    party_names: dict[str, str] = {"target": target_label}
-    for p in parties_rows:
-        pid = text(p.get("party_id") or p.get("id"))
-        pname = text(p.get("name") or p.get("who"))
-        if pid and pname:
-            party_names[pid] = pname
+    # The standard store puts the complete event history in deals.sqlite.
+    # For a CSV-only copy, compare just the actual rows that are present.
+    events = read_table("events.csv")
+    db = folder / "deals.sqlite"
+    if not events and db.is_file():
+        with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            conn.row_factory = sqlite3.Row
+            events = [dict(r) for r in conn.execute('SELECT * FROM events WHERE deal = ? ORDER BY "row"', (deal,))]
+    complete_events = bool(events)
+    if not complete_events:
+        events = read_table("participation.csv")
+        for r in read_table("deadlines.csv"):
+            if _as_int(r.get("is_reached")) == 1 and as_date(r.get("due_date")):
+                events.append({**r, "event": "Deadline", "date_from": r["due_date"], "date_to": r["due_date"]})
 
-    round_by_id: dict[str, tuple[Any, Any]] = {}
-    finality: dict[tuple[Any, Any], str] = {}
-    for r in rounds_rows:
-        proc = _parse_id_int(r.get("process") or r.get("process_num") or r.get("process_id"), "p") or 1
-        rnd_raw = r.get("round") if "round" in r and not is_blank(r.get("round")) else r.get("round_num")
-        rnd = _parse_id_int(rnd_raw if not is_blank(rnd_raw) else r.get("round_id"), "r")
-        if rnd is None:
-            continue
-        fin = _canonical_finality(r.get("finality"))
-        finality[(proc, rnd)] = fin
-        rid = text(r.get("round_id") or r.get("id"))
-        if rid:
-            round_by_id[rid] = (proc, rnd)
+    def process_round(r: dict[str, Any]) -> tuple[int | None, int | str | None]:
+        return _as_int(r["process"]), "post" if r["round"] == "post" else _as_int(r["round"])
 
-    def proc_round(r: dict[str, Any]) -> tuple[Any, Any]:
-        rid = text(r.get("round_id"))
-        if rid and rid in round_by_id:
-            return round_by_id[rid]
-        proc = _parse_id_int(r.get("process") or r.get("process_num") or r.get("process_id"), "p") or 1
-        raw_rnd = (
-            r.get("round") if not is_blank(r.get("round"))
-            else r.get("round_num") if not is_blank(r.get("round_num"))
-            else r.get("stage") if not is_blank(r.get("stage"))
-            else r.get("round_id")
-        )
-        cleaned = text(raw_rnd)
-        if cleaned.casefold() == "post":
-            return proc, "post"
-        if cleaned.casefold() in ("pre", "0", ""):
-            return proc, 0
-        parsed_r = _parse_id_int(cleaned, "r")
-        return proc, (parsed_r if parsed_r is not None else cleaned)
-
-    def row_id(r: dict[str, Any]) -> Any:
-        for key in ("row", "event_num", "event_row", "event_id", "id"):
-            val = r.get(key)
-            if not is_blank(val):
-                parsed = _parse_id_int(val, "e")
-                return parsed if parsed is not None else text(val)
-        return ""
-
-    def who_of(r: dict[str, Any], default: str = "") -> str:
-        pid = text(r.get("party_id"))
-        return text(
-            r.get("who") or r.get("party_name") or r.get("bidder_name") or r.get("name")
-            or party_names.get(pid, "") or default
-        )
-
-    def date_fields(r: dict[str, Any], fallback_keys: tuple[str, ...] = ("date", "due_date", "opened")) -> dict[str, str]:
-        sort_val = _parse_any_date(r.get("sort_date"))
-        if sort_val is None:
-            for k in fallback_keys:
-                sort_val = _parse_any_date(r.get(k))
-                if sort_val is not None:
-                    break
-        return {
-            "sort_date": cell(sort_val),
-            "date_from": cell(_parse_any_date(r.get("date_from"))),
-            "date_to": cell(_parse_any_date(r.get("date_to"))),
-        }
-
-    bids: list[dict[str, Any]] = []
-    for r in bids_rows:
-        ev = _canonical_event(r.get("event") or r.get("event_type") or "Bid")
-        if ev not in WHOLE_BIDS:
-            continue
-        proc, rnd = proc_round(r)
-        p_lo = _number(na(r.get("price_low") if "price_low" in r else r.get("upfront_low")))
-        p_hi = _number(na(r.get("price_high") if "price_high" in r else r.get("upfront_high")))
-        cvr_val = _number(na(r.get("cvr_value") if "cvr_value" in r else r.get("cvr_max")))
-        cvr_flag = text(r.get("cvr_earnout"))
-        cvr_unq = text(r.get("cvr_unquantified")).casefold() in ("1", "true", "y", "yes") or (
-            cvr_flag.casefold() in ("y", "1", "true", "yes") and cvr_val is None
-        )
-        pkg_lo = _number(na(r.get("package_low")))
-        pkg_hi = _number(na(r.get("package_high")))
-        if pkg_lo is None and pkg_hi is None and not cvr_unq and (p_lo is not None or p_hi is not None):
-            pkg_lo = None if p_lo is None else p_lo + (cvr_val or 0.0)
-            pkg_hi = None if p_hi is None else p_hi + (cvr_val or 0.0)
-        ac = _as_int(na(r.get("all_cash")))
-        if ac is None and not is_blank(r.get("stock_pct")):
-            sp = _number(na(r.get("stock_pct")))
-            if sp is not None:
-                ac = 1 if sp == 0 else 0 if 0 < sp <= 100 else None
-            elif text(r.get("stock_pct")) in ("Part stock", "part_unquantified", "range"):
-                ac = 0
-        bid_rec: dict[str, Any] = {
-            "deal": deal,
-            "process": proc,
-            "round": rnd,
-            "row": row_id(r),
-            "who": who_of(r),
-            "event": ev,
-            **date_fields(r),
-            "price_low": p_lo,
-            "price_high": p_hi,
-            "package_low": pkg_lo,
-            "package_high": pkg_hi,
-            "package_basis": text(r.get("package_basis")),
-            "all_cash": ac,
-            "round_finality": finality.get((proc, rnd), _canonical_finality(r.get("round_finality"))),
-            "count_point": _as_int(na(r.get("count_point") or r.get("count"))),
-        }
-        for reading in READINGS:
-            raw_rd = r.get(reading) if reading in r else r.get(reading.lower(), "")
-            bid_rec[reading] = _canonical_formality(raw_rd)
-        bids.append(bid_rec)
-
-    all_rows: list[dict[str, Any]] = []
-    seen_numbered: set[tuple[Any, int, str]] = set()
-
-    def add_event_row(
-        proc: Any, rnd: Any, r_id: Any, who: str, ev: str, dates: dict[str, str],
-        exit_reason: str = "", count_point: int | None = None,
-    ) -> None:
-        if ev not in EVENTS:
-            return
-        if isinstance(r_id, int):
-            key = (proc, r_id, ev)
-            if key in seen_numbered:
-                return
-            seen_numbered.add(key)
-        all_rows.append({
-            "deal": deal,
-            "process": proc,
-            "round": rnd,
-            "row": r_id,
-            "who": who,
-            "unit": unit_key(who),
-            "event": ev,
-            **dates,
-            "exit_reason": exit_reason,
-            "count_point": count_point,
-        })
-
-    if not events_rows and (folder / "deals.sqlite").is_file():
-        sqlite_path = folder / "deals.sqlite"
-        with contextlib.suppress(sqlite3.Error, OSError):
-            conn = sqlite3.connect(f"file:{sqlite_path.as_posix()}?mode=ro", uri=True)
-            try:
-                conn.row_factory = sqlite3.Row
-                cols = [row[1] for row in conn.execute("PRAGMA table_info(events)").fetchall()]
-                if cols:
-                    deal_col = next((c for c in ("deal", "deal_slug", "slug") if c in cols), None)
-                    if deal_col:
-                        cur = conn.execute(f"SELECT * FROM events WHERE {deal_col} = ?", (deal,))
-                    else:
-                        cur = conn.execute("SELECT * FROM events")
-                    events_rows = [dict(row) for row in cur.fetchall()]
-            finally:
-                conn.close()
-
-    for r in events_rows:
-        proc, rnd = proc_round(r)
-        add_event_row(
-            proc, rnd, row_id(r), who_of(r, target_label),
-            _canonical_event(r.get("event") or r.get("event_type")),
-            date_fields(r),
-            _canonical_exit_reason(r.get("exit_reason")),
-            _as_int(na(r.get("count_point") or r.get("count"))),
-        )
+    finality = {process_round(r): _canonical_finality(r["finality"]) for r in rounds}
+    for r in events + bids:
+        r["process"], r["round"] = process_round(r)
+        r["row"] = _as_int(r.get("row"))
+        r["who"] = text(r.get("who"))
+        r["event"] = _canonical_event(r.get("event") or r.get("event_type"))
+        r["exit_reason"] = _canonical_exit_reason(r.get("exit_reason"))
+        r["exit_actor"] = text(r.get("exit_actor")) or EXIT_ACTOR.get(r["event"], "")
+        lo, hi = _as_int(r.get("count_lo")), _as_int(r.get("count_hi"))
+        r["count"] = lo if lo is not None and lo == hi else _as_int(r.get("count"))
 
     for b in bids:
-        add_event_row(
-            b["process"], b["round"], b["row"], b["who"], b["event"],
-            {"sort_date": b["sort_date"], "date_from": b["date_from"], "date_to": b["date_to"]},
-            count_point=b.get("count_point"),
-        )
+        for col in ("price_low", "price_high", "package_low", "package_high"):
+            b[col] = _number(b.get(col))
+        b["package_basis"] = text(b.get("package_basis"))
+        b["all_cash"] = _as_int(b.get("all_cash"))
+        b["round_finality"] = finality.get(process_round(b), _canonical_finality(b.get("round_finality")))
+        for reading in READINGS:
+            b[reading] = _canonical_formality(b.get(reading))
 
-    for r in part_rows:
-        proc, rnd = proc_round(r)
-        ev = _canonical_event(r.get("event") or r.get("event_type"))
-        add_event_row(
-            proc, rnd, row_id(r), who_of(r, target_label), ev,
-            date_fields(r),
-            _canonical_exit_reason(r.get("exit_reason")),
-            _as_int(na(r.get("count_point") or r.get("count"))),
-        )
-
-    rounds_with_deadlines: set[tuple[Any, Any]] = set()
-    for r in deadline_rows:
-        proc, rnd = proc_round(r)
-        raw_ev = text(r.get("event") or r.get("event_type"))
-        if raw_ev:
-            ev = _canonical_event(raw_ev)
-            if ev == "Deadline":
-                rounds_with_deadlines.add((proc, rnd))
-            add_event_row(proc, rnd, row_id(r), who_of(r, target_label), ev, date_fields(r))
-            continue
-        status_val = text(r.get("due_date_status")).casefold()
-        outcome_val = text(r.get("deadline_outcome") or r.get("outcome") or r.get("value") or r.get("class"))
-        set_d = _parse_any_date(r.get("set_date") or r.get("announced_date"))
-        due_d = _parse_any_date(r.get("sort_date") or r.get("due_date") or r.get("date"))
-        if set_d is not None:
-            d_str = cell(set_d)
-            add_event_row(proc, rnd, "", who_of(r, target_label), "Deadline set",
-                          {"sort_date": d_str, "date_from": d_str, "date_to": d_str})
-        if due_d is not None:
-            d_str = cell(due_d)
-            is_reached = bool(outcome_val) and outcome_val.casefold() not in ("not reached", "no deadline", "no_deadline", "no deadline stated")
-            if is_reached and status_val not in ("superseded", "future_at_filing"):
-                rounds_with_deadlines.add((proc, rnd))
-                add_event_row(proc, rnd, row_id(r), who_of(r, target_label), "Deadline",
-                              {"sort_date": d_str, "date_from": d_str, "date_to": d_str})
-            elif set_d is None:
-                add_event_row(proc, rnd, row_id(r), who_of(r, target_label), "Deadline set",
-                              {"sort_date": d_str, "date_from": d_str, "date_to": d_str})
-
-    opened_seen = {(r["process"], r["round"]) for r in all_rows if r["event"] == "Round opened"}
-    for r in rounds_rows:
-        proc, rnd = proc_round(r)
-        if not isinstance(rnd, int) or rnd < 1:
-            continue
-        opened_d = _parse_any_date(r.get("opened") or r.get("opened_date") or r.get("sort_date"))
-        if (proc, rnd) not in opened_seen and opened_d is not None:
-            d_str = cell(opened_d)
-            add_event_row(proc, rnd, "", target_label, "Round opened",
-                          {"sort_date": d_str, "date_from": d_str, "date_to": d_str})
-        if (proc, rnd) not in rounds_with_deadlines and not deadline_rows:
-            for part in text(r.get("due_dates_reached")).split(";"):
-                reached_d = _parse_any_date(part.strip())
-                if reached_d is not None:
-                    d_str = cell(reached_d)
-                    add_event_row(proc, rnd, "", target_label, "Deadline",
-                                  {"sort_date": d_str, "date_from": d_str, "date_to": d_str})
-
-    if not any(r["event"] == "Merger agreement signed" for r in all_rows):
-        for r in deal_rows:
-            signed_d = _parse_any_date(r.get("merger_signed") or r.get("signed_date"))
-            acquirer = text(r.get("acquirer") or party_names.get(text(r.get("acquirer_id")), ""))
-            if signed_d is not None and acquirer:
-                proc = _parse_id_int(r.get("process") or r.get("process_num"), "p") or 1
-                d_str = cell(signed_d)
-                add_event_row(proc, "", "", acquirer, "Merger agreement signed",
-                              {"sort_date": d_str, "date_from": d_str, "date_to": d_str}, count_point=1)
-                break
-
-    ledger_schema = "layer3-csv"
-    manifest_path = folder / "manifest.json"
-    if manifest_path.is_file():
-        with contextlib.suppress(OSError, ValueError):
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict) and payload.get("ledger_schema"):
-                ledger_schema = str(payload["ledger_schema"])
-            elif isinstance(payload, dict) and payload.get("schema_version"):
-                ledger_schema = str(payload["schema_version"])
-
+    if not complete_events:
+        events.extend(bids)
+    schema = deal_rows[0].get("schema_version") if deal_rows else None
+    manifest = folder / "manifest.json"
+    if manifest.is_file():
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+        declared = payload.get("ledger_schema") or payload.get("schema_version")
+        if schema and declared and declared != schema:
+            raise DeriveError(f"{folder}: schema version differs between deal.csv and manifest.json")
+        schema = declared or schema
     return {
-        "bids": bids,
+        "bids": [b for b in bids if b["event"] in WHOLE_BIDS],
         "finality": finality,
-        "all_rows": all_rows,
-        "ledger_schema": ledger_schema,
+        "all_rows": events,
+        "ledger_schema": schema or "layer3-csv",
         "input_sha256": _layer3_dir_sha256(folder),
         "input_kind": "layer3_csv",
+        "complete_events": complete_events,
     }
 
 
-def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]:
-    if workbook.is_dir():
-        loaded = _load_layer3_dir(workbook, deal)
-        bids = loaded["bids"]
-        finality = loaded["finality"]
-        all_rows = loaded["all_rows"]
-        ledger_schema = loaded["ledger_schema"]
-        input_sha256 = loaded["input_sha256"]
-        input_kind = loaded["input_kind"]
-    elif workbook.suffix.lower() == ".json":
-        derived = derive.derive_file(workbook, slug=deal)
-        bids = derived.bids
-        finality = {(r["process"], r["round"]): r["finality"] for r in derived.rounds}
-        all_rows = derived.events
-        ledger_schema = derived.schema_version
-        input_sha256 = _sha256(workbook)
-        input_kind = "json"
-    else:
-        raise DeriveError(
-            f"{workbook}: compare_alex expects a <deal>.json file or Layer 3 CSV directory"
-        )
-
-    number = seed_number(seed, deal)
-    rows = alex_rows(alex, number)
-    if not rows:
-        raise DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+def _compare_rows(deal, rows, bids, all_rows, finality):
+    """Match the source rows to the current ledger, for both CSV and human review."""
     has_corrections = any(r["red"] for r in rows)
     labelled = [r for r in rows if bid_type(r.get("bid_type"))]
     aligned = align(bids, labelled)
@@ -823,7 +585,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         lo, hi = alex_price(row)
         record = {"deal": deal, "alex_row": row["excel_row"], "bidder_id": cell(na(row.get("BidderID"))),
                   "bidder_name": text(na(row.get("BidderName"))),
-                  "alex_date": cell(as_date(row.get("bid_date_precise")) or as_date(row.get("bid_date_rough"))),
+                  "alex_date": cell(alex_date(row)),
                   "bid_type": bid_type(row.get("bid_type")), "bid_value_lower": lo, "bid_value_upper": hi,
                   "bid_value_pershare": _number(na(row.get("bid_value_pershare"))),
                   "all_cash_alex": _number(na(row.get("all_cash"))), "bid_note": text(na(row.get("bid_note"))) or "NA",
@@ -849,7 +611,7 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         code = text(na(row.get("bid_note"))) or "NA"
         record = {"deal": deal, "alex_row": row["excel_row"], "bidder_id": cell(na(row.get("BidderID"))),
                   "bidder_name": text(na(row.get("BidderName"))),
-                  "alex_date": cell(as_date(row.get("bid_date_precise")) or as_date(row.get("bid_date_rough"))),
+                  "alex_date": cell(alex_date(row)),
                   "bid_note": code, "provenance": provenance(has_corrections, row["red"]), "red_cells": "; ".join(row["red"])}
         if code == "NA" and not bid_type(row.get("bid_type")):
             record.update(expected="(no event: an unlabelled row)", status="not compared")
@@ -866,6 +628,81 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         else:
             record.update(match_code(row, code, all_rows, finality))
         event_out.append(record)
+    return bid_out, event_out
+
+
+def review_rows(deal: str, derived: dict[str, Any]) -> dict[str, Any]:
+    """Expose original cells and candidate matches separately. Never treat an alignment as evidence."""
+    try:
+        rows = alex_rows(ALEX, seed_number(SEED, deal))
+    except DeriveError:
+        rows = []
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, openpyxl.utils.exceptions.InvalidFileException) as exc:
+        return {"rows": [], "notice": f"Workbook unavailable ({type(exc).__name__})."}
+    if not rows:
+        return {"rows": [], "notice": "No workbook rows for this deal."}
+    finality = {(r["process"], r["round"]): r["finality"] for r in derived["rounds"]}
+    bids, events = _compare_rows(deal, rows, derived["bids"], derived["events"], finality)
+    by_row = {str(r["row"]): r.get("source_event_id") or r["event_id"] for r in derived["events"]}
+    by_excel = {r["alex_row"]: r for r in bids}
+    result = []
+    for row, match in zip(rows, events):
+        number = row["excel_row"]
+        comparison = {**by_excel.get(number, {}), **match}
+        if reasons := DROP_REASONS.get(match["bid_note"]):
+            comparison["expected_exit_reason"] = " or ".join(sorted(reasons))
+        keys = str(match.get("ledger_row", "")).split("; ")
+        ids = list(dict.fromkeys(by_row[k] for k in keys if k in by_row))
+        # Price disagreement can itself be the reason to inspect a row. This
+        # hint never turns an unaligned price into a match in the comparison.
+        if not ids and comparison.get("alignment") == "unaligned" and comparison.get("alex_date"):
+            candidates = [
+                b for b in derived["bids"]
+                if b.get("date_from") == b.get("date_to") == comparison["alex_date"]
+                and name_strength(row.get("BidderName"), b["who"]) == 3
+            ]
+            if len(candidates) == 1 and price_basis(alex_price(row), candidates[0]) is None:
+                bid = candidates[0]
+                ids = [bid["event_id"]]
+                comparison.update(review_hint="Same bidder and date. Price not matched.",
+                                  ledger_upfront=bid["price_low"], ledger_package_basis=bid["package_basis"])
+        cells = {k: cell(v) for k, v in row.items()
+                 if k not in {"excel_row", "red", "URL"} and na(v) is not None}
+        result.append({"row": number, "cells": cells, "event_ids": ids, "comparison": comparison})
+    return {"rows": result, "notice": ""}
+
+
+def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]:
+    complete_events = True
+    if workbook.is_dir():
+        loaded = _load_layer3_dir(workbook, deal)
+        bids = loaded["bids"]
+        finality = loaded["finality"]
+        all_rows = loaded["all_rows"]
+        ledger_schema = loaded["ledger_schema"]
+        input_sha256 = loaded["input_sha256"]
+        input_kind = loaded["input_kind"]
+        complete_events = loaded["complete_events"]
+    elif workbook.suffix.lower() == ".json":
+        derived = derive.derive_file(workbook, slug=deal)
+        bids = derived.bids
+        finality = {(r["process"], r["round"]): r["finality"] for r in derived.rounds}
+        all_rows = derived.events
+        ledger_schema = derived.schema_version
+        input_sha256 = _sha256(workbook)
+        input_kind = "json"
+    else:
+        raise DeriveError(
+            f"{workbook}: compare_alex expects a <deal>.json file or Layer 3 CSV directory"
+        )
+
+    number = seed_number(seed, deal)
+    rows = alex_rows(alex, number)
+    if not rows:
+        raise DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+    bid_out, event_out = _compare_rows(deal, rows, bids, all_rows, finality)
+    has_corrections = any(r["red"] for r in rows)
+    labelled = [r for r in rows if bid_type(r.get("bid_type"))]
 
     def tally(column: str) -> dict[str, int]:
         values = [r.get(column, "") for r in bid_out if r["alignment"] != "unaligned"]
@@ -890,6 +727,8 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         "provenance": {k: sum(1 for r in rows if provenance(has_corrections, r["red"]) == k) for k in sorted({provenance(has_corrections, r["red"]) for r in rows})},
         "labelled_bids_with_red_bid_type": sum(1 for r in labelled if "bid_type" in r["red"]),
     }
+    if not complete_events:
+        summary["event_coverage"] = "Partial. No full event table was available in the CSV folder."
     return {"bids": bid_out, "events": event_out, "summary": summary}
 
 
@@ -928,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         _write_csv(args.out / "alex_bids.csv", BID_COLUMNS, result["bids"])
         _write_csv(args.out / "alex_events.csv", EVENT_COLUMNS, result["events"])
         (args.out / "summary.json").write_text(json.dumps(result["summary"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    except (DeriveError, UnsafeOutputPathError, OSError, KeyError, ValueError) as exc:
+    except (DeriveError, UnsafeOutputPathError, OSError, KeyError, ValueError, sqlite3.Error) as exc:
         print(f"compare_alex: {exc}", file=sys.stderr)
         return 2
     s = result["summary"]

@@ -183,7 +183,7 @@ export default function InstructionsPage({ session, onDirtyChange }) {
             <h2>{item.label || item.name}</h2>
             <span className="instruction-status"><Dot tone={draft ? 'warning' : 'success'}/>{draft ? 'Draft' : 'Published'}{item.is_default ? ' · default' : ''}</span>
             {canWrite && <span className="instruction-actions">
-              {!draft && !item.is_default && <Button appearance="secondary" icon={<StarIcon size={16}/>} disabled={busy} onClick={makeDefault}>Make default</Button>}
+              {!draft && !item.is_default && <Button appearance="secondary" icon={<StarIcon size={16}/>} disabled={busy || !item.compatible} onClick={makeDefault}>Make default</Button>}
               <Button appearance="secondary" icon={<CopySimpleIcon size={16}/>} disabled={busy} onClick={newDraft}>New draft from this</Button>
               {draft && <Button appearance="primary" icon={<PaperPlaneTiltIcon size={16}/>} disabled={busy || dirty || seq != null} title={dirty ? 'Save the draft before publishing' : undefined} onClick={() => setPublishing(true)}>Publish…</Button>}
             </span>}
@@ -197,6 +197,7 @@ export default function InstructionsPage({ session, onDirtyChange }) {
             {edits.length > 0 && <div><dt>Edits</dt><dd>{count(edits.length, 'saved text')}</dd></div>}
           </dl>
           {item.note && <div className="instruction-note"><h3>Change note</h3><p>{item.note}</p></div>}
+          {!item.compatible && <p className="section-note">This text cannot run with {list.schema_version}. Start a draft from the current default to update it.</p>}
           {actionError && <p className="settings-error tone-error" role="alert">{actionError}</p>}
 
           {seq != null && <div className="history-view-line">
@@ -309,7 +310,7 @@ function PublishDialog({ item, items, busy, error, onPublish, onClose }) {
       <p>Publishing freezes this text under a name. It can then be chosen for runs or made the default; it can never be edited again. The draft’s current text has SHA-256 <span className="mono">{sha7(item.sha256)}</span>.</p>
       <form onSubmit={submit}>
         <Field label="Name" hint="Letters, digits, “.”, “-”, “_” and spaces; at most 40 characters. Names are never reused." validationState={tried && nameError ? 'error' : 'none'} validationMessage={tried && nameError ? nameError : undefined}>
-          <Input className="mono" value={name} onChange={(_, data) => setName(data.value)} placeholder="e.g. v2.0 draft"/>
+          <Input className="mono" value={name} onChange={(_, data) => setName(data.value)} placeholder="e.g. Diligence clarification"/>
         </Field>
         <Field label="Change note" hint={`What changed and why. ${note.length}/${NOTE_MAX}`} validationState={tried && noteError ? 'error' : 'none'} validationMessage={tried && noteError ? noteError : undefined}>
           <Textarea value={note} resize="vertical" rows={4} onChange={(_, data) => setNote(data.value)}/>

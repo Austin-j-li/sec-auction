@@ -1,19 +1,18 @@
 """Export a cockpit instruction or deal into the repository, for a commit Austin requests.
 
     export_repo.py [--repo-root STATE_ROOT] [--out-root CHECKOUT] instruction <name-or-id> [--write]
-    export_repo.py [--repo-root STATE_ROOT] [--out-root CHECKOUT] deal <slug> --version <id>|working [--write]
+    export_repo.py [--repo-root STATE_ROOT] [--out-root CHECKOUT] deal <slug> --version working [--write]
 
---repo-root is the checkout whose _dev/cockpit/state the cockpit uses; --out-root is the
-checkout the files are written to. --write requires --out-root; a dry run without it
-compares against --repo-root. After the Version 1 switch-over the state lives in the
-deployment folder, so export into the development clone:
+--repo-root identifies the checkout with the cockpit state in _dev/cockpit/state.
+--out-root identifies the destination checkout. --write requires --out-root.
+A dry run without --out-root compares against --repo-root.
+For an approved export from the deployed cockpit, use the development clone as the destination.
 
     export_repo.py --repo-root ~/work/Projects/ledger-live --out-root ~/work/Projects/sec-auction ...
 
 An instruction export writes a published version's stored text into
 SEC_Deal_Ledger_Extraction_Instruction.md, after checking the text against its hash.
-A deal export writes a version's JSON ledger (or the working copy, rendered by the same
-code as the cockpit's JSON download) to extraction/<slug>.json; for a deal added in the
+A deal export writes the reviewed working revision to extraction/<slug>.json. For a deal added in the
 cockpit it also writes the filing to raw_filing/ and its MANIFEST.csv row. Paths that
 either checkout's catalog.json references as immutable originals are never overwritten.
 
@@ -38,7 +37,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fetch_filing  # noqa: E402
 from cockpit import data  # noqa: E402
 from cockpit.instructions import ID_RE, REPOSITORY_INSTRUCTION  # noqa: E402
-from cockpit.workspace import REV_ID, WorkspaceError, render_json  # noqa: E402
+from cockpit.trace import _deal_review  # noqa: E402
+from cockpit.workspace import WorkspaceError, render_json  # noqa: E402
+from ledger import derive, spec, store, validate  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
 
@@ -101,6 +102,8 @@ def instruction_plan(cockpit: data.Cockpit, ident: str) -> list[tuple[str, bytes
         raise Refused(f"the stored text of {row['name']} is missing ({path.name})") from exc
     if _sha(content) != row["sha256"]:
         raise Refused(f"the stored text of {row['name']} does not match its content address {row['sha256']}; nothing exported")
+    if not spec.instruction_compatible(content.decode("utf-8")):
+        raise Refused(f"this instruction does not match {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}")
     return [(REPOSITORY_INSTRUCTION, content)]
 
 
@@ -144,49 +147,57 @@ def deal_plan(
         raise Refused(f"invalid deal {slug!r}")
     try:
         item = ws.item(slug)
-        if REV_ID.fullmatch(version or ""):
-            conn = ws.readonly_connection()
-            try:
-                if conn:
-                    conn.execute("BEGIN")
-                state, base, _ = ws._past(slug, item, conn, version)
-            finally:
-                if conn:
-                    conn.close()
-            content = ws._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
-        elif version != "working":
-            base = ws.version(item, version)
-            content = ws._path(base["path"]).read_bytes()
-        else:
-            conn = ws.readonly_connection()
-            try:
-                if conn:
-                    conn.execute("BEGIN")
-                state, row, base = ws._state(slug, item, conn)
-                content = render_json(state["doc"]) if row else ws._path(base["path"]).read_bytes()
-            finally:
-                if conn:
-                    conn.close()
-    except (data.DealNotFound, WorkspaceError) as exc:
+        conn = ws.readonly_connection()
+        try:
+            if conn:
+                conn.execute("BEGIN")
+            state, row, base = ws._state(slug, item, conn)
+            revision = row["revision"] if row else 0
+            review = _deal_review(conn, slug)
+            if version not in ("working", f"rev:{revision}") and (revision or version != base["id"]):
+                raise Refused("only the current working revision can be released. Download historical versions in the cockpit")
+            if review.get("status") != "reviewed" or review.get("revision") != revision or not review.get("actor"):
+                raise Refused(f"working revision {revision} needs human review in the cockpit")
+            content = render_json(state["doc"]) if row else ws._path(base["path"]).read_bytes()
+        finally:
+            if conn:
+                conn.close()
+        if not ws.compatible(state["doc"], base) or not base.get("instruction_sha256"):
+            raise Refused("the original run lacks a verified instruction or the current schema")
+        if base.get("receipts"):
+            checker = base.get("checker") or {}
+            archive = ws._path(base["receipts"])
+            hashes = store.evidence_hashes(archive, repaired=bool(checker.get("repaired")))
+            if checker.get("evidence_sha256") != hashes:
+                raise Refused("the original run evidence changed after import")
+        if not spec.instruction_compatible(cockpit.instructions.text(base["instruction_sha256"])):
+            raise Refused("the original instruction belongs to a different schema")
+        _, filing_path, entry = cockpit.resolve(slug)
+        if (not base.get("filing_sha256") or entry.get("sha256") != base["filing_sha256"]
+                or _sha(filing_path.read_bytes()) != base["filing_sha256"]):
+            raise Refused("the filing differs from the original run or its manifest")
+        doc = json.loads(content)
+        report = validate.validate_ledger(doc, filing_path=filing_path, date_filed=entry.get("date_filed"))
+        if not report.ok or report.quote_stats.match_rate != 1:
+            raise Refused(f"revision {revision} has {report.error_count} errors or unverified filing quotes")
+        if doc["deal"].get("slug", slug) != slug:
+            raise Refused("the ledger belongs to a different deal")
+        blockers = derive.derive_deal(doc, slug=slug).blockers
+        if blockers:
+            raise Refused("resolve the blocking flags first: " + ", ".join(sorted({f["code"] for f in blockers})))
+    except (data.DealNotFound, WorkspaceError, store.StoreError, OSError) as exc:
         raise Refused(f"{slug} {version}: {exc}") from exc
     plan = [(f"extraction/{slug}.json", content)]
-    expected_filing_sha = base.get("filing_sha256")
     added = cockpit.deals.added(slug)
     if added and slug not in ws.catalog()["deals"]:
         row = added[0]
         filing = cockpit.deals.filing_path(row).read_bytes()
         actual_sha = _sha(filing)
-        if actual_sha != row["sha256"]:
+        if actual_sha != row["sha256"] or actual_sha != base["filing_sha256"]:
             raise Refused(f"the saved filing of {slug} does not match its recorded SHA-256; nothing exported")
-        if expected_filing_sha and actual_sha != expected_filing_sha:
-            raise Refused(f"the saved filing of {slug} does not match version {base['id']}'s filing SHA-256; nothing exported")
         if not manifest_only:
             plan.append((f"raw_filing/{row['file']}", filing))
         plan.append((MANIFEST, manifest_content(out_root or ws.root, row)))
-    elif expected_filing_sha:
-        _, filing_path, _ = cockpit.resolve(slug)
-        if _sha(filing_path.read_bytes()) != expected_filing_sha:
-            raise Refused(f"the filing of {slug} does not match version {base['id']}'s filing SHA-256; nothing exported")
     return plan
 
 
@@ -230,11 +241,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-root", type=Path, help="the checkout written to; required with --write (a dry run defaults to --repo-root)")
     commands = parser.add_subparsers(dest="command", required=True)
     one = commands.add_parser("instruction", help="write a published instruction to " + REPOSITORY_INSTRUCTION)
-    one.add_argument("name", help="published name (e.g. v2.0) or 12-character id")
+    one.add_argument("name", help="published name or 12-character id")
     one.add_argument("--write", action="store_true")
     deal = commands.add_parser("deal", help="write a deal's JSON ledger (and an added deal's filing or manifest row) to the repository")
     deal.add_argument("slug")
-    deal.add_argument("--version", required=True, help="a version id, or 'working' for the working copy")
+    deal.add_argument("--version", required=True, help="'working' or the ID of the current reviewed revision")
     deal.add_argument("--manifest-only", action="store_true", help="update raw_filing/MANIFEST.csv without copying raw HTML bytes into Git")
     deal.add_argument("--write", action="store_true")
     args = parser.parse_args(argv)

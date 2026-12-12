@@ -24,16 +24,16 @@ function HardBlocksPanel({ deal, onJumpEvent }) {
     return <section className="review-status-line" aria-label="Hard blocks">
       <Dot tone="success"/>
       <strong>Hard blocks</strong>
-      <span className="mono tone-muted">0 blocking issues · eligible for estimation store</span>
+      <span className="mono tone-muted">No errors in this ledger. Each process has its own eligibility decision.</span>
     </section>;
   }
   return <section className="hard-blocks-panel" role="alert" aria-label="Hard blocks">
     <div className="hard-blocks-head">
       <XCircleIcon size={18} className="tone-error" aria-hidden="true"/>
       <h3>Hard blocks — excluded from estimation store</h3>
-      <span className="mono tone-error">{count(blockFlags.length + (deriveError ? 1 : 0), 'blocker')}</span>
+      <span className="mono tone-error">{count(blockFlags.length + (deriveError ? 1 : 0) + (deal.check?.errors || 0), 'blocker')}</span>
     </div>
-    <p className="fine-print">This ledger has unresolved accounting or derivation hard blocks. Resolve them in the editor and save to clear the block.</p>
+    <p className="fine-print">{deal.compatible === false ? 'This version uses a historical schema. Its JSON remains available.' : 'Resolve the errors below before sign-off.'}</p>
     {deriveError && <div className="hard-block-error mono">DeriveError: {deriveError}</div>}
     {blockFlags.length > 0 && <ul className="flag-list">
       {blockFlags.map((flag, idx) => <li key={flag.flag_id || idx}>
@@ -59,7 +59,7 @@ function ValidationPanel({ deal, onJumpEvent }) {
   return <details className="mechanical-panel" open={errors.length > 0 || undefined}>
     <summary title={liveCheckText(check)}>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
-      <span className="summary-title">Validation (validate.py)</span>
+      <span className="summary-title">Validation</span>
       <span className="summary-meta mono">
         <span className={errors.length > 0 ? 'tone-error' : ''}>{count(errors.length, 'error')}</span>
         {' · '}{count(warnings.length, 'warning')}
@@ -161,13 +161,102 @@ function AuditFlagsPanel({ deal, onJumpEvent }) {
   </details>;
 }
 
-export function ReviewTab({ deal, onJumpEvent, trace }) {
+function ReviewPriorities({ deal, onJumpEvent, onOpenTab }) {
+  const derived = deal.derived || {};
+  const parties = new Map((deal.doc?.parties || []).map(p => [p.id, p]));
+  const events = new Map((derived.events || []).map(ev => [ev.event_id, ev]));
+  const groups = new Map();
+  const add = (title, id) => {
+    if (!groups.has(title)) groups.set(title, new Set());
+    if (id) groups.get(title).add(id);
+  };
+  const first = new Set();
+  const offers = new Map();
+  const source = new Map((deal.doc?.events || []).map(ev => [ev.id, ev]));
+  for (const ev of events.values()) {
+    const type = ev.event_type, id = ev.source_event_id || ev.event_id;
+    const raw = source.get(id);
+    const party = parties.get(ev.party_id);
+    const unknown = !party?.bidder_type || party.bidder_type === 'unknown';
+    if (deal.row_review?.[id]?.status === 'needs_decision') add('Needs a decision', id);
+    if (['contact', 'target_interest', 'bidder_interest', 'nda_signed'].includes(type)) {
+      const key = ev.process_id + (type === 'nda_signed' ? 'nda' : 'outreach');
+      if (!first.has(key)) add('First contact and NDAs', id);
+      first.add(key);
+    }
+    if (['round_opened', 'process_restarted', 'process_terminated', 'target_sale_decision', 'stage_admission',
+         'dropped_by_target', 'exclusivity_changed'].includes(type) && !ev.is_synthetic) add('Process and round boundaries', id);
+    if (['deadline', 'deadline_set', 'deadline_revised'].includes(type) ||
+      ['preferred_bidder', 'admission_refused', 'target_requirement'].includes(raw?.material_kind) ||
+      (['round_opened', 'other_material_event', 'dropped_by_target', 'stage_admission'].includes(type) &&
+        /\b(board|committee)\b/i.test(raw?.quote || ''))) add('Deadlines and board or committee actions', id);
+    if (['merger_agreement_signed', 'merger_announced'].includes(type)) add('Signing and public announcement', id);
+    if (type === 'nda_signed' && (ev.count_point == null || ev.count_lo !== ev.count_hi ||
+      (party?.role === 'cohort' && (unknown || party.bidder_type === 'mixed')))) add('NDA count or bidder mix', id);
+    if (unknown && (ev.whole_company_signing || ev.T0 === 'Formal' || ev.T1 === 'Formal')) add('Unknown winner or formal bidder type', id);
+    if (ev.exit_actor && (ev.inferred || !ev.exit_reason_code || ev.exit_reason_code === 'not_stated')) add('Inferred exits or unstated reasons', id);
+    if (ev.T0 === 'Formal' && /\b(IOIs?|indications? of interest)\b/i.test(ev.quote + ' ' + ev.note)) add('Formal indications of interest', id);
+    if (BID_REVIEW.has(type)) add('Bid commitment', id);
+    if (type === 'bid' && raw && !raw.alternative_to && !raw.reaffirms_prior && raw.upfront) {
+      const key = [ev.process_id, ev.party_id, ev.date_from, ev.date_to, ev.price_low, ev.price_high].join('|');
+      if (offers.has(key)) {
+        add('Possible duplicate offers', offers.get(key));
+        add('Possible duplicate offers', id);
+      }
+      offers.set(key, id);
+    }
+    if (type === 'other_scope_bid' || (raw?.unpriced_basis && raw.unpriced_basis !== 'condition_only') || raw?.cvr)
+      add('Scope, units and contingent payments', id);
+    if (ev.date_from !== ev.date_to || !ev.date_from) add('Order of events with uncertain dates', id);
+  }
+  for (const d of derived.deadlines || []) {
+    if (d.request_id && !d.is_reached) add('Deadlines and board or committee actions', d.setting_event_id);
+    if (d.uncertain_timing_ids) add('Response timing near the deadline', d.event_id);
+  }
+  for (const row of deal.workbook?.rows || []) {
+    const c = row.comparison;
+    if (c.status !== 'agree' || c.agree_T1 === 'N' || c.agree_all_cash === 'N' || c.per_share_match === 'differs')
+      for (const id of row.event_ids) add('Differences from the workbook', id);
+  }
+  const noWhole = (derived.processes || []).some(p => !p.whole_bid_count);
+  const advisers = deal.doc?.deal?.advisers || [];
+  const names = advisers.map(a => a.name?.trim().toLowerCase());
+  const duplicateAdviser = new Set(names).size < names.length;
+  const unclearClient = advisers.some(a => /\b(unknown|unclear|unspecified|uncertain)\b/i.test(a.note || ''));
+  const units = deal.doc?.deal?.price_unit_note || (deal.doc?.deal?.price_unit && deal.doc.deal.price_unit !== 'per_share');
+  if (!events.size) return null;
+  return <section className="review-priorities" aria-label="Research review">
+    <h3>Research review</h3>
+    <p className="fine-print">Open an event to see its evidence. For inferred exits, the link opens the event that caused the deduction.</p>
+    {[...groups].map(([title, ids]) => <div className="review-links" key={title}>
+      <strong>{title}</strong>
+      <span>{[...ids].map(id => {
+        const ev = events.get(id);
+        const reviewed = deal.row_review?.[id]?.status === 'reviewed';
+        return <button key={id} className={'mono' + (reviewed ? ' checked' : '')} type="button"
+          title={[ev?.when, ev?.who, ev?.event, ev?.deadline_outcome, ev?.conditions_basis, reviewed && 'Reviewed'].filter(Boolean).join(' · ')}
+          onClick={() => onJumpEvent(id)}>{reviewed ? '✓ ' : ''}{id}</button>;
+      })}</span>
+    </div>)}
+    <div className="review-links"><strong>Deal and advisers</strong><span>
+      <button type="button" onClick={() => onOpenTab('deal')}>{noWhole ? 'Process without whole-company bids' : 'Process outcomes and units'}</button>
+      {units && <button type="button" onClick={() => onOpenTab('deal')}>Check offer units and currency</button>}
+      {duplicateAdviser && <button type="button" onClick={() => onOpenTab('deal')}>Possible duplicate advisers</button>}
+      {unclearClient && <button type="button" onClick={() => onOpenTab('deal')}>Unclear adviser affiliation</button>}
+      <button type="button" onClick={() => onOpenTab('parties')}>Bidder types and adviser affiliations</button>
+    </span></div>
+  </section>;
+}
+const BID_REVIEW = new Set(['bid', 'other_scope_bid']);
+
+export function ReviewTab({ deal, onJumpEvent, onOpenTab, trace }) {
   return <div className="review-tab paper-column">
     <div className="section-head">
       <h2>Review</h2>
     </div>
     <HardBlocksPanel deal={deal} onJumpEvent={onJumpEvent}/>
     <ValidationPanel deal={deal} onJumpEvent={onJumpEvent}/>
+    <ReviewPriorities deal={deal} onJumpEvent={onJumpEvent} onOpenTab={onOpenTab}/>
     <AuditFlagsPanel deal={deal} onJumpEvent={onJumpEvent}/>
     {trace && <div className="discussion"><Comments trace={trace} target={{ kind: 'deal' }} heading="Discussion"/></div>}
   </div>;
@@ -188,9 +277,17 @@ function ChangeValue({ value, tone }) {
   return <div className={`change-text ${tone}`}>{text(value)}</div>;
 }
 
-function Change({ change }) {
-  const hasBefore = change.before != null && change.before !== '';
-  const hasAfter = change.after != null && change.after !== '';
+export function Change({ change }) {
+  let { before, after } = change;
+  if (before && after && [before, after].every(v => typeof v === 'object' && !Array.isArray(v))) {
+    const changed = key => JSON.stringify(before[key]) !== JSON.stringify(after[key]);
+    const keys = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(changed);
+    const fields = obj => Object.fromEntries(keys.map(key => [key, obj[key]]));
+    before = fields(before);
+    after = fields(after);
+  }
+  const hasBefore = before != null && before !== '';
+  const hasAfter = after != null && after !== '';
   const section = change.section || change.sheet || 'Record';
   const ident = change.id || change.uid;
   return <div className="change">
@@ -201,11 +298,11 @@ function Change({ change }) {
     {(hasBefore || hasAfter) && <div className="change-body">
       {hasBefore && <>
         <span className="change-label"><MinusIcon size={12} className="tone-error" aria-hidden="true"/> Before</span>
-        <ChangeValue value={change.before} tone="removed"/>
+        <ChangeValue value={before} tone="removed"/>
       </>}
       {hasAfter && <>
         <span className="change-label"><PlusIcon size={12} className="tone-success" aria-hidden="true"/> After</span>
-        <ChangeValue value={change.after} tone="added"/>
+        <ChangeValue value={after} tone="added"/>
       </>}
     </div>}
   </div>;

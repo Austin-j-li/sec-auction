@@ -4,20 +4,8 @@ import { displayName, shortTime } from './trace';
 // Pure helpers for accounts, extraction runs and versions.
 // Active engines, efforts, defaults and fast_mode come from the server (GET /api/account -> models.py).
 
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-export const DEFAULT_EFFORT = 'xhigh';
 const ACCOUNT_NAMES = { claude: 'Claude', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
 export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
-export const DEFAULT_ENGINE = {
-  id: 'neon4',
-  label: 'Gemini 4 Neon',
-  account: 'antigravity',
-  group: 'antigravity',
-  legacy: false,
-  fast_mode: null,
-  efforts: ['low', 'medium', 'high', 'xhigh'],
-  default_effort: DEFAULT_EFFORT,
-};
 export const DEFAULT_TIMEOUT = 90;
 export const TIMEOUT_RANGE = [10, 360];
 export const ACTIVE_STATES = new Set(['queued', 'preparing', 'running', 'checking', 'importing']);
@@ -33,31 +21,26 @@ export const STATE_TONES = { completed: 'success', failed: 'error', timed_out: '
 
 // The engines the signed-in person may choose, from GET /api/account (sourced from _dev/tools/models.py).
 export function accountEngines(account) {
-  const list = Array.isArray(account?.engines) && account.engines.length ? account.engines
-    : [{ ...DEFAULT_ENGINE, connected: Boolean(account?.antigravity?.connected) }];
-  return list.map(engine => {
-    const efforts = (engine.efforts?.length ? engine.efforts : EFFORTS).filter(effort => effort !== 'ultra');
-    const fallback = efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : efforts[0];
+  const list = Array.isArray(account?.engines) ? account.engines : [];
+  return list.filter(engine => engine?.id && Array.isArray(engine.efforts)
+    && engine.efforts.includes(engine.default_effort)).map(engine => {
     return {
       ...engine,
       label: engine.label || engine.id,
-      group: engine.group || engine.account || 'antigravity',
+      group: engine.group || engine.account,
       legacy: Boolean(engine.legacy),
       fast_mode: engine.fast_mode || null,
-      efforts,
-      default_effort: efforts.includes(engine.default_effort) ? engine.default_effort : fallback,
       connected: Boolean(engine.connected),
     };
   });
 }
 
-// Preselect the server's default engine when usable, else the first connected engine; preserve an explicit selection.
-export function pickEngine(engines, current = null, defaultId = DEFAULT_ENGINE.id) {
-  const usable = (engines || []).filter(engine => engine.connected);
-  return usable.find(engine => engine.id === current) || usable.find(engine => engine.id === defaultId) || usable[0] || null;
+// A disconnected default stays visible. Only the researcher can switch accounts.
+export function pickEngine(engines, current, defaultId) {
+  return (engines || []).find(engine => engine.id === (current ?? defaultId)) || null;
 }
 
-export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort || DEFAULT_EFFORT;
+export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort;
 export const accountLabel = account => ACCOUNT_NAMES[account] || text(account);
 export const connectHint = engine => `connect your ${accountLabel(engine?.account)} account in Settings`;
 
@@ -65,7 +48,7 @@ export const isActive = job => ACTIVE_STATES.has(job?.state);
 export const stateTone = state => ACTIVE_STATES.has(state) ? 'warning' : STATE_TONES[state] || 'muted';
 
 export const planName = account => account === 'chatgpt' ? 'ChatGPT plan' : account === 'claude' ? 'Claude plan' : 'Google AI plan';
-export const jobEngineLabel = job => `${text(job?.params?.engine_label) || DEFAULT_ENGINE.label}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
+export const jobEngineLabel = job => `${text(job?.params?.engine_label || job?.params?.model || job?.params?.engine) || 'Model not recorded'}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
 export const jobInstructionLabel = job => text(job?.params?.instruction?.label) || 'instruction not recorded';
 
 export function failureText(job) {
@@ -78,11 +61,14 @@ export function failureText(job) {
       return `${name}’s ${planName(account)} hit its usage limit${resets ? `; it resets ${shortTime(resets)}` : ''}${message ? `. ${message}` : ''}`;
     }
     case 'provider_refusal': return String(job.params?.engine || '').startsWith('fable') ? 'Blocked by Fable’s safety filter' : 'The model refused';
+    case 'model_mismatch': return 'The provider used a different model. The run was rejected.';
+    case 'stale_request': return 'The extraction settings changed. Start a new run.';
+    case 'validation_failed': return 'The ledger did not pass validation.';
     case 'isolation_violation': return 'Stopped: the run tried to use a disallowed tool';
     case 'login_expired': return `${name}’s ${accountLabel(account || 'chatgpt')} login has expired; reconnect in Settings`;
     case 'timeout':
     case 'timed_out': return 'Ran past the time limit';
-    case 'not_connected': return `No ${accountLabel(account || 'antigravity')} account connected`;
+    case 'not_connected': return account ? `No ${accountLabel(account)} account connected` : 'No account connected';
     case 'cancelled': return `Cancelled by ${displayName(job.cancelled_by || job.actor)}`;
     case 'worker_restart': return 'Interrupted by a server restart';
     default: return `Failed (${reason})`;
@@ -152,7 +138,7 @@ export function dateWithYear(value) {
   return Number.isNaN(d.getTime()) ? text(value) : `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-export function runSummary(effort, user, engine = DEFAULT_ENGINE, instructionLabel = '') {
+export function runSummary(effort, user, engine, instructionLabel = '') {
   return [engine.label, effort, instructionLabel || 'default instruction', `on ${displayName(user)}’s ${planName(engine.account)}`].join(' · ');
 }
 
@@ -212,11 +198,12 @@ export function importCheckText(checker) {
 
 export function extractNotice(workspace, instruction) {
   if (!workspace || !instruction) return '';
-  const known = workspace.base_instruction_sha256 && instruction.sha256;
-  if (known ? workspace.base_instruction_sha256 === instruction.sha256 : text(workspace.base_instruction_version) === text(instruction.name)) return '';
-  const under = workspace.base_instruction_version || 'another instruction';
+  if (instruction.sha256 && workspace.base_instruction_sha256 === instruction.sha256) return '';
   const revision = workspace.revision ? ` (revision ${workspace.revision})` : '';
-  return `The working copy${revision} is under ${under}. This run becomes a separate version and is not merged into it; using it as the base replaces the working copy.`;
+  const source = workspace.base_instruction_version
+    ? `The working copy${revision} used a different guide (${workspace.base_instruction_version}).`
+    : `The guide for the working copy${revision} is unknown.`;
+  return `${source} This run creates a separate version. If you select it as the base, it replaces the working copy.`;
 }
 
 export function rebaseLines(preview) {
@@ -231,6 +218,6 @@ export function rebaseLines(preview) {
     : 'No revisions have been saved on the current base.');
   if (marks?.total) lines.push(`${count(marks.total, 'record mark')} ${agree(marks.total, 'stops', 'stop')} applying (${[marks.reviewed && `${marks.reviewed} reviewed`, marks.needs_decision && `${marks.needs_decision} needs decision`, marks.unreviewed && `${marks.unreviewed} unreviewed`].filter(Boolean).join(', ')}).`);
   if (threads?.total) lines.push(`${count(threads.total, 'record thread')} (${threads.open} open) ${agree(threads.total, 'stays', 'stay')} with the old records and ${agree(threads.total, 'reads', 'read')} “on an earlier base (revision ${revision})”.`);
-  if (preview.deal_review?.actor && preview.deal_review.status !== 'unreviewed') lines.push(`The deal’s review status stays, marked as edited since revision ${preview.deal_review.revision}.`);
+  if (preview.deal_review?.actor && preview.deal_review.status !== 'unreviewed') lines.push(`The new base needs a fresh review. The previous decision stays in the history.`);
   return lines;
 }

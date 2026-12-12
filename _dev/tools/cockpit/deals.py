@@ -242,7 +242,8 @@ class Deals:
             if parsed["form_type"] and parsed["form_type"] != form:
                 warnings.append(f"The seed says {form}, but EDGAR files this as {parsed['form_type']}.")
             if parsed["date_filed"] and parsed["date_filed"] != date:
-                warnings.append(f"The seed says filed {date}, but EDGAR says {parsed['date_filed']}.")
+                warnings.append(f"The seed says filed {date}. We use the EDGAR filing date {parsed['date_filed']}.")
+                date = parsed["date_filed"]
         else:
             form, date = parsed["form_type"], parsed["date_filed"]
             name = display_name(parsed["subject_company"] or parsed["filer"])

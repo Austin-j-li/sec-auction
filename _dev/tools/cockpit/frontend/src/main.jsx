@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger, Select, Textarea } from '@fluentui/react-components';
 import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon, XIcon } from '@phosphor-icons/react';
 import Filing from './Filing';
+import AskAstra from './AskAstra';
 import SplitPane from './SplitPane';
 import TabScroller from './TabScroller';
 import Overview from './Overview';
@@ -16,7 +17,7 @@ import { compact, DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from
 import { ChangesTab, friendlyDate, HistoryTab, ReviewTab } from './Review';
 import { Dot, Loading, Message } from './ui';
 import { cockpitTheme } from './theme';
-import { commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
+import { askAstra, commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
 import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs.js';
 import { hiddenLine, REVIEW_STATUSES, reviewByline } from './deals';
@@ -25,6 +26,7 @@ import './style.css';
 
 const TABS = [
   ['events', 'Events'],
+  ['ask', 'Ask Astra'],
   ['parties', 'Parties'],
   ['rounds', 'Rounds'],
   ['questions', 'Questions'],
@@ -92,6 +94,7 @@ function App() {
   const [version, setVersion] = useState('working');
   const [mobilePane, setMobilePane] = useState('workspace');
   const [filingScrollRequest, setFilingScrollRequest] = useState(0);
+  const [filingSearch, setFilingSearch] = useState(null);
   const [historyData, setHistoryData] = useState(null);
   const [changesData, setChangesData] = useState(null);
   const [auxLoading, setAuxLoading] = useState(false);
@@ -133,7 +136,7 @@ function App() {
 
   const dirty = ops.length > 0;
   const unsaved = dirty || pageDirty;
-  const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && !versionLoading);
+  const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && saveState !== 'staging' && !versionLoading);
   const slug = route.slug;
   const hasDeal = Boolean(deal);
   const modalOpen = Boolean(deletePrompt || rebasePrompt || extract || addDeal || hidePrompt);
@@ -214,8 +217,9 @@ function App() {
 
   const load = useCallback(async (currentSlug, currentVersion = 'working') => {
     const token = ++routeSerial.current;
+    setFilingSearch(null);
     const sameDeal = Boolean(currentSlug) && loadedSlug.current === currentSlug;
-    setError(null); setConflict(false); setOps([]); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null);
+    setError(null); setConflict(false); setOps([]); setReason(''); setSaveState(''); setHistoryData(null); setChangesData(null); setCompare(null); setRebasePrompt(null); setHidePrompt(null);
     if (sameDeal) setVersionLoading(true);
     else { setLoading(true); setDeal(null); loadedSlug.current = null; }
     try {
@@ -236,7 +240,7 @@ function App() {
         setSelectedBySection({
           events: initial,
           parties: data.doc?.parties?.[0]?.id || null,
-          rounds: data.doc?.rounds?.[0]?.id || null,
+          rounds: data.derived?.rounds?.[0]?.round_id || null,
           questions: data.doc?.questions?.[0]?.id || null,
         });
         document.title = `${data.name || currentSlug} · Ledger cockpit`;
@@ -564,7 +568,8 @@ function App() {
     });
     setOps(previous => {
       const insertIdx = previous.findIndex(op => op.type === 'insert' && op.section === section && op.client_id === id);
-      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)) {
+      if (insertIdx >= 0 && !refersToLaterInsert(previous, insertIdx, patch)
+        && !previous.slice(insertIdx + 1).some(op => op.type === 'update' && op.id === id)) {
         const next = previous.slice();
         next[insertIdx] = { ...previous[insertIdx], values: { ...previous[insertIdx].values, ...patch } };
         return next.filter(op => !(op.type === 'review' && op.id === id && op.status === 'reviewed'));
@@ -594,10 +599,6 @@ function App() {
       values = { process_id: selected?.process_id || defaultProc, stage: 'pre', party_id: 'target', event_type: 'other_material_event', material_kind: 'other', date: '', quote: '', page: '' };
     } else if (section === 'parties') {
       values = { name: '', role: 'bidder', bidder_type: 'unknown' };
-    } else if (section === 'rounds') {
-      const defaultProc = deal.doc.processes?.[0]?.id || 'p1';
-      const maxNum = list.filter(r => r.process_id === defaultProc).reduce((m, r) => Math.max(m, Number(r.round_num) || 0), 0);
-      values = { process_id: defaultProc, round_num: maxNum + 1, opening_trigger: 'competitive_outreach', finality: 'not_final', how_opened_note: '', how_ended_note: '' };
     } else if (section === 'processes') {
       const maxNum = list.reduce((m, p) => Math.max(m, Number(p.process_num) || 0), 0);
       values = { process_num: maxNum + 1, ...(maxNum >= 1 ? { restart_basis: 'reported_termination' } : {}) };
@@ -641,7 +642,6 @@ function App() {
     if (!item || !editable) return;
     const label = section === 'events' ? compact(deal.choices?.event_type_labels?.[item.event_type] || item.event_type, 50)
       : section === 'parties' ? item.name || id
-      : section === 'rounds' ? `${item.process_id} / Round ${item.round_num}`
       : section === 'processes' ? `Process ${item.process_num}`
       : compact(item.question || id, 60);
     setDeletePrompt({ section, id, label });
@@ -691,16 +691,42 @@ function App() {
     setSaveState('');
   }
 
-  async function save() {
-    if (!dirty || !editable || saveState === 'saving' || conflict) return;
+  async function editProposal(proposal) {
+    if (dirty || !editable || conflict) return;
+    const token = routeSerial.current;
+    const operations = proposal.operations.map(op => op.type === 'insert' && !op.client_id ? { ...op, client_id: unsavedId() } : op);
+    setSaveState('staging'); setError(null);
+    try {
+      const draft = await askAstra(slug, session, { ...proposal, operations, action: 'preview', draft: true });
+      if (token !== routeSerial.current) return;
+      setDeal(current => ({ ...current, doc: draft.doc, row_review: draft.row_review }));
+      setOps(operations); setReason(proposal.reason);
+      const first = operations.find(op => op.type !== 'delete') || operations[0];
+      const id = first.client_id || first.id;
+      const section = first.section;
+      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id);
+      else if (section === 'parties' || section === 'questions') {
+        selectSection(section, draft.doc[section]?.find(item => item.id === id)?.id || draft.doc[section]?.[0]?.id);
+        setTab(section);
+      } else setTab('deal');
+    } catch (err) {
+      if (token === routeSerial.current) setError(failure('Could not open the proposal. Check the saved revision.', err));
+    } finally {
+      if (token === routeSerial.current) setSaveState('');
+    }
+  }
+
+  async function save(proposal = null) {
+    if ((proposal ? dirty : !dirty) || !editable || saveState === 'saving' || conflict) return;
     setSaveState('saving'); setError(null);
-    const operations = ops.map(op => ({ ...op }));
+    const snapshot = proposal || deal.workspace;
     try {
       const result = await saveDeal(slug, session, {
-        revision: deal.workspace.revision,
-        base_sha256: deal.workspace.base_sha256,
-        reason: reason.trim() || 'Cockpit edit',
-        operations,
+        revision: snapshot.revision,
+        base_sha256: snapshot.base_sha256,
+        derive_version: deal.derived.derive_version,
+        reason: proposal?.reason || reason.trim() || 'Cockpit edit',
+        operations: proposal?.operations || ops,
       });
       setDeal(result); setOps([]); setReason(''); setSaveState('saved'); setConflict(false); setChangesData(null); setHistoryData(null);
       // The response does not return the client_id mapping; ops replay in order, so a saved insert keeps its list position.
@@ -711,8 +737,10 @@ function App() {
       const events = result.doc?.events || [];
       const eventId = savedId('events', selectedEventId);
       if (selectedEventId) setSelectedEventId(events.some(ev => ev.id === eventId) ? eventId : events[0]?.id || null);
+      return result.workspace.revision;
     } catch (err) {
-      setError(err.status === 409 ? failure('Another editor saved a newer revision. Your unsaved edits remain in this browser.', err) : failure('Your changes could not be saved.', err));
+      const message = proposal ? 'The working copy changed. Reload the deal and ask again.' : 'Another editor saved a newer revision. Your unsaved edits remain in this browser.';
+      setError(err.status === 409 ? failure(message, err) : failure('Your changes could not be saved.', err));
       setConflict(err.status === 409); setSaveState('error');
     }
   }
@@ -831,7 +859,8 @@ function App() {
     <main className="deal-shell">
       {loading && <Loading label={`Loading ${slug}`}/>}
       {error && <Message type={conflict ? 'warning' : 'error'} title={error.title} detail={error.detail}>
-        {conflict && <span className="message-actions">
+        {conflict && !dirty && <Button appearance="secondary" onClick={() => load(slug)}>Load latest revision</Button>}
+        {conflict && dirty && <span className="message-actions">
           <Button appearance="secondary" onClick={downloadDraft}>Download staged edits</Button>
           <Button appearance="secondary" onClick={discardAndReload}>Discard edits and load latest</Button>
         </span>}
@@ -867,24 +896,24 @@ function App() {
               {!immutable && deal.deal_review && <label className="version-control review-control" title={dirty ? 'Save or discard your edits before changing the review status' : reviewByline(deal.deal_review) || undefined}>
                 <span>Review</span>
                 <Select aria-label="Review status" value={deal.deal_review.status} onChange={(_, data) => changeReview(data.value)}
-                  disabled={!canRun || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
-                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value}>{label}</option>)}
+                  disabled={!canRun || !deal.workspace?.editable || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
+                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value} disabled={value === 'reviewed' && deal.blocked}>{label}</option>)}
                 </Select>
-                {deal.deal_review.status === 'reviewed' && deal.deal_review.edited_since && <span className="tone-warning">at revision {deal.deal_review.revision}; edited since</span>}
+                {deal.deal_review.edited_since && <span className="tone-warning">Changed since review</span>}
               </label>}
-              {versionActions && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Use as working-copy base…</Button>}
+              {versionActions && deal.compatible !== false && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Use as working-copy base…</Button>}
               {versionActions && isImported(shownVersion) && <Button appearance="secondary" icon={shownVersion.hidden ? <EyeIcon size={16}/> : <EyeSlashIcon size={16}/>} disabled={versionBusy} onClick={() => setVersionHidden(shownVersion, !shownVersion.hidden)}>{shownVersion.hidden ? 'Unhide' : 'Hide'}</Button>}
               <RunBadge jobs={jobs} onOpen={openRuns}/>
               {canRun && !deal.hidden && <Button appearance="secondary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
               <span className="export-group">
                 <Button as="a" appearance="secondary" className="export-button" href={exportLink.json.href} title={exportLink.json.title} download icon={<DownloadSimpleIcon size={16}/>}>Download JSON</Button>
-                <Button as="a" appearance="secondary" className="export-button" href={exportLink.xlsx.href} title={exportLink.xlsx.title} download icon={<DownloadSimpleIcon size={16}/>}>Download Excel</Button>
+                {deal.compatible !== false && !deal.derived?.error && <Button as="a" appearance="secondary" className="export-button" href={exportLink.xlsx.href} title={exportLink.xlsx.title} download icon={<DownloadSimpleIcon size={16}/>}>Download Excel</Button>}
               </span>
               <div className="save-line">
                 <span className={`work-state ${dirty ? 'unsaved' : ''}`} aria-live="polite" title={lastSaved || undefined}><Dot tone={workState.tone}/>{workState.label}</span>
                 {saveState === 'saved' && <span className="save-feedback">Revision saved</span>}
               </div>
-              <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || !editable || saveState === 'saving' || conflict} onClick={save}>{saveState === 'saving' ? 'Saving…' : 'Save changes'}</Button>
+              <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || !editable || saveState === 'saving' || conflict} onClick={() => save()}>{saveState === 'saving' ? 'Saving…' : 'Save changes'}</Button>
               {dealMenu}
             </>}
           </div>
@@ -893,10 +922,12 @@ function App() {
         {deal.blocked && !deal.pending && <div className="block-banner" role="alert">
           <XCircleIcon size={18} aria-hidden="true"/>
           <span className="block-banner-text">
-            <strong>Hard block — excluded from estimation store.</strong>{' '}
-            {deal.derived?.error
+            <strong>Excluded from the research store.</strong>{' '}
+            {deal.compatible === false
+              ? <span>Historical schema. Download the original JSON or select a current version.</span>
+              : deal.derived?.error
               ? <span className="mono">{deal.derived.error}</span>
-              : <span className="mono">{count(blockFlags.length, 'blocker')}: {blockCodes.join(', ')}</span>}
+              : <span className="mono">{[deal.check?.errors && count(deal.check.errors, 'validation error'), ...blockCodes].filter(Boolean).join(' · ') || 'Check the source quotes.'}</span>}
           </span>
           <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
         </div>}
@@ -910,7 +941,7 @@ function App() {
         </div>
         <SplitPane className="workbench" name="Filing and workspace" storageKey="workbench" collapsible defaultSize={width => width * 0.47} minStart={280} minEnd={400}>
           <div className={`filing-column ${mobilePane === 'filing' ? 'mobile-active' : ''}`}>
-            <Filing filing={filing} loading={filingLoading} error={filingError} deal={deal} selectedId={selectedEventId} scrollRequest={filingScrollRequest} onSelectEvent={selectEvent} onQuoteSelection={editable ? chooseQuote : null}/>
+            <Filing filing={filing} loading={filingLoading} error={filingError} deal={deal} selectedId={selectedEventId} scrollRequest={filingScrollRequest} searchRequest={filingSearch} onSelectEvent={selectEvent} onQuoteSelection={editable ? chooseQuote : null}/>
           </div>
           {deal.pending ? <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''}`} aria-label="Deal workspace">
             <div className="workspace-scroll">
@@ -926,7 +957,8 @@ function App() {
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
             <TabScroller activeTab={tab}>
               {TABS.map(([key, label]) => {
-                const tabCount = ['events', 'parties', 'rounds', 'questions'].includes(key) ? sectionItems(deal, key).length
+                const tabCount = key === 'rounds' ? (deal.derived?.rounds || []).length
+                  : ['events', 'parties', 'questions'].includes(key) ? sectionItems(deal, key).length
                   : key === 'runs' && jobsActive ? jobs.filter(isActive).length
                   : null;
                 return <button key={key} id={`tab-${key}`} role="tab" aria-selected={tab === key} aria-controls="workspace-panel" tabIndex={tab === key ? 0 : -1} className={tab === key ? 'active' : ''} onClick={() => setTab(key)}>
@@ -937,12 +969,16 @@ function App() {
             <div id="workspace-panel" className={`workspace-scroll ${['events', 'parties', 'rounds', 'questions'].includes(tab) ? 'editor-scroll' : ''}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
               {versionLoading && <Loading label="Loading version"/>}
               {!versionLoading && <>
+                <AskAstra key={slug} active={tab === 'ask'} deal={deal} selectedId={selectedEventId} session={session}
+                  editable={editable && !conflict} operations={ops} onSave={save} onEdit={editProposal} onJumpEvent={selectEvent}
+                  onQuote={quote => { setFilingSearch(quote); setMobilePane('filing'); }}
+                  onSettings={() => navigate('/settings')} onWorking={() => switchVersion('working')} onReload={() => load(slug)}/>
                 {tab === 'events' && <EventsTab deal={deal} selectedId={selectedEventId} onSelect={selectEvent} onShowFiling={showEventEvidence} onOpenQuestion={openQuestion} onStep={stepEvent} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} onReview={setReview} editable={editable} dirtyFor={dirtyFor} reviewDirty={reviewDirty} trace={trace}/>}
                 {tab === 'parties' && <PartiesTab deal={deal} selectedId={selectedBySection.parties} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
-                {tab === 'rounds' && <RoundsTab deal={deal} selectedId={selectedBySection.rounds} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} dirtyFor={dirtyFor} trace={trace}/>}
+                {tab === 'rounds' && <RoundsTab deal={deal} selectedId={selectedBySection.rounds} onSelect={selectSection} onJumpEvent={selectEvent}/>}
                 {tab === 'questions' && <QuestionsTab deal={deal} selectedId={selectedBySection.questions} onSelect={selectSection} onAdd={addEntity} onMove={moveEntity} onDelete={requestDelete} onEdit={editEntity} editable={editable} onJumpEvent={selectEvent} dirtyFor={dirtyFor} trace={trace}/>}
                 {tab === 'deal' && <DealTab deal={deal} editable={editable} onEditDeal={editDeal} onEditProcess={editEntity} onAddProcess={() => addEntity('processes')} onDeleteProcess={requestDelete} dirtyDeal={dirtyDeal} dirtyFor={dirtyFor} trace={trace}/>}
-                {tab === 'review' && <ReviewTab deal={deal} onJumpEvent={selectEvent} trace={trace}/>}
+                {tab === 'review' && <ReviewTab deal={deal} onOpenTab={setTab} onJumpEvent={selectEvent} trace={trace}/>}
                 {tab === 'changes' && <ChangesTab data={changesData} loading={auxLoading} compare={compareState} onCompare={setCompare}/>}
                 {tab === 'history' && <HistoryTab data={historyData} loading={auxLoading} editable={editable} onRestore={restore} lastSaved={lastSaved} focus={focusRevision}
                   slug={slug} onCompareRevision={revision => { setCompare({ from: `rev:${revision}`, to: 'working' }); setTab('changes'); }}/>}
@@ -951,10 +987,15 @@ function App() {
               </>}
             </div>
             {showDock && <div className="save-dock">
+              <div className="draft-actions">
+                <span className="fine-print">Calculations use the saved revision.</span>
+                {tab !== 'ask' && <Button appearance="subtle" size="small" disabled={saveState === 'saving' || conflict} onClick={() => setTab('ask')}>Preview edits</Button>}
+                <Button appearance="subtle" size="small" disabled={saveState === 'saving'} onClick={discardAndReload}>Discard edits</Button>
+              </div>
               <Field label="Reason for this revision" hint="Appears in history" orientation="horizontal">
                 <Input value={reason} title="Appears in history" disabled={saveState === 'saving'} onChange={(_, data) => setReason(data.value)} placeholder="Describe the edit"/>
               </Field>
-              <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={saveState === 'saving' || conflict} onClick={save}>Save {count(staged, 'change')}</Button>
+              <Button appearance="primary" className="save-button" icon={<FloppyDiskIcon size={16}/>} disabled={saveState === 'saving' || conflict} onClick={() => save()}>Save {count(staged, 'change')}</Button>
             </div>}
           </section>}
         </SplitPane>

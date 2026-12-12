@@ -28,6 +28,8 @@ async function post(path, session, payload) {
 const dealPath = (slug, rest) => `/api/deal/${encodeURIComponent(slug)}/${rest}`;
 
 export function saveDeal(slug, session, payload) { return post(dealPath(slug, 'edit'), session, payload); }
+export function askConversation(slug) { return json(dealPath(slug, 'ask')); }
+export function askAstra(slug, session, payload) { return post(dealPath(slug, 'ask'), session, payload); }
 export function commentAction(slug, session, action) { return post(dealPath(slug, 'comments'), session, action); }
 export function setDealReview(slug, session, status, revision) { return post(dealPath(slug, 'review'), session, { status, revision }); }
 export function markSeen(slug, session, activityId) { return post(dealPath(slug, 'seen'), session, { activity_id: activityId }); }
@@ -50,7 +52,7 @@ export function activityQuery({ actor = '', slug = '', kind = '', before = '', l
   return `/api/activity?${params}`;
 }
 
-export const SECTIONS = ['processes', 'rounds', 'parties', 'events', 'questions'];
+export const SECTIONS = ['processes', 'parties', 'events', 'questions'];
 export const text = value => value == null ? '' : String(value);
 export const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
 export const sectionItems = (deal, section) => (Array.isArray(deal?.doc?.[section]) ? deal.doc[section] : []);

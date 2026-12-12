@@ -3,7 +3,7 @@ import { Button, Checkbox, Field, Input, Select } from '@fluentui/react-componen
 import { StopIcon, WarningIcon, XIcon } from '@phosphor-icons/react';
 import { count } from './api';
 import { defaultInstructionId, instructionOptionLabel, orderInstructions } from './instructions.js';
-import { accountEngines, accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_EFFORT, DEFAULT_TIMEOUT, effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed, jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS, stateTone, TIMEOUT_RANGE, usageText, validTimeout } from './runs.js';
+import { accountEngines, accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_TIMEOUT, effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed, jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS, stateTone, TIMEOUT_RANGE, usageText, validTimeout } from './runs.js';
 import { displayName, shortTime } from './trace';
 import { Dot, Empty, Loading, Message } from './ui';
 
@@ -33,7 +33,7 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
       <h2>Extraction runs</h2>
       <span className="head-count mono">{jobs ? count(jobs.length, 'run') : ''}</span>
     </div>
-    <p className="section-note">Each run gives the model only the instruction, JSON schema, and this deal’s filing. If validation finds mechanical errors, the worker runs one automatic bounded repair pass. A finished run becomes a read-only original; the working copy changes only when someone rebases onto it.</p>
+    <p className="section-note">The model gets only the instruction, JSON schema, and this deal’s filing. It can repair mechanical errors once. A successful run creates a read-only original. You decide whether to use it as the base for an existing working copy.</p>
     {hiddenCount > 0 && <Checkbox className="hidden-toggle" label={`Show hidden versions in the version list (${hiddenCount})`} checked={showHidden} onChange={(_, data) => onShowHidden(Boolean(data.checked))}/>}
     {error && <Message type="error" title="Runs could not be loaded." detail={error}/>}
     {loading && !jobs && <Loading label="Loading runs"/>}
@@ -83,7 +83,7 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
 export function ExtractDialog({ user, account, accountError, instructions, instructionsError, busy, error, onStart, onClose, onSettings, dialogRef, working = null }) {
   const engines = accountEngines(account);
   const [engineId, setEngineId] = useState(null);
-  const [effort, setEffort] = useState(DEFAULT_EFFORT);
+  const [effort, setEffort] = useState(null);
   const [fast, setFast] = useState(false);
   const [showEarlier, setShowEarlier] = useState(false);
   const [instructionId, setInstructionId] = useState(null);
@@ -93,10 +93,11 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
   const visibleEngines = showEarlier ? engines : currentEngines;
   const engine = pickEngine(visibleEngines, engineId, account?.default_engine);
   const items = orderInstructions(instructions?.items);
-  const instruction = items.find(item => item.id === instructionId) || items.find(item => item.id === defaultInstructionId(instructions)) || items[0] || null;
+  const instruction = items.find(item => item.id === (instructionId ?? defaultInstructionId(instructions)));
 
   useEffect(() => { if (engine && engine.id !== engineId) { setEngineId(engine.id); setEffort(current => engineId ? effortFor(engine, current) : engine.default_effort); } }, [engine?.id]);
   const timeoutOk = validTimeout(timeout);
+  const ready = !busy && timeoutOk && engine?.connected && instruction?.compatible && instructions?.schema_sha256;
   const usage = engine?.account === 'claude' ? planUsageText(account?.claude?.plan_usage) : '';
   const unavailable = engines.filter(item => !item.connected);
   const openSettings = event => { if (event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) { event.preventDefault(); onSettings(); } };
@@ -106,7 +107,7 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
   const info = !engine?.experimental && engine?.note ? engine.note : '';
   const notice = extractNotice(working, instruction);
   const fastRequested = Boolean(engine && (engine.fast_mode === 'always' || (engine.fast_mode === 'optional' && fast)));
-  const groups = ['antigravity', 'claude', 'chatgpt']
+  const groups = ['chatgpt', 'claude', 'antigravity']
     .map(key => ({ key, label: GROUP_LABELS[key] || key, items: currentEngines.filter(item => item.group === key) }))
     .filter(group => group.items.length > 0);
 
@@ -127,13 +128,15 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
   }
   function submit(event) {
     event.preventDefault();
-    if (!timeoutOk || !engine) return;
+    if (!ready) return;
     onStart({
       engine: engine.id,
       effort: effortFor(engine, effort),
       timeout_minutes: Number(timeout),
       service_tier: fastRequested ? 'priority' : null,
-      ...(instruction ? { instruction_id: instruction.id } : {}),
+      instruction_id: instruction.id,
+      instruction_sha256: instruction.sha256,
+      schema_sha256: instructions.schema_sha256,
     });
   }
   return <div className="modal-backdrop" role="presentation">
@@ -151,14 +154,7 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
           <Button as="a" appearance="primary" href="/settings" onClick={openSettings}>Open settings</Button>
         </div>
       </> : account && !engine ? <>
-        <Field label="Engine" hint="Every engine needs a connected account.">
-          <Select value={currentEngines[0]?.id || ''} disabled={engines.length === 0}>
-            {groups.map(group => <optgroup key={group.key} label={group.label}>
-              {group.items.map(item => <option key={item.id} value={item.id} disabled>{item.label}{item.experimental ? ' (experimental)' : ''} — {connectHint(item)}</option>)}
-            </optgroup>)}
-          </Select>
-        </Field>
-        <p className="extract-explain">Extractions run on the Google AI, Claude, or ChatGPT plan of the person who starts them, and you have not connected an account yet.</p>
+        <p className="extract-explain">The selected engine is unavailable. Reload the page to check the current engines.</p>
         <div className="modal-actions">
           <Button appearance="secondary" onClick={onClose}>Close</Button>
           <Button as="a" appearance="primary" href="/settings" onClick={openSettings}>Open settings</Button>
@@ -185,23 +181,24 @@ export function ExtractDialog({ user, account, accountError, instructions, instr
             {engine.efforts.map(value => <option key={value} value={value}>{value}</option>)}
           </Select>
         </Field>
-        <Field label="Instruction" hint={instructionsError ? `The instruction list could not be loaded (${instructionsError}); the run uses the default instruction.` : undefined}>
+        <Field label="Instruction" hint={instructionsError || (instructions && !instruction?.compatible ? 'Choose an instruction for the current schema.' : instructions?.schema_version)}>
           {instructions ? <Select value={instruction?.id || ''} onChange={(_, data) => setInstructionId(data.value)}>
-            {items.map(item => <option key={item.id} value={item.id}>{instructionOptionLabel(item)}</option>)}
+            {!instruction && <option value="" disabled>Choose an instruction</option>}
+            {items.map(item => <option key={item.id} value={item.id} disabled={!item.compatible}>{instructionOptionLabel(item)}{!item.compatible ? ' · incompatible' : ''}</option>)}
           </Select> : !instructionsError && <Loading label="Loading instructions"/>}
         </Field>
         {notice && <p className="extract-warning tone-warning"><WarningIcon size={16} aria-hidden="true"/><span>{notice}</span></p>}
         <Field label="Time limit (minutes)" validationState={timeoutOk ? 'none' : 'error'} validationMessage={timeoutOk ? undefined : `A whole number from ${TIMEOUT_RANGE[0]} to ${TIMEOUT_RANGE[1]}`}>
           <Input className="mono" type="number" min={TIMEOUT_RANGE[0]} max={TIMEOUT_RANGE[1]} step={1} value={timeout} onChange={(_, data) => setTimeoutMinutes(data.value)}/>
         </Field>
-        <p className="extract-summary mono">{runSummary(effortFor(engine, effort), user, engine, instruction?.label || (instructionsError ? 'default instruction' : '…'))}</p>
+        <p className="extract-summary mono">{runSummary(effortFor(engine, effort), user, engine, instruction?.label || '…')}</p>
         {fastRequested && <p className="extract-info">Fast service requested</p>}
         {account.parallel_limits && <p className="extract-info">Up to {account.parallel_limits.per_user} runs at once on your account. Extra runs wait.</p>}
         {usage && <p className="extract-usage mono">{accountLabel(engine.account)} plan usage · {usage}</p>}
         {error && <p className="run-failure tone-error" role="alert">{error}</p>}
         <div className="modal-actions">
           <Button appearance="secondary" onClick={onClose}>Cancel</Button>
-          <Button type="submit" appearance="primary" disabled={busy || !timeoutOk || (!instructions && !instructionsError)}>{busy ? 'Starting…' : 'Start extraction'}</Button>
+          <Button type="submit" appearance="primary" disabled={!ready}>{busy ? 'Starting…' : 'Start extraction'}</Button>
         </div>
       </form>}
     </div>

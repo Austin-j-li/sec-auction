@@ -49,19 +49,31 @@ export default function Filing({ filing, loading, error, deal, selectedId, scrol
   useEffect(() => {
     if (!searchRequest) return;
     setQuery(searchRequest.text || '');
+    setActiveMatch(0);
+    setPageError('');
     if (searchRequest.page) setPage(text(searchRequest.page).replace(/^p(?:p)?\.\s*/i, ''));
   }, [searchRequest]);
   useEffect(() => {
-    if (!searchRequest?.page || !filing || matches.length) return;
+    if (!Number.isInteger(searchRequest?.block) || query !== searchRequest.text) return;
+    const index = matches.findIndex(match => match.block === searchRequest.block);
+    if (index >= 0) setActiveMatch(index);
+  }, [searchRequest, query, matches]);
+  useEffect(() => {
+    if (!filing || !searchRequest || query !== searchRequest.text || matches.length) return;
+    if (Number.isInteger(searchRequest.block)) {
+      const block = pane.current?.querySelector(`[data-block="${searchRequest.block}"]`);
+      if (block) { block.scrollIntoView({ block: 'center' }); return; }
+    }
+    if (!searchRequest.page) return;
     const requested = text(searchRequest.page).match(/\d+/)?.[0];
     const found = [...pageMap].find(([, number]) => number === requested);
     if (found) pane.current?.querySelector(`[data-block="${found[0]}"]`)?.scrollIntoView({ block: 'start' });
-  }, [searchRequest, filing, matches.length, pageMap]);
+  }, [searchRequest, query, filing, matches.length, pageMap]);
   useEffect(() => {
     if (!matches.length || !pane.current) return;
     const target = pane.current.querySelector(`[data-search-index="${Math.min(activeMatch, matches.length - 1)}"]`);
     target?.scrollIntoView({ block: 'center', behavior: 'instant' });
-  }, [activeMatch, matches]);
+  }, [activeMatch, matches, searchRequest]);
   useEffect(() => {
     if (selectedIndex < 0 || !pane.current) return;
     const mark = pane.current.querySelector(`[data-row-index~="${selectedIndex}"]`);

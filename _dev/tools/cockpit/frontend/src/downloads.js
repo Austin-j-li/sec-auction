@@ -8,7 +8,7 @@ export function exportLinks(slug, version) {
   return {
     json: {
       href: `${base}&format=json`,
-      title: `${subject} as canonical ledger-json-v1 JSON`,
+      title: `${subject} as the original ledger JSON`,
     },
     xlsx: {
       href: `${base}&format=xlsx`,

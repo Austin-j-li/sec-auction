@@ -1,13 +1,13 @@
 """Layer 2 Read-Only Excel Audit Export (``<deal>.xlsx``).
 
-Projects a ``DerivedDeal`` (or raw ``ledger-json-v1`` dict / JSON file) into a
+Projects a ``DerivedDeal`` (or raw ``ledger-json-v2`` dict / JSON file) into a
 clean, readable audit workbook in a single ``openpyxl.Workbook()`` pass via
 ``io.BytesIO`` (zero temp files, zero resave, zero Excel-mangling hacks).
 
 Sheets:
 1. ``Deal ledger``: chronological event table with derived formality, conditions,
-   and live rival counts alongside clean un-mangled party names and notes.
-2. ``Rounds``: 10-column round summary.
+   and live bidder counts alongside clean un-mangled party names and notes.
+2. ``Rounds``: round summary with requests.
 3. ``Parties``: deduplicated party roster with bid counts.
 4. ``Questions & Flags``: hard blocks (``block.*``), extraction questions, and
    non-blocking high/medium audit flags.
@@ -33,6 +33,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from . import derive
 from .derive import DerivedDeal
 from .spec import (
+    FORMALITY_READINGS,
     FORBIDDEN_FILES,
     FORBIDDEN_OUT,
     REPO_ROOT,
@@ -80,7 +81,7 @@ _LEDGER_HEADERS: tuple[str, ...] = (
     "Antitrust",
     "Exclusivity",
     "Count",
-    "Live rivals",
+    "Live bidders",
     "Exit reason",
     "Inferred",
     "Note",
@@ -89,6 +90,24 @@ _LEDGER_HEADERS: tuple[str, ...] = (
     "Sort date",
     "Date from",
     "Date to",
+    "Event ID",
+    "Basis for T0",
+    "Basis for Conditions",
+    "Heavy triggers",
+    "Formal upgrades",
+    "Other readings vs T1",
+    "Participation",
+    "Request",
+    "Response timing",
+    "Contingent terms",
+    "Exit by",
+    "C1",
+    "C2",
+    "T1 price observation",
+    "T1_T2 price observation",
+    "Financing with persistence",
+    "T1 with persistence",
+    "Price observation with persistence",
 )
 
 _LEDGER_WIDTH_CAPS: dict[str, tuple[int, int]] = {
@@ -114,7 +133,7 @@ _LEDGER_WIDTH_CAPS: dict[str, tuple[int, int]] = {
     "Antitrust": (10, 12),
     "Exclusivity": (12, 16),
     "Count": (8, 12),
-    "Live rivals": (11, 14),
+    "Live bidders": (11, 14),
     "Exit reason": (18, 28),
     "Inferred": (9, 11),
     "Note": (28, 56),
@@ -123,6 +142,10 @@ _LEDGER_WIDTH_CAPS: dict[str, tuple[int, int]] = {
     "Sort date": (12, 14),
     "Date from": (12, 14),
     "Date to": (12, 14),
+    "Basis for Conditions": (20, 45),
+    "Basis for T0": (17, 32),
+    "Other readings vs T1": (20, 38),
+    "Contingent terms": (18, 46),
 }
 
 
@@ -151,7 +174,7 @@ def _set_safe_cell(cell_obj: Any, value: Any) -> None:
         cell_obj.data_type = "s"
 
 
-def _fmt_live_rivals(lo: int | None, hi: int | None) -> str:
+def _fmt_range(lo: int | None, hi: int | None) -> str:
     if lo is None:
         return ""
     if hi is None:
@@ -180,6 +203,10 @@ def _fmt_note(ev: dict[str, Any]) -> str:
     raw_note = str(ev.get("note") or "").strip()
     if raw_note:
         parts.append(raw_note)
+    if ev.get("source_event_id"):
+        parts.append(f"[From {ev['source_event_id']}]")
+    if ev.get("unpriced_basis"):
+        parts.append(f"[{ev['unpriced_basis'].replace('_', ' ')}]")
     if ev.get("same_offer_of") is not None:
         parts.append(f"[Same offer as #{ev['same_offer_of']}]")
     if ev.get("alternative_to_row") is not None:
@@ -234,7 +261,7 @@ def _style_sheet(
             best = max(best, longest_line + 2)
         ws.column_dimensions[get_column_letter(col_idx)].width = max(min_w, min(max_w, best))
 
-    ws.row_dimensions[1].height = 24
+    ws.row_dimensions[1].height = 34
 
 
 def _append_styled_row(
@@ -258,10 +285,16 @@ def _append_styled_row(
 def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
     ws.title = "Deal ledger"
     ws.append(list(_LEDGER_HEADERS))
-    bid_by_eid = {b["event_id"]: b for b in derived.bids}
 
+    bids = {bid["event_id"]: bid for bid in derived.bids}
     for ev in derived.events:
-        bid = bid_by_eid.get(ev["event_id"])
+        bid = bids.get(ev["event_id"], {})
+        basis = ", ".join(label for key, label in (
+            ("basis_documents", "Documents"), ("basis_final_round", "Final round"),
+            ("basis_definitive_neg", "Definitive negotiation"),
+        ) if ev.get(key))
+        differences = ", ".join(f"{key} {ev[key]}" for key in FORMALITY_READINGS
+                                if ev.get(key) and ev[key] != ev.get("T1"))
         row_vals = [
             ev.get("row"),
             ev.get("when", ""),
@@ -276,8 +309,8 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
             ev.get("cvr_earnout", ""),
             ev.get("cvr_value"),
             ev.get("formality", ""),
-            bid.get("T1", "") if bid else "",
-            bid.get("T1_T2", "") if bid else "",
+            ev.get("T1", ""),
+            ev.get("T1_T2", ""),
             ev.get("conditions", ""),
             ev.get("due_diligence", ""),
             ev.get("financing", ""),
@@ -285,7 +318,7 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
             ev.get("antitrust", ""),
             ev.get("exclusivity", ""),
             _fmt_count(ev),
-            _fmt_live_rivals(ev.get("live_lo"), ev.get("live_hi")),
+            _fmt_range(ev.get("live_lo"), ev.get("live_hi")),
             ev.get("exit_reason", ""),
             ev.get("inferred", ""),
             _fmt_note(ev),
@@ -294,6 +327,24 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
             ev.get("sort_date", ""),
             ev.get("date_from", ""),
             ev.get("date_to", ""),
+            ev["event_id"],
+            basis,
+            ev.get("conditions_basis"),
+            ev.get("heavy_triggers"),
+            ev.get("formal_upgrade_readings"),
+            differences,
+            ev.get("participation_status"),
+            ev.get("request_id"),
+            ev.get("response_timing"),
+            ev.get("cvr_terms"),
+            ev.get("exit_actor"),
+            ev.get("exit__inferred_as_dropout"),
+            ev.get("exit__inferred_as_censoring"),
+            bid.get("price_obs_terms__T1"),
+            bid.get("price_obs_terms__T1_T2"),
+            bid.get("financing_persistent"),
+            bid.get("T1_fin_persist"),
+            bid.get("price_obs_terms__T1_fin_persist"),
         ]
         is_syn = bool(ev.get("is_synthetic"))
         _append_styled_row(
@@ -304,6 +355,7 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
         )
 
     _style_sheet(ws, _LEDGER_HEADERS, width_caps=_LEDGER_WIDTH_CAPS, autofilter=True)
+    ws.freeze_panes = "D2"
 
 
 def _write_rounds_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
@@ -317,11 +369,29 @@ def _write_rounds_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
         "Due dates",
         "Deadline outcome",
         "Bids received",
-        "How it ended",
+        "At opening",
+        "Admitted",
+        "Requests and responses",
     )
     ws = wb.create_sheet("Rounds")
     ws.append(list(headers))
     for r in derived.rounds:
+        requests = []
+        for d in derived.deadlines:
+            if d["round_id"] != r["round_id"] or not d.get("request_id"):
+                continue
+            due = d["due_date"] or d["due_date_text"]
+            status = d["deadline_outcome_excel"] or d["due_date_status"].replace("_", " ")
+            line = f"{d['request_id']} / {due} / {d['recipient_names']} / {status}"
+            if d["response_ids"]:
+                line += f" / on time {d['response_ids']}"
+            if d["late_bid_ids"]:
+                line += f" / accepted late {d['late_bid_ids']}"
+            if d["uncertain_timing_ids"]:
+                line += f" / timing uncertain {d['uncertain_timing_ids']}"
+            if d["extended_party_ids"]:
+                line += f" / extra time for {d['extended_party_ids']}"
+            requests.append(line)
         _append_styled_row(
             ws,
             [
@@ -334,7 +404,9 @@ def _write_rounds_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
                 r.get("due_dates", ""),
                 r.get("deadline_outcome", ""),
                 r.get("bids_received", ""),
-                r.get("how_it_ended", ""),
+                _fmt_range(r["live_open_lo"], r["live_open_hi"]),
+                _fmt_range(r["admitted_lo"], r["admitted_hi"]),
+                "\n".join(requests),
             ],
         )
     _style_sheet(ws, headers, autofilter=True)
@@ -349,6 +421,7 @@ def _write_parties_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
         "Partial only",
         "Whole bids",
         "Formal bids (T1)",
+        "Advisers",
         "Note",
     )
     ws = wb.create_sheet("Parties")
@@ -364,6 +437,7 @@ def _write_parties_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
                 "Y" if p.get("scope_only_partial") else "",
                 p.get("whole_bid_count", 0),
                 p.get("formal_bid_count_t1", 0),
+                p.get("advisers", ""),
                 p.get("note", ""),
             ],
         )
@@ -480,7 +554,11 @@ def _write_deal_facts_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None
         ("Initiation", d.get("initiation_excel", "")),
         ("Auction screen", d.get("auction_screen", "")),
         ("Whole-company bids", d.get("whole_company_bids", "")),
-        ("Estimation sample", "Yes" if d.get("estimation_sample") else "No"),
+        ("Any process eligible", "Yes" if d.get("estimation_sample") else "No"),
+        *((f"Process {p['process']}", " / ".join(filter(None, [
+            p["process_outcome"], p["acquirer"], p["merger_signed"],
+            f"Auction {p['auction_status'].lower()}", "Included" if p["estimation_sample"] else "Excluded",
+        ]))) for p in derived.processes),
         ("Currency / units", d.get("currency_units", "")),
         ("Target financial advisers", d.get("target_financial_advisers", "")),
         ("Target legal advisers", d.get("target_legal_advisers", "")),

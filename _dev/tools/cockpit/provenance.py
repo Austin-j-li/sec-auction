@@ -1,6 +1,6 @@
 """Download endpoints for canonical JSON and read-only Excel audit exports.
 
-- ``format=json``: canonical ``ledger-json-v1`` UTF-8 bytes.
+- ``format=json``: the selected ledger's UTF-8 bytes, including historical versions.
 - ``format=xlsx``: clean read-only Excel audit workbook projected on demand in memory
   from JSON via ``ledger.project.project_xlsx_bytes`` with a trailing ``Source`` sheet
   carrying clickable EDGAR links and run provenance.
@@ -15,7 +15,7 @@ import fetch_filing
 from cockpit import data
 from cockpit.trace import DEAL_STATUSES, _deal_review
 from cockpit.workspace import REV_ID, SAFE_ID, Conflict, Missing, WorkspaceError, _now, render_json
-from ledger import derive, project, spec
+from ledger import derive, project
 
 NOT_RECORDED = "not recorded"
 RAW_ONLY = "not applicable: a raw version, not the working copy"
@@ -70,6 +70,8 @@ def download(
         if fmt == "json":
             return raw_bytes, f"{stem}.json", JSON_MEDIA_TYPE
 
+    if not workspace.compatible(doc, base):
+        raise Conflict("This version uses an earlier schema. Download its original JSON for review.")
     try:
         derived = derive.derive_deal(doc, slug=slug)
     except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
@@ -128,9 +130,10 @@ def rows(
     index, submission = links(cockpit, slug, item, entry)
     deal_obj = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     pages = str(deal_obj.get("background_pages") or "").strip()
-    instruction = base.get("instruction_version") or base.get("instruction_id")
-    if base.get("instruction_version") and base.get("instruction_id"):
-        instruction = f"{base['instruction_version']} (cockpit instruction {base['instruction_id']})"
+    checker = base.get("checker") or {}
+    instruction = checker.get("instruction_label") or base.get("instruction_version")
+    if base.get("instruction_id"):
+        instruction = f"{instruction} (cockpit instruction {base['instruction_id']})" if instruction else base["instruction_id"]
     if revision is None:
         revision_text = status = RAW_ONLY
     else:
@@ -145,8 +148,13 @@ def rows(
         ("Background pages", pages or NOT_RECORDED, False),
         ("Filing SHA-256", pinned or entry.get("sha256") or NOT_RECORDED, False),
         ("Instruction", instruction or NOT_RECORDED, False),
+        ("Guide revision", checker.get("instruction_version") or NOT_RECORDED, False),
         ("Instruction SHA-256", cockpit.workspace.instruction_hash(base) or NOT_RECORDED, False),
-        ("Schema version", str(doc.get("schema_version") or spec.SCHEMA_VERSION), False),
+        ("Schema version", str(doc.get("schema_version") or NOT_RECORDED), False),
+        ("Schema SHA-256 at extraction", base.get("schema_sha256") or NOT_RECORDED, False),
+        ("Requested model", base.get("model") or NOT_RECORDED, False),
+        ("Model reported by provider", ", ".join(checker.get("served_models") or []) or NOT_RECORDED, False),
+        ("Effort", base.get("effort") or NOT_RECORDED, False),
         ("Derive version", derive.DERIVE_VERSION, False),
         (
             "Version ID" if revision is None else f"Version ID (base of revision {revision})" if past else "Version ID (working-copy base)",
@@ -156,5 +164,6 @@ def rows(
         ("Base ledger SHA-256", base.get("sha256") or NOT_RECORDED, False),
         ("Working revision", revision_text, False),
         ("Review status", status, False),
+        ("Review set by", (review or {}).get("actor") or NOT_RECORDED, False),
         ("Exported at", _now(), False),
     ]

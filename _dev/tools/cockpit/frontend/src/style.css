@@ -1190,14 +1190,18 @@ details[open] > summary .caret { transform: rotate(90deg); }
   bottom: 0;
   z-index: var(--z-dock);
   display: flex;
+  flex-wrap: wrap;
+  row-gap: var(--sp-1);
   flex: none;
   align-items: center;
-  gap: var(--sp-4);
+  column-gap: var(--sp-4);
   padding: var(--sp-3) var(--sp-5);
   background: var(--ground);
   box-shadow: var(--shadow-dock);
   animation: appear var(--dur-2) var(--ease);
 }
+.draft-actions { display: flex; flex: 1 0 100%; align-items: center; flex-wrap: wrap; gap: var(--sp-1); }
+.draft-actions .fine-print { margin: 0 auto 0 0; }
 .cockpit .save-dock .fui-Field {
   flex: 1;
   min-width: 0;
@@ -1546,3 +1550,12 @@ details[open] > summary .caret { transform: rotate(90deg); }
   .instruction-history li > span:nth-child(2) { grid-column: 1; }
 }
 .modal .extract-explain { margin-top: var(--sp-4); }
+
+.review-priorities { padding: 14px 16px; border: 1px solid var(--line, #d4d9dc); border-radius: 6px; }
+.review-priorities h3 { margin: 0; }
+.review-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 7px 0; border-top: 1px solid var(--line, #e2e6e9); }
+.review-links strong { flex: 1 1 158px; font-size: 13px; font-weight: 600; }
+.review-links span { flex: 2 1 210px; display: flex; flex-wrap: wrap; gap: 4px; }
+.review-links button { cursor: pointer; border: 1px solid #cddce9; color: #164e78; background: #f6fafc; padding: 3px 7px; border-radius: 4px; font-size: 12px; }
+.review-links button.checked { color: #226242; border-color: #b7d9c6; background: #eff8f2; }
+.review-links button:hover { text-decoration: underline; border-color: currentColor; }

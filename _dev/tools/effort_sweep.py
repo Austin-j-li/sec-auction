@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Plan, run, and summarise batch JSON extractions (``ledger-json-v1``).
+"""Plan, run, and summarise batch JSON extractions.
 
-Defaults to the canonical engine from ``models.py`` (``neon4`` / Gemini 4 Neon at ``xhigh``)
+Defaults to the canonical engine from ``models.py``
 and the root ``SEC_Deal_Ledger_Extraction_Instruction.md`` alongside ``schema.json``.
 Every cell is an isolated blind run prepared and launched through ``sandbox/run_model.py``,
 pinned by SHA-256 across the batch, with budget caps, usage-limit cooldowns, external
@@ -34,15 +34,17 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from ledger import spec as ledger_spec  # noqa: E402
+from ledger import store as ledger_store  # noqa: E402
 from ledger import validate as ledger_validate  # noqa: E402
 import models  # noqa: E402
 from sandbox import run_model  # noqa: E402
-from sandbox.run_model import TERMINAL_STATES, count_agy_subagents  # noqa: E402
+from sandbox.run_model import TERMINAL_STATES, audit_events, count_agy_subagents  # noqa: E402
 
 PROJECT = TOOLS_DIR.parents[1]
 RUNNER = Path(run_model.__file__).resolve()
 INSTRUCTION = PROJECT / run_model.INSTRUCTION_NAME
 DEFAULT_ENGINE_SPEC = models.ENGINES[models.DEFAULT_ENGINE]
+PLAN_VERSION = ledger_store.PLAN_VERSION
 DEFAULT_ARM_SPEC = (
     f"{DEFAULT_ENGINE_SPEC['provider']}:{DEFAULT_ENGINE_SPEC['model']}:{DEFAULT_ENGINE_SPEC['default_effort']}"
 )
@@ -86,8 +88,6 @@ EFFORT_OUTPUT_MULTIPLIER: dict[str, float] = {
     "max": 1.5,
 }
 ARM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-# A shell command that tries to reach the network from inside the sandbox (isolated via AllowlistProxy).
-NETWORK = re.compile(r"\b(curl|wget|urllib|requests\.|http\.client|socket\.|pip3? install)\b|https?://", re.I)
 
 
 def now_utc() -> dt.datetime:
@@ -243,6 +243,7 @@ def _ingest_manifest_file(manifest_path: Path, base_dir: Path, catalog: dict[str
                     "resolved_path": resolved_file,
                     "manifest_sha256": manifest_sha,
                     "manifest_bytes": manifest_bytes,
+                    "date_filed": (row.get("date_filed") or "").strip() or None,
                 },
                 str(manifest_path),
             )
@@ -390,7 +391,7 @@ def instruction_path(sweep: dict[str, Any]) -> Path:
             path = Path(rec["path"]).resolve()
             if not path.is_file():
                 raise SystemExit(f"planned instruction for {arm_id} is missing: {path}")
-            if run_model.sha256(path) != rec["sha256"]:
+            if run_model.instruction_sha256(path) != rec["sha256"]:
                 raise SystemExit(f"planned instruction for {arm_id} changed: {path}")
             if first_path is None:
                 first_path = path
@@ -501,13 +502,13 @@ def _load_arms_from_config(
         arm_id = entry["id"]
         arm_label = str(entry.get("label") or arm_id)
         provider = str(entry.get("provider") or defaults.get("provider") or DEFAULT_ENGINE_SPEC["provider"])
+        if provider not in BINARY_ENV:
+            raise SystemExit(f"invalid provider on arm {arm_id!r}: {provider}")
         model = str(entry.get("model") or defaults.get("model") or models.default_model(provider))
+        if model not in models.MODELS[provider]:
+            raise SystemExit(f"invalid model on arm {arm_id!r}: {provider}:{model}")
         effort = str(entry.get("effort") or defaults.get("effort") or models.default_effort(provider, model))
-        if (
-            provider not in BINARY_ENV
-            or model not in models.MODELS[provider]
-            or effort not in models.allowed_efforts(provider, model)
-        ):
+        if effort not in models.allowed_efforts(provider, model):
             raise SystemExit(f"invalid provider/model/effort on arm {arm_id!r}: {provider}:{model}:{effort}")
 
         output_format = str(entry.get("output_format") or "json")
@@ -554,7 +555,7 @@ def _load_arms_from_config(
             "output_format": "json",
             "instruction_path": str(inst_path),
             "instruction_name": inst_name,
-            "instruction_sha256": run_model.sha256(inst_path),
+            "instruction_sha256": run_model.instruction_sha256(inst_path),
             "needs_schema_file": True,
             "timeout_minutes": timeout_minutes,
         })
@@ -625,7 +626,7 @@ def plan(args: argparse.Namespace) -> None:
         if not inst_path.is_file():
             raise SystemExit(f"instruction is missing: {inst_path}")
         inst_name = run_model.INSTRUCTION_NAME
-        inst_sha = run_model.sha256(inst_path)
+        inst_sha = run_model.instruction_sha256(inst_path)
 
         timeout_minutes = cli_timeout if cli_timeout is not None else models.TIMEOUT_MINUTES_DEFAULT
         min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
@@ -696,8 +697,15 @@ def plan(args: argparse.Namespace) -> None:
                 f"filing SHA-256 mismatch for deal {deal!r} ({resolved_file}): "
                 f"disk={actual_sha} != manifest={info['manifest_sha256']}"
             )
+        try:
+            date_filed = ledger_validate.assigned_filing_date(
+                resolved_file, info.get("date_filed"), deal=deal, sha256=actual_sha,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
         deal_entry: dict[str, Any] = {
             "filing": resolved_file.name,
+            "date_filed": date_filed,
             "filing_sha256": actual_sha,
             "filing_bytes": raw_size,
         }
@@ -712,6 +720,8 @@ def plan(args: argparse.Namespace) -> None:
     schema_sha = run_model.sha256(schema_file)
 
     for arm in arms:
+        arm["instruction_version"] = ledger_spec.INSTRUCTION_VERSION
+        arm["schema_version"] = ledger_spec.SCHEMA_VERSION
         arm["schema_path"] = schema_path_str
         arm["schema_sha256"] = schema_sha
 
@@ -736,8 +746,10 @@ def plan(args: argparse.Namespace) -> None:
         }
         for arm in arms
     }
-    write_json(packet / "plan.json", {
-        "plan_version": "sweep-plan-v3",
+    sweep = {
+        "plan_version": PLAN_VERSION,
+        "runner_sha256": run_model.sha256(RUNNER),
+        "instruction_version": ledger_spec.INSTRUCTION_VERSION,
         "created_at": now_iso(),
         "deals": deals,
         "arms": arms,
@@ -752,7 +764,9 @@ def plan(args: argparse.Namespace) -> None:
         "schema_path": schema_path_str,
         "schema_sha256": schema_sha,
         "cells": cells,
-    })
+    }
+    validate_sweep_inputs(sweep)
+    write_json(packet / "plan.json", sweep)
     print(f"{len(cells)} cells planned in {packet / 'plan.json'}")
 
 
@@ -761,47 +775,45 @@ def plan(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------------------
 def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
     """Verify all planned instructions, schema file, and cell filings exist and match SHA-256."""
+    schema_sha_expected = ledger_spec.schema_sha256()
+    try:
+        planned = ledger_store.planned_cells(sweep)
+    except ledger_store.StoreError as exc:
+        raise SystemExit(str(exc)) from exc
+    if sweep.get("runner_sha256") != run_model.sha256(RUNNER):
+        raise SystemExit("this plan uses another runner, instruction or schema revision; create a new packet")
+    spath = Path(sweep["schema_path"]).resolve()
+    if not spath.is_file() or run_model.sha256(spath) != schema_sha_expected:
+        raise SystemExit(f"planned schema file is missing or changed: {spath}")
     instruction_path(sweep)
-    schema_path_raw = sweep.get("schema_path")
-    schema_sha_expected = sweep.get("schema_sha256")
-    if schema_path_raw or schema_sha_expected:
-        if not schema_path_raw:
-            raise SystemExit("plan records schema_sha256 without schema_path")
-        spath = Path(schema_path_raw).resolve()
-        if not spath.is_file():
-            raise SystemExit(f"planned schema file is missing: {spath}")
-        actual_schema_sha = run_model.sha256(spath)
-        if schema_sha_expected and actual_schema_sha != schema_sha_expected:
-            raise SystemExit(f"planned schema file changed: {spath}")
-
     verified_filings: dict[str, dict[str, Any]] = {}
-    for cell in sweep.get("cells") or []:
-        if cell.get("output_format", "json") != "json":
-            raise SystemExit(f"unsupported output_format {cell.get('output_format')!r} for cell {cell['id']}")
-        inst = cell_instruction_path(cell, sweep)
-        if not inst.is_file():
-            raise SystemExit(f"instruction missing for cell {cell['id']}: {inst}")
-        if cell.get("instruction_sha256") and run_model.sha256(inst) != cell["instruction_sha256"]:
-            raise SystemExit(f"planned instruction changed for cell {cell['id']}: {inst}")
-        if cell.get("needs_schema_file"):
-            c_schema = Path(cell.get("schema_path") or schema_path_raw or "").resolve()
-            if not c_schema.is_file():
-                raise SystemExit(f"schema file missing for cell {cell['id']}: {c_schema}")
-            expected_s = cell.get("schema_sha256") or schema_sha_expected
-            if expected_s and run_model.sha256(c_schema) != expected_s:
-                raise SystemExit(f"schema file hash mismatch for cell {cell['id']}: {c_schema}")
+    for cid, cell in planned.items():
+        _validate_arm_id(cid)
         fpath = _check_not_in_ref(filing_path(cell), f"filing for {cell['id']}")
         if not fpath.is_file():
             raise SystemExit(f"filing missing for cell {cell['id']}: {fpath}")
         fkey = str(fpath)
         if fkey not in verified_filings:
+            digest = run_model.sha256(fpath)
+            try:
+                date_filed = ledger_validate.assigned_filing_date(
+                    fpath, cell.get("date_filed"), deal=cell["deal"], sha256=digest,
+                )
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from exc
             verified_filings[fkey] = {
                 "path": fkey,
-                "sha256": run_model.sha256(fpath),
+                "deal": cell["deal"],
+                "sha256": digest,
+                "date_filed": date_filed,
                 "bytes": fpath.stat().st_size,
             }
-        if cell.get("filing_sha256") and verified_filings[fkey]["sha256"] != cell["filing_sha256"]:
+        if verified_filings[fkey]["deal"] != cell["deal"]:
+            raise SystemExit(f"filing assigned to different deals: {fpath}")
+        if verified_filings[fkey]["sha256"] != cell.get("filing_sha256"):
             raise SystemExit(f"filing SHA-256 changed for cell {cell['id']}: {fpath}")
+        if verified_filings[fkey]["date_filed"] != cell.get("date_filed"):
+            raise SystemExit(f"SEC filing date changed for cell {cell['id']}: {fpath}")
     return {
         "runner_sha256": run_model.sha256(RUNNER),
         "schema_sha256": schema_sha_expected,
@@ -854,7 +866,7 @@ def pin_drift(pin: dict[str, Any], now: dict[str, Any]) -> list[str]:
         changed.append("schema_sha256")
     for arm_id, rec in (now.get("instructions") or {}).items():
         recorded_arm = (pin.get("instructions") or {}).get(arm_id, {})
-        if recorded_arm and recorded_arm.get("sha256") != rec.get("sha256"):
+        if recorded_arm.get("sha256") != rec.get("sha256"):
             changed.append(f"{arm_id} instruction_sha256")
     for provider, binary in now["binaries"].items():
         recorded = pin.get("binaries", {}).get(provider, {})
@@ -888,38 +900,27 @@ def pin_sweep(packet: Path, providers, instruction: Path = INSTRUCTION, *, sweep
 
 def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *, expected_mode: str = "extract") -> list[str]:
     """Ways a run folder differs from its planned cell or from the sweep's pin."""
-    metadata = read_json(run_dir / "metadata.json") if (run_dir / "metadata.json").is_file() else {}
-    arm_key = cell.get("arm_id") or cell.get("arm")
-    expected_inst_sha = (
-        ((pin.get("instructions") or {}).get(arm_key) or {}).get("sha256")
-        or cell.get("instruction_sha256")
-        or pin.get("instruction_sha256")
-    )
     expected: dict[str, Any] = {
         "mode": expected_mode,
-        "output_format": "json",
-        "provider": cell["provider"],
-        "deal": cell["deal"],
         "filing_name": cell["filing"],
-        "model": cell["model"],
-        "effort": cell["effort"],
+        "date_filed": cell.get("date_filed"),
         "timeout_seconds": cell["timeout_minutes"] * 60,
-        "instruction_sha256": expected_inst_sha,
         "runner_sha256": pin["runner_sha256"],
+        **{key: cell[key] for key in (
+            "provider", "deal", "model", "effort", "service_tier", "output_format", "filing_sha256",
+            "instruction_name", "instruction_sha256", "instruction_version", "schema_sha256", "schema_version",
+        )},
     }
-    if "service_tier" in cell:
-        expected["service_tier"] = cell["service_tier"]
-    if "instruction_name" in cell and "instruction_name" in metadata:
-        expected["instruction_name"] = cell["instruction_name"]
-    if "filing_sha256" in cell and "filing_sha256" in metadata:
-        expected["filing_sha256"] = cell["filing_sha256"]
-    expected_schema_sha = pin.get("schema_sha256") or cell.get("schema_sha256")
-    if expected_schema_sha and "schema_sha256" in metadata:
-        expected["schema_sha256"] = expected_schema_sha
-    if expected_mode == "repair":
-        expected["repair_depth"] = 1
-
-    problems = [f"metadata {key}" for key, value in expected.items() if metadata.get(key) != value]
+    problems = []
+    if ((pin.get("instructions") or {}).get(cell["arm_id"], {}).get("sha256") != cell["instruction_sha256"]
+            or pin.get("schema_sha256") != cell["schema_sha256"]):
+        problems.append("instruction or schema differs from pin")
+    status_path = run_dir / "status.json"
+    completed = status_path.is_file() and read_json(status_path).get("state") == "completed"
+    try:
+        run_model.verify_pass(run_dir, expected, completed=completed)
+    except ValueError as exc:
+        problems.append(str(exc))
     if (run_dir / "command.json").is_file():
         command = read_json(run_dir / "command.json")
         binary = pin.get("binaries", {}).get(cell["provider"], {}).get("sha256")
@@ -1153,42 +1154,6 @@ def validate_budget(
 # ---------------------------------------------------------------------------
 # Event auditing, command building, recording, and 1-pass auto-repair
 # ---------------------------------------------------------------------------
-def audit_events(events_path: Path) -> dict[str, list[str]]:
-    """Shell commands that look able to reach the network, and any web or delegation tool use."""
-    found: dict[str, list[str]] = {"network_commands": [], "web_or_delegation": []}
-    for event in run_model.events(events_path):
-        blocks = (event.get("message") or {}).get("content") or []
-        for block in blocks if isinstance(blocks, list) else []:
-            if not isinstance(block, dict) or block.get("type") != "tool_use":
-                continue
-            if block.get("name") == "Bash":
-                command = str((block.get("input") or {}).get("command", ""))
-                if NETWORK.search(command):
-                    found["network_commands"].append(command[:500])
-            elif block.get("name") in ("WebFetch", "WebSearch", "Agent", "Task"):
-                found["web_or_delegation"].append(str(block.get("name")))
-        item = event.get("item") if event.get("type") == "item.completed" else None
-        if isinstance(item, dict):
-            if item.get("type") == "command_execution" and NETWORK.search(str(item.get("command", ""))):
-                found["network_commands"].append(str(item.get("command"))[:500])
-            elif item.get("type") in ("web_search", "collab_tool_call", "mcp_tool_call"):
-                found["web_or_delegation"].append(str(item.get("type")))
-        if event.get("event") == "step_update" and isinstance(event.get("step_update"), dict):
-            su = event["step_update"]
-            if count_agy_subagents(su.get("subagent_info")) > 0:
-                found["web_or_delegation"].append("subagent_info")
-            if su.get("step_type") == "tool" and su.get("state") == "DONE":
-                tool_name = str(su.get("tool_name") or "")
-                tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
-                if tool_name == "run_command" and not tool_info.get("error"):
-                    command = str((tool_info.get("parameters") or {}).get("CommandLine", ""))
-                    if NETWORK.search(command):
-                        found["network_commands"].append(command[:500])
-                elif tool_name and tool_name not in run_model.AGY_ALLOWED_TOOLS and not tool_info.get("error"):
-                    found["web_or_delegation"].append(tool_name)
-    return found
-
-
 def build_prepare_argv(
     cell: dict[str, Any],
     run_dir: Path,
@@ -1214,6 +1179,8 @@ def build_prepare_argv(
     ]
     if inst_name != run_model.INSTRUCTION_NAME:
         argv += ["--instruction-name", inst_name]
+    if cell.get("date_filed"):
+        argv += ["--date-filed", cell["date_filed"]]
     schema_src = cell.get("schema_path") or sweep.get("schema_path")
     if schema_src:
         argv += ["--schema-file", str(Path(schema_src).resolve())]
@@ -1299,28 +1266,28 @@ def record(
     deal = cell["deal"]
     is_repaired_run = pass1_run_dir is not None
 
-    if is_repaired_run:
-        assert pass1_run_dir is not None
+    if pass1_run_dir is not None:
         pass1_dest = dest / "pass1"
         _copy_run_artifacts(pass1_run_dir, pass1_dest)
         pass1_json = pass1_run_dir / "extraction" / f"{deal}.json"
-        if pass1_report is None and pass1_json.is_file():
-            pass1_report = ledger_validate.validate_file(pass1_json, filing_path=filing_path(cell))
+        if pass1_json.is_file() and not pass1_json.is_symlink():
+            shutil.copy2(pass1_json, dest / f"{deal}.pre_repair.json")
+            if pass1_report is None:
+                pass1_report = ledger_validate.validate_file(
+                    pass1_json, filing_path=pass1_run_dir / "input" / "raw_filing" / cell["filing"],
+                    date_filed=cell.get("date_filed"),
+                )
         if pass1_report is not None:
             pass1_report.write_report(pass1_dest / "validation_report.json")
             pass1_report.write_mechanical_errors(pass1_dest / "mechanical_errors.json")
-        pre_repair_src = run_dir / "extraction" / f"{deal}.pre_repair.json"
-        if not pre_repair_src.is_file() and pass1_json.is_file():
-            pre_repair_src = pass1_json
-        if pre_repair_src.is_file():
-            shutil.copy2(pre_repair_src, dest / f"{deal}.pre_repair.json")
 
     _copy_run_artifacts(run_dir, dest)
     status = read_json(run_dir / "status.json")
+    metadata = read_json(run_dir / "metadata.json") if (run_dir / "metadata.json").is_file() else {}
 
     events_main = run_dir / "events.jsonl"
     audited = audit_events(events_main) if events_main.is_file() else {"network_commands": [], "web_or_delegation": []}
-    if is_repaired_run and pass1_run_dir is not None and (pass1_run_dir / "events.jsonl").is_file():
+    if pass1_run_dir is not None and (pass1_run_dir / "events.jsonl").is_file():
         p1_audit = audit_events(pass1_run_dir / "events.jsonl")
         audited = {
             "network_commands": [*p1_audit["network_commands"], *audited["network_commands"]],
@@ -1328,35 +1295,40 @@ def record(
         }
 
     mismatches = cell_mismatches(cell, run_dir, pin, expected_mode="repair" if is_repaired_run else "extract")
-    if is_repaired_run and pass1_run_dir is not None:
+    if pass1_run_dir is not None:
         mismatches = [
             *(f"pass1 {m}" for m in cell_mismatches(cell, pass1_run_dir, pin, expected_mode="extract")),
             *mismatches,
         ]
+        if (read_json(pass1_run_dir / "status.json").get("state") != "completed" or pass1_json.is_symlink()
+                or not pass1_json.is_file() or metadata.get("repaired_from_sha256") != run_model.sha256(pass1_json)):
+            mismatches.append("repair source differs from the completed first pass")
 
     json_candidate = run_dir / "extraction" / f"{deal}.json"
-    use_json: Path | None = None
-    fallback_to_pass1 = False
-    if status.get("json_valid") and json_candidate.is_file():
-        use_json = json_candidate
-    elif is_repaired_run and pass1_run_dir is not None:
-        # Repair pass failed/cancelled/timed_out: preserve Pass 1 JSON as fallback so Pass 1 work is never lost.
-        p1_candidate = pass1_run_dir / "extraction" / f"{deal}.json"
-        if p1_candidate.is_file():
-            use_json = p1_candidate
-            fallback_to_pass1 = True
-    # The receipt's outcome is that of the run whose ledger is staged; a failed repair stays under "repair".
-    outcome = read_json(pass1_run_dir / "status.json") if fallback_to_pass1 else status
+    # Keep the first pass as evidence. A failed repair never becomes a completed first pass.
+    completed = status.get("state") == "completed" and not status.get("failure_reason")
+    use_json = json_candidate if completed and not mismatches and not any(audited.values()) else None
+    evidence = {}
+    if use_json:
+        try:
+            evidence = ledger_store.evidence_hashes(dest, repaired=is_repaired_run)
+        except (OSError, ledger_store.StoreError) as exc:
+            mismatches.append(str(exc))
+            use_json = None
 
     pre_repair_dest = dest / f"{deal}.pre_repair.json"
     receipt: dict[str, Any] = {
         "cell": cell,
         "output_format": "json",
-        "state": outcome.get("state"),
-        "failure_reason": outcome.get("failure_reason"),
-        "usage_limit_resets_at": outcome.get("usage_limit_resets_at"),
-        "usage_limit_message": outcome.get("usage_limit_message"),
+        "state": status.get("state"),
+        "failure_reason": status.get("failure_reason"),
+        "usage_limit_resets_at": status.get("usage_limit_resets_at"),
+        "usage_limit_message": status.get("usage_limit_message"),
+        **{key: metadata.get(key) for key in (
+            "schema_version", "schema_sha256", "instruction_version", "instruction_sha256", "filing_sha256", "date_filed"
+        )},
         "mismatches": mismatches,
+        "evidence_sha256": evidence,
         **audited,
         "json_sha256": None,
         "output_path": None,
@@ -1367,7 +1339,7 @@ def record(
         "repair": {
             "attempted": bool(is_repaired_run),
             "repaired": bool(is_repaired_run and use_json == json_candidate),
-            "fallback_to_pass1": fallback_to_pass1,
+            "fallback_to_pass1": False,
             "repair_depth": 1 if is_repaired_run else 0,
             "pass1_mechanical_errors": pass1_report.error_count if pass1_report is not None else None,
             "final_mechanical_errors": None,
@@ -1383,11 +1355,17 @@ def record(
     ext_dest = dest / "extraction"
     if use_json is not None:
         ext_dest.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(use_json, ext_dest / f"{deal}.json")
-        shutil.copy2(use_json, dest / f"{deal}.json")
-        receipt["json_sha256"] = run_model.sha256(use_json)
-        receipt["output_path"] = str(ext_dest / f"{deal}.json")
-        val_report = ledger_validate.validate_file(use_json, filing_path=filing_path(cell), out_dir=dest)
+        output = ext_dest / f"{deal}.json"
+        shutil.copy2(use_json, output)
+        validation = read_json(run_dir / "validation.json")
+        receipt["json_sha256"] = run_model.sha256(output)
+        if receipt["json_sha256"] != validation.get("sha256"):
+            mismatches.append("output changed during recording")
+        receipt["output_path"] = str(output)
+        val_report = ledger_validate.validate_file(
+            output, filing_path=run_dir / "input" / "raw_filing" / cell["filing"],
+            date_filed=cell.get("date_filed"), out_dir=dest
+        )
         receipt["check_summary"] = {
             "errors": val_report.error_count,
             "warnings": val_report.warning_count,
@@ -1396,8 +1374,8 @@ def record(
             "ok": val_report.ok,
             "quote_match_rate": val_report.quote_stats.match_rate,
         }
-        receipt["checker_version"] = "ledger.validate.v1"
-        receipt["ledger_schema"] = val_report.schema_version
+        receipt["checker_version"] = ledger_validate.CHECKER_VERSION
+        receipt["ledger_schema"] = validation.get("schema_version")
         receipt["quote_stats"] = val_report.quote_stats.to_dict()
         receipt["repair"]["final_mechanical_errors"] = val_report.error_count
 
@@ -1420,13 +1398,32 @@ def _archive_cell_attempt(cell_id: str, packet: Path, runs_dir: Path) -> int:
     return attempt
 
 
-def retry_failed(packet: Path, runs_dir: Path) -> dict[str, dt.datetime]:
+def _started(folder: Path) -> bool:
+    return (folder / "launch.json").is_file() or (folder / "status.json").is_file()
+
+
+def _launch_count(packet: Path, runs_dir: Path, cells: list[dict[str, Any]]) -> int:
+    """Count each provider launch once, including repairs, retries and work in progress."""
+    launches = 0
+    for path in (packet / "retried").glob("*/receipt.json"):
+        launches += 1 + int(bool((read_json(path).get("repair") or {}).get("attempted")))
+    for cell in cells:
+        cid = cell["id"]
+        path = packet / "runs" / cid / "receipt.json"
+        if path.exists():
+            launches += 1 + int(bool((read_json(path).get("repair") or {}).get("attempted")))
+        else:
+            launches += int(_started(runs_dir / cid)) + int(_started(runs_dir / f"{cid}-repair"))
+    return launches
+
+
+def retry_failed(packet: Path, runs_dir: Path, selected: set[str]) -> dict[str, dt.datetime]:
     """Move retryable failures aside so their cells run again; return active usage-limit cooldowns."""
     cooldowns: dict[str, dt.datetime] = {}
     now = now_utc()
     for receipt_path in sorted((packet / "runs").glob("*/receipt.json")):
         receipt = read_json(receipt_path)
-        if receipt.get("failure_reason") not in RETRYABLE:
+        if receipt_path.parent.name not in selected:
             continue
         cell = receipt["cell"]
         cell_id = cell["id"]
@@ -1490,10 +1487,14 @@ def _dry_run_summary(
     planned_cells = []
     for cell in pending:
         rdir = runs_dir / cell["id"]
-        prep_argv = build_prepare_argv(cell, rdir, sweep)
-        launch_argv = build_launch_argv(cell, rdir, approve_paid=True)
+        retry = (packet / "runs" / cell["id"] / "receipt.json").exists()
+        resume = not retry and _started(rdir)
+        phase = "repair" if resume and _started(runs_dir / f"{cell['id']}-repair") else "extract"
+        prepared = not retry and (rdir / "metadata.json").is_file()
         planned_cells.append({
             "id": cell["id"],
+            "action": "resume" if resume else "retry" if retry else "start",
+            "phase": phase,
             "deal": cell["deal"],
             "arm_id": cell.get("arm_id") or cell["arm"],
             "output_format": "json",
@@ -1504,18 +1505,20 @@ def _dry_run_summary(
             "filing_sha256": cell.get("filing_sha256") or run_model.sha256(filing_path(cell)),
             "instruction": str(cell_instruction_path(cell, sweep)),
             "instruction_name": cell.get("instruction_name") or run_model.INSTRUCTION_NAME,
+            "instruction_version": cell["instruction_version"],
             "instruction_sha256": cell.get("instruction_sha256") or run_model.sha256(cell_instruction_path(cell, sweep)),
             "needs_schema_file": True,
+            "schema_version": cell["schema_version"],
             "schema_sha256": cell.get("schema_sha256") or sweep.get("schema_sha256"),
             "estimated_cost_usd": budget["per_cell_estimates_usd"].get(cell["id"]),
-            "prepare_command": [sys.executable, str(RUNNER), *prep_argv],
-            "launch_command": [sys.executable, str(RUNNER), *launch_argv],
+            "prepare_command": None if prepared or resume else [sys.executable, str(RUNNER), *build_prepare_argv(cell, rdir, sweep)],
+            "launch_command": None if resume else [sys.executable, str(RUNNER), *build_launch_argv(cell, rdir, approve_paid=True)],
         })
 
     return {
         "dry_run": True,
         "executed": False,
-        "spend_incurred_usd": 0.0,
+        "spend_incurred_usd": budget["incurred_usd"],
         "packet": str(packet),
         "runs_dir": str(runs_dir),
         "runner_sha256": run_model.sha256(RUNNER),
@@ -1548,10 +1551,6 @@ def run(args: argparse.Namespace) -> None:
     validate_sweep_inputs(sweep)
     runs_dir = Path(args.runs_dir or run_model.RUNS / packet.name).resolve()
 
-    provider_cooldowns: dict[str, dt.datetime] = {}
-    if not dry_run and args.retry_failed and approve_paid:
-        provider_cooldowns = retry_failed(packet, runs_dir)
-
     cells_by_id = {c["id"]: c for c in sweep["cells"]}
     wanted = set(_split_csv_tokens(args.only)) if args.only else None
 
@@ -1561,33 +1560,32 @@ def run(args: argparse.Namespace) -> None:
         tags = {cell["id"], cell["arm"], cell.get("arm_id"), cell["deal"], cell["provider"]}
         return bool(wanted & {t for t in tags if t})
 
-    retried_eligible = (
-        {
-            read_json(rp)["cell"]["id"]
-            for rp in sorted((packet / "runs").glob("*/receipt.json"))
-            if read_json(rp).get("failure_reason") in RETRYABLE
-        }
-        if dry_run and args.retry_failed
-        else set()
-    )
-
-    already_recorded = sum(
-        1 for c in sweep["cells"]
-        if (packet / "runs" / c["id"] / "receipt.json").exists() and c["id"] not in retried_eligible
-    )
+    if wanted is not None and not any(map(_matches_filter, sweep["cells"])):
+        raise SystemExit("--only matches no planned jobs")
+    retried_eligible = set()
+    for path in (packet / "runs").glob("*/receipt.json"):
+        receipt = read_json(path)
+        cell = cells_by_id.get(path.parent.name)
+        if not cell or receipt.get("cell") != cell:
+            raise SystemExit(f"receipt differs from the plan: {path}")
+        if (args.retry_failed and _matches_filter(cell) and receipt.get("failure_reason") in RETRYABLE
+                and not (receipt.get("repair") or {}).get("attempted")):
+            retried_eligible.add(cell["id"])
+    launched_cells = _launch_count(packet, runs_dir, sweep["cells"])
     pending = [
         cell for cell in sweep["cells"]
         if (not (packet / "runs" / cell["id"] / "receipt.json").exists() or cell["id"] in retried_eligible)
         and _matches_filter(cell)
     ]
+    new_cells = [c for c in pending if c["id"] in retried_eligible or not _started(runs_dir / c["id"])]
     incurred_usd = packet_incurred_spend_usd(packet, runs_dir, cells_by_id)
     budget = validate_budget(
-        pending,
+        new_cells,
         max_cost_usd=max_cost_usd,
         allow_unpriced_provider=allow_unpriced,
         max_cells=max_cells,
         incurred_usd=incurred_usd,
-        already_recorded_cells=already_recorded,
+        already_recorded_cells=launched_cells,
     )
 
     if dry_run:
@@ -1611,15 +1609,15 @@ def run(args: argparse.Namespace) -> None:
     inst = instruction_path(sweep)
     providers = {cell["provider"] for cell in sweep["cells"]}
     pin = pin_sweep(packet, providers, inst, sweep=sweep)
+    provider_cooldowns = retry_failed(packet, runs_dir, retried_eligible) if retried_eligible else {}
 
-    pending.sort(key=lambda cell: not (runs_dir / cell["id"] / "status.json").exists())
+    pending.sort(key=lambda cell: not _started(runs_dir / cell["id"]))
     versions = ", ".join(binary.get("version", provider) for provider, binary in pin["binaries"].items())
     print(f"{len(pending)} cells to run with concurrency {args.concurrency}; binaries {versions}", flush=True)
 
     active: dict[str, dict[str, Any]] = {}
     repair_attempted_ids: set[str] = set()
     usage_limit_retries: Counter[str] = Counter()
-    launched_cells = already_recorded
     consecutive_retryable = 0
     budget_stopped = False
 
@@ -1631,7 +1629,10 @@ def run(args: argparse.Namespace) -> None:
             prov = cell["provider"]
             cooldown_until = provider_cooldowns.get(prov)
             run_dir = runs_dir / cell["id"]
-            already_started = (run_dir / "status.json").exists()
+            already_started = _started(run_dir)
+            repair_dir = runs_dir / f"{cell['id']}-repair"
+            if not already_started and _started(repair_dir):
+                raise SystemExit(f"repair without a first pass: {repair_dir}")
 
             if not already_started and cooldown_until is not None and now < cooldown_until:
                 idx += 1
@@ -1676,8 +1677,7 @@ def run(args: argparse.Namespace) -> None:
                 launched_cells += 1
 
             pending.pop(idx)
-            repair_dir = runs_dir / f"{cell['id']}-repair"
-            if (repair_dir / "status.json").exists():
+            if _started(repair_dir):
                 repair_attempted_ids.add(cell["id"])
                 active[cell["id"]] = {
                     "cell": cell,
@@ -1723,10 +1723,17 @@ def run(args: argparse.Namespace) -> None:
                 if state not in TERMINAL_STATES:
                     raise SystemExit(f"worker for {cell_id} exited without a final status; inspect {run_dir}")
 
-            if not entry["is_repair"] and state == "completed" and status_doc.get("json_valid"):
+            # Reattaching to a job incurs no new charge. Its next launch still needs a budget.
+            may_follow_up = max_cost_usd is None or is_usd_priced_cell(cell) or (allow_unpriced and max_cells is not None)
+            if may_follow_up and not entry["is_repair"] and state == "completed" and status_doc.get("json_valid"):
                 pass1_json = run_dir / "extraction" / f"{cell['deal']}.json"
-                val_report = ledger_validate.validate_file(pass1_json, filing_path=filing_path(cell)) if pass1_json.is_file() else None
-                if needs_auto_repair(
+                val_report = None
+                if auto_repair_once and pass1_json.is_file() and not pass1_json.is_symlink():
+                    val_report = ledger_validate.validate_file(
+                        pass1_json, filing_path=run_dir / "input" / "raw_filing" / cell["filing"],
+                        date_filed=cell.get("date_filed"),
+                    )
+                if val_report is not None and needs_auto_repair(
                     cell,
                     run_dir,
                     status_doc,
@@ -1734,8 +1741,14 @@ def run(args: argparse.Namespace) -> None:
                     auto_repair_once=auto_repair_once,
                     repair_attempted=(cell_id in repair_attempted_ids),
                 ):
-                    assert val_report is not None
-                    can_launch_repair = True
+                    can_launch_repair = not cell_mismatches(cell, run_dir, pin)
+                    if can_launch_repair and any(audit_events(run_dir / "events.jsonl").values()):
+                        can_launch_repair = False
+                    if max_cells is not None:
+                        reserved = sum(not _started(runs_dir / c["id"]) for c in pending)
+                        if launched_cells + reserved >= max_cells:
+                            can_launch_repair = False
+                            print(f"{now_iso()} no launch left under --max-cells for repair of {cell_id}", flush=True)
                     if max_cost_usd is not None and is_usd_priced_cell(cell):
                         cur_spend = packet_incurred_spend_usd(packet, runs_dir, cells_by_id)
                         other_active_est = sum(
@@ -1751,24 +1764,26 @@ def run(args: argparse.Namespace) -> None:
                                 flush=True,
                             )
                     if can_launch_repair:
+                        changed = pin_drift(pin, current_pin(providers, inst, sweep=sweep))
+                        if changed:
+                            raise SystemExit(f"{', '.join(changed)} changed before repair of {cell_id}")
                         repair_attempted_ids.add(cell_id)
                         mech_path = run_dir / run_model.REPAIR_REPORT_NAME
                         val_report.write_mechanical_errors(mech_path)
                         repair_dir = runs_dir / f"{cell_id}-repair"
-                        run_command(
-                            pin,
-                            *build_prepare_argv(
-                                cell,
-                                repair_dir,
-                                sweep,
-                                repair_from=pass1_json,
-                                report_path=mech_path,
-                            ),
-                        )
+                        if not (repair_dir / "metadata.json").exists():
+                            run_command(
+                                pin, *build_prepare_argv(cell, repair_dir, sweep, repair_from=pass1_json, report_path=mech_path)
+                            )
                         problems = cell_mismatches(cell, repair_dir, pin, expected_mode="repair")
+                        repair_meta = read_json(repair_dir / "metadata.json")
+                        if (repair_meta.get("repaired_from_sha256") != run_model.sha256(pass1_json)
+                                or repair_meta.get("report_sha256") != run_model.sha256(mech_path)):
+                            problems.append("first-pass output or validation report changed")
                         if problems:
                             raise SystemExit(f"{repair_dir} does not match repair contract ({', '.join(problems)})")
                         run_command(pin, *build_launch_argv(cell, repair_dir, approve_paid=True))
+                        launched_cells += 1
                         active[cell_id] = {
                             "cell": cell,
                             "run_dir": repair_dir,
@@ -1801,7 +1816,7 @@ def run(args: argparse.Namespace) -> None:
             if receipt["state"] == "cancelled":
                 continue
 
-            # The run that just ended; a failed repair can still leave a staged Pass 1 ledger, which is not rerun.
+            # A failed repair never restarts the paid first pass.
             run_failure = status_doc.get("failure_reason")
             if run_failure == "usage_limit":
                 until_dt = usage_limit_cooldown_until(status_doc)
@@ -1817,6 +1832,9 @@ def run(args: argparse.Namespace) -> None:
             consecutive_retryable = consecutive_retryable + 1 if run_failure in RETRYABLE else 0
             if (
                 receipt["failure_reason"] == "usage_limit"
+                and may_follow_up
+                and not entry["is_repair"]
+                and (max_cells is None or launched_cells + sum(not _started(runs_dir / c["id"]) for c in pending) < max_cells)
                 and consecutive_retryable < MAX_CONSECUTIVE_RETRYABLE
                 and usage_limit_retries[cell_id] < MAX_USAGE_LIMIT_RETRIES
             ):
@@ -1839,6 +1857,10 @@ def run(args: argparse.Namespace) -> None:
 
     if budget_stopped:
         raise SystemExit("sweep stopped early because budget cap (--max-cost-usd / --max-cells) was reached")
+    progress = packet_status(packet, runs_dir)
+    unresolved = [c for c in progress["cells"] if _matches_filter(cells_by_id[c["id"]]) and not c["verified"]]
+    if unresolved:
+        raise SystemExit(f"{len(unresolved)} selected jobs are incomplete or unverified. See effort_sweep.py status.")
 
 
 # ---------------------------------------------------------------------------
@@ -1849,7 +1871,7 @@ def words(value: object) -> int:
 
 
 def json_ledger_stats(path: Path) -> dict[str, Any]:
-    """Basic counts and note-length stats of a ``ledger-json-v1`` JSON file; empty if malformed."""
+    """Basic counts and note lengths of an original ledger; empty if malformed."""
     try:
         doc = read_json(path)
     except (OSError, ValueError):
@@ -1857,7 +1879,7 @@ def json_ledger_stats(path: Path) -> dict[str, Any]:
     if not isinstance(doc, dict) or not isinstance(doc.get("events"), list):
         return {}
     events = [ev for ev in doc["events"] if isinstance(ev, dict)]
-    rounds = [r for r in (doc.get("rounds") or []) if isinstance(r, dict)]
+    rounds = [ev for ev in events if ev.get("event_type") == "round_opened"]
     questions = [q for q in (doc.get("questions") or []) if isinstance(q, dict)]
     bids = [ev for ev in events if ev.get("event_type") in ledger_spec.WHOLE_BID_EVENT_TYPES]
     other_scope = [ev for ev in events if ev.get("event_type") == "other_scope_bid"]
@@ -1879,38 +1901,74 @@ def json_ledger_stats(path: Path) -> dict[str, Any]:
 
 
 def packet_status(packet: Path, runs_dir: Path | None = None) -> dict[str, Any]:
-    """Return cell counts across all ``TERMINAL_STATES`` plus ``running`` and ``pending``."""
+    """Report every planned job. Distinguish execution from a verified receipt."""
     packet = Path(packet).resolve()
     sweep = read_json(packet / "plan.json")
     runs_root = Path(runs_dir or run_model.RUNS / packet.name).resolve()
+    try:
+        ledger_store.planned_cells(sweep)
+        plan_issue = None
+    except ledger_store.StoreError as exc:
+        # Historical plans remain readable with their original labels and outcomes.
+        plan_issue = str(exc)
     by_state: Counter[str] = Counter()
     cells_out: list[dict[str, Any]] = []
+    planned = set()
     for cell in sweep.get("cells") or []:
-        cid = cell["id"]
+        cid = _validate_arm_id(cell["id"])
+        if cid in planned:
+            raise SystemExit(f"duplicate planned cell {cid}")
+        planned.add(cid)
         rpath = packet / "runs" / cid / "receipt.json"
+        repair_dir = runs_root / f"{cid}-repair"
+        repair = _started(repair_dir) or (repair_dir / "metadata.json").is_file()
         if rpath.is_file():
             rec = read_json(rpath)
-            st = rec.get("state") or "unknown"
+            repair_record = rec.get("repair") if isinstance(rec.get("repair"), dict) else {}
+            repair = repair or bool(repair_record.get("attempted"))
+            st = rec.get("state")
             reason = rec.get("failure_reason")
-        elif (runs_root / cid / "status.json").is_file():
-            sdoc = read_json(runs_root / cid / "status.json")
-            st = sdoc.get("state") or "running"
-            reason = sdoc.get("failure_reason")
+            if repair_record.get("attempted"):
+                st = repair_record.get("repair_state") or st
+                reason = repair_record.get("repair_failure_reason") or reason
+            ledger = rpath.parent / "extraction" / f"{cell['deal']}.json"
+            digest = run_model.sha256(ledger) if ledger.is_file() and not ledger.is_symlink() else None
+            issues = ledger_store.receipt_issues(rec, cell, digest, folder=rpath.parent)
+            if repair and not repair_record.get("attempted"):
+                issues.append("Repair has no receipt")
         else:
-            st = "pending"
-            reason = None
+            phase_dir = repair_dir if repair else runs_root / cid
+            status_path = phase_dir / "status.json"
+            status = read_json(status_path) if status_path.is_file() else {}
+            st = status.get("state") or ("running" if _started(phase_dir) else "pending")
+            reason = status.get("failure_reason")
+            issues = ["No receipt"]
+            if st == "completed":
+                st = "pending"
+        if st not in TERMINAL_STATES and st not in ("running", "pending"):
+            issues.append("Unknown run state")
+            st = "failed"
+        if plan_issue:
+            issues.append("plan.incompatible")
         by_state[st] += 1
         cells_out.append({
             "id": cid,
             "deal": cell["deal"],
             "arm_id": cell.get("arm_id") or cell["arm"],
-            "output_format": "json",
+            "output_format": cell.get("output_format"),
+            "model": cell.get("model"),
+            "phase": "repair" if repair else "extract",
             "state": st,
             "failure_reason": reason,
+            "verified": not issues,
+            "issues": issues,
         })
     return {
         "packet": str(packet),
         "total_cells": len(cells_out),
+        "plan_issue": plan_issue,
+        "verified_cells": sum(c["verified"] for c in cells_out),
+        "unplanned_receipts": sorted(p.parent.name for p in (packet / "runs").glob("*/receipt.json") if p.parent.name not in planned),
         "counts": {
             **{st: by_state.get(st, 0) for st in sorted(TERMINAL_STATES)},
             "running": by_state.get("running", 0),
@@ -1930,9 +1988,13 @@ def summarize(args: argparse.Namespace) -> None:
     packet = Path(args.packet)
     retried = Counter(read_json(path)["cell"]["arm"] for path in (packet / "retried").glob("*/receipt.json"))
     rows = []
-    for receipt_path in sorted((packet / "runs").glob("*/receipt.json")):
-        receipt, folder = read_json(receipt_path), receipt_path.parent
-        cell, status = receipt["cell"], read_json(folder / "status.json")
+    progress = packet_status(packet, args.runs_dir)
+    cells_by_id = {c["id"]: c for c in read_json(packet / "plan.json")["cells"]}
+    for observed in progress["cells"]:
+        cell = cells_by_id[observed["id"]]
+        folder = packet / "runs" / cell["id"]
+        receipt = read_json(folder / "receipt.json") if (folder / "receipt.json").is_file() else {}
+        status = read_json(folder / "status.json") if (folder / "status.json").is_file() else {}
         provider = status.get("provider") or {}
 
         main_cost = _single_attempt_cost(folder, cell, status)
@@ -1969,21 +2031,16 @@ def summarize(args: argparse.Namespace) -> None:
                 thinking += p1_think
 
         row: dict[str, Any] = {
-            "id": cell["id"],
+            **observed,
             "arm": cell["arm"],
-            "arm_id": cell.get("arm_id") or cell["arm"],
             "arm_label": cell.get("arm_label") or cell["arm"],
-            "output_format": "json",
             "provider": cell["provider"],
-            "deal": cell["deal"],
             "replicate": cell["replicate"],
-            "state": receipt["state"],
-            "failure_reason": receipt["failure_reason"],
             "usage_limit_resets_at": receipt.get("usage_limit_resets_at"),
-            "mismatches": receipt["mismatches"],
+            "mismatches": receipt.get("mismatches", []),
             "continuations": continuations,
-            "network_commands": len(receipt["network_commands"]),
-            "web_or_delegation": len(receipt["web_or_delegation"]),
+            "network_commands": len(receipt.get("network_commands") or []),
+            "web_or_delegation": len(receipt.get("web_or_delegation") or []),
             "served_models": provider.get("served_models"),
             "cost_reported": cost_reported,
             "cost_repriced": cost_repriced_val,
@@ -1995,16 +2052,12 @@ def summarize(args: argparse.Namespace) -> None:
             "elapsed_seconds": elapsed,
             "checker_version": receipt.get("checker_version"),
             "ledger_schema": receipt.get("ledger_schema"),
-            "checker_errors": (receipt["check_summary"] or {}).get("errors"),
-            "checker_warnings": (receipt["check_summary"] or {}).get("warnings"),
+            "checker_errors": (receipt.get("check_summary") or {}).get("errors"),
+            "checker_warnings": (receipt.get("check_summary") or {}).get("warnings"),
             "repair": receipt.get("repair"),
         }
-        json_file = next(
-            (p for p in (folder / "extraction" / f"{cell['deal']}.json", folder / f"{cell['deal']}.json") if p.is_file()),
-            None,
-        )
-        if receipt["state"] == "completed" and json_file is not None:
-            row.update(json_ledger_stats(json_file))
+        if observed["verified"]:
+            row.update(json_ledger_stats(folder / "extraction" / f"{cell['deal']}.json"))
         if (folder / "validation_report.json").is_file():
             vdoc = read_json(folder / "validation_report.json")
             row["checker_error_codes"] = dict(
@@ -2014,8 +2067,9 @@ def summarize(args: argparse.Namespace) -> None:
 
     by_arm: dict[str, dict[str, Any]] = {}
     for arm in dict.fromkeys(row["arm"] for row in rows):
-        cells = [row for row in rows if row["arm"] == arm and not row["mismatches"]]
-        done = [row for row in cells if row["state"] == "completed"]
+        cells = [row for row in rows if row["arm"] == arm]
+        done = [row for row in cells if row["verified"]]
+        completed = sum(1 for row in cells if row["state"] == "completed")
 
         def mean(key: str):
             values = [row[key] for row in done if isinstance(row.get(key), (int, float))]
@@ -2024,7 +2078,10 @@ def summarize(args: argparse.Namespace) -> None:
         priced = [row["cost_repriced"] for row in cells if row["cost_repriced"] is not None]
         by_arm[arm] = {
             "cells": len(cells),
-            "completed": len(done),
+            "completed": completed,
+            "verified": len(done),
+            "pending": sum(1 for row in cells if row["state"] == "pending"),
+            "running": sum(1 for row in cells if row["state"] == "running"),
             "failed": sum(1 for row in cells if row["state"] == "failed"),
             "timed_out": sum(1 for row in cells if row["state"] == "timed_out"),
             "cancelled": sum(1 for row in cells if row["state"] == "cancelled"),
@@ -2034,12 +2091,12 @@ def summarize(args: argparse.Namespace) -> None:
             "failures": {
                 row["id"]: row["failure_reason"]
                 for row in cells
-                if row["state"] not in ("completed", "cancelled")
+                if row["state"] in ("failed", "timed_out")
             },
             "cancelled_runs": [row["id"] for row in cells if row["state"] == "cancelled"],
             "continuations": sum(row.get("continuations") or 0 for row in cells),
             "total_spend_repriced": round(sum(priced), 2) if priced else None,
-            "spend_per_completed": round(sum(priced) / len(done), 3) if priced and done else None,
+            "spend_per_completed": round(sum(priced) / completed, 3) if priced and completed else None,
             **{
                 f"mean_{key}": mean(key)
                 for key in (
@@ -2061,10 +2118,16 @@ def summarize(args: argparse.Namespace) -> None:
             "max_note_words": max((row.get("note_words_max") or 0 for row in done), default=None) if done else None,
         }
 
-    write_json(packet / "summary.json", {"generated_at": now_iso(), "runs": rows, "by_arm": by_arm})
+    write_json(packet / "summary.json", {"generated_at": now_iso(), "runs": rows, "by_arm": by_arm,
+                                         "unplanned_receipts": progress["unplanned_receipts"]})
     columns = [
+        "cells",
+        "pending",
+        "running",
         "completed",
+        "verified",
         "failed",
+        "timed_out",
         "cancelled",
         "repaired_cells",
         "spend_per_completed",
@@ -2145,7 +2208,7 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="explicitly permit unpriced subscription providers (sol/agy) under --max-cost-usd (requires --max-cells)",
     )
-    p.add_argument("--max-cells", type=int, default=None, help="maximum cells permitted to launch in this packet")
+    p.add_argument("--max-cells", type=int, default=None, help="maximum provider launches in this packet, including repairs and retries")
     p.add_argument(
         "--auto-repair-once",
         dest="auto_repair_once",
@@ -2178,6 +2241,7 @@ def parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("summarize", help="per-run and per-arm metrics from recorded JSON receipts")
     p.add_argument("--packet", required=True)
+    p.add_argument("--runs-dir", help="run root to inspect for unrecorded jobs")
     p.set_defaults(func=summarize)
     return root
 
