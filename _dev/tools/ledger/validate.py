@@ -1,4 +1,4 @@
-"""Lean Layer 1 validator for ``ledger-json-v1`` deal ledgers.
+"""Lean Layer 1 validator for ``ledger-json-v2`` deal ledgers.
 
 Pure Python stdlib + BeautifulSoup4 (zero third-party ``jsonschema`` dependency).
 Executes Draft 2020-12 JSON Schema from ``spec.build_json_schema()`` directly
@@ -22,20 +22,22 @@ from bs4 import BeautifulSoup
 
 from . import spec
 from .normalize import normalize
+from .deadlines import request_schedule
+
+CHECKER_VERSION = "ledger.validate.v2"
 
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
 
 _TARGET_ONLY_EVENTS = frozenset({
-    "target_sale_decision", "round_opened", "deadline", "process_terminated",
+    "target_sale_decision", "round_opened", "deadline_set", "deadline_revised", "deadline", "process_terminated",
     "process_restarted", "sale_process_announced", "go_shop_changed", "merger_announced",
 })
 _BIDDER_REQUIRED_EVENTS = (
     spec.BID_EVENT_TYPES
     | spec.EXIT_EVENT_TYPES
-    | frozenset({"nda_signed", "stage_admission", "re_entered", "bidding_group_changed", "bidder_interest"})
+    | frozenset({"nda_signed", "stage_admission", "re_entered", "bidding_group_changed", "bidder_interest", "target_interest", "contact", "bid_announced"})
 )
-_BOILERPLATE_EXIT_TYPES = frozenset({"dropped_by_target", "did_not_submit", "not_selected_at_signing"})
 
 
 # ---------------------------------------------------------------------------
@@ -153,20 +155,6 @@ def _is_num(v: Any) -> bool:
 def _words(v: str) -> int:
     cleaned = spec.normalize_contiguous(v)
     return len(cleaned.split()) if cleaned else 0
-
-
-def _canon(v: Any) -> Any:
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return float(v)
-    if isinstance(v, str):
-        return spec.normalize_contiguous(v)
-    if isinstance(v, dict):
-        return {k: _canon(val) for k, val in v.items()}
-    if isinstance(v, list):
-        return [_canon(x) for x in v]
-    return v
 
 
 def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
@@ -337,7 +325,7 @@ class LedgerValidator:
         _check_schema(self.data, schema, schema["$defs"], "$", schema_errs)
         for code, path, msg, eid in schema_errs:
             self.err(code, path, msg, event_id=eid)
-        if isinstance(self.data, dict):
+        if not schema_errs:
             self._check_domain()
         ok = not self.errors
         return ValidationReport(
@@ -369,8 +357,8 @@ class LedgerValidator:
                     proc_by_id[pid] = p
             if _is_int(p.get("process_num")):
                 proc_nums.append(int(p["process_num"]))
-        if proc_nums and sorted(proc_nums) != list(range(1, len(proc_nums) + 1)):
-            self.err("process.num_sequence", "processes", f"process_num must be consecutive 1..{len(proc_nums)}; got {sorted(proc_nums)}.")
+        if proc_nums and proc_nums != list(range(1, len(proc_nums) + 1)):
+            self.err("process.num_sequence", "processes", f"process_num must be consecutive 1..{len(proc_nums)}; got {proc_nums}.")
 
         party_by_id: dict[str, dict[str, Any]] = {}
         for idx, pt in enumerate(self.data.get("parties") or () if isinstance(self.data.get("parties"), list) else ()):
@@ -396,22 +384,14 @@ class LedgerValidator:
         used_procs, used_parties, party_pivoted = set(), set(), set()
         party_events: dict[str, set[str]] = defaultdict(set)
         alt_refs: list[tuple[str, str | None, dict[str, Any]]] = []
-        bare_reaffs: list[tuple[str, str | None, str]] = []
         excl_reqs: list[tuple[str, str, str, dt.date | None, str | None]] = []
         bid_excl_reqs: dict[tuple[str, str, dt.date | None], str] = {}
-        standing_bid: dict[tuple[str, str], str] = {}
-        spell_reset_idx: dict[tuple[str, str], int] = {}
-        ancestors: dict[tuple[str, str], set[str]] = defaultdict(set)
-        cohort_entry_cnt: dict[tuple[str, str], tuple[Any, ...]] = {}
-        cohort_exact_rem: dict[tuple[str, str], int] = {}
-        seen_party_proc: set[tuple[str, str]] = set()
-
-        prev_sort: dt.date | None = None
-        proc_r1_opened, proc_signed, proc_has_bidder_ev = set(), set(), set()
-        proc_live: dict[str, set[str]] = defaultdict(set)
-        proc_cohort_rem: dict[tuple[str, str], int] = {}
-        proc_last_date, proc_last_date_any = {}, {}
-        round_last_date: dict[tuple[str, str], dt.date] = {}
+        earliest_possible: dt.date | None = None
+        proc_r1_opened, proc_signed, terminated = set(), set(), set()
+        last_process = 0
+        restarted: set[str] = set()
+        proc_last_date_any = {}
+        round_last_date: dict[tuple[str, str], dt.date | None] = {}
         proc_first_date: dict[str, tuple[dt.date, str]] = {}
         proc_restart_ev: dict[str, tuple[dt.date, str]] = {}
         proc_last_excl_grantee: dict[str, str] = {}
@@ -488,14 +468,14 @@ class LedgerValidator:
                     self.err("event.party_role", f"{path}.party_id", "'activist' requires role=='activist'.", event_id=eid)
                 elif et in _BIDDER_REQUIRED_EVENTS and role not in spec.BIDDER_ROLES:
                     self.err("event.party_role", f"{path}.party_id", f"{et!r} requires a bidder or cohort party.", event_id=eid)
-                elif et == "merger_agreement_signed" and ev.get("partial_signing") is not True and role != "bidder":
-                    self.err("event.party_role", f"{path}.party_id", "Whole-company merger_agreement_signed requires role=='bidder'.", event_id=eid)
+                elif et == "merger_agreement_signed" and role != "bidder":
+                    self.err("event.party_role", f"{path}.party_id", "The signing party must be a bidder.", event_id=eid)
                 elif et == "exclusivity_changed" and _str(ev.get("exclusivity_action")) in {"granted", "extended"} and role not in spec.BIDDER_ROLES:
                     self.err("event.party_role", f"{path}.party_id", f"exclusivity_changed({ev.get('exclusivity_action')!r}) forbids party_id='target'.", event_id=eid)
-                if party and party.get("scope_only_partial") is True and et != "other_scope_bid":
-                    self.err("domain.scope_only_partial", f"{path}.party_id", f"scope_only_partial party {pid!r} may appear only on other_scope_bid.", event_id=eid)
+                if party and party.get("scope_only_partial") is True and et != "other_scope_bid" and not ev.get("partial_signing"):
+                    self.err("domain.scope_only_partial", f"{path}.party_id", f"scope_only_partial party {pid!r} may only make a partial bid or sign a partial agreement.", event_id=eid)
 
-            sort_d, d_from, d_to = ev_dates[idx]
+            _, d_from, d_to = ev_dates[idx]
             if d_from is not None and d_to is not None and d_from > d_to:
                 self.err("date.range_order", f"{path}.date_from", f"date_from ({d_from}) exceeds date_to ({d_to}).", event_id=eid)
             when_s = _str(ev.get("when"))
@@ -503,12 +483,19 @@ class LedgerValidator:
                 self.err("date.exact_in_when", f"{path}.when", f"Exact date {when_s!r} must use 'date' shorthand.", event_id=eid)
             if when_s and d_from is None and d_to is None:
                 self.warn("date.unbounded_when", f"{path}.when", f"Imprecise timing {when_s!r} has neither date_from nor date_to.", event_id=eid)
-            if sort_d is not None:
-                if prev_sort is not None and sort_d < prev_sort:
-                    self.err("chronology.order", path, f"Event sort_date ({sort_d}) precedes earlier event ({prev_sort}).", event_id=eid)
-                prev_sort = sort_d
-                if filing_date is not None and sort_d > filing_date:
-                    self.warn("date.after_filing", path, f"Event date ({sort_d}) is after deal.filing_date ({filing_date}).", event_id=eid)
+            if d_to and earliest_possible and d_to < earliest_possible:
+                self.err("chronology.order", path, f"The latest possible date ({d_to}) precedes a prior event's lower bound ({earliest_possible}).", event_id=eid)
+            if d_from and (earliest_possible is None or d_from > earliest_possible):
+                earliest_possible = d_from
+            if filing_date and d_from and d_from > filing_date:
+                self.err("date.after_filing", path, "The entire event falls after the filing. Record only the earlier notice.", event_id=eid)
+            if filing_date and (late := spec.parse_iso_date(ev.get("last_late_bid_date"))) and late > filing_date:
+                self.err("date.after_filing", f"{path}.last_late_bid_date", "A reported response cannot follow the filing.", event_id=eid)
+            if et in {"deadline_set", "deadline_revised"}:
+                check_party_fks(ev.get("recipient_party_ids"), f"{path}.recipient_party_ids", eid, ban_partial=True)
+                due = spec.parse_iso_date(ev.get("due_date"))
+                if d_from and due and d_from > due:
+                    self.err("deadline.notice_after_due", path, "Notice comes after its due date.", event_id=eid)
 
             quote_s = _str(ev.get("quote"))
             if quote_s:
@@ -542,8 +529,8 @@ class LedgerValidator:
                             rounds_by_proc[proc_id].append(int(rnum))
                             if int(rnum) == 1:
                                 proc_r1_opened.add(proc_id)
-                inv = set(check_party_fks(ev.get("invited_ids"), f"{path}.invited_ids", eid))
-                exc = set(check_party_fks(ev.get("excluded_ids"), f"{path}.excluded_ids", eid))
+                inv = set(check_party_fks(ev.get("invited_ids"), f"{path}.invited_ids", eid, ban_partial=True))
+                exc = set(check_party_fks(ev.get("excluded_ids"), f"{path}.excluded_ids", eid, ban_partial=True))
                 if inv & exc:
                     self.err("round.invited_excluded_overlap", path, f"invited_ids and excluded_ids overlap on {sorted(inv & exc)}.", event_id=eid)
             elif rid:
@@ -567,7 +554,10 @@ class LedgerValidator:
                         self.err("count.n_min_two", f"{path}.count.n", f"count.kind={ck!r} requires n >= 2.", event_id=eid)
                     if ck == "cohort_remainder" and et not in spec.EXIT_EVENT_TYPES:
                         self.err("count.cohort_remainder_exits_only", f"{path}.count.kind", "cohort_remainder is exits-only.", event_id=eid)
-                    check_party_fks(cnt.get("named_ids"), f"{path}.count.named_ids", eid, roles=frozenset({"bidder"}))
+                    names = check_party_fks(cnt.get("named_ids"), f"{path}.count.named_ids", eid, roles=frozenset({"bidder"}), ban_partial=True)
+                    maximum = cnt.get("hi") if ck == "range" else cnt.get("n") if ck in {"exact", "at_most", "fewer_than", "nearly"} else None
+                    if maximum is not None and len(names) > maximum - int(ck in {"fewer_than", "nearly"}):
+                        self.err("count.excess_named", f"{path}.count.named_ids", "More named members than the reported cohort permits.", event_id=eid)
             elif is_cohort and valid_et and et in spec.COUNT_REQUIRED_FOR_COHORT_EVENT_TYPES:
                 self.err("count.required", path, f"Cohort event {et!r} requires a 'count' object.", event_id=eid)
 
@@ -577,71 +567,19 @@ class LedgerValidator:
                     self.err("fk.from_cohorts", f"{path}.from_cohorts", f"Party {pid!r} cannot reference itself in from_cohorts.", event_id=eid)
                 if is_cohort and et not in (spec.AGGREGATE_COHORT_LINK_EVENT_TYPES | spec.EXIT_EVENT_TYPES | {"bidding_group_changed"}):
                     self.err("count.aggregate_cohort_link_role", f"{path}.from_cohorts", f"Cohort-role from_cohorts forbidden on {et!r}.", event_id=eid)
-                if proc_id and pid:
-                    for fc in fcs:
-                        ancestors[(proc_id, pid)].add(fc)
-                        ancestors[(proc_id, pid)] |= ancestors.get((proc_id, fc), set())
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
-
-            if valid_et and proc_id and pid and et in {"nda_signed", "bid", "stage_admission"}:
-                cnt_en = ev.get("count")
-                if is_cohort and isinstance(cnt_en, dict):
-                    if (proc_id, pid) not in cohort_entry_cnt:
-                        cohort_entry_cnt[(proc_id, pid)] = spec._count_sig(cnt_en)
-                        n_en = spec._as_integral_int(cnt_en.get("n")) if _str(cnt_en.get("kind")) == "exact" else None
-                        if n_en is not None:
-                            raw_en = cnt_en.get("named_ids")
-                            named_en = {x for x in raw_en if isinstance(x, str)} if isinstance(raw_en, list) else set()
-                            al_en = sum(1 for x in named_en if (proc_id, x) in seen_party_proc)
-                            cohort_exact_rem[(proc_id, pid)] = max(0, n_en - al_en)
-                elif not is_cohort and (proc_id, pid) not in seen_party_proc:
-                    fcs_en = ev.get("from_cohorts")
-                    if isinstance(fcs_en, list) and len(fcs_en) == 1 and isinstance(fcs_en[0], str) and (proc_id, fcs_en[0]) in cohort_exact_rem:
-                        cohort_exact_rem[(proc_id, fcs_en[0])] = max(0, cohort_exact_rem[(proc_id, fcs_en[0])] - 1)
-                seen_party_proc.add((proc_id, pid))
 
             if valid_et and et in spec.BID_EVENT_TYPES:
                 if et == "bid":
                     whole_bids += 1
-                    if "upfront" in ev and "unpriced_basis" in ev:
-                        self.err("bid.upfront_and_unpriced_conflict", path, "bid cannot set both upfront and unpriced_basis.", event_id=eid)
                     if isinstance(ev.get("upfront"), dict) and _str(ev["upfront"].get("kind")) == "range":
                         lo_u, hi_u = ev["upfront"].get("lo"), ev["upfront"].get("hi")
                         if _is_num(lo_u) and _is_num(hi_u) and lo_u > hi_u:
                             self.err("bid.range_order", f"{path}.upfront", "upfront.lo exceeds upfront.hi.", event_id=eid)
-                    soa, reaff = _str(ev.get("same_offer_as")), ev.get("reaffirms_prior") is True
-                    if soa:
-                        ref_ev = event_by_id.get(soa)
-                        if ref_ev is None or soa == eid or event_idx_by_id.get(soa, idx) >= idx or _str(ref_ev.get("event_type")) != "bid" or _str(ref_ev.get("process_id")) != proc_id:
-                            self.err("fk.same_offer_as", f"{path}.same_offer_as", f"same_offer_as {soa!r} must reference an earlier bid in the same process.", event_id=eid)
-                        elif proc_id and pid:
-                            ref_pid = _str(ref_ev.get("party_id"))
-                            if ref_pid and ref_pid != pid and ref_pid not in ancestors.get((proc_id, pid), set()):
-                                self.err("fk.same_offer_as", f"{path}.same_offer_as", f"same_offer_as {soa!r} belongs to unrelated party {ref_pid!r}.", event_id=eid)
-                            resets = [r for r in (spell_reset_idx.get((proc_id, pid)), spell_reset_idx.get((proc_id, ref_pid or ""))) if r is not None]
-                            if resets and event_idx_by_id[soa] < max(resets):
-                                self.err("bid.same_offer_across_reentry", f"{path}.same_offer_as", f"same_offer_as {soa!r} precedes exit/re-entry spell reset.", event_id=eid)
-                            ref_t = resolved_terms.get(soa, {})
-                            for fld in ("upfront", "unpriced_basis", "stock", "cvr"):
-                                if fld in ev and (ref_t.get(fld) is None or _canon(ev[fld]) != _canon(ref_t[fld])):
-                                    self.err("bid.same_offer_mismatch", f"{path}.{fld}", f"{fld} differs from root offer {soa!r}.", event_id=eid)
-                    elif reaff and proc_id and pid:
-                        if (proc_id, pid) not in standing_bid:
-                            self.err("bid.reaffirms_without_standing_offer", f"{path}.reaffirms_prior", f"reaffirms_prior requires a prior standing bid by {pid!r} in the same spell.", event_id=eid)
-                        else:
-                            ref_id = standing_bid[(proc_id, pid)]
-                            bare_reaffs.append((path, eid, ref_id))
-                            ref_t = resolved_terms.get(ref_id, {})
-                            for fld in ("upfront", "unpriced_basis", "stock", "cvr"):
-                                if fld in ev and (ref_t.get(fld) is None or _canon(ev[fld]) != _canon(ref_t[fld])):
-                                    self.err("bid.same_offer_mismatch", f"{path}.{fld}", f"{fld} differs from reaffirmed standing offer {ref_id!r}.", event_id=eid)
-                    if not soa and not reaff and "upfront" not in ev and "unpriced_basis" not in ev:
-                        self.err("bid.price_or_basis_required", path, "New bid requires upfront or unpriced_basis.", event_id=eid)
-                    if not soa and not reaff and "stock" not in ev:
-                        self.err("bid.stock_required", path, "New bid requires stock.", event_id=eid)
-                    if proc_id and pid and eid:
-                        standing_bid[(proc_id, pid)] = eid
+                    terms = resolved_terms.get(eid, {})
+                    if terms.get("error"):
+                        self.err(terms["error"], path, terms["message"], event_id=eid)
                 if isinstance(ev.get("stock"), dict) and _str(ev["stock"].get("kind")) == "range":
                     lo_s, hi_s = ev["stock"].get("lo"), ev["stock"].get("hi")
                     if _is_num(lo_s) and _is_num(hi_s) and lo_s > hi_s:
@@ -655,84 +593,26 @@ class LedgerValidator:
                         self.err("bid.cohort_only_flag", f"{path}.conditions.cohort_conditions_vary", "cohort_conditions_vary is cohort-only.", event_id=eid)
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
-                if isinstance(ev.get("conditions"), dict):
-                    cond_o = ev["conditions"]
-                    if cond_o.get("antitrust") is True and _str(cond_o.get("regulatory")) != "concern":
-                        self.err("bid.antitrust_requires_concern", f"{path}.conditions.antitrust", "antitrust: true requires regulatory == 'concern'.", event_id=eid)
-                    if cond_o.get("diligence_2wk_plus") is True and _str(cond_o.get("due_diligence")) not in {"not_begun", "incomplete", "not_stated"}:
-                        self.err("bid.diligence_2wk_conflict", f"{path}.conditions.diligence_2wk_plus", "diligence_2wk_plus: true conflicts with complete/confirmatory/varies due_diligence.", event_id=eid)
+                if not is_cohort:
+                    for field_name, code in ev["conditions"].items():
+                        if code == "varies":
+                            self.err("bid.cohort_only_value", f"{path}.conditions.{field_name}", "Only a cohort can report varying conditions.", event_id=eid)
+                    if ev.get("stock", {}).get("kind") == "varies":
+                        self.err("bid.cohort_only_value", f"{path}.stock.kind", "Only a cohort can report a varying stock share.", event_id=eid)
+                if et == "other_scope_bid" and "max_value" in ev.get("cvr", {}):
+                    self.err("bid.partial_cvr", f"{path}.cvr.max_value", "Do not assign whole-company per-share contingent value to other scope.", event_id=eid)
                 if proc_id and pid and isinstance(ev.get("conditions"), dict) and _str(ev["conditions"].get("exclusivity")) in {"requested", "required"} and eid:
-                    bid_excl_reqs[(proc_id, pid, sort_d)] = eid
+                    bid_excl_reqs[(proc_id, pid, d_from if d_from == d_to else None)] = eid
             elif valid_et and et in spec.EXIT_EVENT_TYPES:
-                inf, er, ib = ev.get("inferred") is True, _str(ev.get("exit_reason")), _str(ev.get("inferred_basis"))
-                if inf and et in _BOILERPLATE_EXIT_TYPES and er == "not_stated":
-                    self.err("exit.silent_auto_closure_boilerplate", path, f"Omit silent inferred {et!r} with exit_reason='not_stated'; Layer 3 synthesizes P1-P5 closures automatically.", event_id=eid)
+                ib = ev.get("inferred_basis")
                 if ib and spec.INFERRED_BASIS_TO_EVENT_TYPE.get(ib) != et:
-                    self.err("exit.inferred_basis_mismatch", f"{path}.inferred_basis", f"inferred_basis={ib!r} mismatches event_type={et!r}.", event_id=eid)
-                if ib and not inf:
-                    self.err("exit.inferred_basis_requires_inferred", f"{path}.inferred_basis", "inferred_basis requires inferred: true.", event_id=eid)
-                if proc_id and pid:
-                    if not is_cohort:
-                        exit_closes = True
-                    elif isinstance(ev.get("count"), dict):
-                        cnt_ex = ev["count"]
-                        if _str(cnt_ex.get("kind")) == "cohort_remainder":
-                            exit_closes = True
-                        else:
-                            ex_n = spec._exit_net_exact(cnt_ex)
-                            if ex_n is not None and (proc_id, pid) in cohort_exact_rem:
-                                cohort_exact_rem[(proc_id, pid)] -= ex_n
-                                exit_closes = cohort_exact_rem[(proc_id, pid)] <= 0
-                            else:
-                                exit_closes = (proc_id, pid) in cohort_entry_cnt and spec._count_sig(cnt_ex) == cohort_entry_cnt[(proc_id, pid)]
-                    else:
-                        exit_closes = True
-                    if exit_closes:
-                        standing_bid.pop((proc_id, pid), None)
-                        spell_reset_idx[(proc_id, pid)] = idx
-                        cohort_entry_cnt.pop((proc_id, pid), None)
-                        cohort_exact_rem.pop((proc_id, pid), None)
-            elif valid_et and et == "re_entered" and proc_id and pid:
-                standing_bid.pop((proc_id, pid), None)
-                spell_reset_idx[(proc_id, pid)] = idx
-                seen_party_proc.add((proc_id, pid))
-                cnt_re = ev.get("count")
-                if is_cohort and isinstance(cnt_re, dict):
-                    cohort_entry_cnt[(proc_id, pid)] = spec._count_sig(cnt_re)
-                    n_re = spec._as_integral_int(cnt_re.get("n")) if _str(cnt_re.get("kind")) == "exact" else None
-                    if n_re is not None:
-                        cohort_exact_rem[(proc_id, pid)] = n_re
-                    else:
-                        cohort_exact_rem.pop((proc_id, pid), None)
+                    self.err("exit.inferred_basis_mismatch", f"{path}.inferred_basis", f"Basis {ib!r} does not match {et!r}.", event_id=eid)
             elif valid_et and et == "bidding_group_changed" and isinstance(ev.get("group_change"), dict):
                 gc = ev["group_change"]
                 f_ids = check_party_fks(gc.get("from_party_ids"), f"{path}.group_change.from_party_ids", eid)
                 t_ids = check_party_fks(gc.get("to_party_ids"), f"{path}.group_change.to_party_ids", eid)
                 if t_ids and pid and pid != t_ids[0]:
                     self.err("group_change.party_id_mismatch", f"{path}.party_id", f"party_id ({pid!r}) must equal to_party_ids[0] ({t_ids[0]!r}).", event_id=eid)
-                if proc_id:
-                    prior_refs = (
-                        {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
-                        if gc.get("action") != "split" else set()
-                    )
-                    if len(prior_refs) == 1:
-                        inh_bid = next(iter(prior_refs))
-                        for fid in f_ids:
-                            if fid not in t_ids:
-                                standing_bid.pop((proc_id, fid), None)
-                        for tid in t_ids:
-                            standing_bid[(proc_id, tid)] = inh_bid
-                    else:
-                        for fid in f_ids:
-                            if fid not in t_ids or len(prior_refs) > 1:
-                                standing_bid.pop((proc_id, fid), None)
-                        if len(prior_refs) > 1:
-                            for tid in t_ids:
-                                standing_bid.pop((proc_id, tid), None)
-                    for tid in t_ids:
-                        for fid in f_ids:
-                            ancestors[(proc_id, tid)].add(fid)
-                            ancestors[(proc_id, tid)] |= ancestors.get((proc_id, fid), set())
             elif valid_et and et == "differential_info":
                 rec_s = set(check_party_fks(ev.get("recipient_party_ids"), f"{path}.recipient_party_ids", eid))
                 exc_s = set(check_party_fks(ev.get("excluded_party_ids"), f"{path}.excluded_party_ids", eid))
@@ -742,20 +622,32 @@ class LedgerValidator:
                 if "last_late_bid_date" in ev and _str(ev.get("deadline_outcome")) != "extended_late_bid":
                     self.err("deadline.last_late_bid_date_forbidden", f"{path}.last_late_bid_date", "last_late_bid_date requires deadline_outcome=='extended_late_bid'.", event_id=eid)
             elif valid_et and et == "exclusivity_changed" and proc_id and pid and _str(ev.get("exclusivity_action")) == "requested":
-                excl_reqs.append((path, proc_id, pid, sort_d, eid))
+                excl_reqs.append((path, proc_id, pid, d_from if d_from == d_to else None, eid))
             elif valid_et and et == "merger_agreement_signed" and ev.get("partial_signing") is not True and stage == "pre":
                 self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
 
             if valid_proc and proc_id and valid_et and et is not None:
-                lapse_d = d_to if d_to is not None else sort_d
+                sequence = proc_by_id[proc_id]["process_num"]
+                if sequence < last_process or proc_id in terminated:
+                    self.err("process.order", path, "An event cannot return to a completed sale process.", event_id=eid)
+                if et == "process_restarted":
+                    if sequence == 1 or proc_id in restarted:
+                        self.err("process.restart", path, "Record one restart per later process.", event_id=eid)
+                    restarted.add(proc_id)
+                last_process = sequence
+                if et == "process_terminated":
+                    terminated.add(proc_id)
+                elif et == "merger_agreement_signed" and not ev.get("partial_signing"):
+                    proc_signed.add(proc_id)
+                lapse_d = d_to
                 if lapse_d is not None:
                     proc_first_date.setdefault(proc_id, (lapse_d, eid or f"#{idx + 1}"))
                     if et == "process_restarted" and proc_id not in proc_restart_ev:
                         proc_restart_ev[proc_id] = (lapse_d, eid or f"#{idx + 1}")
-                if et == "deadline_set" and sort_d is not None:
+                if et == "deadline_set" and d_from is not None:
                     prev_d = round_last_date.get((proc_id, rid)) if rid else proc_last_date_any.get(proc_id)
-                    if prev_d is not None and (sort_d - prev_d).days >= 30:
-                        self.warn("round.deadline_set_gap_30d", path, f"deadline_set follows a {(sort_d - prev_d).days}-day gap (>=30d) since {prev_d}.", event_id=eid)
+                    if prev_d is not None and (d_from - prev_d).days >= 30:
+                        self.warn("round.deadline_set_gap_30d", path, f"deadline_set follows a {(d_from - prev_d).days}-day gap (>=30d) since {prev_d}.", event_id=eid)
                 if stage != "post":
                     if et == "exclusivity_changed" and _str(ev.get("exclusivity_action")) == "granted":
                         final_triggers.append((path, proc_id, eid or f"#{idx + 1}", "exclusivity_changed(granted)"))
@@ -769,70 +661,36 @@ class LedgerValidator:
                         ended_p = round_excl_ended[(proc_id, rid)]
                         if ended_p is None or pid != ended_p:
                             self.warn("round.post_exclusivity_outreach_same_round", path, f"Outreach ({et}) to {pid!r} in round {rid!r} follows exclusivity_changed(ended).", event_id=eid)
-                    is_partial = et == "other_scope_bid" or bool(party and party.get("scope_only_partial") is True)
-                    if not is_partial and proc_id not in proc_signed:
-                        if sort_d is not None and proc_id in proc_has_bidder_ev and not proc_live[proc_id] and proc_id in proc_last_date and (sort_d - proc_last_date[proc_id]).days >= 90:
-                            self.warn("process.zero_live_gap_90d", path, f"Process {proc_id!r} has a {(sort_d - proc_last_date[proc_id]).days}-day zero-live gap (>=90d).", event_id=eid)
-                        if sort_d is not None:
-                            proc_last_date[proc_id] = sort_d
-                        if role in spec.BIDDER_ROLES and pid:
-                            proc_has_bidder_ev.add(proc_id)
-                            if et in {"nda_signed", "bid", "stage_admission", "re_entered"}:
-                                proc_live[proc_id].add(pid)
-                                if is_cohort and isinstance(ev.get("count"), dict) and _str(ev["count"].get("kind")) == "exact" and _is_int(ev["count"].get("n")):
-                                    proc_cohort_rem.setdefault((proc_id, pid), int(ev["count"]["n"]))
-                            elif et in spec.EXIT_EVENT_TYPES:
-                                if not is_cohort:
-                                    proc_live[proc_id].discard(pid)
-                                elif isinstance(ev.get("count"), dict):
-                                    ck_e = _str(ev["count"].get("kind"))
-                                    if ck_e == "cohort_remainder":
-                                        proc_live[proc_id].discard(pid)
-                                        proc_cohort_rem.pop((proc_id, pid), None)
-                                    elif ck_e == "exact" and _is_int(ev["count"].get("n")) and (proc_id, pid) in proc_cohort_rem:
-                                        proc_cohort_rem[(proc_id, pid)] -= int(ev["count"]["n"])
-                                        if proc_cohort_rem[(proc_id, pid)] <= 0:
-                                            proc_live[proc_id].discard(pid)
-                                            proc_cohort_rem.pop((proc_id, pid), None)
-                            elif et == "bidding_group_changed" and isinstance(ev.get("group_change"), dict):
-                                rf, rt = ev["group_change"].get("from_party_ids"), ev["group_change"].get("to_party_ids")
-                                gcf = [x for x in rf if isinstance(x, str)] if isinstance(rf, list) else []
-                                gct = [x for x in rt if isinstance(x, str)] if isinstance(rt, list) else []
-                                had_live = any(x in proc_live[proc_id] for x in gcf) or any(_str(party_by_id.get(u, {}).get("role")) == "cohort" for u in proc_live[proc_id])
-                                for x in gcf:
-                                    if x not in gct:
-                                        proc_live[proc_id].discard(x)
-                                if had_live:
-                                    proc_live[proc_id].update(gct)
-                            elif et == "merger_agreement_signed" and ev.get("partial_signing") is not True:
-                                proc_signed.add(proc_id)
-                                proc_live[proc_id].clear()
-                        elif et == "process_terminated":
-                            proc_signed.add(proc_id)
-                            proc_live[proc_id].clear()
-                if sort_d is not None:
-                    proc_last_date_any[proc_id] = sort_d
-                    if rid:
-                        round_last_date[(proc_id, rid)] = sort_d
+                proc_last_date_any[proc_id] = d_to
+                if rid:
+                    round_last_date[(proc_id, rid)] = d_to
 
-        same_party_alt_bids: set[str] = set()
         for path, eid, ev in alt_refs:
-            ref = _str(ev.get("alternative_to"))
-            tgt = event_by_id.get(ref) if ref else None
-            if ref == _str(ev.get("id")):
-                self.err("fk.alternative_to_self", f"{path}.alternative_to", "alternative_to cannot self-reference.", event_id=eid)
-            elif tgt is None or _str(tgt.get("event_type")) not in spec.BID_EVENT_TYPES or tgt.get("process_id") != ev.get("process_id"):
-                self.err("fk.alternative_to", f"{path}.alternative_to", f"alternative_to {ref!r} must point to another bid in the same process.", event_id=eid)
-            elif _str(ev.get("event_type")) == "bid" and _str(tgt.get("event_type")) == "bid" and _str(tgt.get("party_id")) == _str(ev.get("party_id")):
-                if eid:
-                    same_party_alt_bids.add(eid)
-                if ref:
-                    same_party_alt_bids.add(ref)
-        for path, eid, ref_id in bare_reaffs:
-            if ref_id in same_party_alt_bids:
-                self.err("bid.reaffirms_ambiguous_alternative", f"{path}.reaffirms_prior", f"Bare reaffirms_prior is ambiguous because standing bid {ref_id!r} belongs to a same-party alternative_to pair; specify same_offer_as.", event_id=eid)
+            ref = ev["alternative_to"]
+            tgt = event_by_id.get(ref)
+            if (not tgt or tgt["event_type"] not in spec.BID_EVENT_TYPES
+                    or event_idx_by_id[ref] >= event_idx_by_id[eid]
+                    or any(tgt.get(k) != ev.get(k) for k in ("process_id", "round_id", "stage", "party_id"))):
+                self.err("fk.alternative_to", f"{path}.alternative_to", "Use an earlier alternative from the same bidder, process and stage.", event_id=eid)
+                continue
+            _, a, b = ev_dates[event_idx_by_id[ref]]
+            _, c, d = ev_dates[event_idx_by_id[eid]]
+            if (a and d and a > d) or (b and c and b < c):
+                self.err("bid.alternative_dates", path, "Simultaneous alternatives have disjoint dates.", event_id=eid)
+
+        def deadline_error(index: int, code: str, message: str) -> None:
+            self.err(code, f"events[{index}]", message, event_id=events[index]["id"])
+
+        for scope in request_schedule(events, error=deadline_error):
+            setting = events[scope.setting_index]
+            due = spec.parse_iso_date(setting.get("due_date"))
+            if scope.reached_index is not None:
+                if due and filing_date and due > filing_date:
+                    deadline_error(scope.reached_index, "date.after_filing", "The due date falls after the filing. Keep only the advance notice.")
+            elif not scope.superseded and due and filing_date and due <= filing_date:
+                self.warn("deadline.unresolved", f"events[{scope.setting_index}]", "No reported outcome or revision for this bid request.", event_id=setting["id"])
         for path, proc_id, pid, day, eid in excl_reqs:
-            if (proc_id, pid, day) in bid_excl_reqs:
+            if day is not None and (proc_id, pid, day) in bid_excl_reqs:
                 self.warn("exclusivity.duplicate_request", path, f"exclusivity_changed(requested) duplicates bid {bid_excl_reqs[(proc_id, pid, day)]!r}.", event_id=eid)
         for pid, ets in party_events.items():
             pt = party_by_id.get(pid, {})
@@ -842,14 +700,16 @@ class LedgerValidator:
         for pid, proc in proc_by_id.items():
             if pid not in used_procs:
                 self.err("process.unused", f"processes[{pid}]", f"Process {pid!r} has zero events.")
+            if proc["process_num"] > 1 and pid not in restarted:
+                self.err("process.restart_missing", f"processes[{pid}]", "Record the target action that restarted the sale.")
             if _str(proc.get("restart_basis")) == "lapse_inferred":
                 last_d = spec.parse_iso_date(proc.get("last_acquirer_contact_date"))
                 r_info = proc_restart_ev.get(pid) or proc_first_date.get(pid)
                 if last_d is not None and r_info is not None and (r_info[0] - last_d).days < 90:
                     self.err("process.lapse_under_90_days", f"processes[{pid}].last_acquirer_contact_date", f"lapse_inferred gap from {last_d} to {r_info[0]} is {(r_info[0] - last_d).days}d (< 90).", event_id=r_info[1])
         for pid, rnums in rounds_by_proc.items():
-            if sorted(rnums) != list(range(1, len(rnums) + 1)):
-                self.err("rounds.num_sequence", f"events[process={pid}]", f"round_num in {pid!r} must be consecutive 1..{len(rnums)}; got {sorted(rnums)}.")
+            if rnums != list(range(1, len(rnums) + 1)):
+                self.err("rounds.num_sequence", f"events[process={pid}]", f"round_num in {pid!r} must be consecutive 1..{len(rnums)}; got {rnums}.")
         procs_with_final = {r["process_id"] for r in round_by_id.values() if r["process_id"] and r["finality"] in {"announced_final", "inferred_final"}}
         for path, pid, eid, label in final_triggers:
             if pid not in procs_with_final:
@@ -898,7 +758,7 @@ def validate_ledger(
     filing_texts: tuple[str, ...] | None = None,
     input_path: Path | str | None = None,
 ) -> ValidationReport:
-    """Validate an in-memory ``ledger-json-v1`` dict (optionally verifying quotes against HTML)."""
+    """Validate an in-memory ``ledger-json-v2`` dict (optionally verifying quotes against HTML)."""
     in_str, fil_str = (str(input_path) if input_path is not None else None), (str(filing_path) if filing_path is not None else None)
     if filing_texts is None and filing_path is not None:
         try:
@@ -921,7 +781,7 @@ def validate_file(
     report_path: Path | str | None = None,
     mechanical_errors_path: Path | str | None = None,
 ) -> ValidationReport:
-    """Load and validate a ``ledger-json-v1`` file, optionally emitting reports."""
+    """Load and validate a ``ledger-json-v2`` file, optionally emitting reports."""
     path, fil_str = Path(json_path), (str(filing_path) if filing_path is not None else None)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))

@@ -1,9 +1,17 @@
 # AGENTS.md
 
-Rules for `sec-auction` (Austin Li & Alex Gorbenko):
+Rules for `sec-auction` (Austin Li and Alex Gorbenko)
 
-- **Blind extraction:** Use only [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md), the supplied `schema.json`, and the assigned filing; never read `_dev/`, `ref/`, other ledgers, git history, or web/outside knowledge.
-- **Approvals:** Austin's approval is required for paid CLI extractions (`run_model.py launch`, `effort_sweep.py run`), edits to [SEC_Deal_Ledger_Extraction_Instruction.md](SEC_Deal_Ledger_Extraction_Instruction.md) (must be general), exports to `extraction/`, and live VM deploys (`~/work/Projects/ledger-live`).
-- **Schema & style:** `ledger-json-v1` JSON schema only (no Excel/legacy fallbacks; read-only Excel audit export is projected from JSON); keep code lean with one source of truth; avoid mock-heavy test suites; write concisely in plain English.
-- **Verify:** Run `python3 _dev/tools/repo_check.py`, `pytest -q _dev/tools/verify_contracts.py _dev/tools/test_ledger_contracts.py`, and real-input checks.
-- **Git:** Open a PR from a branch into `extraction-v2`; never push directly or commit secrets/`_dev/runs/`.
+- **Blind extraction.** Use only the [guide](SEC_Deal_Ledger_Extraction_Instruction.md), the supplied `schema.json` and the assigned filing.
+  Do not consult `_dev/`, `ref/`, other ledgers, prior reviews, Git history, the web or outside knowledge.
+- **Development and review.** Follow the [current decisions](_dev/alignment_sprint/DECISIONS.md#current-decisions).
+  Keep deal examples out of the blind guide. A human must approve the review.
+- **Approvals.** Obtain Austin's approval for paid runs (`run_model.py launch` or `effort_sweep.py run`), changes to the guide,
+  exports to `extraction/` and deployment to `~/work/Projects/ledger-live`.
+- **Data.** Use one `ledger-json-v2` ledger per deal. Generate the schema from `ledger.spec`.
+  Derive the economic measures once. Project Excel from the ledger for audit only. Keep earlier formats read-only.
+- **Verification.** Do not write or extend tests. Do not run test suites.
+  Run the repository lint command `python3 _dev/tools/repo_check.py`. Use the real CLI with real data.
+  Use browser tools for the cockpit. Inspect the results and report what you saw.
+- **Git.** Open a pull request from your branch into `extraction-v2`. Never push directly to the base.
+  Never commit secrets or `_dev/runs/`.

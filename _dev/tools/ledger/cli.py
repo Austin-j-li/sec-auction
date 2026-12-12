@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 1. validate
     p_val = sub.add_parser(
         "validate",
-        help="Validate a Layer 1 ledger-json-v1 file and optionally verify verbatim filing quotes.",
+        help="Validate a Layer 1 ledger-json-v2 file and optionally verify verbatim filing quotes.",
     )
     p_val.add_argument("--input", required=True, type=Path, help="Input <deal>.json path")
     p_val.add_argument("--filing", type=Path, default=None, help="Optional SEC filing HTML path")
@@ -89,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--plan",
         type=Path,
         default=None,
-        help="Optional sweep plan.json to carry SEC filing paths and SHA-256 fingerprints",
+        help="Require a completed receipt and assigned filing per input. Report any missing deals from this plan.",
     )
     p_store.add_argument(
         "--filings-root",
@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         type=Path,
         default=[],
-        help="Optional SEC filings root directory (repeatable) to populate filing SHA-256 fingerprints",
+        help="SEC filings root for source verification (repeatable, default raw_filing)",
     )
 
     return parser
@@ -177,7 +177,7 @@ def _cmd_build_store(args: argparse.Namespace) -> int:
             f"  BLOCKED [{b.get('slug', '?')}] ({b.get('reason', 'blocked')}): {codes}",
             file=sys.stderr,
         )
-    return 0
+    return 1 if blocked else 0
 
 
 def main(argv: list[str] | None = None) -> int:

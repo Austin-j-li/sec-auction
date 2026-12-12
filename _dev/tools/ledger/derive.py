@@ -1,4 +1,4 @@
-"""Deterministic Layer 3 Econometric Derivation Engine for ``ledger-json-v1``.
+"""Deterministic Layer 3 Econometric Derivation Engine for ``ledger-json-v2``.
 
 Single Source of Truth for BOTH Layer 3 analysis storage (``store.py``) and
 Layer 2 deterministic audit projections (``project.py``) as well as the cockpit UI.
@@ -82,8 +82,8 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v1"
-TOOL_VERSION = "Version 1"
+DERIVE_VERSION = "ledger-derive-v2"
+TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
 class DeriveError(ValueError):
@@ -92,7 +92,7 @@ class DeriveError(ValueError):
 
 @dataclass
 class DerivedDeal:
-    """Complete deterministic Layer 3 derivation of one ``ledger-json-v1`` deal.
+    """Complete deterministic Layer 3 derivation of one ``ledger-json-v2`` deal.
 
     Serves as the single source of truth for Layer 3 (``store.py``)
     and Layer 2 (``project.py``).
@@ -113,6 +113,11 @@ class DerivedDeal:
     events: list[dict[str, Any]] = field(default_factory=list)
     questions: list[dict[str, Any]] = field(default_factory=list)
     audit_flags: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def blockers(self) -> list[dict[str, Any]]:
+        """Hard stops shared by review, export and estimation."""
+        return [flag for flag in self.audit_flags if flag["code"].startswith("block.")]
 
     @property
     def deal_rows(self) -> list[dict[str, Any]]:
@@ -161,10 +166,14 @@ def derive_deal(
     """Deterministically derive all Layer 3 estimation tables & Layer 2 fields from one JSON ledger."""
     if not isinstance(data, dict):
         raise DeriveError("Ledger JSON root must be an object.")
+    if data.get("schema_version") != spec.SCHEMA_VERSION:
+        raise DeriveError(f"Expected {spec.SCHEMA_VERSION}. Historical ledgers must be reviewed against the current schema.")
     data = normalize(data)
     raw_deal = data.get("deal")
     if not isinstance(raw_deal, dict):
         raise DeriveError("Ledger JSON missing 'deal' object.")
+    if slug and raw_deal.get("slug") and slug != raw_deal["slug"]:
+        raise DeriveError(f"Requested deal {slug!r} differs from ledger deal {raw_deal['slug']!r}.")
 
     deal_slug = slug or raw_deal.get("slug") or (Path(source_path).stem if source_path else "unknown-deal")
     raw_processes = list(data.get("processes") or ())
@@ -214,7 +223,7 @@ def derive_deal(
             continue
         if et in spec.BID_EVENT_TYPES:
             bid_types_by_proc_party[(proc_id, pid)].add(et)
-        if et != "other_scope_bid":
+        if et != "other_scope_bid" and not ev.get("partial_signing"):
             non_partial_by_proc_party.add((proc_id, pid))
         if et in spec.EXIT_EVENT_TYPES | {"re_entered"}:
             exit_by_proc_party.add((proc_id, pid))
@@ -364,6 +373,19 @@ def derive_deal(
         scope_uncertain=scope_uncertain,
     )
 
+    # Use the same reconstructed population as the research tables for lapse warnings.
+    previous = {}
+    for event in unified_events:
+        if event.get("stage") == "post" or event.get("partial_signing") or event["event_type"] == "other_scope_bid":
+            continue
+        pid, eid = event["process_id"], event["id"]
+        before = previous.get(pid)
+        lo = spec.parse_iso_date(event.get("date") or event.get("date_from"))
+        if before and lo and before[0] and before[1] == 0 and (lo - before[0]).days >= 90:
+            audit.add("medium", "process.zero_live_gap_90d", "No active bidders across a gap of at least 90 days. Check for a restart.",
+                      process_id=pid, process=process_num_by_id[pid], event_id=eid, row=eid_to_row[eid])
+        previous[pid] = (spec.parse_iso_date(event.get("date") or event.get("date_to")), part.live_at[eid][1])
+
     # Pass 3: Bid derivation (consuming unified ancestors DAG from Stage 2)
     bids, other_scope, event_bid_meta = derive_bids(
         unified_events,
@@ -377,7 +399,7 @@ def derive_deal(
         live_at=part.live_at,
         status_at=part.status_at,
         event_count_meta=part.event_count_meta,
-        ancestors=part.ancestors,
+        eligible_at=part.eligible_at,
         partial_only_candidates=partial_only_candidates,
         audit=audit,
         flag_fn=_flag_str,
@@ -400,6 +422,7 @@ def derive_deal(
         changed_eids=part.changed_eids,
         openings=part.openings,
         opening_reentries=part.opening_reentries,
+        admitted_at=part.admitted_at,
         round_val_fn=_round_val,
         filing_date=spec.parse_iso_date(raw_deal.get("filing_date")),
     )
@@ -418,43 +441,43 @@ def derive_deal(
         round_val_fn=_round_val,
         due_status_by_eid=due_status_by_eid,
     )
-    # Derive acquirer_id, signed_date, announced_date from LAST whole-company signing & first announcement in its process
-    def _exact_iso(ev_item: dict[str, Any], d_from: dt.date | None, d_to: dt.date | None) -> str:
-        ex = spec.parse_iso_date(ev_item.get("date"))
-        if ex is not None:
-            return ex.isoformat()
-        if d_from is not None and d_to is not None and d_from == d_to:
-            return d_from.isoformat()
-        return ""
+    by_id = {e["event_id"]: e for e in derived_events}
+    for deadline in deadlines:
+        for event_id in (deadline.get("setting_event_id"), deadline.get("event_id")):
+            if event_id:
+                by_id[event_id].update(request_id=deadline["request_id"], recipient_party_ids=deadline["recipient_party_ids"])
+    for bid in bids:
+        for key in ("request_id", "response_timing", "live_lo", "live_hi", "live_point"):
+            by_id[bid["event_id"]][key] = bid.get(key)
 
-    ev_dates = spec.resolve_events_dates(unified_events)
-    acquirer_id = ""
-    signed_date = ""
-    announced_date = ""
-    last_sign_idx: int | None = None
-    last_sign_proc = ""
-    for ev_i, ev in enumerate(unified_events):
-        if ev["event_type"] == "merger_agreement_signed" and ev.get("partial_signing") is not True:
-            last_sign_idx = ev_i
-            last_sign_proc = str(ev["process_id"])
-            acquirer_id = str(ev["party_id"])
-            _, d_f, d_t = ev_dates[ev_i]
-            signed_date = _exact_iso(ev, d_f, d_t)
-    if last_sign_idx is not None:
-        for ev_i in range(last_sign_idx + 1, len(unified_events)):
-            ev = unified_events[ev_i]
-            if ev["process_id"] != last_sign_proc:
-                continue
-            if ev["event_type"] == "process_terminated":
-                break
-            if ev["event_type"] == "merger_announced":
-                _, d_f, d_t = ev_dates[ev_i]
-                announced_date = _exact_iso(ev, d_f, d_t)
-                break
-
+    # A terminated agreement remains evidence about its own process only.
+    outcomes = {p["id"]: {"process_outcome": "open", "acquirer_id": "", "merger_signed": "",
+                          "merger_announced": "", "signing_event_id": "", "announcement_event_id": ""}
+                for p in raw_processes}
+    for ev in unified_events:
+        pid, et = ev["process_id"], ev["event_type"]
+        local = outcomes[pid]
+        day = spec.exact_date(ev)
+        if et == "merger_agreement_signed" and not ev.get("partial_signing"):
+            local.update(process_outcome="signed", acquirer_id=ev["party_id"], merger_signed=day,
+                         merger_announced="", signing_event_id=ev["id"], announcement_event_id="")
+        elif et == "merger_announced" and local["process_outcome"] == "signed" and not local.get("announcement_event_id"):
+            local.update(merger_announced=day, announcement_event_id=ev["id"])
+        elif et == "process_terminated":
+            local["process_outcome"] = "terminated"
+    for proc in raw_processes[:-1]:
+        local = outcomes[proc["id"]]
+        if local["process_outcome"] != "terminated":
+            local["process_outcome"] = "lapsed" if local["process_outcome"] == "open" else "terminated"
+    final = outcomes[raw_processes[-1]["id"]]
+    if final["process_outcome"] != "signed":
+        final = {}
+    acquirer_id = final.get("acquirer_id", "")
     parties_out = build_parties(
-        raw_parties,
+        list(party_by_id.values()),
         deal_slug=deal_slug,
+        events=unified_events,
+        process_num_by_id=process_num_by_id,
         acquirer_id=acquirer_id,
         bids=bids,
         other_scope=other_scope,
@@ -480,8 +503,9 @@ def derive_deal(
         uncertain_nda_singles=part.uncertain_nda_singles,
         uncertain_nda_cohorts=part.uncertain_nda_cohorts,
         acquirer_id=acquirer_id,
-        signed_date=signed_date,
-        announced_date=announced_date,
+        signed_date=final.get("merger_signed", ""),
+        announced_date=final.get("merger_announced", ""),
+        outcomes=outcomes,
         scope_uncertain=scope_uncertain,
         deal_slug=deal_slug,
         target_short=target_short,
@@ -509,12 +533,18 @@ def derive_deal(
 
 
 def derive_file(path: Path | str, *, slug: str | None = None) -> DerivedDeal:
-    """Load a ``ledger-json-v1`` JSON file from disk and run ``derive_deal``."""
+    """Load a ``ledger-json-v2`` JSON file from disk and run ``derive_deal``."""
     p = Path(path)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise DeriveError(f"{p}: failed to read JSON ({type(exc).__name__}: {exc})") from exc
+    from .validate import validate_ledger
+
+    report = validate_ledger(data, input_path=p)
+    if not report.ok:
+        issue = report.mechanical_errors[0]
+        raise DeriveError(f"{p}: {issue.path}: {issue.message}")
     return derive_deal(data, slug=slug, source_path=str(p))
 
 

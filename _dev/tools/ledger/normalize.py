@@ -1,9 +1,9 @@
-"""Silent pre-validation normalizer for ``ledger-json-v1`` documents.
+"""Silent pre-validation normalizer for ``ledger-json-v2`` documents.
 
 Strips redundant sparsity noise and trivial defaults from a deep copy of raw input
 without mutating the caller's object:
 - ``None`` values, empty/whitespace-only strings, empty dicts, and empty lists
-  (preserving top-level ``questions: []`` when present).
+  (preserve top-level ``questions: []`` and empty recipient lists on requests).
 - ``False`` on optional true-only boolean flags (``spec.TRUE_ONLY_FLAGS``), and
   ``True`` on any false-only flags (``spec.FALSE_ONLY_FLAGS``).
 - Trivial deal defaults: ``deal.currency == "USD"`` and
@@ -130,7 +130,7 @@ def _clean_node(
                             cleaned_items.append(sub)
                     else:
                         cleaned_items.append(item)
-                if cleaned_items or (is_root and key == "questions"):
+                if cleaned_items or (is_root and key == "questions") or (is_event and key == "recipient_party_ids"):
                     out[key] = cleaned_items
                 continue
             out[key] = value
@@ -163,7 +163,7 @@ def _clean_node(
 
 
 def normalize(raw: Any) -> Any:
-    """Return a normalized deep copy of a raw ``ledger-json-v1`` payload.
+    """Return a normalized deep copy of a raw ``ledger-json-v2`` payload.
 
     Never mutates ``raw`` in place. Non-dict inputs are returned deep-copied so
     validation can report ``schema.root_type`` cleanly.

@@ -44,11 +44,11 @@ export function hiddenLine(item) {
 export const REVIEW_STATUSES = [['unreviewed', 'Unreviewed'], ['in_review', 'In review'], ['reviewed', 'Reviewed']];
 const REVIEW_LABELS = Object.fromEntries(REVIEW_STATUSES);
 
-// A working copy's review status in words: "Reviewed", or "Reviewed at revision 5; edited since".
+// Only the current revision can carry sign-off.
 export function reviewText(review) {
   if (!review) return '';
   const label = REVIEW_LABELS[review.status] || review.status;
-  return review.edited_since && review.status !== 'unreviewed' ? `${label} at revision ${review.revision}; edited since` : label;
+  return review.edited_since ? label + ' · changed since review' : label;
 }
 
 // "Set by Austin on 23 Sep"; '' when nobody has set it.

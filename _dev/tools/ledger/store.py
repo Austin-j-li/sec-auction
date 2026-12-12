@@ -1,6 +1,6 @@
 """Layer 3 Multi-Deal Analysis Store (``deals.sqlite`` + CSV).
 
-Compiles 1 to 389+ ``ledger-json-v1`` deal files via ``ledger.validate`` and
+Compiles 1 to 389+ ``ledger-json-v2`` deal files via ``ledger.validate`` and
 ``ledger.derive.derive_deal`` into:
 1. A relational ``deals.sqlite`` database (stdlib ``sqlite3``, ``PRAGMA foreign_keys = ON``,
    standard ``TEXT``/``INTEGER``/``REAL`` affinities for zero-friction DuckDB
@@ -20,6 +20,7 @@ import hashlib
 import json
 import sqlite3
 import subprocess
+import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,8 @@ from .derive import DerivedDeal
 from .spec import REPO_ROOT, ensure_safe_output_path
 
 
-STORE_VERSION = "ledger-store-v1"
+STORE_VERSION = "ledger-store-v2"
+PLAN_VERSION = "sweep-plan-v4"
 
 ESTIMATION_VIEWS: tuple[str, ...] = (
     "v_estimation_bids_t1",
@@ -77,6 +79,9 @@ INGEST_MANIFEST_COLUMNS: tuple[str, ...] = (
     "source_sha256",
     "filing_path",
     "filing_sha256",
+    "cell_id",
+    "instruction_sha256",
+    "schema_sha256",
     "schema_version",
     "derive_version",
     "ingested_at",
@@ -109,7 +114,9 @@ _REAL_COLUMNS: frozenset[str] = frozenset({
 })
 
 _INTEGER_COLUMNS: frozenset[str] = frozenset({
+    "admitted_lo",
     "admitted_hi",
+    "docs_only_remaining",
     "all_cash",
     "all_cash_persistent",
     "alternative_to_row",
@@ -143,12 +150,7 @@ _INTEGER_COLUMNS: frozenset[str] = frozenset({
     "exclusivity_days",
     "formal_bid_count_t1",
     "formal_upgrade",
-    "formal_upgrade__T0",
-    "formal_upgrade__T1",
-    "formal_upgrade__T1_T2",
-    "formal_upgrade__T1u",
-    "formal_upgrade__T2",
-    "formal_upgrade__T3",
+    *(f"{prefix}__{r}" for prefix in ("formal_upgrade", "price_obs_new", "price_obs_terms") for r in spec.FORMALITY_READINGS),
     "formal_upgrade_any",
     "h1_financing",
     "h2_diligence_2wk",
@@ -173,18 +175,6 @@ _INTEGER_COLUMNS: frozenset[str] = frozenset({
     "position",
     "price_obs__same_price_as_new",
     "price_obs__same_price_as_terms",
-    "price_obs_new__T0",
-    "price_obs_new__T1",
-    "price_obs_new__T1_T2",
-    "price_obs_new__T1u",
-    "price_obs_new__T2",
-    "price_obs_new__T3",
-    "price_obs_terms__T0",
-    "price_obs_terms__T1",
-    "price_obs_terms__T1_T2",
-    "price_obs_terms__T1u",
-    "price_obs_terms__T2",
-    "price_obs_terms__T3",
     "process",
     "process_count",
     "question_count",
@@ -196,7 +186,6 @@ _INTEGER_COLUMNS: frozenset[str] = frozenset({
     "same_offer_of",
     "scope_only_partial",
     "scope_pivot_partial",
-    "sort_date_raised",
     "who_was_in_count",
     "whole_bid_count",
     "whole_company",
@@ -275,7 +264,13 @@ def resolve_deal_json_inputs(inputs: Iterable[Path | str] | Path | str) -> list[
     if not raw_items:
         raise StoreError("At least one deal JSON path or glob pattern is required.")
 
-    found: dict[Path, Path] = {}
+    found: set[Path] = set()
+
+    def include(path: Path) -> None:
+        if path.is_symlink():
+            raise StoreError(f"Use the original ledger so its job records can be verified: {path}")
+        found.add(path.resolve())
+
     for item in raw_items:
         item_str = str(item)
         if _has_glob_magic(item_str):
@@ -283,7 +278,7 @@ def resolve_deal_json_inputs(inputs: Iterable[Path | str] | Path | str) -> list[
             for m in matches:
                 if m.is_file() and m.suffix.lower() == ".json" and not _is_pre_repair_json(m):
                     if m.name not in _NON_LEDGER_JSON_NAMES:
-                        found.setdefault(m.resolve(), m.resolve())
+                        include(m)
             continue
 
         p = Path(item)
@@ -296,15 +291,15 @@ def resolve_deal_json_inputs(inputs: Iterable[Path | str] | Path | str) -> list[
                     and not _is_pre_repair_json(child)
                     and child.name not in _NON_LEDGER_JSON_NAMES
                 ):
-                    found.setdefault(child.resolve(), child.resolve())
+                    include(child)
         elif p.is_file():
             if _is_pre_repair_json(p):
                 continue
-            found.setdefault(p.resolve(), p.resolve())
+            include(p)
         else:
             raise StoreError(f"Unsupported input path: {p}")
 
-    resolved_list = sorted(found.values(), key=lambda x: (x.stem.casefold(), x.as_posix()))
+    resolved_list = sorted(found, key=lambda x: (x.stem.casefold(), x.as_posix()))
     if not resolved_list:
         raise StoreError(f"No valid deal JSON files matched inputs: {raw_items!r}")
     return resolved_list
@@ -358,266 +353,27 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
     for idx_sql in index_ddls:
         conn.execute(idx_sql)
 
-    # 4 Prebuilt SQL Estimation Views (Section 4.4)
-    conn.execute(
-        """
-        CREATE VIEW "v_estimation_bids_t1" AS
-        SELECT
-            b."deal",
-            b."process_id",
-            b."process",
-            b."round_id",
-            b."round",
-            b."event_id",
-            b."row",
-            b."when",
-            b."sort_date",
-            b."date_from",
-            b."date_to",
-            b."party_id",
-            b."who",
-            b."unit",
-            b."type",
-            b."event_type",
-            b."event",
-            b."count",
-            b."count_lo",
-            b."count_hi",
-            b."price_low",
-            b."price_high",
-            b."price_point",
-            b."upfront_price_kind",
-            b."cvr_earnout",
-            b."cvr_unquantified",
-            b."cvr_value",
-            b."cvr_terms",
-            b."cvr_cohort_partial",
-            b."package_low",
-            b."package_high",
-            b."package_basis",
-            b."stock_pct",
-            b."stock_kind",
-            b."stock_lo",
-            b."stock_hi",
-            b."all_cash",
-            b."all_cash_persistent",
-            b."T1" AS "formality_reading",
-            b."formal_upgrade__T1" AS "formal_upgrade_reading",
-            b."price_obs_terms__T1",
-            b."price_obs_new__T1",
-            b."T0",
-            b."T1",
-            b."T1u",
-            b."T2",
-            b."T1_T2",
-            b."T3",
-            b."financing_persistent",
-            b."conditions_fin_persist",
-            b."T1_fin_persist",
-            b."conditions",
-            b."h1_financing",
-            b."h2_diligence_2wk",
-            b."h3_walkaway",
-            b."due_diligence",
-            b."financing",
-            b."regulatory",
-            b."antitrust",
-            b."exclusivity",
-            b."round_finality",
-            b."returns_to_older_price",
-            b."same_offer_as",
-            b."same_offer_of",
-            b."live_lo",
-            b."live_hi",
-            b."live_point",
-            dp."initiation",
-            dp."auction_status",
-            dp."auction_met",
-            dp."estimation_sample"
-        FROM "bids" b
-        LEFT JOIN "deal_processes" dp
-          ON dp."deal" = b."deal" AND dp."process_id" = b."process_id"
-        WHERE b."price_obs_terms__T1" = 1;
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE VIEW "v_estimation_bids_t1_t2" AS
-        SELECT
-            b."deal",
-            b."process_id",
-            b."process",
-            b."round_id",
-            b."round",
-            b."event_id",
-            b."row",
-            b."when",
-            b."sort_date",
-            b."date_from",
-            b."date_to",
-            b."party_id",
-            b."who",
-            b."unit",
-            b."type",
-            b."event_type",
-            b."event",
-            b."count",
-            b."count_lo",
-            b."count_hi",
-            b."price_low",
-            b."price_high",
-            b."price_point",
-            b."upfront_price_kind",
-            b."cvr_earnout",
-            b."cvr_unquantified",
-            b."cvr_value",
-            b."cvr_terms",
-            b."cvr_cohort_partial",
-            b."package_low",
-            b."package_high",
-            b."package_basis",
-            b."stock_pct",
-            b."stock_kind",
-            b."stock_lo",
-            b."stock_hi",
-            b."all_cash",
-            b."all_cash_persistent",
-            b."T1_T2" AS "formality_reading",
-            b."formal_upgrade__T1_T2" AS "formal_upgrade_reading",
-            b."price_obs_terms__T1_T2",
-            b."price_obs_new__T1_T2",
-            b."T0",
-            b."T1",
-            b."T1u",
-            b."T2",
-            b."T1_T2",
-            b."T3",
-            b."financing_persistent",
-            b."conditions_fin_persist",
-            b."T1_fin_persist",
-            b."conditions",
-            b."h1_financing",
-            b."h2_diligence_2wk",
-            b."h3_walkaway",
-            b."due_diligence",
-            b."financing",
-            b."regulatory",
-            b."antitrust",
-            b."exclusivity",
-            b."round_finality",
-            b."returns_to_older_price",
-            b."same_offer_as",
-            b."same_offer_of",
-            b."live_lo",
-            b."live_hi",
-            b."live_point",
-            dp."initiation",
-            dp."auction_status",
-            dp."auction_met",
-            dp."estimation_sample"
-        FROM "bids" b
-        LEFT JOIN "deal_processes" dp
-          ON dp."deal" = b."deal" AND dp."process_id" = b."process_id"
-        WHERE b."price_obs_terms__T1_T2" = 1;
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE VIEW "v_bidder_exits_c1" AS
-        SELECT
-            p."deal",
-            p."process_id",
-            p."process",
-            p."round_id",
-            p."round",
-            p."event_id",
-            p."row",
-            p."when",
-            p."sort_date",
-            p."date_from",
-            p."date_to",
-            p."party_id",
-            p."who",
-            p."unit",
-            p."type",
-            p."event_type",
-            p."event",
-            p."change",
-            p."inferred",
-            p."exit_inferred",
-            p."exit_actor",
-            p."exit_source",
-            p."inferred_basis",
-            p."exit_reason",
-            p."exit__inferred_as_dropout" AS "exit_coding",
-            p."exit__inferred_as_dropout",
-            p."exit__inferred_as_censoring",
-            p."count_kind",
-            p."count_lo",
-            p."count_hi",
-            p."count_point",
-            p."delta_lo",
-            p."delta_hi",
-            p."delta_point",
-            p."live_lo",
-            p."live_hi",
-            p."live_point",
-            p."flag",
-            p."note"
-        FROM "participation" p
-        WHERE p."exit_actor" = 'bidder';
-        """
-    )
-
-    conn.execute(
-        """
-        CREATE VIEW "v_bidder_exits_c2" AS
-        SELECT
-            p."deal",
-            p."process_id",
-            p."process",
-            p."round_id",
-            p."round",
-            p."event_id",
-            p."row",
-            p."when",
-            p."sort_date",
-            p."date_from",
-            p."date_to",
-            p."party_id",
-            p."who",
-            p."unit",
-            p."type",
-            p."event_type",
-            p."event",
-            p."change",
-            p."inferred",
-            p."exit_inferred",
-            p."exit_actor",
-            p."exit_source",
-            p."inferred_basis",
-            p."exit_reason",
-            p."exit__inferred_as_censoring" AS "exit_coding",
-            p."exit__inferred_as_censoring",
-            p."exit__inferred_as_dropout",
-            p."count_kind",
-            p."count_lo",
-            p."count_hi",
-            p."count_point",
-            p."delta_lo",
-            p."delta_hi",
-            p."delta_point",
-            p."live_lo",
-            p."live_hi",
-            p."live_point",
-            p."flag",
-            p."note"
-        FROM "participation" p
-        WHERE p."exit_actor" = 'bidder';
-        """
-    )
+    # Both bid readings and both exit treatments use the same local auction screen.
+    process_fields = "dp.initiation, dp.auction_status, dp.auction_met, dp.estimation_sample, dp.process_outcome"
+    for reading in ("T1", "T1_T2"):
+        conn.execute(f"""
+            CREATE VIEW v_estimation_bids_{reading.lower()} AS
+            SELECT b.*, b.{reading} AS formality_reading,
+                   b.formal_upgrade__{reading} AS formal_upgrade_reading,
+                   {process_fields}, e.from_cohorts, e.named_ids, e.also_pages
+            FROM bids b JOIN deal_processes dp USING (deal, process_id)
+            JOIN events e ON e.deal = b.deal AND e.event_id = b.event_id
+            WHERE dp.estimation_sample = 1 AND b.price_obs_terms__{reading} = 1
+        """)
+    for name, treatment in (("c1", "dropout"), ("c2", "censoring")):
+        conn.execute(f"""
+            CREATE VIEW v_bidder_exits_{name} AS
+            SELECT p.*, p.exit__inferred_as_{treatment} AS exit_coding,
+                   {process_fields}, e.from_cohorts, e.named_ids, e.quote, e.page, e.also_pages
+            FROM participation p JOIN deal_processes dp USING (deal, process_id)
+            JOIN events e ON e.deal = p.deal AND e.event_id = p.event_id
+            WHERE dp.estimation_sample = 1 AND p.exit_actor = 'bidder'
+        """)
 
 
 def _insert_table_rows(
@@ -674,6 +430,7 @@ def _code_identity() -> dict[str, Any]:
     return {
         "git_commit": commit,
         "spec_sha256": _sha256_file(Path(spec.__file__).resolve()),
+        "deadlines_sha256": _sha256_file(ledger_dir / "deadlines.py"),
         "normalize_sha256": _sha256_file(ledger_dir / "normalize.py"),
         "validate_sha256": _sha256_file(Path(validate.__file__).resolve()),
         "participation_sha256": _sha256_file(Path(participation.__file__).resolve()),
@@ -684,85 +441,188 @@ def _code_identity() -> dict[str, Any]:
     }
 
 
-def _filing_from_cell_record(rec: Mapping[str, Any]) -> tuple[str, str]:
-    """Extract ``(filing_path, filing_sha256)`` from a sweep cell or receipt record."""
-    f_path_str = ""
-    f_sha = str(rec.get("filing_sha256") or "").strip()
-    if rec.get("filing_path"):
-        f_path_str = str(rec["filing_path"])
-    elif rec.get("filing_dir") and rec.get("filing"):
-        f_path_str = str(Path(str(rec["filing_dir"])) / str(rec["filing"]))
-    elif rec.get("filing"):
-        f_path_str = str(rec["filing"])
-    if f_path_str and not f_sha:
-        fp = Path(f_path_str)
-        if fp.is_file():
-            f_sha = _sha256_file(fp)
-    return f_path_str, f_sha
+def receipt_issues(
+    receipt: Mapping[str, Any], cell: Mapping[str, Any], json_sha256: str | None,
+    *, folder: Path | None = None,
+) -> list[str]:
+    """One decision for the sweep summary and the research store."""
+    issues: list[str] = []
+    if receipt.get("cell") != cell:
+        issues.append("receipt.cell")
+    if receipt.get("state") != "completed" or receipt.get("failure_reason"):
+        issues.append("receipt.incomplete")
+    for key in ("mismatches", "network_commands", "web_or_delegation"):
+        if receipt.get(key) != []:
+            issues.append(f"receipt.{key}")
+    if not json_sha256 or receipt.get("json_sha256") != json_sha256:
+        issues.append("receipt.json_sha256")
+    if receipt.get("ledger_schema") != spec.SCHEMA_VERSION:
+        issues.append("receipt.ledger_schema")
+    for key, expected in (
+        ("schema_version", spec.SCHEMA_VERSION), ("schema_sha256", spec.schema_sha256()),
+        ("instruction_version", spec.INSTRUCTION_VERSION), ("instruction_sha256", cell.get("instruction_sha256")),
+        ("filing_sha256", cell.get("filing_sha256")),
+    ):
+        if not expected or cell.get(key) != expected or receipt.get(key) != expected:
+            issues.append(f"receipt.{key}")
+    check = receipt.get("check_summary")
+    if (receipt.get("checker_version") != validate.CHECKER_VERSION or not isinstance(check, dict)
+            or check.get("ok") is not True or check.get("errors") != 0 or check.get("mechanical_errors") != 0):
+        issues.append("receipt.validation")
+    quotes = receipt.get("quote_stats")
+    if (not isinstance(quotes, dict) or quotes.get("checked") is not True or not quotes.get("total_events")
+            or quotes.get("matched") != quotes.get("total_events") or quotes.get("unmatched") != 0):
+        issues.append("receipt.quotes")
+    repair = receipt.get("repair")
+    if (not isinstance(repair, dict) or repair.get("fallback_to_pass1") is not False
+            or type(repair.get("attempted")) is not bool
+            or repair.get("attempted") is not repair.get("repaired")
+            or repair.get("final_mechanical_errors") != 0
+            or repair.get("repair_failure_reason")
+            or (not repair["attempted"] and (repair.get("repair_depth") != 0 or repair.get("repair_state") is not None))
+            or (repair.get("attempted") and (repair.get("repair_state") != "completed"
+                or not repair.get("pre_repair_sha256") or repair.get("repair_depth") != 1))):
+        issues.append("receipt.repair")
+    if folder is not None and not issues:
+        try:
+            passes = [(folder, "repair" if repair["attempted"] else "extract", json_sha256)]
+            if repair["attempted"]:
+                backup = folder / f"{cell['deal']}.pre_repair.json"
+                if backup.is_symlink() or not backup.is_file() or _sha256_file(backup) != repair["pre_repair_sha256"]:
+                    issues.append("receipt.repair_source")
+                passes.append((folder / "pass1", "extract", repair["pre_repair_sha256"]))
+            for directory, mode, digest in passes:
+                status = _read_object(directory / "status.json")
+                metadata = _read_object(directory / "metadata.json")
+                output = _read_object(directory / "validation.json")
+                if (status.get("state") != "completed" or status.get("failure_reason")
+                        or status.get("exit_code") != 0 or status.get("json_valid") is not True):
+                    issues.append(f"{mode}.incomplete")
+                if (metadata.get("mode") != mode or metadata.get("filing_name") != cell.get("filing")
+                        or any(metadata.get(key) != cell.get(key) for key in (
+                            "deal", "provider", "model", "effort", "service_tier", "filing_sha256",
+                            "schema_version", "schema_sha256", "instruction_version", "instruction_sha256",
+                        ))):
+                    issues.append(f"{mode}.assignment")
+                if output.get("sha256") != digest:
+                    issues.append(f"{mode}.output")
+                if mode == "repair" and metadata.get("repaired_from_sha256") != repair["pre_repair_sha256"]:
+                    issues.append("repair.input")
+        except (OSError, StoreError):
+            issues.append("receipt.missing_evidence")
+    return issues
 
 
-def _resolve_filing_provenance(
-    slug: str,
-    jpath: Path,
-    *,
-    filing_map: Mapping[str, Path | str] | None = None,
-    plan_index: Mapping[str, tuple[str, str]] | None = None,
-    filings_roots: Iterable[Path] = (),
-) -> tuple[str, str]:
-    """Resolve ``(filing_path, filing_sha256)`` from explicit map, receipt, plan, or filing roots."""
-    if filing_map and slug in filing_map:
-        fp = Path(filing_map[slug])
-        f_sha = _sha256_file(fp) if fp.is_file() else ""
-        return str(fp), f_sha
-
-    for rec_path in (jpath.parent / "receipt.json", jpath.parent.parent / "receipt.json"):
-        if rec_path.is_file():
-            try:
-                rec_doc = json.loads(rec_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                rec_doc = None
-            if isinstance(rec_doc, dict):
-                cell = rec_doc.get("cell") if isinstance(rec_doc.get("cell"), dict) else rec_doc
-                fp_str, f_sha = _filing_from_cell_record(cell)
-                if not fp_str and not f_sha:
-                    fp_str, f_sha = _filing_from_cell_record(rec_doc)
-                if fp_str or f_sha:
-                    return fp_str, f_sha
-
-    if plan_index and slug in plan_index:
-        return plan_index[slug]
-
-    for root in filings_roots:
-        for pat in (f"{slug}/*.htm", f"{slug}/*.html", f"{slug}_*.htm", f"{slug}_*.html", f"{slug}.htm", f"{slug}.html"):
-            matches = sorted(p for p in root.glob(pat) if p.is_file())
-            if matches:
-                return str(matches[0].resolve()), _sha256_file(matches[0])
-
-    return "", ""
-
-
-def _load_plan_filing_index(plan_path: Path | str | None) -> dict[str, tuple[str, str]]:
-    if plan_path is None:
-        return {}
-    p = Path(plan_path)
-    if not p.is_file():
-        raise StoreError(f"Plan file does not exist: {p}")
+def _read_object(path: Path) -> dict[str, Any]:
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
+        result = json.loads(path.read_bytes())
     except (OSError, ValueError) as exc:
-        raise StoreError(f"Failed to read plan file {p}: {exc}") from exc
-    out: dict[str, tuple[str, str]] = {}
-    if isinstance(doc, dict):
-        for cell in doc.get("cells") or ():
-            if not isinstance(cell, dict):
-                continue
-            slug = str(cell.get("deal") or "").strip()
-            if not slug or slug in out:
-                continue
-            fp_str, f_sha = _filing_from_cell_record(cell)
-            if fp_str or f_sha:
-                out[slug] = (fp_str, f_sha)
-    return out
+        raise StoreError(f"Cannot read {path}: {exc}") from exc
+    if not isinstance(result, dict):
+        raise StoreError(f"Expected an object in {path}")
+    return result
+
+
+def planned_cells(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Check the same assignments at dispatch and ingestion, even if a packet moved."""
+    records = plan.get("cells")
+    if (plan.get("plan_version") != PLAN_VERSION or not isinstance(records, list) or not records
+            or plan.get("schema_version") != spec.SCHEMA_VERSION
+            or plan.get("schema_sha256") != spec.schema_sha256()
+            or plan.get("instruction_version") != spec.INSTRUCTION_VERSION):
+        raise StoreError("The plan does not match the current ledger and guide. Prepare a new plan.")
+    try:
+        arms = {arm["arm_id"]: arm for arm in plan["arms"]}
+        requests = {(deal, arm, n) for deal in plan["deals"] for arm in arms
+                    for n in range(1, plan["replicates"] + 1)}
+    except (KeyError, TypeError) as exc:
+        raise StoreError("Invalid arms, deals or replicates in the plan.") from exc
+    if not requests or len(arms) != len(plan["arms"]):
+        raise StoreError("Empty or duplicate sweep requests.")
+    cells = {}
+    for cell in records:
+        if not isinstance(cell, dict) or not cell.get("id") or cell["id"] in cells or not cell.get("deal"):
+            raise StoreError("The plan has an invalid or duplicate cell.")
+        key = (cell["deal"], cell.get("arm_id"), cell.get("replicate"))
+        if key not in requests:
+            raise StoreError(f"Unexpected or duplicate planned job {cell['id']}.")
+        requests.remove(key)
+        guide = (plan.get("instructions") or {}).get(cell.get("arm_id"))
+        if (not isinstance(guide, dict) or not cell.get("filing") or not cell.get("filing_sha256")
+                or any(cell.get(k) != v for k, v in arms[cell["arm_id"]].items())
+                or cell.get("output_format") != "json" or not cell.get("needs_schema_file")
+                or not cell.get("instruction_sha256")
+                or any(guide.get(k) != cell.get(f"instruction_{k}") for k in ("sha256", "path", "name"))
+                or any(plan.get(k) != cell.get(k) for k in (
+                    "schema_path", "schema_sha256", "schema_version", "instruction_version",
+                ))):
+            raise StoreError("The assignment differs from the plan.")
+        cells[cell["id"]] = cell
+    if requests:
+        raise StoreError(f"The plan omits {len(requests)} requested jobs.")
+    return cells
+
+
+def _assigned_filing(
+    slug: str, jpath: Path, digest: str, *,
+    filing_map: Mapping[str, Path | str] | None,
+    roots: list[Path], plan: dict[str, dict[str, Any]] | None,
+    plan_cache: dict[Path, dict[str, dict[str, Any]]],
+) -> tuple[Path, str, str, str]:
+    """A standalone ledger needs fresh filing checks. A job must also prove success."""
+    if not spec.SLUG_RE.fullmatch(slug) or jpath.stem != slug:
+        raise StoreError("Use the assigned <deal>.json filename and matching deal slug.")
+    folder = jpath.parent.parent if jpath.parent.name == "extraction" else jpath.parent
+    receipt_path = folder / "receipt.json"
+    cell: dict[str, Any] = {}
+    is_job = folder.parent.name == "runs" or any(
+        (folder / name).exists() for name in ("metadata.json", "launch.json", "status.json", "receipt.json")
+    )
+    if is_job or plan is not None:
+        receipt = _read_object(receipt_path)
+        if plan is None:
+            nearby = folder.parent.parent / "plan.json"
+            if nearby not in plan_cache:
+                plan_cache[nearby] = planned_cells(_read_object(nearby))
+            plan = plan_cache[nearby]
+        cell = plan.get(folder.name, {})
+        if not cell or cell.get("deal") != slug:
+            raise StoreError("No matching assignment in the plan.")
+        issues = receipt_issues(receipt, cell, digest, folder=folder)
+        if issues:
+            raise StoreError(", ".join(issues))
+    if filing_map and slug in filing_map:
+        filing = Path(filing_map[slug])
+    else:
+        candidates = []
+        if cell:
+            candidates.append(Path(cell.get("filing_dir") or REPO_ROOT / "raw_filing") / cell["filing"])
+        for root in roots:
+            for directory in (root, root / slug):
+                for path in directory.glob(f"{slug}*.htm*"):
+                    if path.stem == slug or path.stem.startswith(slug + "_"):
+                        candidates.append(path)
+        matches = {fp.resolve() for fp in candidates if fp.is_file() and (
+            not cell or fp.name == cell["filing"] and _sha256_file(fp) == cell["filing_sha256"]
+        )}
+        if len(matches) > 1 and len({_sha256_file(fp) for fp in matches}) == 1:
+            matches = {min(matches)}
+        if len(matches) != 1:
+            raise StoreError(f"Expected one assigned SEC filing for {slug}, found {len(matches)}.")
+        filing = matches.pop()
+    sha = _sha256_file(filing)
+    if cell and sha != cell["filing_sha256"]:
+        raise StoreError("The assigned filing differs from the plan.")
+    # The SEC cache can be flat or have one subdirectory per deal.
+    manifest = filing.parent / "MANIFEST.csv"
+    if filing.parent.name == slug and not manifest.is_file():
+        manifest = filing.parent.parent / "MANIFEST.csv"
+    if manifest.is_file():
+        with manifest.open(encoding="utf-8-sig", newline="") as handle:
+            rows = [r for r in csv.DictReader(handle) if r.get("file") == filing.name]
+        if len(rows) != 1 or rows[0].get("deal") != slug or rows[0].get("sha256") != sha:
+            raise StoreError("The assigned filing differs from the SEC filing manifest.")
+    return filing.resolve(), sha, cell.get("id", ""), cell.get("instruction_sha256", "")
 
 
 def build_store(
@@ -774,7 +634,7 @@ def build_store(
     plan_path: Path | str | None = None,
     filings_roots: Iterable[Path | str] = (),
 ) -> dict[str, Any]:
-    """Compile 1..N ``ledger-json-v1`` deal files into ``deals.sqlite`` and flat CSVs.
+    """Compile 1..N ``ledger-json-v2`` deal files into ``deals.sqlite`` and flat CSVs.
 
     Every input is validated via ``validate.validate_ledger`` before derivation.
     Schema-invalid deals, derivation failures, and any deal carrying one or more
@@ -789,92 +649,68 @@ def build_store(
     )
 
     json_paths = resolve_deal_json_inputs(inputs)
-    plan_index = _load_plan_filing_index(plan_path)
-    resolved_filing_roots = [Path(r) for r in filings_roots if Path(r).is_dir()]
-
-    # Validate, derive, and partition deals into accepted vs blocked (unique slugs enforced).
+    plan = planned_cells(_read_object(Path(plan_path))) if plan_path else None
+    plan_cache: dict[Path, dict[str, dict[str, Any]]] = {}
+    roots = [Path(root) for root in filings_roots] or [REPO_ROOT / "raw_filing"]
+    seen: dict[str, Path] = {}
     derived_by_slug: dict[str, tuple[DerivedDeal, Path, str]] = {}
+    provenance: dict[str, dict[str, str]] = {}
     blocked_by_slug: dict[str, dict[str, Any]] = {}
-    seen_slug_paths: dict[str, Path] = {}
-
-    def _register_slug(slug_val: str, jpath_val: Path) -> None:
-        if slug_val in seen_slug_paths:
-            raise StoreError(
-                f"Duplicate deal slug {slug_val!r} across inputs: {seen_slug_paths[slug_val]} and {jpath_val}"
-            )
-        seen_slug_paths[slug_val] = jpath_val
 
     for jpath in json_paths:
-        src_sha = _sha256_file(jpath)
+        slug = jpath.stem
+        if slug in seen:
+            raise StoreError(f"Duplicate deal {slug!r}: {seen[slug]} and {jpath}")
+        seen[slug] = jpath
+        raw = jpath.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        reason = "validation_error"
+        flags: list[dict[str, Any]] = []
         try:
-            doc = json.loads(jpath.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            slug = jpath.stem
-            _register_slug(slug, jpath)
-            blocked_by_slug[slug] = {
-                "slug": slug,
-                "deal": slug,
-                "path": str(jpath),
-                "sha256": src_sha,
-                "reason": "validation_error",
-                "codes": ["json.parse_error"],
-                "flags": [{"code": "json.parse_error", "message": f"{type(exc).__name__}: {exc}"}],
-            }
-            continue
-
-        raw_slug = ""
-        if isinstance(doc, dict) and isinstance(doc.get("deal"), dict):
-            s_val = doc["deal"].get("slug")
-            if isinstance(s_val, str) and s_val.strip():
-                raw_slug = s_val.strip()
-        slug = raw_slug or jpath.stem
-        _register_slug(slug, jpath)
-
-        rep = validate.validate_ledger(doc, input_path=str(jpath))
-        if not rep.ok:
-            err_flags = [issue.to_dict() for issue in rep.mechanical_errors]
-            blocked_by_slug[slug] = {
-                "slug": slug,
-                "deal": slug,
-                "path": str(jpath),
-                "sha256": src_sha,
-                "reason": "validation_error",
-                "codes": sorted({issue.code for issue in rep.mechanical_errors}),
-                "flags": err_flags,
-            }
-            continue
-
-        try:
-            derived = derive.derive_deal(doc, slug=slug, source_path=str(jpath))
+            doc = json.loads(raw)
+            if not isinstance(doc, dict) or doc.get("schema_version") != spec.SCHEMA_VERSION:
+                raise ValueError(f"Expected {spec.SCHEMA_VERSION}. Review historical ledgers separately.")
+            if isinstance(doc.get("deal"), dict) and doc["deal"].get("slug", slug) != slug:
+                raise ValueError("The ledger slug differs from the assigned filename.")
+            filing, filing_sha, cell_id, guide_sha = _assigned_filing(
+                slug, jpath, digest, filing_map=filing_map, roots=roots, plan=plan, plan_cache=plan_cache,
+            )
+            report = validate.validate_ledger(doc, filing_path=filing, input_path=jpath)
+            if not report.ok:
+                flags = [issue.to_dict() for issue in report.mechanical_errors]
+            elif not report.quote_stats.checked or not report.quote_stats.total_events or report.quote_stats.unmatched:
+                flags = [{"code": "filing.unverified", "message": "The filing did not verify every event quote."}]
+            else:
+                result = derive.derive_deal(doc, slug=slug, source_path=str(jpath))
+                if result.blockers:
+                    reason, flags = "hard_block", result.blockers
+                else:
+                    derived_by_slug[slug] = (result, jpath, digest)
+                    provenance[slug] = {
+                        "filing_path": str(filing), "filing_sha256": filing_sha,
+                        "cell_id": cell_id, "instruction_sha256": guide_sha,
+                        "schema_version": result.schema_version, "schema_sha256": spec.schema_sha256(),
+                    }
+                    continue
+        except (OSError, StoreError) as exc:
+            reason = "unverified_source"
+            flags = [{"code": "source.unverified", "message": str(exc)}]
         except derive.DeriveError as exc:
-            blocked_by_slug[slug] = {
-                "slug": slug,
-                "deal": slug,
-                "path": str(jpath),
-                "sha256": src_sha,
-                "reason": "derive_error",
-                "codes": ["derive.error"],
-                "flags": [{"code": "derive.error", "message": str(exc)}],
+            reason = "derive_error"
+            flags = [{"code": "derive.error", "message": str(exc)}]
+        except ValueError as exc:
+            flags = [{"code": "json.invalid", "message": str(exc)}]
+        blocked_by_slug[slug] = {
+            "slug": slug, "deal": slug, "path": str(jpath), "sha256": digest,
+            "reason": reason, "codes": sorted({flag["code"] for flag in flags}), "flags": flags,
+        }
+
+    if plan is not None:
+        for missing in {cell["deal"] for cell in plan.values()} - seen.keys():
+            blocked_by_slug[missing] = {
+                "slug": missing, "deal": missing, "reason": "missing_planned_deal",
+                "codes": ["plan.missing"], "flags": [{"code": "plan.missing", "message": "No ledger supplied for this planned deal."}],
             }
-            continue
-
-        block_flags = [
-            f for f in derived.audit_flags if str(f.get("code") or "").startswith("block.")
-        ]
-        if block_flags:
-            blocked_by_slug[derived.slug] = {
-                "slug": derived.slug,
-                "deal": derived.slug,
-                "path": str(jpath),
-                "sha256": src_sha,
-                "reason": "hard_block",
-                "codes": sorted({str(f["code"]) for f in block_flags}),
-                "flags": block_flags,
-            }
-            continue
-
-        derived_by_slug[derived.slug] = (derived, jpath, src_sha)
-
     ordered_slugs = sorted(derived_by_slug)
     blocked_deals = [blocked_by_slug[s] for s in sorted(blocked_by_slug)]
     generated_at = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
@@ -893,22 +729,12 @@ def build_store(
         for pr_row in d_obj.processes:
             deal_csv_rows.append({**d_obj.deal, **pr_row})
 
-        f_path_str, f_sha = _resolve_filing_provenance(
-            slug,
-            jpath,
-            filing_map=filing_map,
-            plan_index=plan_index,
-            filings_roots=resolved_filing_roots,
-        )
-
         auto_exits = int(d_obj.deal.get("auto_exit_count") or 0)
         ingest_rec = {
             "deal": slug,
             "source_path": str(jpath),
             "source_sha256": src_sha,
-            "filing_path": f_path_str,
-            "filing_sha256": f_sha,
-            "schema_version": d_obj.schema_version,
+            **provenance[slug],
             "derive_version": derive.DERIVE_VERSION,
             "ingested_at": generated_at,
             "process_count": len(d_obj.processes),
@@ -929,9 +755,7 @@ def build_store(
             "deal": slug,
             "path": str(jpath),
             "sha256": src_sha,
-            "filing_path": f_path_str,
-            "filing_sha256": f_sha,
-            "schema_version": d_obj.schema_version,
+            **provenance[slug],
             "row_counts": {
                 "processes": len(d_obj.processes),
                 "parties": len(d_obj.parties),
@@ -949,22 +773,6 @@ def build_store(
 
     out_root.mkdir(parents=True, exist_ok=True)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    if db_path.exists():
-        db_path.unlink()
-
-    conn = sqlite3.connect(db_path)
-    try:
-        with conn:
-            _create_sqlite_schema(conn)
-            _insert_table_rows(conn, "deals", derive.DEAL_COLUMNS, stacked["deals"])
-            for t_name, cols in derive.TABLE_SCHEMAS.items():
-                if t_name == "deals":
-                    continue
-                _insert_table_rows(conn, t_name, cols, stacked[t_name])
-            _insert_table_rows(conn, "ingest_manifest", INGEST_MANIFEST_COLUMNS, ingest_rows)
-    finally:
-        conn.close()
-
     # Write canonical flat CSV exports (strict LF newlines)
     csv_source_map: dict[str, list[dict[str, Any]]] = {
         "deal.csv": deal_csv_rows,
@@ -978,49 +786,70 @@ def build_store(
         "questions.csv": stacked["questions"],
         "audit_flags.csv": stacked["audit_flags"],
     }
-    outputs_counts: dict[str, int] = {}
-    output_hashes: dict[str, str] = {}
-    for csv_name, cols in CSV_EXPORTS:
-        csv_path = out_root / csv_name
-        rows_for_csv = csv_source_map[csv_name]
-        _write_csv_lf(csv_path, cols, rows_for_csv)
-        outputs_counts[csv_name] = len(rows_for_csv)
-        output_hashes[csv_name] = _sha256_file(csv_path)
+    if db_path in json_paths or db_path in {out_root / name for name in [*csv_source_map, "manifest.json"]}:
+        raise StoreError("The SQLite path must be separate from the inputs and other outputs.")
+    with (tempfile.TemporaryDirectory(dir=db_path.parent) as db_stage,
+          tempfile.TemporaryDirectory(dir=out_root) as csv_stage):
+        staged_db, staged = Path(db_stage) / "deals.sqlite", Path(csv_stage)
+        conn = sqlite3.connect(staged_db)
+        try:
+            with conn:
+                _create_sqlite_schema(conn)
+                for t_name, cols in derive.TABLE_SCHEMAS.items():
+                    _insert_table_rows(conn, t_name, cols, stacked[t_name])
+                _insert_table_rows(conn, "ingest_manifest", INGEST_MANIFEST_COLUMNS, ingest_rows)
+        finally:
+            conn.close()
 
-    sqlite_sha = _sha256_file(db_path)
+        outputs_counts: dict[str, int] = {}
+        output_hashes: dict[str, str] = {}
+        for csv_name, cols in CSV_EXPORTS:
+            csv_path = staged / csv_name
+            rows_for_csv = csv_source_map[csv_name]
+            _write_csv_lf(csv_path, cols, rows_for_csv)
+            outputs_counts[csv_name] = len(rows_for_csv)
+            output_hashes[csv_name] = _sha256_file(csv_path)
 
-    manifest: dict[str, Any] = {
-        "tool": "ledger/store.py",
-        "tool_version": derive.TOOL_VERSION,
-        "store_version": STORE_VERSION,
-        "schema_version": spec.SCHEMA_VERSION,
-        "ledger_schema": spec.SCHEMA_VERSION,
-        "derive_version": derive.DERIVE_VERSION,
-        "code": _code_identity(),
-        "generated_at": generated_at,
-        **({"deal": ordered_slugs[0]} if len(ordered_slugs) == 1 else {}),
-        "deals": ordered_slugs,
-        "deal_count": len(ordered_slugs),
-        "blocked_deals": blocked_deals,
-        "blocked_deal_count": len(blocked_deals),
-        "sqlite_path": str(db_path),
-        "sqlite_sha256": sqlite_sha,
-        "views": list(ESTIMATION_VIEWS),
-        "readings": dict(derive.READINGS_MANIFEST),
-        "switches": derive.SWITCHES,
-        "inputs": manifest_inputs,
-        "sqlite_tables": {
-            **{t_name: len(stacked[t_name]) for t_name in derive.TABLE_SCHEMAS},
-            "ingest_manifest": len(ingest_rows),
-        },
-        "outputs": outputs_counts,
-        "output_sha256": output_hashes,
-    }
+        sqlite_sha = _sha256_file(staged_db)
 
-    manifest_path = out_root / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False, default=derive.cell) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+        manifest: dict[str, Any] = {
+            "tool": "ledger/store.py",
+            "tool_version": derive.TOOL_VERSION,
+            "store_version": STORE_VERSION,
+            "status": "partial" if blocked_deals else "complete",
+            "schema_sha256": spec.schema_sha256(),
+            "schema_version": spec.SCHEMA_VERSION,
+            "ledger_schema": spec.SCHEMA_VERSION,
+            "derive_version": derive.DERIVE_VERSION,
+            "code": _code_identity(),
+            "generated_at": generated_at,
+            **({"deal": ordered_slugs[0]} if len(ordered_slugs) == 1 else {}),
+            "deals": ordered_slugs,
+            "deal_count": len(ordered_slugs),
+            "blocked_deals": blocked_deals,
+            "blocked_deal_count": len(blocked_deals),
+            "sqlite_path": str(db_path),
+            "sqlite_sha256": sqlite_sha,
+            "views": list(ESTIMATION_VIEWS),
+            "readings": dict(derive.READINGS_MANIFEST),
+            "switches": derive.SWITCHES,
+            "inputs": manifest_inputs,
+            "sqlite_tables": {
+                **{t_name: len(stacked[t_name]) for t_name in derive.TABLE_SCHEMAS},
+                "ingest_manifest": len(ingest_rows),
+            },
+            "outputs": outputs_counts,
+            "output_sha256": output_hashes,
+        }
+
+        manifest_path = staged / "manifest.json"
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False, default=derive.cell) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        staged_db.replace(db_path)
+        for name, _ in CSV_EXPORTS:
+            (staged / name).replace(out_root / name)
+        manifest_path.replace(out_root / "manifest.json")
     return manifest

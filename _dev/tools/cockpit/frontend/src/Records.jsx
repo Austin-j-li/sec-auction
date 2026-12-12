@@ -12,7 +12,6 @@ const ISSUE_CAP = 6;
 const EXIT_TYPES = new Set(['dropped_by_target', 'withdrew', 'did_not_submit', 'not_selected_at_signing']);
 const WHOLE_BID_TYPES = new Set(['bid']);
 const BID_TYPES = new Set(['bid', 'other_scope_bid']);
-const INFERRED_TYPES = new Set(['dropped_by_target', 'withdrew', 'did_not_submit', 'not_selected_at_signing', 'round_opened', 'process_restarted']);
 
 export function compact(value, length = 118) {
   const s = text(value);
@@ -105,7 +104,7 @@ function eventFieldGroups(et, role, choices) {
   const aggCohortLinkTypes = new Set(choices?.aggregate_cohort_link_event_types || []);
   const cohortFromAllowed = aggCohortLinkTypes.has(et) || EXIT_TYPES.has(et) || et === 'bidding_group_changed';
   return [
-    [INFERRED_TYPES.has(et), ['inferred']],
+    [choices?.inferred_event_types?.includes(et), ['inferred']],
     [et === 'nda_signed', ['reused_nda']],
     [et === 'withdrew', ['scope_pivot_partial']],
     [et === 'merger_agreement_signed', ['partial_signing']],
@@ -113,9 +112,12 @@ function eventFieldGroups(et, role, choices) {
     [(role === 'bidder' && cohortLinkTypes.has(et)) || (role === 'cohort' && cohortFromAllowed), ['from_cohorts']],
     [role === 'bidder' && outsideCohortTypes.has(et), ['outside_cohorts']],
     [et === 'round_opened', ['round_num', 'opening_trigger', 'finality', 'invited_ids', 'excluded_ids']],
-    [et === 'deadline_set' || et === 'deadline_revised', ['due_date', 'due_date_text', 'prior_due_date']],
+    [et === 'deadline_set' || et === 'deadline_revised', ['due_date', 'due_date_text', 'recipient_party_ids']],
+    [et === 'deadline_revised', ['prior_due_date']],
+    [['deadline_revised', 'deadline', 'bid'].includes(et), ['request_id']],
     [et === 'deadline', ['deadline_outcome', 'last_late_bid_date']],
-    [EXIT_TYPES.has(et), ['exit_reason', 'inferred_basis']],
+    [EXIT_TYPES.has(et), ['exit_reason']],
+    [Object.values(choices?.basis_event_type || {}).includes(et), ['inferred_basis']],
     [BID_TYPES.has(et), ['alternative_to', 'stock', 'cvr', 'has_agreement_markup', 'uninvited', 'markup_withdrawn', 'conditions']],
     [WHOLE_BID_TYPES.has(et), ['reaffirms_prior', 'same_offer_as']],
     [et === 'other_scope_bid', ['other_scope']],
@@ -244,30 +246,39 @@ function SourceSummary({ ev, quote, onShowFiling }) {
 }
 
 // Compact read-only derived readout bar shown inside the event editor, recomputed on save.
-function DerivedStrip({ derivedEvent, derivedBid }) {
+function DerivedStrip({ derivedEvent, derivedBid, readings, onJumpEvent }) {
   if (!derivedEvent && !derivedBid) return null;
   const cells = [];
-  if (derivedBid) {
-    const readings = ['T0', 'T1', 'T1u', 'T2', 'T1_T2', 'T3']
-      .map(r => `${r}:${derivedBid[r] || '—'}`)
-      .join(' · ');
-    cells.push({ label: 'Formality', value: readings });
-    const triggers = [derivedBid.h1_financing && 'H1', derivedBid.h2_diligence_2wk && 'H2', derivedBid.h3_walkaway && 'H3'].filter(Boolean);
-    cells.push({ label: 'Conditions', value: `${derivedBid.conditions || '—'}${triggers.length ? ` (${triggers.join(',')})` : ''}` });
-    const obsParts = [
-      derivedBid.price_obs_terms__T1 != null && `terms:${derivedBid.price_obs_terms__T1}`,
-      derivedBid.price_obs_new__T1 != null && `new:${derivedBid.price_obs_new__T1}`,
-      derivedBid.formal_upgrade__T1 ? 'upgrade' : '',
-    ].filter(Boolean);
-    if (obsParts.length) cells.push({ label: 'Price obs (T1)', value: obsParts.join(' · ') });
-  } else if (derivedEvent?.formality || derivedEvent?.conditions) {
-    if (derivedEvent.formality) cells.push({ label: 'Formality (T0)', value: derivedEvent.formality });
-    if (derivedEvent.conditions) cells.push({ label: 'Conditions', value: derivedEvent.conditions });
+  const bid = derivedBid || (derivedEvent?.formality ? derivedEvent : null);
+  if (bid) {
+    const cues = [bid.basis_documents && 'Documents', bid.basis_final_round && 'Final round',
+      bid.basis_definitive_neg && 'Definitive negotiation'].filter(Boolean);
+    const other = (readings || []).filter(r => bid[r] && !['T0', 'T1', 'T1_T2'].includes(r) && bid[r] !== bid.T1);
+    cells.push({ label: 'Formality', value: ['T0', 'T1', 'T1_T2'].filter(r => bid[r]).map(r => r + ' ' + bid[r]).join(' · ') });
+    if (cues.length) cells.push({ label: 'Basis for T0', value: cues.join(' · ') });
+    if (other.length) cells.push({ label: 'Other results', value: other.map(r => r + ' ' + bid[r]).join(' · ') });
+    cells.push({ label: 'Conditions', value: [bid.conditions, bid.conditions_basis].filter(Boolean).join(' · ') });
+    if (bid.heavy_triggers) cells.push({ label: 'Downgrade triggers', value: bid.heavy_triggers });
+    if (bid.formal_upgrade_readings) cells.push({ label: 'Formal upgrade', value: bid.formal_upgrade_readings });
+    if (bid.same_offer_as || bid.price_low != null || bid.price_high != null) {
+      const mix = bid.stock_pct === 0 ? 'Cash' : typeof bid.stock_pct === 'number' ? bid.stock_pct + '% stock' : bid.stock_pct;
+      cells.push({ label: bid.same_offer_as ? 'Standing offer' : 'Upfront', value: <>
+        {[formatRange(bid.price_low, bid.price_high), mix].filter(Boolean).join(' · ')}
+        {bid.same_offer_as && <> · <Button appearance="subtle" className="link-button mono" onClick={() => onJumpEvent(bid.same_offer_as)}>From {bid.same_offer_as}</Button></>}
+      </> });
+    }
+    if (bid.cvr_terms) cells.push({ label: 'Contingent payment', value: [bid.cvr_value, bid.cvr_terms].filter(v => v != null).join(' · ') });
+    if (bid.price_obs_terms__T1 != null) cells.push({ label: 'T1 price observation', value: bid.price_obs_terms__T1 ? 'Yes' : 'No' });
+    if (bid.response_timing) cells.push({ label: 'Bid timing', value: bid.response_timing });
+    if (bid.participation_status) cells.push({ label: 'Participation', value: bid.participation_status });
+  }
+  if (derivedEvent?.request_id && derivedEvent.request_id !== derivedEvent.event_id) {
+    cells.push({ label: 'Request', value: <Button appearance="subtle" className="link-button mono" onClick={() => onJumpEvent(derivedEvent.request_id)}>{derivedEvent.request_id}</Button> });
   }
   if (derivedEvent && (derivedEvent.live_lo != null || derivedEvent.live_hi != null)) {
     const live = formatRange(derivedEvent.live_lo, derivedEvent.live_hi);
     const pt = derivedEvent.live_point != null && String(derivedEvent.live_point) !== live ? ` (pt ${derivedEvent.live_point})` : '';
-    cells.push({ label: 'Live rivals', value: `${live}${pt}` });
+    cells.push({ label: 'Live bidders', value: `${live}${pt}` });
   }
   if (derivedEvent?.exit_actor || derivedEvent?.exit__inferred_as_dropout) {
     const exitParts = [
@@ -326,7 +337,7 @@ function EventSummary({ item, selected, partyMap, labels, derivedEvent, derivedB
       <span className="event-line">
         <span className="synthetic-badge mono">auto-exit</span>
         <span className="event-date mono">{d.when || d.sort_date || '—'}</span>
-        {live && <span className="live-chip mono" title="Derived live rivals">{live} live</span>}
+        {live && <span className="live-chip mono" title="Live bidders after this event">{live} live</span>}
       </span>
       <span className="event-text" title={[d.event, d.who, d.inferred_basis].filter(Boolean).join(' · ')}>
         <strong>{d.event || d.event_type}</strong>
@@ -385,7 +396,7 @@ function SyntheticInspector({ derivedEvent, onJumpEvent }) {
     ['Exit reason', derivedEvent.exit_reason],
     ['C1 (dropout)', derivedEvent.exit__inferred_as_dropout],
     ['C2 (censoring)', derivedEvent.exit__inferred_as_censoring],
-    ['Live rivals', formatRange(derivedEvent.live_lo, derivedEvent.live_hi)],
+    ['Live bidders', formatRange(derivedEvent.live_lo, derivedEvent.live_hi)],
     ['Note', derivedEvent.note],
   ].filter(([, v]) => v != null && text(v).trim() !== '');
 
@@ -438,6 +449,10 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const roleOf = partyId => partyId === 'target' ? 'target' : parties.find(p => p.id === partyId)?.role || '';
   const cohorts = parties.filter(p => p.role === 'cohort');
   const et = ev.event_type || '';
+  const earlier = events.slice(0, events.findIndex(other => other.id === ev.id))
+    .filter(other => other.process_id === ev.process_id);
+  const requests = earlier.filter(other => other.event_type === 'deadline_set' &&
+    (et === 'bid' || (other.round_id === ev.round_id && other.stage === ev.stage)));
   const roundRefEvents = useMemo(() => {
     if (et !== 'round_opened' || !ev.round_id) return [];
     const hasOtherOpener = events.some(
@@ -501,6 +516,9 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const stockObj = ev.stock || {};
   const cvrObj = ev.cvr || {};
   const condObj = ev.conditions || {};
+  const reaffirm = (checked, ref) => set(checked
+    ? { reaffirms_prior: true, same_offer_as: ref || null, upfront: null, unpriced_basis: null, stock: null, cvr: null }
+    : { reaffirms_prior: null, same_offer_as: null });
   const gcObj = ev.group_change || {};
 
   const fcell = (field, label, control, { spanAll = false, evidence = false, hint = undefined } = {}) => (
@@ -564,7 +582,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       <Input value={text(ev.date_to)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ date_to: d.value || null })}/>)}
 
     {showCoreFlags && <div className="field-cell span-all checkbox-row">
-      {show('inferred') && <Checkbox label="inferred" checked={Boolean(ev.inferred)} disabled={!editable} onChange={(_, d) => set({ inferred: Boolean(d.checked) })}/>}
+      {show('inferred') && <Checkbox label="inferred" checked={Boolean(ev.inferred)} disabled={!editable} onChange={(_, d) => set({ inferred: Boolean(d.checked), ...(d.checked ? {} : { inferred_basis: null }) })}/>}
       {show('reused_nda') && <Checkbox label="reused_nda" checked={Boolean(ev.reused_nda)} disabled={!editable} onChange={(_, d) => set({ reused_nda: Boolean(d.checked) })}/>}
       {show('scope_pivot_partial') && <Checkbox label="scope_pivot_partial" checked={Boolean(ev.scope_pivot_partial)} disabled={!editable} onChange={(_, d) => set({ scope_pivot_partial: Boolean(d.checked) })}/>}
       {show('partial_signing') && <Checkbox label="partial_signing (non-whole-company signing)" checked={Boolean(ev.partial_signing)} disabled={!editable}
@@ -627,6 +645,13 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       </div>
     </fieldset>}
 
+    {show('request_id') && (requests.length > 0 || ev.request_id) && fcell('request_id', 'Original bid request',
+      <Select value={text(ev.request_id)} disabled={!editable} onChange={(_, d) => set({ request_id: d.value || null })}>
+        <option value="">Use the unique match</option>
+        {ev.request_id && !requests.some(r => r.id === ev.request_id) && <option value={ev.request_id}>{ev.request_id} · check link</option>}
+        {requests.map(r => <option key={r.id} value={r.id}>{r.id} · {r.due_date || r.due_date_text} · {r.recipient_party_ids?.length === 0 ? 'recipients unknown' : r.recipient_party_ids?.join(', ') || 'all eligible'}</option>)}
+      </Select>)}
+
     {show('due_date') && <fieldset className="payload-group span-all">
       <legend>Deadline details</legend>
       <div className="field-grid compact-grid">
@@ -634,7 +659,13 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           <Input value={text(ev.due_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ due_date: d.value || null })}/>)}
         {fcell('due_date_text', 'due_date_text',
           <Input value={text(ev.due_date_text)} disabled={!editable} onChange={(_, d) => set({ due_date_text: d.value || null })}/>)}
-        {fcell('prior_due_date', 'prior_due_date',
+        {fcell('recipient_party_ids', 'Recipients (party IDs)',
+          <CsvInput value={ev.recipient_party_ids} disabled={!editable || ev.recipient_party_ids?.length === 0} mono
+            placeholder={ev.recipient_party_ids?.length === 0 ? 'Unknown' : et === 'deadline_set' ? 'All eligible bidders' : 'Same as earlier request'}
+            onCommit={val => set({ recipient_party_ids: val })}/>)}
+        <Checkbox label="Recipients unknown" disabled={!editable} checked={ev.recipient_party_ids?.length === 0}
+          onChange={(_, d) => set({ recipient_party_ids: d.checked ? [] : null })}/>
+        {show('prior_due_date') && fcell('prior_due_date', 'Prior due date',
           <Input value={text(ev.prior_due_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ prior_due_date: d.value || null })}/>)}
       </div>
     </fieldset>}
@@ -643,11 +674,11 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       <legend>Deadline outcome</legend>
       <div className="field-grid compact-grid">
         {fcell('deadline_outcome', 'deadline_outcome',
-          <Select value={text(ev.deadline_outcome)} disabled={!editable} onChange={(_, d) => set({ deadline_outcome: d.value || null })}>
+          <Select value={text(ev.deadline_outcome)} disabled={!editable} onChange={(_, d) => set({ deadline_outcome: d.value || null, ...(d.value === 'extended_late_bid' ? {} : { last_late_bid_date: null }) })}>
             <option value="">Select…</option>
             {(choices?.deadline_outcome || []).map(opt => <option key={opt} value={opt}>{choices?.deadline_outcome_labels?.[opt] || opt}</option>)}
           </Select>)}
-        {fcell('last_late_bid_date', 'last_late_bid_date',
+        {(ev.deadline_outcome === 'extended_late_bid' || ev.last_late_bid_date) && fcell('last_late_bid_date', 'Last accepted late bid',
           <Input value={text(ev.last_late_bid_date)} disabled={!editable} input={{ className: 'mono' }} placeholder="YYYY-MM-DD" onChange={(_, d) => set({ last_late_bid_date: d.value || null })}/>)}
       </div>
     </fieldset>}
@@ -660,10 +691,10 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
             <option value="">Select…</option>
             {(choices?.exit_reason || []).map(opt => <option key={opt} value={opt}>{choices?.exit_reason_labels?.[opt] || opt}</option>)}
           </Select>)}
-        {fcell('inferred_basis', 'inferred_basis',
+        {show('inferred_basis') && (ev.inferred || ev.inferred_basis) && fcell('inferred_basis', 'inferred_basis',
           <Select value={text(ev.inferred_basis)} disabled={!editable} onChange={(_, d) => set({ inferred_basis: d.value || null })}>
             <option value="">None</option>
-            {(choices?.inferred_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+            {(choices?.inferred_basis || []).filter(opt => choices.basis_event_type[opt] === et).map(opt => <option key={opt} value={opt}>{opt}</option>)}
           </Select>)}
       </div>
     </fieldset>}
@@ -671,17 +702,18 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
     {show('conditions') && <fieldset className="payload-group span-all">
       <legend>Bid terms, commitment cues &amp; conditions</legend>
       <div className="field-grid compact-grid">
-        {show('same_offer_as') && fcell('same_offer_as', 'same_offer_as',
-          <Select value={text(ev.same_offer_as)} disabled={!editable} onChange={(_, d) => set({ same_offer_as: d.value || null })}>
+        {show('reaffirms_prior') && <Checkbox label="Reaffirm the standing offer" checked={Boolean(ev.reaffirms_prior)} disabled={!editable} onChange={(_, d) => reaffirm(Boolean(d.checked), ev.same_offer_as)}/>}
+        {(ev.reaffirms_prior || ev.same_offer_as) && show('same_offer_as') && fcell('same_offer_as', 'Earlier offer (if ambiguous)',
+          <Select value={text(ev.same_offer_as)} disabled={!editable} onChange={(_, d) => reaffirm(true, d.value)}>
             <option value="">None</option>
-            {events.filter(other => other.id !== ev.id && WHOLE_BID_TYPES.has(other.event_type)).map(other => (
+            {earlier.filter(other => WHOLE_BID_TYPES.has(other.event_type) && other.party_id === ev.party_id).map(other => (
               <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
             ))}
           </Select>)}
         {fcell('alternative_to', 'alternative_to',
           <Select value={text(ev.alternative_to)} disabled={!editable} onChange={(_, d) => set({ alternative_to: d.value || null })}>
             <option value="">None</option>
-            {events.filter(other => other.id !== ev.id && BID_TYPES.has(other.event_type)).map(other => (
+            {earlier.filter(other => BID_TYPES.has(other.event_type) && other.party_id === ev.party_id && other.round_id === ev.round_id && other.stage === ev.stage).map(other => (
               <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
             ))}
           </Select>)}
@@ -690,9 +722,10 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           <div className="field-cell"><Field label="other_scope.scope"><Input value={text(otherScopeObj.scope)} disabled={!editable} onChange={(_, d) => setNested('other_scope', { scope: d.value || null })}/></Field></div>
           <div className="field-cell"><Field label="other_scope.consideration"><Input value={text(otherScopeObj.consideration)} disabled={!editable} onChange={(_, d) => setNested('other_scope', { consideration: d.value || null })}/></Field></div>
         </>}
+        {!ev.reaffirms_prior && <>
         {show('upfront') && <>
           {fcell('upfront', 'Upfront price kind',
-            <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null })}>
+            <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null, ...(d.value ? { unpriced_basis: null } : {}) })}>
               <option value="">None (unpriced / inherited)</option>
               {(choices?.upfront_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
             </Select>)}
@@ -700,7 +733,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'lower_bound') && <div className="field-cell"><Field label="upfront.lo"><NumberInput value={upfrontObj.lo} disabled={!editable} onCommit={val => setNested('upfront', { lo: val })}/></Field></div>}
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'upper_bound') && <div className="field-cell"><Field label="upfront.hi"><NumberInput value={upfrontObj.hi} disabled={!editable} onCommit={val => setNested('upfront', { hi: val })}/></Field></div>}
           {fcell('unpriced_basis', 'unpriced_basis',
-            <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null })}>
+            <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null, ...(d.value ? { upfront: null } : {}) })}>
               <option value="">None</option>
               {(choices?.unpriced_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
             </Select>)}
@@ -724,10 +757,10 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           {isCohort && <Checkbox label="cvr.cohort_partial" checked={Boolean(cvrObj.cohort_partial)} disabled={!editable} onChange={(_, d) => setNested('cvr', { cohort_partial: Boolean(d.checked) })}/>}
         </div>
 
+        </>}
         <div className="field-cell span-all checkbox-row">
-          {show('reaffirms_prior') && <Checkbox label="reaffirms_prior" checked={Boolean(ev.reaffirms_prior)} disabled={!editable} onChange={(_, d) => set({ reaffirms_prior: Boolean(d.checked) })}/>}
           <Checkbox label="has_agreement_markup" checked={Boolean(ev.has_agreement_markup)} disabled={!editable} onChange={(_, d) => set({ has_agreement_markup: Boolean(d.checked) })}/>
-          <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked) })}/>
+          <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked), ...(d.checked ? { request_id: null } : {}) })}/>
           <Checkbox label="markup_withdrawn" checked={Boolean(ev.markup_withdrawn)} disabled={!editable} onChange={(_, d) => set({ markup_withdrawn: Boolean(d.checked) })}/>
           {show('mixed_cohort_formality') && <Checkbox label="mixed_cohort_formality" checked={Boolean(ev.mixed_cohort_formality)} disabled={!editable} onChange={(_, d) => set({ mixed_cohort_formality: Boolean(d.checked) })}/>}
         </div>
@@ -904,7 +937,7 @@ export function EventsTab({ deal, selectedId, onSelect, onShowFiling, onOpenQues
                 onUp={() => onMove('events', ev.id, -1)} onDown={() => onMove('events', ev.id, 1)}
                 onClone={() => onAdd('events', ev.id)} onDelete={() => onDelete('events', ev.id)}/>
               <SourceSummary ev={ev} quote={quote} onShowFiling={onShowFiling}/>
-              <DerivedStrip derivedEvent={derivedById.get(ev.id)} derivedBid={bidById.get(ev.id)}/>
+              <DerivedStrip derivedEvent={derivedById.get(ev.id)} derivedBid={bidById.get(ev.id)} readings={deal.choices?.readings} onJumpEvent={onSelect}/>
               <Issues key={ev.id} issues={valIssuesByEvent.get(ev.id)} pageHint={deal.pages_reliable ? quote?.page_hint : null}/>
               <EventEditorForm deal={deal} ev={ev} choices={deal.choices} editable={editable} dirtyFields={dirtyFor('events', ev.id)} authors={trace?.authors?.[ev.id]} onEdit={onEdit} onOpenRevision={trace?.onOpenRevision}/>
               {linkedQuestions.length > 0 && <div className="reference-links">
@@ -1053,17 +1086,12 @@ export function RoundsTab({ deal, selectedId, onSelect, onJumpEvent }) {
 
   const openEvent = selected ? openEventsByRound.get(selected.round_id) : null;
   const details = selected ? [
-    ['Opened', selected.opened],
     ['Opening trigger', selected.opening_trigger],
-    ['Finality', selected.finality || selected.finality_code],
-    ['Live at open', formatRange(selected.live_open_lo, selected.live_open_hi)],
     ['Max live in round', selected.live_max_hi],
     ['Who was in', selected.who_was_in],
     ['Invited IDs', selected.invited_party_ids],
     ['Due dates', selected.due_dates],
     ['Due dates reached', selected.due_dates_reached],
-    ['Deadline outcome', selected.deadline_outcome],
-    ['Bids received', selected.bids_received],
     ['Bidders who bid', selected.bidders_bid],
     ['Note', selected.how_opened],
   ].filter(([, v]) => v != null && text(v).trim() !== '') : [];
@@ -1088,14 +1116,21 @@ export function RoundsTab({ deal, selectedId, onSelect, onJumpEvent }) {
               <h3><span className="mono">{selected.round_id}</span> · {selected.process_id} / Round {selected.round}</h3>
               <p><span className="mono">{selected.opened || '—'}</span>{selected.finality ? ` · ${selected.finality}` : ''}</p>
             </div>
-            {openEvent && onJumpEvent && <Button appearance="secondary" onClick={() => onJumpEvent(openEvent.id)}>Edit {openEvent.id} (round_opened)</Button>}
+            {openEvent && onJumpEvent && <Button appearance="secondary" onClick={() => onJumpEvent(openEvent.id)}>Opening event {openEvent.id}</Button>}
           </div>
-          <p className="section-note">Derived read-only round summary. Edit round metadata (<code className="mono">round_num</code>, <code className="mono">opening_trigger</code>, <code className="mono">finality</code>, <code className="mono">invited_ids</code>, <code className="mono">excluded_ids</code>, <code className="mono">note</code>) on its <code className="mono">round_opened</code> event.</p>
+          {(deal.derived?.deadlines || []).filter(d => d.round_id === selected.round_id && d.request_id).map(d => <div key={d.setting_event_id} className="process-card">
+            <strong>{d.due_date || d.due_date_text} · {d.deadline_outcome_excel || text(d.due_date_status).replaceAll('_', ' ')}</strong>
+            <p>{d.recipient_names}{d.extended_party_ids && ' · Extra time for ' + d.extended_party_ids}</p>
+            {[['Notice', d.setting_event_id], ['Outcome', d.is_reached ? d.event_id : null], ['By deadline', d.response_ids], ['Accepted late', d.late_bid_ids], ['Timing uncertain', d.uncertain_timing_ids]].map(([key, ids]) => ids && <div key={key}>
+              {key} {ids.split('; ').map(id => <Button key={id} appearance="subtle" className="link-button mono" onClick={() => onJumpEvent(id)}>{id}</Button>)}
+            </div>)}
+          </div>)}
+          <p className="section-note">Open the first event to review the round, its invitations and its exclusions.</p>
           <div className="derived-strip">
             <span className="derived-strip-tag mono">Derived</span>
             <dl className="derived-strip-grid">
-              <div><dt>Opened</dt><dd className="mono">{selected.opened || '—'}</dd></div>
               <div><dt>Live at open</dt><dd className="mono">{formatRange(selected.live_open_lo, selected.live_open_hi)}</dd></div>
+              <div><dt>Admitted</dt><dd className="mono">{formatRange(selected.admitted_lo, selected.admitted_hi)}</dd></div>
               <div><dt>Bids received</dt><dd className="mono">{selected.bids_received || '—'}</dd></div>
               <div><dt>Deadline outcome</dt><dd className="mono">{selected.deadline_outcome || '—'}</dd></div>
             </dl>
@@ -1195,7 +1230,7 @@ export function DealTab({ deal, editable, onEditDeal, onEditProcess, onAddProces
   return <div className="deal-tab paper-column">
     <div className="section-head">
       <h2>Deal &amp; processes</h2>
-      <span className="head-count mono">{deal.schema_version || 'ledger-json-v1'}</span>
+      <span className="head-count mono">{deal.schema_version || 'Schema unknown'}</span>
     </div>
     {derivedDeal && <div className="derived-strip">
       <span className="derived-strip-tag mono">Derived</span>
@@ -1282,7 +1317,7 @@ export function DealTab({ deal, editable, onEditDeal, onEditProcess, onAddProces
       return <article key={proc.id} className="process-card">
         <div className="process-card-head">
           <strong className="mono">{proc.id} · Process {proc.process_num}</strong>
-          {dp && <span className="mono tone-muted">{dp.initiation_excel || dp.initiation || ''} · {dp.auction_screen || ''}</span>}
+          {dp && <span className="mono tone-muted">{[dp.process_outcome, dp.acquirer, dp.merger_signed, dp.initiation_excel || dp.initiation, dp.auction_screen, dp.estimation_sample ? 'Included' : 'Excluded'].filter(Boolean).join(' · ')}</span>}
           {editable && processes.length > 1 && <Button appearance="subtle" className="danger" icon={<TrashIcon size={14}/>} onClick={() => onDeleteProcess('processes', proc.id)}>Delete</Button>}
         </div>
         <div className="field-grid compact-grid">

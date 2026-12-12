@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 
 import models
 from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now, add_column
+from ledger import spec
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, slug TEXT, actor TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, params TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, input TEXT, pid INTEGER, run_dir TEXT, started_at TEXT, ended_at TEXT, failure_reason TEXT, error TEXT, result TEXT, version_id TEXT, cancelled_by TEXT)",
@@ -38,7 +40,6 @@ EFFORTS = models.EFFORTS
 AGY_EFFORTS = models.AGY_EFFORTS
 ENGINES = models.ENGINES
 DEFAULT_ENGINE = models.DEFAULT_ENGINE
-LEGACY_ENGINE = models.LEGACY_ENGINE
 DEFAULT_EFFORT = models.DEFAULT_EFFORT
 ACTIVE = ("queued", "preparing", "running", "checking", "importing")
 CONNECT_ACTIVE = ("queued", "waiting_for_code", "completing")
@@ -146,12 +147,14 @@ def codex_login(auth: Path) -> dict[str, Any] | None:
 
 
 def job_account(params: dict[str, Any] | None) -> str:
-    """Whose plan a job uses; falls back to the default engine when absent."""
-    return ENGINES.get((params or {}).get("engine"), ENGINES[DEFAULT_ENGINE])["account"]
+    """Resolve old and current jobs from recorded data, independent of today's default."""
+    params = params or {}
+    engine = ENGINES.get(params.get("engine")) or models.BY_MODEL.get(params.get("model"))
+    return params.get("account") or (engine["account"] if engine else "")
 
 
 def active_jobs_on(conn: sqlite3.Connection, user: str, account: str) -> bool:
-    rows = conn.execute(f"SELECT params FROM jobs WHERE kind='extract' AND actor=? AND state IN ({','.join('?' * len(ACTIVE))})", (user, *ACTIVE)).fetchall()
+    rows = conn.execute(f"SELECT params FROM jobs WHERE kind IN ('extract','ask') AND actor=? AND state IN ({','.join('?' * len(ACTIVE))})", (user, *ACTIVE)).fetchall()
     return any(job_account(_json(row["params"])) == account for row in rows)
 
 
@@ -169,11 +172,13 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
 
 
 def version_json(row: sqlite3.Row) -> dict[str, Any]:
+    checker = _json(row["checker"]) or {}
     return {"id": row["id"], "label": row["label"], "path": row["path"], "sha256": row["sha256"], "kind": row["kind"],
             "instruction_version": row["instruction_version"], "instruction_sha256": row["instruction_sha256"],
             "filing_sha256": row["filing_sha256"], "review_status": "unreviewed", "engine": row["engine"], "model": row["model"],
             "effort": row["effort"], "started_by": row["started_by"], "started_at": row["started_at"], "finished_at": row["finished_at"],
-            "receipts": row["receipts"], "checker": _json(row["checker"]), "hidden": bool(row["hidden"]),
+            "receipts": row["receipts"], "checker": checker, "hidden": bool(row["hidden"]),
+            "schema_version": checker.get("schema_version"), "schema_sha256": checker.get("schema_sha256"),
             "instruction_id": row["instruction_id"] if "instruction_id" in row.keys() else None}
 
 
@@ -187,9 +192,14 @@ def imported_versions(workspace: Workspace, slug: str) -> list[dict[str, Any]]:
 
 
 def job_json(row: sqlite3.Row) -> dict[str, Any]:
+    params = _json(row["params"]) or {}
+    if not params.get("engine_label"):
+        engine = models.BY_MODEL.get(params["model"]) if params.get("model") else ENGINES.get(params.get("engine"))
+        if engine:
+            params["engine_label"] = engine["label"]
     return {"id": row["id"], "kind": row["kind"], "slug": row["slug"], "state": row["state"], "actor": row["actor"],
             "created_at": row["created_at"], "started_at": row["started_at"], "ended_at": row["ended_at"],
-            "params": _json(row["params"]), "failure_reason": row["failure_reason"], "error": row["error"],
+            "params": params, "failure_reason": row["failure_reason"], "error": row["error"],
             "result": _json(row["result"]), "version_id": row["version_id"], "cancel_requested": bool(row["cancel_requested"]), "cancelled_by": row["cancelled_by"]}
 
 
@@ -356,6 +366,17 @@ class Runs:
 
     # ---- jobs ------------------------------------------------------------------
 
+    def ask_turns(self, slug: str, actor: str) -> list[dict[str, Any]]:
+        self.workspace.item(slug)
+        conn = self.workspace.readonly_connection()
+        try:
+            rows = _rows(conn, """SELECT * FROM jobs WHERE kind='ask' AND slug=? AND actor=?
+                                  ORDER BY rowid DESC LIMIT 12""", (slug, actor))
+            return [job_json(row) for row in reversed(rows)]
+        finally:
+            if conn:
+                conn.close()
+
     def jobs(self, slug: str) -> dict[str, Any]:
         self.workspace.item(slug)
         conn = self.workspace.readonly_connection()
@@ -399,12 +420,20 @@ class Runs:
             # The run's instruction is frozen now: its text hash, whatever later happens to a draft.
             from cockpit.instructions import Instructions
             instruction = Instructions(self.workspace).resolve(request.get("instruction_id"))
+            schema_sha = spec.schema_sha256()
+            if request.get("instruction_sha256") != instruction["sha256"] or request.get("schema_sha256") != schema_sha:
+                raise Conflict("The instruction or schema changed. Reload the page before you start a run.")
+            _, filing, entry = self.workspace.cockpit.resolve(slug)
+            filing_sha = hashlib.sha256(filing.read_bytes()).hexdigest()
+            if filing_sha != entry.get("sha256"):
+                raise Conflict("The filing does not match its manifest.")
 
         def run(conn: sqlite3.Connection) -> None:
             if action == "extract":
                 if conn.execute("SELECT 1 FROM hidden_deals WHERE slug=?", (slug,)).fetchone(): raise Conflict("unhide the deal first")
                 engine_id = request.get("engine", DEFAULT_ENGINE)
-                if engine_id not in ENGINES: raise WorkspaceError("unknown engine")
+                if not isinstance(engine_id, str) or engine_id not in ENGINES:
+                    raise WorkspaceError("unknown engine")
                 engine = ENGINES[engine_id]
                 effort, minutes = request.get("effort", DEFAULT_EFFORT[engine_id]), request.get("timeout_minutes", models.TIMEOUT_MINUTES_DEFAULT)
                 if effort not in engine["efforts"]: raise WorkspaceError("invalid effort")
@@ -424,12 +453,14 @@ class Runs:
                 if engine["account"] == "antigravity" and (not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='antigravity'", (user,)).fetchone() or antigravity_login(antigravity_token_path(user)) is None):
                     raise Conflict("connect your Antigravity account in Settings first")
                 params = {"engine": engine_id, "engine_label": engine["label"], "model": engine["model"], "provider": engine["provider"], "account": engine["account"],
+                          "schema_version": spec.SCHEMA_VERSION, "schema_sha256": schema_sha, "filing_sha256": filing_sha,
                           "effort": effort, "timeout_minutes": minutes, "instruction": instruction, "service_tier": service_tier}
                 conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'extract', ?, ?, ?, 'queued', ?)", (uuid.uuid4().hex, slug, user, _now(), json.dumps(params)))
             elif action == "cancel":
                 job = conn.execute("SELECT * FROM jobs WHERE id=? AND slug=? AND kind='extract'", (request.get("job_id"), slug)).fetchone()
                 if job is None: raise Missing("unknown job")
-                if job["state"] not in ACTIVE: raise Conflict("job is not active")
+                if job["state"] not in ("queued", "preparing", "running"):
+                    raise Conflict("this job can no longer be cancelled")
                 conn.execute("UPDATE jobs SET cancel_requested=1, cancelled_by=COALESCE(cancelled_by, ?) WHERE id=?", (user, job["id"]))
             else:
                 raise WorkspaceError("unknown job action")
@@ -492,6 +523,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.deals and not args.all_pending:
         parser.error("pass --deals SLUG ... or --all-pending")
+    engine = ENGINES[args.engine]
+    if args.effort and args.effort not in engine["efforts"]:
+        parser.error(f"{args.engine} supports {', '.join(engine['efforts'])}")
+    lo, hi = models.TIMEOUT_MINUTES_BOUNDS
+    if not lo <= args.timeout_minutes <= hi:
+        parser.error(f"the time limit must be {lo} to {hi} minutes")
+    try:
+        models.normalize_service_tier(engine["provider"], args.service_tier)
+    except ValueError as exc:
+        parser.error(str(exc))
     from cockpit import data
     ck = data.Cockpit(args.repo_root.resolve())
     hidden = ck.deals.hidden()
@@ -503,21 +544,29 @@ def main(argv: list[str] | None = None) -> int:
         targets = list(args.deals)
     req: dict[str, Any] = {"action": "extract", "engine": args.engine, "timeout_minutes": args.timeout_minutes}
     if args.effort: req["effort"] = args.effort
-    if args.instruction_id: req["instruction_id"] = args.instruction_id
     if args.service_tier: req["service_tier"] = args.service_tier
     enqueued, skipped = [], []
     try:
+        # A change to the default or a draft cannot silently split one batch in two.
+        guide = ck.instructions.resolve(args.instruction_id, read_only=args.dry_run)
+        req.update(instruction_id=guide["id"], instruction_sha256=guide["sha256"], schema_sha256=spec.schema_sha256())
         for slug in targets:
             if not args.no_skip_active and active.get(slug, 0) > 0:
                 skipped.append(slug)
                 continue
             if not args.dry_run:
                 ck.runs.job_action(slug, args.user, req)
+            else:
+                ck.workspace.item(slug)
             enqueued.append(slug)
     except (WorkspaceError, data.DealNotFound) as exc:
         print(f"runs.py: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps({"enqueued": enqueued, "skipped_active": skipped, "dry_run": args.dry_run}, indent=2))
+    print(json.dumps({"enqueued": enqueued, "skipped_active": skipped, "dry_run": args.dry_run,
+                      "engine": args.engine, "model": engine["model"],
+                      "instruction_version": spec.INSTRUCTION_VERSION, "instruction_sha256": req.get("instruction_sha256"),
+                      "schema_sha256": spec.schema_sha256(),
+                      "effort": args.effort or DEFAULT_EFFORT[args.engine], "schema_version": spec.SCHEMA_VERSION}, indent=2))
     return 0
 
 

@@ -1,4 +1,4 @@
-"""Single source of truth for ``ledger-json-v1`` schema, enum contracts, and text helpers.
+"""Single source of truth for ``ledger-json-v2`` schema, enum contracts, and text helpers.
 
 Exports a valid Draft 2020-12 JSON Schema (``build_json_schema``,
 ``write_schema_file`` / ``export_schema``), deterministic date clamping
@@ -15,6 +15,7 @@ import json
 import math
 import re
 import unicodedata
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -103,9 +104,26 @@ def unit_key(who: Any) -> str:
     return re.sub(r"\s+", " ", name).strip(" .,;:").casefold()
 
 
-SCHEMA_VERSION = "ledger-json-v1"
+SCHEMA_VERSION = "ledger-json-v2"
+INSTRUCTION_VERSION = "v2.1"
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
-SCHEMA_ID = "https://sec-auction.local/schemas/ledger-json-v1.schema.json"
+SCHEMA_ID = f"https://sec-auction.local/schemas/{SCHEMA_VERSION}.schema.json"
+
+
+def header_version(text: str) -> str | None:
+    """Read both archived and current instruction headers."""
+    found = re.search(r"\bVersion\s+(\d+)\b", text[:600], re.I)
+    if found:
+        return f"Version {found.group(1)}"
+    found = re.search(r"\bv(\d+\.\d+(?:\.\d+)?)\b", text[:600])
+    return f"v{found.group(1)}" if found else None
+
+
+def instruction_compatible(text: str) -> bool:
+    """Check the explicit contract in the blind guide, independent of its revision hash."""
+    declaration = f"**Instruction {INSTRUCTION_VERSION}** (`{SCHEMA_VERSION}`"
+    return header_version(text) == INSTRUCTION_VERSION and declaration in text[:600]
+
 
 TARGET_PARTY_ID = "target"
 DEFAULT_TARGET_SHORT_NAME = "Target"
@@ -269,7 +287,7 @@ EXIT_ACTOR_BY_EVENT_TYPE: dict[str, str] = {
     "not_selected_at_signing": "target",
 }
 PROCESS_MARKER_EVENT_TYPES = frozenset({"process_terminated", "process_restarted"})
-INFERRED_EVENT_TYPES = EXIT_EVENT_TYPES | frozenset({"round_opened", "process_restarted"})
+INFERRED_EVENT_TYPES = (EXIT_EVENT_TYPES - {"did_not_submit"}) | {"round_opened", "process_restarted"}
 NO_BIDDER_COUNT_EVENT_TYPES = frozenset({
     "target_sale_decision",
     "activist",
@@ -375,7 +393,7 @@ STOCK_KIND_TO_EXCEL: dict[str, str] = {
 DUE_DILIGENCE_TO_EXCEL: dict[str, str] = {
     "not_begun": "Not begun",
     "complete": "Complete",
-    "confirmatory": "Incomplete",
+    "confirmatory": "Confirmatory",
     "incomplete": "Incomplete",
     "not_stated": "Not stated",
     "varies": "Varies",
@@ -460,7 +478,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
     "cohort_non_submitter": "did_not_submit",
     "open_at_signing": "not_selected_at_signing",
 }
-INFERRED_BASES = tuple(INFERRED_BASIS_TO_EVENT_TYPE)
+INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
 
 # Other event payload enums
 GROUP_CHANGE_ACTIONS = (
@@ -508,7 +526,7 @@ MATERIAL_KINDS = (
 
 QUESTION_KINDS = ("substantive", "process")
 
-FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3")
+FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
 
 
 # ---------------------------------------------------------------------------
@@ -623,18 +641,22 @@ EVENT_PAYLOAD_FIELDS_BY_TYPE["nda_signed"] |= frozenset({"reused_nda"})
 EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_set"] |= frozenset({
     "due_date",
     "due_date_text",
-    "prior_due_date",
+    "recipient_party_ids",
 })
 EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_revised"] |= frozenset({
+    "request_id",
+    "recipient_party_ids",
     "due_date",
     "due_date_text",
     "prior_due_date",
 })
 EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline"] |= frozenset({
+    "request_id",
     "deadline_outcome",
     "last_late_bid_date",
 })
 EVENT_PAYLOAD_FIELDS_BY_TYPE["bid"] |= frozenset({
+    "request_id",
     "reaffirms_prior",
     "same_offer_as",
     "alternative_to",
@@ -742,6 +764,15 @@ def parse_iso_date(value: Any) -> dt.date | None:
         return dt.date.fromisoformat(value)
     except ValueError:
         return None
+
+
+def exact_date(event: dict[str, Any]) -> str:
+    """Only a reported day or coincident bounds establish a day."""
+    if event.get("date"):
+        return event["date"]
+    if event.get("date_from") and event.get("date_from") == event.get("date_to"):
+        return event["date_from"]
+    return ""
 
 
 def clamp_sort_date(
@@ -866,8 +897,6 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
             "opening_trigger": str(ev.get("opening_trigger") or ""),
             "finality": str(ev.get("finality") or "not_final"),
             "how_opened_note": str(ev.get("note") or ""),
-            "how_ended_note": "",
-            "reported_admitted_note": "",
         })
     return rounds
 
@@ -877,18 +906,13 @@ def resolve_bid_terms(
     *,
     status_at: dict[str, str | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Resolve ``reaffirms_prior`` and ``same_offer_as`` inheritance chains across ``events[]``.
+    """Resolve the standing whole-company offer once for validation, review and derivation.
 
-    Returns a mapping ``event_id -> {"root_offer_id", "effective_same_offer_as", "upfront",
-    "unpriced_basis", "stock", "cvr"}`` for every whole-company ``bid`` in ``events``.
+    Simultaneous alternatives share the offers that preceded their communication.
+    A condition-only amendment reports no price and leaves those offers in force.
     """
-    by_id: dict[str, dict[str, Any]] = {}
-    for ev in events:
-        if isinstance(ev, dict) and isinstance(ev.get("id"), str):
-            by_id[ev["id"]] = ev
-
-    standing_bid: dict[tuple[str, str], str] = {}
-    parent_ref: dict[str, str] = {}
+    standing_bid: dict[tuple[str, str], tuple[str, ...]] = {}
+    alternative_group: dict[str, str] = {}
     resolved: dict[str, dict[str, Any]] = {}
     cohort_entry_cnt: dict[tuple[str, str], tuple[Any, ...]] = {}
     cohort_exact_rem: dict[tuple[str, str], int] = {}
@@ -955,24 +979,16 @@ def resolve_bid_terms(
                 raw_t = gc.get("to_party_ids")
                 f_ids = [x for x in raw_f if isinstance(x, str)] if isinstance(raw_f, list) else []
                 t_ids = [x for x in raw_t if isinstance(x, str)] if isinstance(raw_t, list) else []
-                prior_refs = (
-                    {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
-                    if gc.get("action") != "split" else set()
-                )
-                if len(prior_refs) == 1:
+                prior_refs = {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
+                for fid in f_ids:
+                    standing_bid.pop((proc_id, fid), None)
+                if gc.get("action") != "split" and len(prior_refs) == 1:
                     inherited_ref = next(iter(prior_refs))
-                    for fid in f_ids:
-                        if fid not in t_ids:
-                            standing_bid.pop((proc_id, fid), None)
                     for tid in t_ids:
                         standing_bid[(proc_id, tid)] = inherited_ref
                 else:
-                    for fid in f_ids:
-                        if fid not in t_ids or len(prior_refs) > 1:
-                            standing_bid.pop((proc_id, fid), None)
-                    if len(prior_refs) > 1:
-                        for tid in t_ids:
-                            standing_bid.pop((proc_id, tid), None)
+                    for tid in t_ids:
+                        standing_bid.pop((proc_id, tid), None)
             continue
 
         if isinstance(pid, str) and et in {"nda_signed", "bid", "stage_admission"}:
@@ -992,53 +1008,57 @@ def resolve_bid_terms(
                     cohort_exact_rem[(proc_id, fcs[0])] = max(0, cohort_exact_rem[(proc_id, fcs[0])] - 1)
             seen_parties.add((proc_id, pid))
 
-        if not isinstance(eid, str) or et not in WHOLE_BID_EVENT_TYPES or not isinstance(pid, str):
+        if not isinstance(eid, str) or et not in BID_EVENT_TYPES or not isinstance(pid, str):
             continue
 
-        explicit_ref = ev.get("same_offer_as") if isinstance(ev.get("same_offer_as"), str) else None
-        eff_ref = explicit_ref
-        if eff_ref is None and ev.get("reaffirms_prior") is True:
-            eff_ref = standing_bid.get((proc_id, pid))
+        alt = ev.get("alternative_to")
+        group = alternative_group.get(alt, eid) if isinstance(alt, str) else eid
+        alternative_group[eid] = group
+        if et == "other_scope_bid":
+            continue
 
-        if eff_ref is not None:
-            parent_ref[eid] = eff_ref
-
-        chain: list[dict[str, Any]] = [ev]
-        seen = {eid}
-        curr_id = eid
-        while curr_id in parent_ref:
-            ref = parent_ref[curr_id]
-            if ref in seen or ref not in by_id:
-                break
-            seen.add(ref)
-            curr_id = ref
-            chain.append(by_id[ref])
-
-        root = chain[-1]
-        upfront = ev.get("upfront")
-        unpriced_basis = ev.get("unpriced_basis")
-        stock = ev.get("stock")
-        cvr = ev.get("cvr")
-        if eff_ref is not None:
-            for anc in chain[1:]:
-                if upfront is None and "upfront" in anc:
-                    upfront = anc["upfront"]
-                if unpriced_basis is None and "unpriced_basis" in anc:
-                    unpriced_basis = anc["unpriced_basis"]
-                if stock is None and "stock" in anc:
-                    stock = anc["stock"]
-                if cvr is None and "cvr" in anc:
-                    cvr = anc["cvr"]
-
-        resolved[eid] = {
-            "root_offer_id": root.get("id") if root is not ev else None,
-            "effective_same_offer_as": eff_ref,
-            "upfront": upfront,
-            "unpriced_basis": unpriced_basis,
-            "stock": stock,
-            "cvr": cvr,
+        key = (proc_id, pid)
+        active = standing_bid.get(key, ())
+        siblings = tuple(ref for ref in active if alternative_group[ref] == group)
+        previous = resolved[siblings[0]]["previous_offer_ids"] if siblings else active
+        fields = ("upfront", "unpriced_basis", "stock", "cvr")
+        terms = resolved[eid] = {
+            "previous_offer_ids": previous,
+            "parallel_to": siblings[0] if siblings else None,
+            "root_offer_id": None,
+            "effective_same_offer_as": None,
+            **{name: ev.get(name) for name in fields},
         }
-        standing_bid[(proc_id, pid)] = eid
+        if isinstance(alt, str) and alt in resolved and not siblings:
+            terms.update(error="fk.alternative_to", message=f"Alternative {alt!r} is no longer a standing offer.")
+            continue
+        explicit = ev.get("same_offer_as")
+        if ev.get("reaffirms_prior") is True or isinstance(explicit, str):
+            if isinstance(explicit, str):
+                source = next((ref for ref in previous if ref == explicit or resolved[ref]["root_offer_id"] == explicit), None)
+                if source is None:
+                    terms.update(error="fk.same_offer_as", message=f"Offer {explicit!r} is no longer standing for {pid!r} in this spell.")
+                    continue
+            elif len(previous) > 1:
+                terms.update(error="bid.reaffirms_ambiguous_alternative", message="Several offers stand. Specify same_offer_as.")
+                continue
+            elif not previous:
+                terms.update(error="bid.reaffirms_without_standing_offer", message=f"No prior offer stands for {pid!r} in this spell.")
+                continue
+            else:
+                source = previous[0]
+            prior = resolved[source]
+            mismatch = next((name for name in fields if name in ev and ev[name] != prior[name]), None)
+            if mismatch:
+                terms.update(error="bid.same_offer_mismatch", message=f"{mismatch} differs from the standing offer {source!r}.")
+                continue
+            terms.update(
+                effective_same_offer_as=source,
+                root_offer_id=prior["root_offer_id"] or source,
+                **{name: prior[name] for name in fields},
+            )
+        if ev.get("unpriced_basis") != "condition_only":
+            standing_bid[key] = (*siblings, eid)
 
     return resolved
 
@@ -1083,11 +1103,11 @@ def _str_array(description: str, *, unique: bool = False) -> dict[str, Any]:
 
 
 def build_json_schema() -> dict[str, Any]:
-    """Build the canonical Draft 2020-12 JSON Schema for ``ledger-json-v1``."""
+    """Build the canonical Draft 2020-12 JSON Schema for ``ledger-json-v2``."""
     return {
         "$schema": JSON_SCHEMA_DRAFT,
         "$id": SCHEMA_ID,
-        "title": "SEC Deal Ledger Schema (ledger-json-v1)",
+        "title": f"SEC Deal Ledger Schema ({SCHEMA_VERSION})",
         "description": (
             "Flat, sparse relational JSON schema capturing observable takeover sale-process facts. "
             "Top-level sections: deal, processes, parties, events, questions. Round metadata lives on "
@@ -1245,7 +1265,7 @@ def build_json_schema() -> dict[str, Any]:
                     "name": _nonempty_str("Canonical name (later resolved name if renamed; plural for cohorts)."),
                     "role": {"type": "string", "enum": list(PARTY_ROLES), "description": "Actor role ('bidder', 'cohort', or 'activist')."},
                     "bidder_type": {"type": "string", "enum": list(BIDDER_TYPES), "description": "Required iff role in {'bidder', 'cohort'}."},
-                    "scope_only_partial": _true_flag("Emit only for partial-only counterparties; they may appear ONLY on other_scope_bid."),
+                    "scope_only_partial": _true_flag("Partial-only counterparty. Use only on other_scope_bid or a partial signing."),
                     "aliases": _str_array("Earlier or alternate names for this canonical party.", unique=True),
                     "ownership": {"type": "string", "enum": list(OWNERSHIP_TYPES), "description": "Public or private ownership if stated."},
                     "non_us": _true_flag("Emit only when stated non-US."),
@@ -1381,11 +1401,21 @@ def build_json_schema() -> dict[str, Any]:
                     "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
                     "reprice_or_walkaway": _true_flag("Set true only for stated right to reprice or non-standard walkaway condition."),
                     "docs_only_remaining": _true_flag("Set true when only documentation remains."),
-                    "cohort_conditions_vary": _true_flag("Cohort-only: cohort members differ on conditions."),
+                    "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
                 },
                 "allOf": [
                     {"if": {"required": ["antitrust"]}, "then": {"properties": {"regulatory": {"const": "concern"}}}},
-                    {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"not": {"enum": ["complete", "confirmatory"]}}}}},
+                    {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
+                    {
+                        "if": {"required": ["docs_only_remaining"]},
+                        "then": {
+                            "properties": {
+                                "due_diligence": {"enum": ["complete", "not_stated"]},
+                                "financing": {"not": {"const": "contingent"}},
+                            },
+                            "not": {"required": ["reprice_or_walkaway"]},
+                        },
+                    },
                 ],
             },
             "groupChange": {
@@ -1413,7 +1443,7 @@ def build_json_schema() -> dict[str, Any]:
                     "date_to": _iso_date_ref("Upper calendar bound for imprecise/ranged event."),
                     "party_id": {"type": "string", "pattern": EVENT_PARTY_ID_PATTERN, "description": "FK to parties.id or reserved literal 'target'."},
                     "event_type": {"type": "string", "enum": list(EVENT_TYPES)},
-                    "inferred": _true_flag("Allowed only on exits, round_opened, and process_restarted."),
+                    "inferred": _true_flag("Use for exact residual withdrawals, supported target exclusions, round openings and restarts."),
                     "quote": _nonempty_str("Exact contiguous verbatim substring from filing (1-30 words)."),
                     "page": _nonempty_str("Printed page number/reference for quote."),
                     "also_pages": _str_array("Secondary supporting printed pages."),
@@ -1449,7 +1479,8 @@ def build_json_schema() -> dict[str, Any]:
                     "reused_nda": _true_flag("nda_signed only: expressly reused earlier NDA."),
                     "due_date": _iso_date_ref("deadline_set/deadline_revised only: exact bid due date."),
                     "due_date_text": _nonempty_str("deadline_set/deadline_revised only: imprecise due date text."),
-                    "prior_due_date": _iso_date_ref("deadline_revised/deadline_set: prior due date being revised."),
+                    "prior_due_date": _iso_date_ref("deadline_revised: previous exact due date for this request."),
+                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set event ID. Link a revision, reached deadline or bid to the correct request, including an accepted late response."},
                     "deadline_outcome": {"type": "string", "enum": list(DEADLINE_OUTCOMES)},
                     "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
                     "exit_reason": {"type": "string", "enum": list(EXIT_REASONS)},
@@ -1460,7 +1491,10 @@ def build_json_schema() -> dict[str, Any]:
                     "exclusivity_action": {"type": "string", "enum": list(EXCLUSIVITY_ACTIONS)},
                     "exclusivity_days": {"type": "integer", "minimum": 1, "description": "Stated exclusivity duration in calendar days (integer >= 1)."},
                     "info_kind": {"type": "string", "enum": list(INFO_KINDS)},
-                    "recipient_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: parties receiving information."),
+                    "recipient_party_ids": {
+                        **_id_array(PARTY_ID_PATTERN, "Information or bid request recipients. For bid requests only, [] means no recipients are identifiable."),
+                        "minItems": 0,
+                    },
                     "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),
                     "material_kind": {"type": "string", "enum": list(MATERIAL_KINDS)},
                     "partial_signing": _true_flag("merger_agreement_signed only: emit true for non-whole-company signing (omit for whole-company signing)."),
@@ -1488,6 +1522,18 @@ def build_json_schema() -> dict[str, Any]:
                         "if": {"required": ["inferred"]},
                         "then": {"properties": {"event_type": {"enum": sorted(INFERRED_EVENT_TYPES)}}},
                     },
+                    {"if": {"required": ["inferred_basis"]}, "then": {"required": ["inferred"]}},
+                    {
+                        "if": {"required": ["inferred"], "properties": {"event_type": {"const": "withdrew"}}},
+                        "then": {"required": ["note"], "properties": {
+                            "exit_reason": {"const": "not_stated"},
+                            "count": {"properties": {"kind": {"const": "exact"}}},
+                        }},
+                    },
+                    {
+                        "if": {"required": ["inferred"], "properties": {"event_type": {"enum": ["dropped_by_target", "not_selected_at_signing"]}}},
+                        "then": {"required": ["inferred_basis"], "properties": {"exit_reason": {"not": {"const": "not_stated"}}}},
+                    },
                     {
                         "if": {"properties": {"event_type": {"const": "round_opened"}}, "required": ["event_type"]},
                         "then": {"required": ["round_id", "round_num", "opening_trigger", "finality"]},
@@ -1504,8 +1550,15 @@ def build_json_schema() -> dict[str, Any]:
                     },
                     {
                         "if": {"properties": {"event_type": {"const": "bid"}}, "required": ["event_type"]},
-                        "then": {"required": ["conditions"]},
+                        "then": {
+                            "required": ["conditions"],
+                            "if": {"required": ["reaffirms_prior"]},
+                            "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr", "unpriced_basis")]}},
+                            "else": {"required": ["stock"], "oneOf": [{"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
+                        },
                     },
+                    {"if": {"required": ["same_offer_as"]}, "then": {"required": ["reaffirms_prior"]}},
+                    {"if": {"required": ["markup_withdrawn"]}, "then": {"not": {"required": ["has_agreement_markup"]}}},
                     {
                         "if": {"properties": {"event_type": {"const": "other_scope_bid"}}, "required": ["event_type"]},
                         "then": {
@@ -1554,7 +1607,8 @@ def build_json_schema() -> dict[str, Any]:
                     },
                     {
                         "if": {"properties": {"event_type": {"const": "differential_info"}}, "required": ["event_type"]},
-                        "then": {"required": ["info_kind", "recipient_party_ids"]},
+                        "then": {"required": ["info_kind", "recipient_party_ids"],
+                                 "properties": {"recipient_party_ids": {"minItems": 1}}},
                     },
                     {
                         "if": {"properties": {"event_type": {"const": "other_material_event"}}, "required": ["event_type"]},
@@ -1597,10 +1651,11 @@ def build_json_schema() -> dict[str, Any]:
 
 
 def render_schema_json() -> str:
-    """Return canonical pretty-printed LF JSON text for ``ledger-json-v1``."""
+    """Return canonical pretty-printed LF JSON text for ``ledger-json-v2``."""
     return json.dumps(build_json_schema(), indent=2, ensure_ascii=False) + "\n"
 
 
+@cache
 def schema_sha256() -> str:
     """Return SHA-256 hex digest of the canonical schema JSON bytes."""
     return hashlib.sha256(render_schema_json().encode("utf-8")).hexdigest()

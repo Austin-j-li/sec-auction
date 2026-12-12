@@ -144,14 +144,14 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
 
 
 def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None) -> dict[str, Any]:
-    if row is None or row["status"] is None:
+    if row is None or row["status"] is None or current != row["revision"]:
         return {
             "status": "in_review" if current > last_rebase else "unreviewed",
             "revision": None,
             "actor": None,
             "at": None,
             "current_revision": current,
-            "edited_since": False,
+            "edited_since": bool(row and row["status"] and current != row["revision"]),
         }
     return {
         "status": row["status"],
@@ -575,6 +575,15 @@ class Trace:
             before = _deal_review(conn, slug)
             if revision != before["current_revision"]:
                 raise Conflict("the working copy has changed; reload before setting its review status")
+            if status == "reviewed":
+                state, row, base = self.workspace._state(slug, item, conn)
+                payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
+                if payload["blocked"]:
+                    raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
+                _, path, entry = self.workspace.cockpit.resolve(slug)
+                digest = self.workspace.cockpit._file_sha256(path)
+                if digest != entry.get("sha256") or digest != base.get("filing_sha256", digest):
+                    raise Conflict("The filing differs from the source for this revision.")
             if before["actor"] and before["status"] == status and before["revision"] == revision:
                 raise WorkspaceError("no change to save")
             now = _now()

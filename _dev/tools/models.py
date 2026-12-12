@@ -69,6 +69,20 @@ ENGINES: dict[str, EngineSpec] = {
         "experimental": False,
         "note": None,
     },
+    "astra63": {
+        "label": "GPT-6.3-Astra",
+        "name": "GPT-6.3-Astra",
+        "provider": "sol",
+        "model": "gpt-6.3-astra",
+        "account": "chatgpt",
+        "group": "chatgpt",
+        "legacy": False,
+        "fast_mode": "optional",
+        "efforts": EFFORTS,
+        "default_effort": "high",
+        "experimental": False,
+        "note": None,
+    },
     "sol62": {
         "label": "GPT-6.2-Sol",
         "name": "GPT-6.2-Sol",
@@ -76,7 +90,7 @@ ENGINES: dict[str, EngineSpec] = {
         "model": "gpt-6.2-sol",
         "account": "chatgpt",
         "group": "chatgpt",
-        "legacy": False,
+        "legacy": True,
         "fast_mode": "optional",
         "efforts": EFFORTS,
         "default_effort": "high",
@@ -90,7 +104,7 @@ ENGINES: dict[str, EngineSpec] = {
         "model": "gpt-6.2-astra",
         "account": "chatgpt",
         "group": "chatgpt",
-        "legacy": False,
+        "legacy": True,
         "fast_mode": "optional",
         "efforts": EFFORTS,
         "default_effort": "high",
@@ -169,8 +183,7 @@ ENGINES: dict[str, EngineSpec] = {
     },
 }
 
-DEFAULT_ENGINE = "neon4"
-LEGACY_ENGINE = "neon4"
+DEFAULT_ENGINE = "astra63"
 DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
 BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
 MODELS: dict[Provider, tuple[str, ...]] = {
@@ -181,7 +194,7 @@ PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": 
 
 
 def default_model(provider: Provider) -> str:
-    return MODELS[provider][0]
+    return next(s["model"] for s in ENGINES.values() if s["provider"] == provider and not s["legacy"])
 
 
 def allowed_efforts(provider: Provider, model: str | None) -> tuple[Effort, ...]:

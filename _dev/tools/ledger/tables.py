@@ -6,8 +6,10 @@ from collections import Counter, defaultdict
 from typing import Any, Callable
 
 from . import spec
+from .deadlines import request_schedule
 from .bids import FORMALITY_READINGS, valid_pos_num
 from .participation import (
+    ENTRY_EVENT_TYPES,
     AuditCollector,
     count_bounds,
     event_when_display,
@@ -211,6 +213,11 @@ PROCESS_COLUMNS: tuple[str, ...] = (
     "deal",
     "process_id",
     "process",
+    "process_outcome",
+    "agreed_upfront_price", "agreed_stock_pct", "agreed_cvr_max",
+    "whole_bid_count", "formal_bid_count_t1", "other_scope_bid_count", "round_count", "event_count", "auto_exit_count",
+    "signing_event_id",
+    "announcement_event_id",
     "restart_basis",
     "last_acquirer_contact_date",
     "target",
@@ -258,7 +265,6 @@ PARTY_COLUMNS: tuple[str, ...] = (
     "non_us",
     "advisers",
     "type_bound_note",
-    "adviser_client_note",
     "note",
     "whole_bid_count",
     "other_scope_bid_count",
@@ -296,9 +302,8 @@ ROUND_COLUMNS: tuple[str, ...] = (
     "live_open_hi",
     "live_open_point",
     "live_max_hi",
+    "admitted_lo",
     "admitted_hi",
-    "how_it_ended",
-    "reported_admitted_note",
 )
 
 DEADLINE_COLUMNS: tuple[str, ...] = (
@@ -308,9 +313,18 @@ DEADLINE_COLUMNS: tuple[str, ...] = (
     "round_id",
     "round",
     "position",
+    "request_id",
+    "setting_event_id",
+    "recipient_party_ids",
+    "recipient_names",
+    "response_ids",
+    "late_bid_ids",
+    "uncertain_timing_ids",
+    "extended_party_ids",
     "event_id",
     "row",
     "due_date",
+    "due_date_text",
     "when",
     "is_reached",
     "due_date_status",
@@ -321,6 +335,13 @@ DEADLINE_COLUMNS: tuple[str, ...] = (
     "note",
     "quote",
     "page",
+)
+
+_COMMITMENT = (
+    "formality", "basis_documents", "basis_final_round", "basis_definitive_neg",
+    "conditions", "conditions_basis", "h1_financing", "h2_diligence_2wk", "h3_walkaway",
+    "heavy_triggers", "docs_only_remaining", "due_diligence", "financing", "regulatory",
+    "antitrust", "exclusivity",
 )
 
 BID_COLUMNS: tuple[str, ...] = (
@@ -363,19 +384,10 @@ BID_COLUMNS: tuple[str, ...] = (
     "stock_hi",
     "all_cash",
     "all_cash_persistent",
-    "formality",
-    "basis_documents",
-    "basis_final_round",
-    "basis_definitive_neg",
-    "conditions",
-    "h1_financing",
-    "h2_diligence_2wk",
-    "h3_walkaway",
-    "due_diligence",
-    "financing",
-    "regulatory",
-    "antitrust",
-    "exclusivity",
+    *_COMMITMENT,
+    "participation_status",
+    "request_id",
+    "response_timing",
     "inferred",
     "flag",
     "same_offer_as",
@@ -383,39 +395,18 @@ BID_COLUMNS: tuple[str, ...] = (
     "alternative_to",
     "returns_to_older_price",
     "same_price_revision",
-    "formal_upgrade__T0",
-    "formal_upgrade__T1",
-    "formal_upgrade__T1u",
-    "formal_upgrade__T2",
-    "formal_upgrade__T1_T2",
-    "formal_upgrade__T3",
+    *(f"formal_upgrade__{r}" for r in FORMALITY_READINGS),
     "formal_upgrade",
     "formal_upgrade_any",
     "formal_upgrade_readings",
-    "price_obs_terms__T0",
-    "price_obs_terms__T1",
-    "price_obs_terms__T1u",
-    "price_obs_terms__T2",
-    "price_obs_terms__T1_T2",
-    "price_obs_terms__T3",
-    "price_obs_new__T0",
-    "price_obs_new__T1",
-    "price_obs_new__T1u",
-    "price_obs_new__T2",
-    "price_obs_new__T1_T2",
-    "price_obs_new__T3",
+    *(f"price_obs_terms__{r}" for r in FORMALITY_READINGS),
+    *(f"price_obs_new__{r}" for r in FORMALITY_READINGS),
     "price_obs__same_price_as_new",
     "price_obs__same_price_as_terms",
     "round_finality",
-    "T0",
-    "T1",
-    "T1u",
-    "T2",
-    "T1_T2",
-    "T3",
+    *FORMALITY_READINGS,
     "financing_persistent",
     "conditions_fin_persist",
-    "T1_fin_persist",
     "live_lo",
     "live_hi",
     "live_point",
@@ -452,13 +443,10 @@ OTHER_SCOPE_COLUMNS: tuple[str, ...] = (
     "stock_kind",
     "all_cash",
     "cvr_earnout",
-    "formality",
-    "conditions",
-    "due_diligence",
-    "financing",
-    "regulatory",
-    "antitrust",
-    "exclusivity",
+    "cvr_terms",
+    "cvr_unquantified",
+    "alternative_to",
+    *_COMMITMENT,
     "flag",
     "note",
     "quote",
@@ -472,6 +460,7 @@ PARTICIPATION_COLUMNS: tuple[str, ...] = (
     "round_id",
     "round",
     "event_id",
+    "source_event_id",
     "row",
     "when",
     "sort_date",
@@ -550,7 +539,6 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "sort_date",
     "date_from",
     "date_to",
-    "sort_date_raised",
     "party_id",
     "who",
     "unit",
@@ -576,21 +564,10 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "package_low",
     "package_high",
     "package_basis",
-    "formality",
-    "t0",
-    "basis_documents",
-    "basis_final_round",
-    "basis_definitive_neg",
-    "conditions",
-    "h1_financing",
-    "h2_diligence_2wk",
-    "h3_walkaway",
-    "heavy_triggers",
-    "due_diligence",
-    "financing",
-    "regulatory",
-    "antitrust",
-    "exclusivity",
+    *_COMMITMENT,
+    *FORMALITY_READINGS,
+    "formal_upgrade_readings",
+    "participation_status",
     "count",
     "count_kind",
     "count_lo",
@@ -620,8 +597,11 @@ EVENT_COLUMNS: tuple[str, ...] = (
     "due_date_text",
     "due_date_status",
     "last_late_bid_date",
-    "sets_due_date",
-    "sets_due_date_text",
+    "request_id",
+    "response_timing",
+    "recipient_party_ids",
+    "from_cohorts",
+    "named_ids",
     "reused_nda",
     "scope_pivot_partial",
     "whole_company_signing",
@@ -785,7 +765,6 @@ def build_events_and_info_access(
             "sort_date": iso_str(sort_d),
             "date_from": iso_str(from_d),
             "date_to": iso_str(to_d),
-            "sort_date_raised": 0,
             "party_id": pid,
             "who": _who(pid),
             "unit": spec.unit_key(_who(pid)),
@@ -811,21 +790,7 @@ def build_events_and_info_access(
             "package_low": bmeta.get("package_low"),
             "package_high": bmeta.get("package_high"),
             "package_basis": bmeta.get("package_basis", ""),
-            "formality": bmeta.get("formality", ""),
-            "t0": bmeta.get("t0", ""),
-            "basis_documents": bmeta.get("basis_documents"),
-            "basis_final_round": bmeta.get("basis_final_round"),
-            "basis_definitive_neg": bmeta.get("basis_definitive_neg"),
-            "conditions": bmeta.get("conditions", ""),
-            "h1_financing": bmeta.get("h1_financing"),
-            "h2_diligence_2wk": bmeta.get("h2_diligence_2wk"),
-            "h3_walkaway": bmeta.get("h3_walkaway"),
-            "heavy_triggers": bmeta.get("heavy_triggers", ""),
-            "due_diligence": bmeta.get("due_diligence", ""),
-            "financing": bmeta.get("financing", ""),
-            "regulatory": bmeta.get("regulatory", ""),
-            "antitrust": bmeta.get("antitrust", ""),
-            "exclusivity": bmeta.get("exclusivity", ""),
+            **{k: bmeta.get(k) for k in (*_COMMITMENT, *FORMALITY_READINGS, "formal_upgrade_readings", "participation_status")},
             "count": ex_c,
             "count_kind": c_kind,
             "count_lo": c_lo,
@@ -855,8 +820,10 @@ def build_events_and_info_access(
             "due_date_text": str(ev.get("due_date_text") or ""),
             "due_date_status": due_st_map.get(eid, ""),
             "last_late_bid_date": str(ev.get("last_late_bid_date") or ""),
-            "sets_due_date": "",
-            "sets_due_date_text": "",
+            "request_id": str(ev.get("request_id") or ""),
+            "recipient_party_ids": "; ".join(ev.get("recipient_party_ids") or ()),
+            "from_cohorts": "; ".join(ev.get("from_cohorts") or ()),
+            "named_ids": "; ".join(ev.get("count", {}).get("named_ids") or ()),
             "reused_nda": int(ev.get("reused_nda") is True),
             "scope_pivot_partial": int(ev.get("scope_pivot_partial") is True),
             "whole_company_signing": (
@@ -892,12 +859,11 @@ def build_deadlines_and_rounds(
     changed_eids: set[str],
     openings: dict[tuple[str, str], dict[str, Any]],
     opening_reentries: set[tuple[str, str, int]],
+    admitted_at: dict[tuple[str, str], tuple[int, int | None, int | None]],
     round_val_fn: Callable[[dict[str, Any]], Any],
     filing_date: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
     """Pass 4b: build ``deadlines`` (Decision B.2), ``rounds``, and derived ``due_date_status``."""
-    ev_dates = spec.resolve_events_dates(unified_events)
-    ev_sort_by_id = {ev["id"]: ev_dates[i][0] for i, ev in enumerate(unified_events)}
     due_status_by_eid: dict[str, str] = {}
 
     def _who(pid: str) -> str:
@@ -918,7 +884,8 @@ def build_deadlines_and_rounds(
         cur = max_hi.get(rkey, 0)
         max_hi[rkey] = None if (hi_now is None or cur is None) else max(cur, hi_now)
 
-    admitted_most: dict[tuple[str, str], int | None] = {k: v[1] for k, v in opening_live.items()}
+    admitted_least = {k: v[0] for k, v in opening_live.items()}
+    admitted_most = {k: v[1] for k, v in opening_live.items()}
     opened_round_keys: set[tuple[str, str]] = set()
     for p_row in participation:
         rid = p_row["round_id"]
@@ -934,16 +901,92 @@ def build_deadlines_and_rounds(
         ):
             if (p_row["process_id"], rid, p_row["row"]) in opening_reentries:
                 continue
+            admitted_least[rkey] = admitted_least.get(rkey, 0) + max(0, p_row.get("delta_lo") or 0)
             added_hi = p_row.get("delta_hi")
             cur_adm = admitted_most.get(rkey)
             admitted_most[rkey] = None if (added_hi is None or cur_adm is None) else cur_adm + added_hi
 
     deadlines: list[dict[str, Any]] = []
     rounds_out: list[dict[str, Any]] = []
-    events_by_rid: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for ev in unified_events:
-        if ev.get("round_id"):
-            events_by_rid[ev["round_id"]].append(ev)
+    ev_by_id = {ev["id"]: ev for ev in unified_events}
+    by_round: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    positions: Counter[tuple[str, str]] = Counter()
+    bid_by_id = {b["event_id"]: b for b in bids}
+
+    for scope in request_schedule(unified_events):
+        setting = unified_events[scope.setting_index]
+        reached = unified_events[scope.reached_index] if scope.reached_index is not None else None
+        event = reached or setting
+        proc_id, rid = setting["process_id"], setting.get("round_id", "")
+        key = (proc_id, rid)
+        positions[key] += 1
+        due = spec.parse_iso_date(setting.get("due_date"))
+        if reached:
+            status = "reached"
+        elif scope.superseded:
+            status = "superseded"
+        elif filing_date and due and due > filing_date:
+            status = "future_at_filing"
+        else:
+            status = "not_reached"
+        due_status_by_eid[setting["id"]] = status
+        due_status_by_eid[event["id"]] = status
+        responses, late, uncertain = [], [], []
+        for ref in sorted(scope.response_ids | scope.late_bid_ids, key=eid_to_row.get):
+            bid = bid_by_id[ref]
+            bid["request_id"] = scope.request_id
+            lo, hi = bid.get("date_from"), bid.get("date_to")
+            cutoff = setting.get("due_date") or (spec.exact_date(event) if reached else "")
+            if cutoff and hi and hi <= cutoff and ref not in scope.late_bid_ids:
+                responses.append(ref)
+                bid["response_timing"] = "by deadline"
+            elif ref in scope.late_bid_ids and cutoff and lo and (lo > cutoff or lo == cutoff == hi):
+                late.append(ref)
+                bid["response_timing"] = "accepted late"
+            else:
+                uncertain.append(ref)
+                bid["response_timing"] = "timing uncertain"
+                # An aggregate over both sides of a cutoff has no single competition count.
+                if reached and lo and hi and cutoff and lo <= cutoff < hi and "count" in ev_by_id[ref]:
+                    samples = [live_at[ref], live_at[event["id"]]]
+                    samples.extend(live_at[r["event_id"]] for r in participation if r.get("source_event_id") == event["id"])
+                    low = min(v[0] for v in samples)
+                    high = None if any(v[1] is None for v in samples) else max(v[1] for v in samples)
+                    bid.update(live_lo=low, live_hi=high, live_point=low if low == high else None)
+        out_code = event.get("deadline_outcome", "")
+        recipients = sorted(scope.recipient_ids or ())
+        row = {
+            "deal": deal_slug, "process_id": proc_id, "process": process_num_by_id[proc_id],
+            "round_id": rid, "round": round_val_fn(setting), "position": positions[key],
+            "request_id": scope.request_id, "setting_event_id": setting["id"],
+            "recipient_party_ids": "; ".join(recipients),
+            "recipient_names": ("; ".join(_who(x) for x in recipients)
+                                or ("All eligible bidders" if scope.recipient_ids is None else "Recipients not specified")),
+            "extended_party_ids": "; ".join(sorted(scope.extension_ids or ())),
+            "response_ids": "; ".join(responses),
+            "late_bid_ids": "; ".join(late),
+            "uncertain_timing_ids": "; ".join(uncertain),
+            "event_id": event["id"], "row": eid_to_row[event["id"]],
+            "due_date": setting.get("due_date") or (spec.exact_date(event) if reached else ""),
+            "due_date_text": setting.get("due_date_text", ""),
+            "when": event_when_display(event, spec.parse_iso_date(spec.exact_date(event))),
+            "is_reached": int(bool(reached)), "due_date_status": status,
+            "deadline_outcome": out_code,
+            "deadline_outcome_excel": spec.DEADLINE_OUTCOME_TO_EXCEL.get(out_code, ""),
+            "deadline_class": spec.DEADLINE_OUTCOME_TO_CLASS.get(out_code, "not_reached"),
+            "last_late_bid_date": event.get("last_late_bid_date", ""),
+            "note": event.get("note", ""), "quote": event["quote"], "page": event["page"],
+        }
+        deadlines.append(row)
+        by_round[rid].append(row)
+
+    def no_deadline(proc_id: str, rid: str, number: int) -> None:
+        deadlines.append({
+            "deal": deal_slug, "process_id": proc_id, "process": process_num_by_id[proc_id],
+            "round_id": rid, "round": number, "position": 1, "event_id": "",
+            "is_reached": 0, "due_date_status": "none", "deadline_outcome_excel": spec.NO_DEADLINE_EXCEL,
+            "deadline_class": "no_deadline",
+        })
 
     def _fmt_due_item(iso_s: str | None, txt: str | None, status_str: str | None) -> str:
         d_obj = spec.parse_iso_date(iso_s) if iso_s else None
@@ -962,151 +1005,20 @@ def build_deadlines_and_rounds(
         pnum = process_num_by_id[proc_id]
         rnum = int(rnd_obj["round_num"])
         rkey = (proc_id, rid)
-        r_evs = events_by_rid.get(rid, [])
-
-        open_ev = next((e for e in r_evs if e["event_type"] == "round_opened"), None)
-        open_sort_d = ev_sort_by_id.get(open_ev["id"]) if open_ev else None
-        invited_ids = list(open_ev.get("invited_ids") or ()) if open_ev else []
-
-        due_date_parts: list[str] = []
-        due_date_seen_iso: set[str] = set()
-        unreached_statuses: list[tuple[str, str]] = []
-        reached_evs: list[dict[str, Any]] = []
-
-        # Derive due_date_status automatically for deadline_set / deadline_revised events in r_evs
-        reached_iso_dates = {
-            ev_sort_by_id[e["id"]].isoformat()
-            for e in r_evs
-            if e["event_type"] == "deadline" and ev_sort_by_id.get(e["id"]) is not None
-        }
-        for r_i, ev in enumerate(r_evs):
-            et = ev["event_type"]
-            if et in {"deadline_set", "deadline_revised"}:
-                d_iso, d_txt = ev.get("due_date"), ev.get("due_date_text")
-                d_obj = spec.parse_iso_date(d_iso) if isinstance(d_iso, str) else None
-                later_revised = any(
-                    r_evs[k]["event_type"] in {"deadline_set", "deadline_revised"}
-                    for k in range(r_i + 1, len(r_evs))
-                )
-                reached_before_next_set = bool(d_iso and d_iso in reached_iso_dates)
-                if later_revised and not reached_before_next_set:
-                    st: str | None = "superseded"
-                elif filing_date is not None and d_obj is not None and d_obj > filing_date and not reached_before_next_set:
-                    st = "future_at_filing"
-                else:
-                    st = None
-                if st:
-                    due_status_by_eid[ev["id"]] = st
-                part = _fmt_due_item(d_iso, d_txt, st)
-                if part:
-                    due_date_parts.append(part)
-                if d_iso:
-                    due_date_seen_iso.add(d_iso)
-                if d_iso or d_txt:
-                    unreached_statuses.append((d_iso or d_txt or "", st or "not_reached"))
-            elif et == "deadline":
-                reached_evs.append(ev)
-                d_sort = ev_sort_by_id.get(ev["id"])
-                if d_sort is not None and d_sort.isoformat() not in due_date_seen_iso:
-                    due_date_parts.append(mmddyyyy(d_sort))
-                    due_date_seen_iso.add(d_sort.isoformat())
-
-        reached_dates_mmdd: list[str] = []
-        outcome_excels: list[str] = []
-        outcome_classes: list[str] = []
-
-        for d_pos, d_ev in enumerate(reached_evs, start=1):
-            d_sort = ev_sort_by_id.get(d_ev["id"])
-            out_code = str(d_ev.get("deadline_outcome") or "unclear")
-            out_excel = spec.DEADLINE_OUTCOME_TO_EXCEL.get(out_code, "Unclear")
-            out_cls = spec.DEADLINE_OUTCOME_TO_CLASS.get(out_code, "missing")
-            if d_sort is not None:
-                reached_dates_mmdd.append(mmddyyyy(d_sort))
-            outcome_excels.append(out_excel)
-            outcome_classes.append(out_cls)
-            deadlines.append({
-                "deal": deal_slug,
-                "process_id": proc_id,
-                "process": pnum,
-                "round_id": rid,
-                "round": rnum,
-                "position": d_pos,
-                "event_id": d_ev["id"],
-                "row": eid_to_row[d_ev["id"]],
-                "due_date": iso_str(d_sort),
-                "when": event_when_display(d_ev, d_sort),
-                "is_reached": 1,
-                "due_date_status": "reached",
-                "deadline_outcome": out_code,
-                "deadline_outcome_excel": out_excel,
-                "deadline_class": out_cls,
-                "last_late_bid_date": str(d_ev.get("last_late_bid_date") or ""),
-                "note": str(d_ev.get("note") or ""),
-                "quote": str(d_ev.get("quote") or ""),
-                "page": str(d_ev.get("page") or ""),
-            })
-
-        if not due_date_parts and not reached_evs:
-            due_dates_str = "none stated"
+        open_ev = next(e for e in unified_events if e.get("round_id") == rid and e["event_type"] == "round_opened")
+        invited_ids = open_ev.get("invited_ids") or []
+        due_rows = by_round[rid]
+        reached_evs = [e for e in due_rows if e["is_reached"]]
+        if not due_rows:
+            no_deadline(proc_id, rid, rnum)
+        due_dates_str = "; ".join(_fmt_due_item(d["due_date"], d["due_date_text"], d["due_date_status"]) for d in due_rows) or "none stated"
+        reached_dates_mmdd = [_fmt_due_item(d["due_date"], d["due_date_text"] or d["when"], "") for d in reached_evs]
+        deadline_outcome_excel = "; ".join(d["deadline_outcome_excel"] for d in reached_evs)
+        if not due_rows:
             deadline_outcome_excel = spec.NO_DEADLINE_EXCEL
-            deadline_values_str = spec.NO_DEADLINE_EXCEL
-            deadline_classes_str = "no_deadline"
-            deadlines.append({
-                "deal": deal_slug,
-                "process_id": proc_id,
-                "process": pnum,
-                "round_id": rid,
-                "round": rnum,
-                "position": 1,
-                "event_id": "",
-                "row": None,
-                "due_date": "",
-                "when": "",
-                "is_reached": 0,
-                "due_date_status": "none",
-                "deadline_outcome": "",
-                "deadline_outcome_excel": spec.NO_DEADLINE_EXCEL,
-                "deadline_class": "no_deadline",
-                "last_late_bid_date": "",
-                "note": "",
-                "quote": "",
-                "page": "",
-            })
-        elif not reached_evs:
-            due_dates_str = "; ".join(due_date_parts)
-            deadline_outcome_excel = ""
-            deadline_values_str = "(blank)"
-            deadline_classes_str = "not_reached"
-            st_last = unreached_statuses[-1][1] if unreached_statuses else "not_reached"
-            d_last = unreached_statuses[-1][0] if unreached_statuses else ""
-            deadlines.append({
-                "deal": deal_slug,
-                "process_id": proc_id,
-                "process": pnum,
-                "round_id": rid,
-                "round": rnum,
-                "position": 1,
-                "event_id": "",
-                "row": None,
-                "due_date": d_last,
-                "when": "",
-                "is_reached": 0,
-                "due_date_status": st_last,
-                "deadline_outcome": "",
-                "deadline_outcome_excel": "",
-                "deadline_class": "not_reached",
-                "last_late_bid_date": "",
-                "note": "",
-                "quote": "",
-                "page": "",
-            })
-        else:
-            due_dates_str = "; ".join(due_date_parts)
-            deadline_outcome_excel = "; ".join(outcome_excels)
-            deadline_values_str = deadline_outcome_excel
-            deadline_classes_str = "; ".join(outcome_classes)
+        deadline_values_str = deadline_outcome_excel or "(blank)"
+        deadline_classes_str = "; ".join(d["deadline_class"] for d in reached_evs) or ("not_reached" if due_rows else "no_deadline")
 
-        ev_by_id = {ev_i["id"]: ev_i for ev_i in unified_events}
         round_bids = [b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid]
         round_single_pids = {
             b["party_id"] for b in round_bids
@@ -1115,7 +1027,7 @@ def build_deadlines_and_rounds(
         bid_units: dict[str, tuple[int, int | None]] = {}
         bid_unit_names: dict[str, str] = {}
         for b in round_bids:
-            u = b["unit"]
+            u = b["party_id"]
             prev_lo, prev_hi = bid_units.get(u, (0, 0))
             b_lo = b["count_lo"] or 0
             b_hi = b["count_hi"]
@@ -1145,36 +1057,25 @@ def build_deadlines_and_rounds(
             else:
                 bids_rec_str = f"{bid_lo} bidders"
         elif bid_hi is not None:
-            bids_rec_count = bid_lo
+            bids_rec_count = None
             bids_rec_str = f"{bid_lo}-{bid_hi} bidders"
         else:
             bids_rec_count = None
             bids_rec_str = f"at least {bid_lo} bidders"
 
         open_lo, open_hi, open_pt = opening_live.get(rkey, (None, None, None))
-        adm_hi = admitted_most.get(rkey)
+        adm_lo, adm_hi, _ = admitted_at.get(rkey, (admitted_least.get(rkey), admitted_most.get(rkey), None))
         inv_names = [_who(x) for x in invited_ids]
-        rep_note = str(rnd_obj.get("reported_admitted_note") or "")
-        who_in_count: int | None = None
-        if open_lo is not None and adm_hi is not None and open_lo == adm_hi:
-            who_in_count = open_lo
-            if inv_names and len(inv_names) <= 6:
-                who_in_str = f"{open_lo} ({', '.join(inv_names)})"
-            else:
-                who_in_str = f"{open_lo} {'party' if open_lo == 1 else 'parties'}"
-        elif open_lo is not None and adm_hi is not None and open_lo < adm_hi:
-            who_in_count = open_lo
-            who_in_str = f"{open_lo}-{adm_hi} parties"
-        elif open_lo is not None and adm_hi is None:
-            who_in_count = None
-            who_in_str = f"at least {open_lo} {'party' if open_lo == 1 else 'parties'}"
-        elif inv_names:
-            who_in_count = len(inv_names)
-            who_in_str = f"{len(inv_names)} ({', '.join(inv_names[:6])})"
+        who_in_count = adm_lo if adm_lo == adm_hi else None
+        if who_in_count is not None:
+            label = "party" if who_in_count == 1 else "parties"
+            who_in_str = f"{who_in_count} {label}"
+            if inv_names and len(inv_names) <= 6 and len(inv_names) == who_in_count:
+                who_in_str = f"{who_in_count} ({', '.join(inv_names)})"
+        elif adm_lo is not None:
+            who_in_str = f"{adm_lo}-{adm_hi} parties" if adm_hi is not None else f"at least {adm_lo} parties"
         else:
             who_in_str = "Not stated"
-        if rep_note:
-            who_in_str = f"{who_in_str} ({rep_note})"
 
         rounds_out.append({
             "deal": deal_slug,
@@ -1182,7 +1083,7 @@ def build_deadlines_and_rounds(
             "process": pnum,
             "round_id": rid,
             "round": rnum,
-            "opened": iso_str(open_sort_d),
+            "opened": spec.exact_date(open_ev) or open_ev.get("when", ""),
             "opening_trigger": str(rnd_obj.get("opening_trigger") or ""),
             "how_opened": str(rnd_obj.get("how_opened_note") or ""),
             "finality_code": str(rnd_obj.get("finality") or ""),
@@ -1200,67 +1101,20 @@ def build_deadlines_and_rounds(
             "bids_received_count": bids_rec_count,
             "bidders_bid_lo": bid_lo,
             "bidders_bid_hi": bid_hi,
-            "bidders_bid": "; ".join(sorted(bid_units)),
+            "bidders_bid": "; ".join(sorted(bid_unit_names.values())),
             "bids_received_check": "ok" if bids_rec_count is not None else "not compared",
             "live_open_lo": open_lo,
             "live_open_hi": open_hi,
             "live_open_point": open_pt,
             "live_max_hi": max_hi.get(rkey),
+            "admitted_lo": adm_lo,
             "admitted_hi": adm_hi,
-            "how_it_ended": str(rnd_obj.get("how_ended_note") or ""),
-            "reported_admitted_note": rep_note,
         })
 
-    for ev in unified_events:
-        if ev["event_type"] == "deadline" and not ev.get("round_id"):
-            d_sort = ev_sort_by_id.get(ev["id"])
-            out_code = str(ev.get("deadline_outcome") or "unclear")
-            deadlines.append({
-                "deal": deal_slug,
-                "process_id": ev["process_id"],
-                "process": process_num_by_id[ev["process_id"]],
-                "round_id": "",
-                "round": round_val_fn(ev),
-                "position": 1,
-                "event_id": ev["id"],
-                "row": eid_to_row[ev["id"]],
-                "due_date": iso_str(d_sort),
-                "when": event_when_display(ev, d_sort),
-                "is_reached": 1,
-                "due_date_status": "reached",
-                "deadline_outcome": out_code,
-                "deadline_outcome_excel": spec.DEADLINE_OUTCOME_TO_EXCEL.get(out_code, "Unclear"),
-                "deadline_class": spec.DEADLINE_OUTCOME_TO_CLASS.get(out_code, "missing"),
-                "last_late_bid_date": str(ev.get("last_late_bid_date") or ""),
-                "note": str(ev.get("note") or ""),
-                "quote": str(ev.get("quote") or ""),
-                "page": str(ev.get("page") or ""),
-            })
-
-    if not deadlines:
-        first_proc = raw_processes[0]
-        deadlines.append({
-            "deal": deal_slug,
-            "process_id": first_proc["id"],
-            "process": int(first_proc["process_num"]),
-            "round_id": "",
-            "round": 0,
-            "position": 1,
-            "event_id": "",
-            "row": None,
-            "due_date": "",
-            "when": "",
-            "is_reached": 0,
-            "due_date_status": "none",
-            "deadline_outcome": "",
-            "deadline_outcome_excel": spec.NO_DEADLINE_EXCEL,
-            "deadline_class": "no_deadline",
-            "last_late_bid_date": "",
-            "note": "",
-            "quote": "",
-            "page": "",
-        })
-
+    for proc in raw_processes:
+        if not any(d["process_id"] == proc["id"] for d in deadlines):
+            no_deadline(proc["id"], "", 0)
+    deadlines.sort(key=lambda d: (d["process"], d["round"] == "post", str(d["round"]).zfill(5), d["position"]))
     return deadlines, rounds_out, due_status_by_eid
 
 
@@ -1272,6 +1126,8 @@ def build_parties(
     bids: list[dict[str, Any]],
     other_scope: list[dict[str, Any]],
     participation: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+    process_num_by_id: dict[str, int],
 ) -> list[dict[str, Any]]:
     """Pass 4c: build ``parties`` summary table."""
     whole_bid_counts = Counter(b["party_id"] for b in bids)
@@ -1281,6 +1137,10 @@ def build_parties(
     for p_row in participation:
         if p_row["change"].startswith("entry") or p_row["change"] == "re-entry":
             entered_procs_by_party[p_row["party_id"]].add(int(p_row["process"]))
+    for event in events:
+        if event["event_type"] in ENTRY_EVENT_TYPES | {"re_entered"}:
+            for member in event.get("count", {}).get("named_ids", ()):
+                entered_procs_by_party[member].add(process_num_by_id[event["process_id"]])
 
     parties_out: list[dict[str, Any]] = []
     for p in raw_parties:
@@ -1301,7 +1161,6 @@ def build_parties(
             "non_us": int(p.get("non_us") is True),
             "advisers": "; ".join(p.get("advisers") or ()),
             "type_bound_note": str(p.get("type_bound_note") or ""),
-            "adviser_client_note": "",
             "note": str(p.get("note") or ""),
             "whole_bid_count": whole_bid_counts.get(pid, 0),
             "other_scope_bid_count": other_bid_counts.get(pid, 0),
@@ -1321,8 +1180,6 @@ def derive_proc_initiation(
     scope_uncertain: set[tuple[str, str]],
 ) -> dict[str, Any]:
     """Derive ``Initiation`` for one process."""
-    ev_dates = spec.resolve_events_dates(unified_events)
-    ev_sort_by_id = {ev["id"]: ev_dates[i][0] for i, ev in enumerate(unified_events)}
     proc_evs = [
         ev
         for ev in unified_events
@@ -1352,10 +1209,10 @@ def derive_proc_initiation(
             and ev.get("round_id") in round_by_id
             and int(round_by_id[ev["round_id"]]["round_num"]) == 1
         ):
-            day = ev_sort_by_id.get(ev["id"])
-            bilateral = day is not None and any(
+            day = spec.exact_date(ev)
+            bilateral = bool(day) and any(
                 other["party_id"] in approached
-                and ev_sort_by_id.get(other["id"]) == day
+                and spec.exact_date(other) == day
                 and other["event_type"] in {"nda_signed", "bid"}
                 for other in proc_evs
             )
@@ -1519,6 +1376,7 @@ def build_processes_questions_and_deal(
     acquirer_id: str,
     signed_date: str,
     announced_date: str,
+    outcomes: dict[str, dict[str, str]],
     scope_uncertain: set[tuple[str, str]],
     deal_slug: str,
     target_short: str,
@@ -1537,8 +1395,11 @@ def build_processes_questions_and_deal(
     acquirer_type_disp = f"{acq_type_base} ({acq_type_note})" if (acq_party and acq_type_note) else (acq_type_base if acq_party else "")
 
     raw_advisers = raw_deal.get("advisers") or ()
-    fin_advisers = [str(a["name"]) for a in raw_advisers if isinstance(a, dict) and a.get("role") == "financial"]
-    leg_advisers = [str(a["name"]) for a in raw_advisers if isinstance(a, dict) and a.get("role") == "legal"]
+    def adviser_label(adviser: dict[str, Any]) -> str:
+        return " | ".join(adviser[k] for k in ("name", "engaged_date", "note") if adviser.get(k))
+
+    fin_advisers = [adviser_label(a) for a in raw_advisers if a["role"] == "financial"]
+    leg_advisers = [adviser_label(a) for a in raw_advisers if a["role"] == "legal"]
     fin_advisers_str = "; ".join(fin_advisers) if fin_advisers else "None reported"
     leg_advisers_str = "; ".join(leg_advisers) if leg_advisers else "None reported"
 
@@ -1582,7 +1443,11 @@ def build_processes_questions_and_deal(
             member_of_cohort=member_of_cohort,
             audit=audit,
         )
-        est_sample = int(scr_res["met"] == 1 and whole_flag == 1)
+        local = outcomes[proc_id]
+        signed = local["process_outcome"] == "signed"
+        local_party = party_by_id.get(local["acquirer_id"], {})
+        local_bids = [b for b in bids if b["process_id"] == proc_id]
+        est_sample = int(bool(scr_res["met"] and local_bids))
         processes_out.append({
             "deal": deal_slug,
             "process_id": proc_id,
@@ -1590,12 +1455,13 @@ def build_processes_questions_and_deal(
             "restart_basis": str(proc.get("restart_basis") or ""),
             "last_acquirer_contact_date": str(proc.get("last_acquirer_contact_date") or ""),
             "target": str(raw_deal["target_name"]),
-            "acquirer_id": acquirer_id,
-            "acquirer": acquirer_name,
-            "acquirer_type": acquirer_type_disp,
-            "agreed_price": str(raw_deal["agreed_consideration"]),
-            "merger_signed": signed_date,
-            "merger_announced": announced_date,
+            **local,
+            "acquirer": local_party.get("name", ""),
+            "acquirer_type": acquirer_type_disp if signed else spec.BIDDER_TYPE_TO_EXCEL.get(local_party.get("bidder_type"), ""),
+            "agreed_price": raw_deal["agreed_consideration"] if signed else "",
+            "agreed_upfront_price": raw_deal.get("agreed_upfront_price") if signed else None,
+            "agreed_stock_pct": raw_deal.get("agreed_stock_pct") if signed else None,
+            "agreed_cvr_max": raw_deal.get("agreed_cvr_max") if signed else None,
             "filing": filing_disp,
             "background_pages": str(raw_deal["background_pages"]),
             "number_of_processes": len(raw_processes),
@@ -1606,8 +1472,14 @@ def build_processes_questions_and_deal(
             "auction_count_lo": scr_res["lo"],
             "auction_count_hi": scr_res["hi"],
             "auction_met": scr_res["met"],
-            "whole_company_bids": whole_bids_disp,
-            "whole_company": whole_flag,
+            "whole_company_bids": "Yes" if local_bids else "No",
+            "whole_company": int(bool(local_bids)),
+            "whole_bid_count": len(local_bids),
+            "formal_bid_count_t1": sum(b["T1"] == "Formal" for b in local_bids),
+            "other_scope_bid_count": sum(o["process_id"] == proc_id and o["event_type"] == "other_scope_bid" for o in other_scope),
+            "round_count": sum(r["process_id"] == proc_id for r in rounds_out),
+            "event_count": sum(e["process_id"] == proc_id for e in derived_events),
+            "auto_exit_count": sum(e["process_id"] == proc_id and e["is_synthetic"] for e in derived_events),
             "estimation_sample": est_sample,
             "initiation": init_res["code"],
             "initiation_excel": init_res["excel"],
@@ -1616,7 +1488,7 @@ def build_processes_questions_and_deal(
             "initiation_first_row": init_res["first_row"],
             "initiation_first_event_id": init_res["first_event_id"],
             "initiation_check": "agrees" if init_res["excel"] else "not derivable (no initiating row)",
-            "merger_of_equals_rows": moe_rows,
+            "merger_of_equals_rows": "; ".join(f"#{e['row']}" for e in derived_events if e["process_id"] == proc_id and e["event_type"] == "merger_of_equals"),
         })
 
     questions_out: list[dict[str, Any]] = []
@@ -1703,7 +1575,7 @@ def build_processes_questions_and_deal(
         "any_process_auction_met": any_met,
         "whole_company_bids": whole_bids_disp,
         "whole_company": whole_flag,
-        "estimation_sample": int(any_met == 1 and whole_flag == 1),
+        "estimation_sample": int(any(pr["estimation_sample"] for pr in processes_out)),
         "merger_of_equals_rows": moe_rows,
         "whole_bid_count": len(bids),
         "other_scope_bid_count": sum(1 for o in other_scope if o["event_type"] == "other_scope_bid"),

@@ -48,7 +48,7 @@ sys.path.insert(0, str(HERE.parent))
 
 import fetch_filing  # noqa: E402
 import models  # noqa: E402
-from cockpit import data, instructions, runs, trace  # noqa: E402
+from cockpit import ask, data, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
 from ledger import derive, spec, validate  # noqa: E402
 from sandbox import run_model  # noqa: E402
@@ -58,7 +58,6 @@ RUNNER = Path(os.environ.get("COCKPIT_RUNNER") or HERE.parent / "sandbox/run_mod
 CLAUDE = os.environ.get("COCKPIT_CLAUDE_BIN") or shutil.which("claude") or "claude"
 CODEX = os.environ.get("COCKPIT_CODEX_BIN") or shutil.which("codex") or "codex"
 AGY = os.environ.get("COCKPIT_AGY_BIN") or shutil.which("agy") or "agy"
-INSTRUCTION = REPO / "SEC_Deal_Ledger_Extraction_Instruction.md"
 LINK_RE = re.compile(r"https://claude\.com/cai/oauth/authorize\S+")
 AGY_LINK_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\S+")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-z0-9]|\x1b[=>]")
@@ -85,14 +84,30 @@ def log(message: str) -> None:
     print(f"{_now()} {message}", flush=True)
 
 
-def instruction_version(path: Path = INSTRUCTION) -> str | None:
-    return instructions.header_version(path.read_text(encoding="utf-8"))
-
-
 def engine_of(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-    """The job's engine; falls back to the default engine when absent."""
-    ident = params.get("engine") if params.get("engine") in runs.ENGINES else runs.DEFAULT_ENGINE
-    return ident, runs.ENGINES[ident]
+    """Only dispatch the engine and model the researcher selected."""
+    ident = params.get("engine")
+    engine = runs.ENGINES.get(ident) if isinstance(ident, str) else None
+    if (not engine or any(params.get(key) != engine[key] for key in ("provider", "model", "account"))
+            or params.get("effort") not in engine["efforts"]):
+        raise ValueError("The requested engine or effort changed. Select an engine and queue a new run.")
+    return ident, engine
+
+
+def verify_request(slug: str, params: dict[str, Any], folder: Path, *, repair: bool, completed: bool = False) -> dict:
+    """Use the same dispatch contract for both passes and for jobs that survived a restart."""
+    _, engine = engine_of(params)
+    guide = params["instruction"]
+    metadata = run_model.verify_pass(folder, {
+        "provider": engine["provider"], "model": engine["model"], "effort": params["effort"],
+        "service_tier": params.get("service_tier"), "timeout_seconds": params["timeout_minutes"] * 60,
+        "deal": slug, "filing_sha256": params["filing_sha256"], "mode": "repair" if repair else "extract",
+        "instruction_version": guide["version"], "instruction_sha256": guide["sha256"],
+        "schema_version": params["schema_version"], "schema_sha256": params["schema_sha256"],
+    }, completed=completed)
+    if completed and any(run_model.audit_events(folder / "events.jsonl").values()):
+        raise ValueError("The provider log contains an external lookup or delegation. Inspect the run before use.")
+    return metadata
 
 
 def _merge_usage(u1: Any, u2: Any) -> dict[str, Any] | None:
@@ -212,6 +227,8 @@ class Worker:
 
     def recover(self) -> None:
         """After a restart: jobs cut off between steps are finished or failed."""
+        for job in self.jobs("kind='ask' AND state='running'"):
+            self.update(job["id"], state="failed", error="The worker restarted. Send the question again.", ended_at=_now())
         for job in self.jobs("kind='extract' AND state IN ('preparing')"):
             self.fail(job, "worker_restart", "The worker restarted while preparing this run.")
         for job in self.jobs("kind='extract' AND state IN ('checking','importing')"):
@@ -232,7 +249,7 @@ class Worker:
                 except ValueError:
                     continue
                 if until > time.time():
-                    account = engine_of(json.loads(job["params"]))[1]["account"]
+                    account = runs.job_account(json.loads(job["params"]))
                     key = (job["actor"], account)
                     self.cooldowns[key] = max(self.cooldowns.get(key, 0.0), until)
 
@@ -265,22 +282,33 @@ class Worker:
         for job in self.jobs("kind='extract' AND state='queued' AND cancel_requested=1"):
             self.update(job["id"], state="cancelled", failure_reason="cancelled", ended_at=_now())
             self.activity(job, "extraction_failed", "Extraction cancelled before it started")
-        running = self.jobs("kind='extract' AND state='running'")
+        running = self.jobs("kind IN ('extract','ask') AND state='running'")
+        ask.dispatch(self, running)
+        schema_sha = spec.schema_sha256()
         for job in self.jobs("kind='extract' AND state='queued' AND cancel_requested=0"):
-            account = engine_of(json.loads(job["params"]))[1]["account"]
+            params = json.loads(job["params"])
+            try:
+                account = engine_of(params)[1]["account"]
+                if (params.get("schema_version") != spec.SCHEMA_VERSION or params.get("schema_sha256") != schema_sha
+                        or (params.get("instruction") or {}).get("version") != spec.INSTRUCTION_VERSION
+                        or not params.get("filing_sha256")):
+                    raise ValueError("These inputs predate the current schema. Queue a new run.")
+            except ValueError as exc:
+                self.fail(job, "stale_request", str(exc))
+                continue
             if self.in_cooldown(job["actor"], account):
                 continue
             mine = sum(
                 1 for other in running
                 if other["actor"] == job["actor"]
-                and engine_of(json.loads(other["params"]))[1]["account"] == account
+                and runs.job_account(json.loads(other["params"])) == account
             )
             if len(running) >= runs.CAPS["total"] or mine >= runs.CAPS["per_user"]:
                 continue
             if account == "chatgpt" and not self.chatgpt_ready(job):
                 continue
             if self.guarded(job, self.start):
-                running = self.jobs("kind='extract' AND state='running'")
+                running = self.jobs("kind IN ('extract','ask') AND state='running'")
         for job in self.jobs("kind='connect_claude' AND state='queued' AND started_at IS NULL"):
             if job["cancel_requested"]:
                 self.update(job["id"], state="cancelled", ended_at=_now())
@@ -406,7 +434,8 @@ class Worker:
         except data.DealNotFound:
             self.fail(job, "unknown_deal", "The deal's filing is not available.")
             return False
-        if entry.get("sha256") and (not filing.is_file() or hashlib.sha256(filing.read_bytes()).hexdigest() != entry["sha256"]):
+        if (not filing.is_file() or entry.get("sha256") != params["filing_sha256"]
+                or hashlib.sha256(filing.read_bytes()).hexdigest() != params["filing_sha256"]):
             self.fail(job, "filing_corrupt", "The filing does not match its recorded hash.")
             return False
         frozen = params.get("instruction")
@@ -442,12 +471,20 @@ class Worker:
         if prepare.returncode != 0:
             self.fail(self.job(job["id"]), "prepare_failed", (prepare.stderr or prepare.stdout).strip()[-500:])
             return False
-        if entry.get("sha256") and json.loads((run_dir / "metadata.json").read_text())["filing_sha256"] != entry["sha256"]:
-            self.fail(self.job(job["id"]), "filing_corrupt", "The prepared filing does not match its recorded hash.")
+        return self._launch_prepared(job["id"], environment)
+
+    def _launch_prepared(self, job_id: str, environment: dict[str, str]) -> bool:
+        """Use the stored request for both passes. Honor a cancellation during preparation."""
+        job = self.job(job_id)
+        if job["cancel_requested"]:
+            self.finish(job)
             return False
+        run_dir = Path(job["run_dir"])
+        params = json.loads(job["params"])
+        metadata = verify_request(job["slug"], params, run_dir, repair=bool(params.get("repaired")))
         with (run_dir / "cockpit-worker.log").open("ab") as output:
             child = subprocess.Popen(
-                [sys.executable, str(RUNNER), "worker", "--provider", engine["provider"], "--run-dir", str(run_dir)],
+                [sys.executable, str(RUNNER), "worker", "--provider", metadata["provider"], "--run-dir", str(run_dir)],
                 cwd=self.repo,
                 env=environment,
                 stdin=subprocess.DEVNULL,
@@ -458,7 +495,7 @@ class Worker:
             )
         self.children[job["id"]] = child
         self.update(job["id"], state="running", pid=child.pid)
-        log(f"started extraction {job['id']} for {job['slug']} by {job['actor']} (pid {child.pid})")
+        log(f"started {metadata['mode']} {job_id} for {job['slug']} by {job['actor']} (pid {child.pid})")
         return True
 
     def _start_repair(
@@ -477,20 +514,13 @@ class Worker:
         environment, has_cred = self._credentials_for(job["actor"], engine)
         if not has_cred:
             return False
-        try:
-            _, filing, entry = self.cockpit.resolve(job["slug"])
-        except data.DealNotFound:
-            return False
-        frozen = params.get("instruction")
-        if not frozen:
-            return False
-        instruction = self.cockpit.instructions.path(frozen["sha256"])
-        if not instruction.is_file() or hashlib.sha256(instruction.read_bytes()).hexdigest() != frozen["sha256"]:
-            return False
-
+        _, filing, entry = self.cockpit.resolve(job["slug"])
+        if entry.get("sha256") != params["filing_sha256"]:
+            raise ValueError("The manifest changed after the first pass.")
+        instruction = self.cockpit.instructions.path(params["instruction"]["sha256"])
         repair_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}-repair"
         if repair_dir.exists():
-            shutil.rmtree(repair_dir, ignore_errors=True)
+            raise ValueError("A repair already exists for this job. Its files were kept for review.")
         prepare = self._prepare_json_run(
             engine=engine,
             params=params,
@@ -505,10 +535,6 @@ class Worker:
             log(f"extraction {job['id']}: repair prepare failed: {(prepare.stderr or prepare.stdout).strip()[-300:]}")
             shutil.rmtree(repair_dir, ignore_errors=True)
             return False
-        if entry.get("sha256") and json.loads((repair_dir / "metadata.json").read_text())["filing_sha256"] != entry["sha256"]:
-            shutil.rmtree(repair_dir, ignore_errors=True)
-            return False
-
         next_params = {
             **params,
             "repaired": True,
@@ -521,26 +547,8 @@ class Worker:
                 "started_at": pass1_status.get("started_at") or job["started_at"],
             },
         }
-        with (repair_dir / "cockpit-worker.log").open("ab") as output:
-            child = subprocess.Popen(
-                [sys.executable, str(RUNNER), "worker", "--provider", engine["provider"], "--run-dir", str(repair_dir)],
-                cwd=self.repo,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=output,
-                stderr=output,
-                start_new_session=True,
-                close_fds=True,
-            )
-        self.children[job["id"]] = child
-        self.update(
-            job["id"],
-            state="running",
-            pid=child.pid,
-            run_dir=str(repair_dir),
-            params=json.dumps(next_params),
-        )
-        log(f"started mechanical repair pass for extraction {job['id']} ({pass1_errors} pass1 errors, pid {child.pid})")
+        self.update(job["id"], state="preparing", pid=None, run_dir=str(repair_dir), params=json.dumps(next_params))
+        self._launch_prepared(job["id"], environment)
         return True
 
     def finish(self, job: sqlite3.Row) -> None:
@@ -548,31 +556,25 @@ class Worker:
         repaired = bool(params.get("repaired"))
         pass1 = params.get("repair_pass1") if isinstance(params.get("repair_pass1"), dict) else None
         pass1_dir = Path(pass1["run_dir"]) if pass1 and pass1.get("run_dir") else None
-        repair_failed = params.get("repair_failed")
         run_dir = Path(job["run_dir"]) if job["run_dir"] else None
         status_path = run_dir / "status.json" if run_dir else None
         status = json.loads(status_path.read_text()) if status_path and status_path.is_file() else {}
-        if status.get("plan_usage") and engine_of(params)[1]["account"] == "claude" and not repair_failed:
+        if status.get("plan_usage") and runs.job_account(params) == "claude":
             self.plan_usage(job["actor"], status["plan_usage"])
         result = {
             key: status.get(key)
             for key in ("usage", "plan_usage", "continuations", "elapsed_seconds", "usage_limit_resets_at", "usage_limit_message")
             if status.get(key) is not None
         }
-        other = pass1 or repair_failed  # the job's other pass, whose time and usage count toward this result
-        if other:
-            if isinstance(other.get("elapsed_seconds"), (int, float)) and isinstance(result.get("elapsed_seconds"), (int, float)):
-                result["elapsed_seconds"] = round(float(other["elapsed_seconds"]) + float(result["elapsed_seconds"]), 3)
-            elif isinstance(other.get("elapsed_seconds"), (int, float)):
-                result["elapsed_seconds"] = other["elapsed_seconds"]
-            merged_usage = _merge_usage(other.get("usage"), result.get("usage"))
+        if pass1:
+            if isinstance(pass1.get("elapsed_seconds"), (int, float)):
+                result["elapsed_seconds"] = round(float(pass1["elapsed_seconds"]) + float(result.get("elapsed_seconds") or 0), 3)
+            merged_usage = _merge_usage(pass1.get("usage"), result.get("usage"))
             if merged_usage is not None:
                 result["usage"] = merged_usage
-            result["continuations"] = int(other.get("continuations") or 0) + int(result.get("continuations") or 0)
-        if repair_failed:
-            result["repair_failed"] = repair_failed
+            result["continuations"] = int(pass1.get("continuations") or 0) + int(result.get("continuations") or 0)
         state = status.get("state")
-        if state != "completed":
+        if state != "completed" or job["cancel_requested"] or params.get("repair_failed"):
             reason = status.get("failure_reason") or ("worker_restart" if state in (None, "running") else state)
             if state in (None, "running"):
                 error = "The run stopped without recording an outcome."
@@ -580,11 +582,9 @@ class Worker:
                 error = status.get("error")
             final = "cancelled" if job["cancel_requested"] else state if state in ("timed_out", "cancelled") else "failed"
             reason = "cancelled" if final == "cancelled" else reason
-            if final != "cancelled" and self._import_pass1(job, params, status, run_dir, pass1_dir, reason, error):
-                return
+            if params.get("repair_failed"):
+                reason = "repair_failed"
             self.keep_receipts(job, run_dir)
-            if pass1_dir:
-                shutil.rmtree(pass1_dir, ignore_errors=True)
             if final == "failed" and reason == "usage_limit" and not repaired:
                 account = engine_of(params)[1]["account"]
                 retries = int(params.get("usage_limit_retries") or 0)
@@ -607,29 +607,19 @@ class Worker:
             return
 
         self.update(job["id"], state="checking")
-        assert run_dir is not None
+        if run_dir is None:
+            raise ValueError("The job has no run directory.")
         ledger_json = run_dir / "extraction" / f"{job['slug']}.json"
         if not self._is_regular_inside(run_dir, ledger_json):
-            error = "The JSON ledger output is missing or is a symbolic link."
-            if self._import_pass1(job, params, status, run_dir, pass1_dir, "invalid_output", error):
-                return
-            self.keep_receipts(job, run_dir)
-            if pass1_dir:
-                shutil.rmtree(pass1_dir, ignore_errors=True)
-            self.update(
-                job["id"],
-                state="failed",
-                failure_reason="invalid_output",
-                error=error,
-                result=json.dumps(result),
-                ended_at=_now(),
-            )
-            self.activity(job, "extraction_failed", self.describe(job, "extraction produced an invalid JSON path"))
-            return
-        metadata = json.loads((run_dir / "metadata.json").read_text())
+            raise ValueError("The JSON ledger output is missing or is a symbolic link.")
+        metadata = verify_request(job["slug"], params, run_dir, repair=repaired, completed=True)
+        if repaired:
+            if not pass1_dir:
+                raise ValueError("The repair has no recorded first pass.")
+            verify_request(job["slug"], params, pass1_dir, repair=False, completed=True)
+            if run_model.sha256(pass1_dir / "extraction" / ledger_json.name) != metadata["repaired_from_sha256"]:
+                raise ValueError("The repair did not start from the recorded first pass.")
         frozen_filing = run_dir / "input" / "raw_filing" / metadata["filing_name"]
-        if not frozen_filing.is_file() or hashlib.sha256(frozen_filing.read_bytes()).hexdigest() != metadata.get("filing_sha256"):
-            raise RuntimeError("the frozen filing is missing or does not match the run's filing hash")
 
         report_path = run_dir / "validation_report.json"
         mech_errors_path = run_dir / "mechanical_errors.json"
@@ -639,48 +629,37 @@ class Worker:
             report_path=report_path,
             mechanical_errors_path=mech_errors_path,
         )
-        if report.error_count > 0 and not repaired and not repair_failed and not job["cancel_requested"]:
-            if self._start_repair(job, params, run_dir, ledger_json, mech_errors_path, result, status, report.error_count):
-                return
-
-        try:
-            doc = json.loads(ledger_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            error = f"The JSON ledger output could not be parsed: {exc}"[:500]
-            if self._import_pass1(job, params, status, run_dir, pass1_dir, "invalid_output", error):
+        if report.error_count:
+            if not repaired and self._start_repair(job, params, run_dir, ledger_json, mech_errors_path, result, status, report.error_count):
                 return
             self.keep_receipts(job, run_dir)
-            if pass1_dir:
-                shutil.rmtree(pass1_dir, ignore_errors=True)
-            self.update(
-                job["id"],
-                state="failed",
-                failure_reason="invalid_output",
-                error=error,
-                result=json.dumps(result),
-                ended_at=_now(),
-            )
-            self.activity(job, "extraction_failed", self.describe(job, "extraction produced unreadable JSON"))
+            self.update(job["id"], result=json.dumps(result))
+            self.fail(job, "validation_failed", f"{report.error_count} mechanical errors remain. The original files are kept for review.")
             return
+
+        doc = json.loads(ledger_json.read_text(encoding="utf-8"))
+        if doc.get("deal", {}).get("slug", job["slug"]) != job["slug"]:
+            raise ValueError("This ledger belongs to a different deal.")
 
         derive_error: str | None = None
         block_flags = 0
         high_flags = 0
         try:
             derived = derive.derive_deal(doc, slug=job["slug"])
-            for flag in derived.audit_flags:
-                code = str(flag.get("code") or "")
-                if code.startswith("block."):
-                    block_flags += 1
-                elif flag.get("priority") == "high":
-                    high_flags += 1
+            blockers = derived.blockers
+            block_flags = len(blockers)
+            high_flags = sum(flag.get("priority") == "high" and flag not in blockers for flag in derived.audit_flags)
         except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
             derive_error = str(exc)
             block_flags = 1
 
         pass1_errors = int(pass1["pass1_errors"]) if pass1 and "pass1_errors" in pass1 else report.error_count
         checker = {
-            "schema_version": report.schema_version,
+            "schema_version": metadata["schema_version"],
+            "schema_sha256": metadata["schema_sha256"],
+            "instruction_version": metadata["instruction_version"],
+            "instruction_label": params["instruction"]["label"],
+            "served_models": (status.get("provider") or {}).get("served_models") or [],
             "derive_version": derive.DERIVE_VERSION,
             "errors": report.error_count,
             "warnings": report.warning_count,
@@ -692,7 +671,6 @@ class Worker:
         check_receipt = {
             **checker,
             "derive_error": derive_error,
-            "repair_failed": repair_failed,
             "summary": report.to_dict()["summary"],
             "quote_stats": report.quote_stats.to_dict(),
         }
@@ -717,39 +695,10 @@ class Worker:
             shutil.rmtree(pass1_dir, ignore_errors=True)
         log(f"extraction {job['id']} imported as {version_id}")
 
-    def _import_pass1(
-        self,
-        job: sqlite3.Row,
-        params: dict[str, Any],
-        status: dict[str, Any],
-        run_dir: Path | None,
-        pass1_dir: Path | None,
-        reason: str,
-        error: str | None,
-    ) -> bool:
-        """When a repair pass fails, import the kept Pass 1 ledger as an unrepaired result, noting why the repair failed."""
-        if pass1_dir is None or job["cancel_requested"]:
-            return False
-        ledger_json = pass1_dir / "extraction" / f"{job['slug']}.json"
-        if not self._is_regular_inside(pass1_dir, ledger_json):
-            return False
-        try:
-            json.loads(ledger_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return False
-        self.keep_receipts(job, run_dir)
-        note = {"reason": reason, "error": error}
-        note.update({key: status[key] for key in ("usage", "elapsed_seconds", "continuations") if status.get(key) is not None})
-        pass1_params = {key: value for key, value in params.items() if key not in ("repaired", "repair_pass1")}
-        self.update(job["id"], state="checking", pid=None, run_dir=str(pass1_dir), params=json.dumps({**pass1_params, "repair_failed": note}))
-        log(f"extraction {job['id']}: repair pass failed ({reason}); importing the Pass 1 ledger")
-        self.finish(self.job(job["id"]))
-        return True
-
     def describe(self, job: sqlite3.Row, what: str) -> str:
         params = json.loads(job["params"])
-        instruction = (params.get("instruction") or {}).get("label") or instruction_version() or "instruction"
-        label = params.get("engine_label") or engine_of(params)[1]["label"]
+        instruction = (params.get("instruction") or {}).get("label") or "instruction not recorded"
+        label = params.get("engine_label") or params.get("model") or params.get("engine") or "model not recorded"
         return f"{label} · {params.get('effort')} · {instruction} {what}"
 
     def import_version(
@@ -770,13 +719,13 @@ class Worker:
         started = dt.datetime.fromisoformat(started_raw)
         params = json.loads(job["params"])
         engine_id, engine = engine_of(params)
-        version_id = f"{engine_id}-{metadata['effort']}-{started:%Y%m%d-%H%M}-{job['id'][:8]}"
+        version_id = f"{engine_id}-{metadata['effort']}-{started:%Y%m%d-%H%M}-{job['id']}"
         destination = self.repo / "_dev/cockpit/state/versions" / job["slug"] / version_id
-        frozen = params.get("instruction")
-        if frozen and frozen["sha256"] != metadata["instruction_sha256"]:
+        frozen = params["instruction"]
+        if frozen["sha256"] != metadata["instruction_sha256"]:
             raise RuntimeError("the run's instruction hash differs from the one it was requested with")
-        version = frozen["name"] if frozen else instruction_version()
-        shown = frozen["label"] if frozen else version or "instruction " + metadata["instruction_sha256"][:7]
+        version = metadata["instruction_version"]
+        shown = frozen["label"]
         name = runs.NAMES.get(job["actor"], job["actor"])
         speed = " · Fast" if metadata.get("service_tier") == "priority" else ""
         day = started.day
@@ -792,33 +741,15 @@ class Worker:
                 shutil.rmtree(staging)
             staging.mkdir()
             try:
-                shutil.copy2(ledger_json, staging / f"{job['slug']}.json")
-                receipts = (
-                    "metadata.json",
-                    "command.json",
-                    "status.json",
-                    "validation.json",
-                    "validation_report.json",
-                    "mechanical_errors.json",
-                    "provider-results.json",
-                    "network.jsonl",
-                    "prompt.txt",
-                    "check.json",
-                )
-                for receipt in receipts:
-                    if (run_dir / receipt).is_file():
-                        shutil.copy2(run_dir / receipt, staging / receipt)
-                pre_repair = run_dir / "extraction" / f"{job['slug']}.pre_repair.json"
-                if self._is_regular_inside(run_dir, pre_repair):
-                    shutil.copy2(pre_repair, staging / pre_repair.name)
+                self._copy_receipts(job, run_dir, staging)
+                original = json.loads((staging / "validation.json").read_text(encoding="utf-8"))
+                if run_model.sha256(staging / ledger_json.name) != digest or original.get("sha256") != digest:
+                    raise ValueError("The ledger changed during import.")
                 if destination.exists():
-                    if conn.execute(
-                        "SELECT 1 FROM jobs WHERE slug=? AND substr(id,1,8)=? AND id<>?",
-                        (job["slug"], job["id"][:8], job["id"]),
-                    ).fetchone():
-                        raise RuntimeError(f"cannot identify the job that owns unrecorded version {version_id}")
-                    shutil.rmtree(destination)
-                staging.rename(destination)
+                    if run_model.sha256(destination / ledger_json.name) != digest:
+                        raise ValueError(f"An unrecorded version has different contents: {version_id}")
+                else:
+                    staging.rename(destination)
             finally:
                 if staging.exists():
                     shutil.rmtree(staging)
@@ -843,7 +774,7 @@ class Worker:
                     status.get("ended_at") or _now(),
                     str(destination.relative_to(self.repo)),
                     json.dumps(checker),
-                    frozen["id"] if frozen else None,
+                    frozen["id"],
                 ),
             )
             conn.execute("INSERT OR IGNORE INTO deal_bases (slug, version_id) VALUES (?,?)", (job["slug"], version_id))
@@ -865,12 +796,10 @@ class Worker:
             current = current.parent
         return root_resolved in path.resolve().parents
 
-    def keep_receipts(self, job: sqlite3.Row, run_dir: Path | None) -> None:
-        if not run_dir or not run_dir.is_dir():
-            return
-        destination = self.repo / "_dev/cockpit/state/jobs" / job["id"]
+    def _copy_receipts(self, job: sqlite3.Row, run_dir: Path, destination: Path, *, failed: bool = False) -> None:
+        """Retain first-pass evidence separately, even when its repair fails."""
         destination.mkdir(parents=True, exist_ok=True)
-        for name in (
+        files = (
             "metadata.json",
             "command.json",
             "status.json",
@@ -879,20 +808,40 @@ class Worker:
             "mechanical_errors.json",
             "provider-results.json",
             "network.jsonl",
-            "stderr.log",
-            "cockpit-worker.log",
             "check.json",
             "prompt.txt",
             f"extraction/{job['slug']}.json",
             f"extraction/{job['slug']}.pre_repair.json",
-        ):
-            source = run_dir / name
-            if self._is_regular_inside(run_dir, source):
-                shutil.copy2(source, destination / source.name)
+        )
+        if failed:
+            files += ("stderr.log", "cockpit-worker.log")
+        folders = [(run_dir, destination)]
+        first = (json.loads(job["params"]).get("repair_pass1") or {}).get("run_dir")
+        if first:
+            folders.append((Path(first), destination / "pass1"))
+        for root, target in folders:
+            target.mkdir(parents=True, exist_ok=True)
+            for name in files:
+                source = root / name
+                if self._is_regular_inside(root, source):
+                    shutil.copy2(source, target / source.name)
+
+    def keep_receipts(self, job: sqlite3.Row, run_dir: Path | None) -> None:
+        if not run_dir or not run_dir.is_dir():
+            return
+        params = json.loads(job["params"])
+        attempt = int(params.get("usage_limit_retries") or 0) + 1
+        destination = self.repo / "_dev/cockpit/state/jobs" / job["id"] / f"attempt-{attempt}"
+        self._copy_receipts(job, run_dir, destination, failed=True)
         shutil.rmtree(run_dir, ignore_errors=True)
+        first = (params.get("repair_pass1") or {}).get("run_dir")
+        if first:
+            shutil.rmtree(first, ignore_errors=True)
 
     def fail(self, job: sqlite3.Row, reason: str, error: str) -> None:
         self.update(job["id"], state="failed", failure_reason=reason, error=error, ended_at=_now())
+        if job["kind"] == "ask":
+            return
         self.activity(job, "extraction_failed", self.describe(job, f"extraction failed ({reason})"))
         log(f"extraction {job['id']} failed: {reason}")
 
@@ -1208,8 +1157,8 @@ class Worker:
             shutil.rmtree(staging, ignore_errors=True)
 
     def gpt_running(self, user: str) -> bool:
-        jobs = self.jobs("kind='extract' AND actor=? AND state IN ('preparing','running','checking','importing')", (user,))
-        return any(engine_of(json.loads(job["params"]))[1]["account"] == "chatgpt" for job in jobs)
+        jobs = self.jobs("kind IN ('extract','ask') AND actor=? AND state IN ('preparing','running','checking','importing')", (user,))
+        return any(runs.job_account(json.loads(job["params"])) == "chatgpt" for job in jobs)
 
     def refresh_login(self, user: str) -> None:
         """One short Codex call outside the sandbox with the user's writable login, so Codex renews it."""

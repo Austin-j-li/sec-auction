@@ -246,7 +246,7 @@ def _collect_schema_const_booleans(schema_obj: Any) -> tuple[set[str], set[str]]
 
 
 def _check_instruction_doc(root: Path, errors: list[str]) -> None:
-    from cockpit import instructions
+    from ledger import spec
 
     inst_path = root / "SEC_Deal_Ledger_Extraction_Instruction.md"
     if not inst_path.is_file():
@@ -259,16 +259,15 @@ def _check_instruction_doc(root: Path, errors: list[str]) -> None:
     text = raw.decode("utf-8")
     if "\u2014" in text:
         errors.append(
-            "ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md contains em dash (U+2014); v2.0 must be em-dash-free"
+            "ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md contains em dash (U+2014)"
         )
     if "Version 1" in text[:600]:
         errors.append(
             "ssot.instruction: SEC_Deal_Ledger_Extraction_Instruction.md must not mention 'Version 1' in first 600 chars"
         )
-    detected = instructions.header_version(text)
-    if detected != "v2.0":
+    if not spec.instruction_compatible(text):
         errors.append(
-            f"ssot.instruction: header_version() returned {detected!r}, expected 'v2.0'"
+            f"ssot.instruction: guide must declare {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}"
         )
 
     decisions_path = root / "_dev/alignment_sprint/DECISIONS.md"
@@ -357,7 +356,7 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
             f"!= schema const:false flags {sorted(schema_false_flags)}"
         )
 
-    # 2b. Root Instruction v2.0 hygiene & DECISIONS.md SHA-256 parity
+    # 2b. Root instruction hygiene & DECISIONS.md SHA-256 parity
     _check_instruction_doc(root, errors)
 
     # 3. Trace activity kinds across cockpit Python modules
@@ -398,8 +397,6 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.frontend: Records.jsx WHOLE_BID_TYPES != ledger.spec.WHOLE_BID_EVENT_TYPES")
     if _extract_js_string_set(records_jsx, "BID_TYPES") != set(ledger_spec.BID_EVENT_TYPES):
         errors.append("ssot.frontend: Records.jsx BID_TYPES != ledger.spec.BID_EVENT_TYPES")
-    if _extract_js_string_set(records_jsx, "INFERRED_TYPES") != set(ledger_spec.INFERRED_EVENT_TYPES):
-        errors.append("ssot.frontend: Records.jsx INFERRED_TYPES != ledger.spec.INFERRED_EVENT_TYPES")
 
     runs_js = (fe_src / "runs.js").read_text(encoding="utf-8")
     if _extract_js_string_list(runs_js, "EFFORTS") != list(models.EFFORTS):

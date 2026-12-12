@@ -1,4 +1,4 @@
-"""Read-only data layer for the native ledger-json-v1 review cockpit.
+"""Read-only data layer for the native ledger JSON review cockpit.
 
 Nothing here writes a file. Ledgers are read as UTF-8 JSON, filings are parsed in
 memory, and validation + derivation run in-process via ``ledger.validate`` and
@@ -587,7 +587,7 @@ def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ())
 
 
 def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
-    """Fast zero-HTML stats + quick validation/derivation summary from one ledger-json-v1 dict."""
+    """Fast zero-HTML stats + quick validation/derivation summary from one ledger JSON dict."""
     deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
     parties = doc.get("parties") if isinstance(doc.get("parties"), list) else []
@@ -612,7 +612,7 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
                 block_count += 1
             elif flag.get("priority") == "high":
                 high_count += 1
-    except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
+    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
         derive_error = str(exc)
 
     quick_check = {
@@ -622,7 +622,7 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
         "block_flags": block_count,
         "high_flags": high_count,
         "derive_error": derive_error,
-        "schema_version": val.schema_version,
+        "schema_version": doc.get("schema_version"),
         "derive_version": derive.DERIVE_VERSION,
         "source": "quick",
     }
@@ -867,7 +867,8 @@ class Cockpit:
             return dict(cached[1])
         if not is_edited:
             recorded = self.workspace.import_check(slug, base)
-            if recorded and recorded.get("schema_version"):
+            if (recorded and recorded.get("schema_version") == spec.SCHEMA_VERSION
+                    and recorded.get("derive_version") == derive.DERIVE_VERSION):
                 errors = recorded.get("errors", 0)
                 warnings = recorded.get("warnings", 0)
                 return {
@@ -999,7 +1000,11 @@ class Cockpit:
                 quotes_located = qcounts[0] if qcounts is not None else None
                 quotes_total = qcounts[1] if qcounts is not None else stats["quotes_total"]
                 check_summary = self._overview_check(slug, base, rev_row, is_edited, filing_path, stats["quick_check"])
-                blocked = bool(check_summary.get("block_flags", 0) > 0 or check_summary.get("derive_error"))
+                compatible = self.workspace.compatible(stats["quick_check"], base)
+                blocked = bool(
+                    not compatible or check_summary.get("errors") or check_summary.get("block_flags")
+                    or check_summary.get("derive_error") or check_summary.get("quotes_verified") is False
+                )
                 deals.append({
                     "slug": slug,
                     "target": stats["target"] or slug,
@@ -1012,6 +1017,7 @@ class Cockpit:
                     "rounds": stats["rounds"],
                     "questions": stats["questions"],
                     "check": check_summary,
+                    "compatible": compatible,
                     "blocked": blocked,
                     "quotes_located": quotes_located,
                     "quotes_total": quotes_total,
@@ -1119,13 +1125,50 @@ class Cockpit:
         return deals
 
 
+def economic_rows(derived):
+    """Compare economic fields by record ID. Row numbers can shift after a single insertion."""
+    yield ("Deal", ""), derived.get("deal") or {}
+    for row in derived.get("participation") or []:
+        yield ("Participation", row["event_id"]), {
+            field: row.get(field) for field in ("change", "delta_lo", "delta_hi", "delta_point")
+        }
+    for table, key in [("bids", "event_id"), ("events", "event_id"), ("rounds", "round_id"),
+                       ("processes", "process_id"), ("deadlines", "event_id"), ("parties", "party_id"),
+                       ("other_scope", "event_id"), ("info_access", "event_id")]:
+        for row in derived.get(table) or []:
+            if table == "events" and row.get("event_type") == "bid":
+                continue
+            yield (table.replace("_", " ").title(), row[key] or row.get("round_id") or row.get("process_id")), {
+                k: v for k, v in row.items()
+                if k not in ("deal", "row", "flag", "note", "page", "quote", "same_offer_of", "alternative_to_row", "deadline_rows")
+            }
+
+
+def review_values(doc: dict[str, Any], slug: str) -> dict[str, dict[str, Any]]:
+    """The same economic effects drive the edit preview and the review marks."""
+    try:
+        result = derive.derive_deal(doc, slug=slug)
+    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError):
+        return {}
+    values: dict[str, dict[str, Any]] = {}
+    for (section, eid), fields in economic_rows(vars(result)):
+        values.setdefault(eid, {})[section] = fields
+    for deadline in result.deadlines:
+        if deadline.get("setting_event_id"):
+            values.setdefault(deadline["setting_event_id"], {})["Request"] = values[deadline["event_id"]]["Deadlines"]
+    for ev in doc.get("events", []):
+        if ev.get("event_type") == "round_opened":
+            values.setdefault(ev["id"], {})["Round"] = values.get(ev.get("round_id"), {}).get("Rounds")
+    return values
+
+
 def build_deal_payload(
     slug: str,
     entry: dict[str, str],
     doc: dict[str, Any],
     filing: Filing,
 ) -> dict[str, Any]:
-    """Assemble the native ledger-json-v1 /api/deal payload with live validation, derivation, and quote locations."""
+    """Assemble the native ledger JSON /api/deal payload with live validation, derivation, and quote locations."""
     filing_texts = (filing.renderings[" "][0], filing.renderings[""][0])
     val_report = validate.validate_ledger(doc, filing_texts=filing_texts)
 
@@ -1157,7 +1200,7 @@ def build_deal_payload(
             "questions": derived.questions,
             "audit_flags": derived.audit_flags,
         }
-    except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
+    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
         derive_error = str(exc)
         derived_dict = {
             "derive_version": derive.DERIVE_VERSION,
@@ -1197,7 +1240,7 @@ def build_deal_payload(
         else:
             event_quotes[eid] = None
 
-    blocked = bool(block_flags) or derive_error is not None
+    blocked = bool(block_flags) or derive_error is not None or not val_report.ok or val_report.quote_stats.match_rate != 1
     check_summary = {
         "status": val_report.status,
         "errors": val_report.error_count,
@@ -1205,13 +1248,14 @@ def build_deal_payload(
         "block_flags": len(block_flags),
         "high_flags": len(high_flags),
         "derive_error": derive_error,
-        "schema_version": val_report.schema_version,
+        "schema_version": doc.get("schema_version"),
+        "quotes_verified": val_report.quote_stats.match_rate == 1,
         "derive_version": derive.DERIVE_VERSION,
         "source": "live",
     }
     return {
         "slug": slug,
-        "schema_version": doc.get("schema_version") or spec.SCHEMA_VERSION,
+        "schema_version": doc.get("schema_version"),
         "filing": {
             "file": entry.get("file", ""),
             "form_type": entry.get("form_type", ""),

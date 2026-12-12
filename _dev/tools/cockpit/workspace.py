@@ -1,4 +1,4 @@
-"""Catalog-backed, transactional editable copies of ledger-json-v1 deal ledgers."""
+"""Catalog-backed, transactional editable copies of JSON deal ledgers."""
 from __future__ import annotations
 
 import copy
@@ -56,7 +56,7 @@ def _dump(value: Any) -> str:
 
 
 def render_json(doc: dict[str, Any]) -> bytes:
-    """Canonical UTF-8 pretty-printed LF JSON bytes for ledger-json-v1."""
+    """Canonical UTF-8 pretty-printed LF JSON bytes for JSON."""
     return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
@@ -154,95 +154,18 @@ def _check_json_value(value: Any, depth: int = 0) -> None:
     raise WorkspaceError(f"unsupported value type: {type(value).__name__}")
 
 
-def _prune_sparse(obj: Any, *, is_root: bool = False, is_event: bool = False) -> Any:
-    """Enforce ledger-json-v1 sparsity recursively.
-
-    Strips None, whitespace-only strings, False on TRUE_ONLY_FLAGS, True on
-    FALSE_ONLY_FLAGS, empty arrays (except top-level 'questions'), and empty
-    nested dicts. On events with exact 'date', drops 'when', 'date_from', 'date_to'.
-    """
-    if isinstance(obj, dict):
-        cleaned: dict[str, Any] = {}
-        for key, value in obj.items():
-            if value is None:
-                continue
-            if isinstance(value, str):
-                if not value.strip():
-                    continue
-                cleaned[key] = value
-                continue
-            if isinstance(value, bool):
-                if key in TRUE_ONLY_FLAGS:
-                    if value is True:
-                        cleaned[key] = True
-                    continue
-                if key in FALSE_ONLY_FLAGS:
-                    if value is False:
-                        cleaned[key] = False
-                    continue
-                cleaned[key] = value
-                continue
-            if isinstance(value, dict):
-                sub = _prune_sparse(value)
-                if sub:
-                    cleaned[key] = sub
-                continue
-            if isinstance(value, list):
-                child_is_event = is_root and key == "events"
-                items = []
-                for item in value:
-                    if item is None:
-                        continue
-                    if isinstance(item, str):
-                        if not item.strip():
-                            continue
-                        items.append(item)
-                    elif isinstance(item, dict):
-                        sub = _prune_sparse(item, is_event=child_is_event)
-                        if sub:
-                            items.append(sub)
-                    elif isinstance(item, list):
-                        sub = _prune_sparse(item)
-                        if sub:
-                            items.append(sub)
-                    else:
-                        items.append(item)
-                if items or (is_root and key == "questions"):
-                    cleaned[key] = items
-                continue
-            cleaned[key] = value
-        if is_event and isinstance(cleaned.get("date"), str) and cleaned["date"].strip():
-            cleaned.pop("when", None)
-            cleaned.pop("date_from", None)
-            cleaned.pop("date_to", None)
-        if is_root and "questions" not in cleaned:
-            cleaned["questions"] = []
-        return cleaned
-    if isinstance(obj, list):
-        out = []
-        for item in obj:
-            if item is None:
-                continue
-            if isinstance(item, str):
-                if not item.strip():
-                    continue
-                out.append(item)
-            elif isinstance(item, (dict, list)):
-                sub = _prune_sparse(item)
-                if sub:
-                    out.append(sub)
-            else:
-                out.append(item)
-        return out
-    return obj
-
-
-prune_sparse = _prune_sparse
+def _clean_edit(record: dict[str, Any], *, is_event: bool = False) -> dict[str, Any]:
+    """A date edit replaces the old date range. All other defaults use the ledger normalizer."""
+    if is_event and isinstance(record.get("date"), str) and record["date"].strip():
+        for key in ("when", "date_from", "date_to"):
+            record.pop(key, None)
+    return normalize({"events": [record]})["events"][0] if is_event else normalize(record)
 
 
 def schema_choices() -> dict[str, Any]:
     """Controlled vocabularies and display labels sourced directly from ledger.spec."""
     return {
+        "readings": list(spec.FORMALITY_READINGS),
         "price_unit": list(spec.PRICE_UNITS),
         "adviser_role": list(spec.ADVISER_ROLES),
         "restart_basis": list(spec.RESTART_BASES),
@@ -264,6 +187,8 @@ def schema_choices() -> dict[str, Any]:
         "deadline_outcome": list(spec.DEADLINE_OUTCOMES),
         "exit_reason": list(spec.EXIT_REASONS),
         "inferred_basis": list(spec.INFERRED_BASES),
+        "inferred_event_types": sorted(spec.INFERRED_EVENT_TYPES),
+        "basis_event_type": {k: spec.INFERRED_BASIS_TO_EVENT_TYPE[k] for k in spec.INFERRED_BASES},
         "group_change_action": list(spec.GROUP_CHANGE_ACTIONS),
         "activist_stance": list(spec.ACTIVIST_STANCES),
         "exclusivity_action": list(spec.EXCLUSIVITY_ACTIONS),
@@ -366,6 +291,7 @@ def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[
             if (
                 ev.get("same_offer_as") == target_id
                 or ev.get("alternative_to") == target_id
+                or ev.get("request_id") == target_id
                 or resolved.get(str(ev.get("id") or ""), {}).get("effective_same_offer_as") == target_id
             ):
                 refs.add(eid)
@@ -602,6 +528,9 @@ class Workspace:
         filing = self.cockpit.filing(filing_path)
         payload = data.build_deal_payload(slug, entry, state["doc"], filing)
         payload["name"] = item.get("name", slug)
+        payload["compatible"] = self.compatible(state["doc"], base)
+        if not payload["compatible"]:
+            payload["blocked"] = True
 
         if selected == "working":
             check_key = (
@@ -641,10 +570,10 @@ class Workspace:
             "base_sha256": working_base["sha256"],
             "updated_at": latest["at"] if latest else None,
             "updated_by": latest["actor"] if latest else None,
-            "editable": selected == "working",
+            "editable": selected == "working" and payload["compatible"],
             "selected_version": selected,
-            "base_schema_version": spec.SCHEMA_VERSION,
-            "base_derive_version": derive.DERIVE_VERSION,
+            "base_schema_version": working_base.get("schema_version") or self._base_state(slug, item, working_base)["doc"].get("schema_version"),
+            "base_derive_version": (self.import_check(slug, working_base) or {}).get("derive_version"),
             "base_instruction_version": working_base.get("instruction_version"),
             "base_instruction_sha256": self.instruction_hash(working_base),
         }
@@ -673,8 +602,8 @@ class Workspace:
             return None
         src = receipt if isinstance(receipt, dict) else stored
         return {
-            "schema_version": src.get("schema_version") or spec.SCHEMA_VERSION,
-            "derive_version": src.get("derive_version") or derive.DERIVE_VERSION,
+            "schema_version": src.get("schema_version") or version.get("schema_version"),
+            "derive_version": src.get("derive_version"),
             "errors": src.get("errors", 0),
             "warnings": src.get("warnings", 0),
             "block_flags": src.get("block_flags", 0),
@@ -773,7 +702,7 @@ class Workspace:
                 conn.close()
 
     def export(self, slug: str, version: str = "working") -> bytes:
-        """Pure ledger-json-v1 UTF-8 bytes for working, rev:N, or a stored version."""
+        """Pure JSON UTF-8 bytes for working, rev:N, or a stored version."""
         item = self.item(slug)
         if REV_ID.fullmatch(version or ""):
             conn = self.readonly_connection()
@@ -903,6 +832,8 @@ class Workspace:
         finally:
             if conn:
                 conn.close()
+        if not self.compatible(self._base_state(slug, item, target)["doc"], target):
+            raise Conflict("The selected ledger uses an older schema. It is read-only.")
         if target.get("hidden"):
             raise WorkspaceError("a hidden version cannot become the base")
         if target["id"] == base["id"]:
@@ -924,7 +855,7 @@ class Workspace:
                 "id": version["id"],
                 "label": version.get("label", version["id"]),
                 "instruction_version": version.get("instruction_version"),
-                "schema_version": spec.SCHEMA_VERSION,
+                "schema_version": self._base_state(slug, item, version)["doc"].get("schema_version"),
             }
 
         return {
@@ -934,26 +865,17 @@ class Workspace:
             "stops_applying": {"revisions": revisions, "edits": len(edits), "row_marks": marks, "row_threads": threads},
         }
 
-    def instruction_hash(self, version: dict[str, Any]) -> str | None:
-        """A version's instruction SHA-256; falls back to looking up published name."""
-        if version.get("instruction_sha256") or not version.get("instruction_version"):
-            return version.get("instruction_sha256")
-        conn = self.readonly_connection()
-        try:
-            row = (
-                conn.execute(
-                    "SELECT sha256 FROM instructions WHERE status='published' AND name=?",
-                    (version["instruction_version"],),
-                ).fetchone()
-                if conn
-                else None
-            )
-        except sqlite3.OperationalError:
-            row = None
-        finally:
-            if conn:
-                conn.close()
-        return row["sha256"] if row else None
+    @staticmethod
+    def compatible(doc: dict[str, Any], base: dict[str, Any]) -> bool:
+        """Keep the original bytes available for historical versions."""
+        return (doc.get("schema_version") == spec.SCHEMA_VERSION
+                and base.get("schema_version", spec.SCHEMA_VERSION) == spec.SCHEMA_VERSION
+                and base.get("schema_sha256") == spec.schema_sha256()
+                and base.get("instruction_version", spec.INSTRUCTION_VERSION) == spec.INSTRUCTION_VERSION)
+
+    @staticmethod
+    def instruction_hash(version: dict[str, Any]) -> str | None:
+        return version.get("instruction_sha256")
 
     _instruction_hash = instruction_hash
 
@@ -1055,7 +977,7 @@ class Workspace:
             deal = dict(doc.get("deal") or {})
             for k, v in values.items():
                 deal[k] = copy.deepcopy(v)
-            doc["deal"] = _prune_sparse(deal)
+            doc["deal"] = normalize(deal)
             return None
 
         if typ in ("update", "insert", "move", "delete"):
@@ -1094,7 +1016,7 @@ class Workspace:
                     ):
                         updated.pop("date", None)
                 updated["id"] = eid
-                cleaned = _prune_sparse(updated, is_event=(section == "events"))
+                cleaned = _clean_edit(updated, is_event=(section == "events"))
                 if section == "events" and before_item.get("event_type") == "round_opened":
                     old_rid = before_item.get("round_id")
                     if (
@@ -1138,7 +1060,7 @@ class Workspace:
                     raise WorkspaceError(f"duplicate {section} id {eid!r}")
                 used.add(eid)
                 record["id"] = eid
-                cleaned = _prune_sparse(record, is_event=(section == "events"))
+                cleaned = _clean_edit(record, is_event=(section == "events"))
                 if "after_id" not in op:
                     items.append(cleaned)
                 elif op["after_id"] is None:
@@ -1178,9 +1100,6 @@ class Workspace:
             idx = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == eid), None)
             if idx is None:
                 raise WorkspaceError(f"unknown {section} id {eid!r}")
-            refs = _find_references(doc, section, eid)
-            if refs:
-                raise WorkspaceError(f"cannot delete {eid}: still referenced by {', '.join(refs)}")
             items.pop(idx)
             state.setdefault("row_review", {}).pop(eid, None)
             return None
@@ -1196,6 +1115,73 @@ class Workspace:
             return None
 
         raise WorkspaceError("unknown operation")
+
+    def apply_operations(
+        self, slug: str, item: dict[str, Any], conn: sqlite3.Connection | None,
+        base: dict[str, Any], current: dict[str, Any], ops: list[dict[str, Any]], actor: str,
+    ) -> None:
+        """Apply record edits in memory for either a preview or a revision."""
+        if not self.compatible(current["doc"], base):
+            raise Conflict("The current ledger uses an older schema. Select a compatible base before you edit.")
+        reviewed = {eid for eid, mark in current["row_review"].items() if mark.get("status") == "reviewed"}
+        watch = reviewed and any(op.get("type") != "review" for op in ops)
+        prior = data.review_values(current["doc"], slug) if watch else {}
+        client_ids: dict[str, str] = {}
+        def remap(val: Any) -> Any:
+            if isinstance(val, str):
+                return client_ids.get(val, val)
+            if isinstance(val, list):
+                return [remap(x) for x in val]
+            if isinstance(val, dict):
+                return {k: remap(v) for k, v in val.items()}
+            return val
+
+        # Every id ever held on this base: its document plus each record a revision on it inserted.
+        used = all_entity_ids(self._base_state(slug, item, base)["doc"])
+        for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
+            used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
+        # A researcher can fix a reference after staging its deletion. Check the
+        # full revision while the deleted offers and round openers still exist.
+        deletions = []
+        for source_op in ops:
+            op = dict(source_op)
+            if op.get("type") == "delete":
+                deletions.append(op)
+                continue
+            for field in ("id", "uid", "after_id"):
+                if isinstance(op.get(field), str) and op[field] in client_ids:
+                    op[field] = client_ids[op[field]]
+            if client_ids and isinstance(op.get("values"), dict):
+                op["values"] = remap(op["values"])
+            client_id = op.get("client_id")
+            if op.get("type") == "insert" and client_id is not None:
+                if (
+                    not isinstance(client_id, str)
+                    or not re.fullmatch(r"new-[a-zA-Z0-9-]{1,80}", client_id)
+                    or client_id in client_ids
+                ):
+                    raise WorkspaceError("invalid or duplicate client_id")
+            created = self._apply(current, op, actor, used)
+            if created is not None and client_id is not None:
+                client_ids[client_id] = created
+        for op in deletions:
+            if not isinstance(op.get("id"), str):
+                raise WorkspaceError("record id required for deletion")
+            op["id"] = remap(op["id"])
+        removed = {op["id"] for op in deletions}
+        for op in deletions:
+            refs = [ref for ref in _find_references(current["doc"], op.get("section"), op["id"]) if ref not in removed]
+            if refs:
+                raise WorkspaceError(f"cannot delete {op['id']}: still referenced by {', '.join(refs)}")
+        for op in deletions:
+            self._apply(current, op, actor, used)
+        current["doc"] = normalize(current["doc"])
+        if watch:
+            updated = data.review_values(current["doc"], slug)
+            for eid in reviewed:
+                if prior.get(eid) != updated.get(eid):
+                    if current["row_review"].get(eid, {}).get("status") == "reviewed":
+                        current["row_review"].pop(eid)
 
     def edit(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
         item = self.item(slug)
@@ -1217,6 +1203,8 @@ class Workspace:
             conn.execute("BEGIN IMMEDIATE")
             current, row, base = self._state(slug, item, conn)
             revision = row["revision"] if row else 0
+            if request.get("derive_version", derive.DERIVE_VERSION) != derive.DERIVE_VERSION:
+                raise Conflict("The calculations changed. Reload this deal before you save.")
             if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
                 raise Conflict("stale revision or base hash")
             before = copy.deepcopy(current)
@@ -1249,39 +1237,9 @@ class Workspace:
                 base = target_version
                 current = self._base_state(slug, item, base)
             else:
-                client_ids: dict[str, str] = {}
-                def remap(val: Any) -> Any:
-                    if isinstance(val, str):
-                        return client_ids.get(val, val)
-                    if isinstance(val, list):
-                        return [remap(x) for x in val]
-                    if isinstance(val, dict):
-                        return {k: remap(v) for k, v in val.items()}
-                    return val
-
-                # Every id ever held on this base: its document plus each record a revision on it inserted.
-                used = all_entity_ids(self._base_state(slug, item, base)["doc"])
-                for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
-                    used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
-                for source_op in ops:
-                    op = dict(source_op)
-                    for field in ("id", "uid", "after_id"):
-                        if isinstance(op.get(field), str) and op[field] in client_ids:
-                            op[field] = client_ids[op[field]]
-                    if client_ids and isinstance(op.get("values"), dict):
-                        op["values"] = remap(op["values"])
-                    client_id = op.get("client_id")
-                    if op.get("type") == "insert" and client_id is not None:
-                        if (
-                            not isinstance(client_id, str)
-                            or not re.fullmatch(r"new-[a-zA-Z0-9-]{1,80}", client_id)
-                            or client_id in client_ids
-                        ):
-                            raise WorkspaceError("invalid or duplicate client_id")
-                    created = self._apply(current, op, actor, used)
-                    if created is not None and client_id is not None:
-                        client_ids[client_id] = created
-                current["doc"] = normalize(_prune_sparse(current["doc"], is_root=True))
+                self.apply_operations(slug, item, conn, base, current, ops, actor)
+            if not self.compatible(current["doc"], base):
+                raise Conflict("This historical version is read-only. Use a ledger with the current schema.")
             changes = self._diff(before, current)
             if not changes:
                 raise WorkspaceError("no changes to save")
