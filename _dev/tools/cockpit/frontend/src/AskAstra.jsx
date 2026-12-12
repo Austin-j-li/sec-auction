@@ -104,6 +104,8 @@ function WorkbookEvidence({ workbook, eventId, onJumpEvent }) {
       <p>{[cells.bid_note, c.expected_exit_reason, cells.bid_type, cells.bid_value_pershare ?? [cells.bid_value_lower, cells.bid_value_upper].filter(v => v != null).join('–'),
         cells.additional_note].filter(v => v !== '' && v != null).join(' · ')}</p>
       {[cells.comments_1, cells.comments_2, cells.comments_3].filter(Boolean).map((note, i) => <p key={i}>{note}</p>)}
+      {c.review_hint && <p className="tone-warning">{c.review_hint}
+        {c.ledger_upfront != null && ` Ledger upfront price · ${c.ledger_upfront}`}</p>}
       <div className="fine-print">{c.provenance}{c.red_cells && ` · Red cells · ${c.red_cells}`}</div>
       <div>{ids.map(id => <button key={id} type="button" className="ask-event mono" onClick={() => onJumpEvent(id)}>{id}</button>)}
         {[c.ledger_event, c.ledger_exit_reason, c.status === 'agree' ? 'Event codes agree' :

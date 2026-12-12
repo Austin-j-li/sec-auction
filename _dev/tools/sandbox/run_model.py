@@ -670,6 +670,8 @@ def prepare(args: argparse.Namespace) -> None:
     if not allowed_filing_dir(filing_dir_input):
         raise SystemExit("--filing-dir must be raw_filing/, a deal folder in _dev/cockpit/state/filings/, or an RDSS/SEC_FILINGS_DIR folder")
     filing_src = filing_dir_input.resolve() / args.filing
+    if filing_src.parent.parent in _filing_roots() and filing_src.parent.name != args.deal:
+        raise SystemExit(f"The filing folder identifies {filing_src.parent.name}. The assignment is for {args.deal}.")
     if not instruction_src.is_file() or not filing_src.is_file():
         raise SystemExit("instruction or filing source is missing")
     if not allowed_filing_file(filing_src):

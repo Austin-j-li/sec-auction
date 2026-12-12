@@ -653,6 +653,19 @@ def review_rows(deal: str, derived: dict[str, Any]) -> dict[str, Any]:
             comparison["expected_exit_reason"] = " or ".join(sorted(reasons))
         keys = str(match.get("ledger_row", "")).split("; ")
         ids = list(dict.fromkeys(by_row[k] for k in keys if k in by_row))
+        # Price disagreement can itself be the reason to inspect a row. This
+        # hint never turns an unaligned price into a match in the comparison.
+        if not ids and comparison.get("alignment") == "unaligned" and comparison.get("alex_date"):
+            candidates = [
+                b for b in derived["bids"]
+                if b.get("date_from") == b.get("date_to") == comparison["alex_date"]
+                and name_strength(row.get("BidderName"), b["who"]) == 3
+            ]
+            if len(candidates) == 1 and price_basis(alex_price(row), candidates[0]) is None:
+                bid = candidates[0]
+                ids = [bid["event_id"]]
+                comparison.update(review_hint="Same bidder and date. Price not matched.",
+                                  ledger_upfront=bid["price_low"], ledger_package_basis=bid["package_basis"])
         cells = {k: cell(v) for k, v in row.items()
                  if k not in {"excel_row", "red", "URL"} and na(v) is not None}
         result.append({"row": number, "cells": cells, "event_ids": ids, "comparison": comparison})

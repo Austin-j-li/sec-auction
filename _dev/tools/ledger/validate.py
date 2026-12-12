@@ -171,21 +171,24 @@ def assigned_filing_date(
                 raise ValueError(f"The assigned deal is {deal}. The SEC filename identifies {match[1]}.")
             deal = match[1]
             dates.add(match[2])
-        manifest = path.parent / "MANIFEST.csv"
-        if path.parent.name == deal and not manifest.is_file():
-            manifest = path.parent.parent / "MANIFEST.csv"
+        local = next((p / "MANIFEST.csv" for p in (path.parent, path.parent.parent)
+                      if (p / "MANIFEST.csv").is_file()), None)
+        manifest = local or spec.REPO_ROOT / "raw_filing" / "MANIFEST.csv"
         if path.is_file() and manifest.is_file():
-            with manifest.open(encoding="utf-8-sig", newline="") as handle:
-                rows = [r for r in csv.DictReader(handle) if Path(r.get("file") or "").name == path.name]
-            if len(rows) != 1 or (deal and rows[0].get("deal") != deal):
-                raise ValueError(f"The SEC filing assignment for {path.name} differs from the manifest.")
-            row = rows[0]
-            deal = row.get("deal")
             digest = sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
-            if digest != (row.get("sha256") or "").strip().lower():
+            with manifest.open(encoding="utf-8-sig", newline="") as handle:
+                rows = [
+                    r for r in csv.DictReader(handle)
+                    if Path(r.get("file") or "").name == path.name
+                    or (not local and r.get("sha256") == digest)
+                    or (r.get("deal") == deal and r.get("document") == path.name)
+                ]
+            if (local and not rows) or len(rows) > 1 or (rows and deal and rows[0].get("deal") != deal):
+                raise ValueError(f"The SEC filing assignment for {path.name} differs from the manifest.")
+            if rows and digest != (rows[0].get("sha256") or "").strip().lower():
                 raise ValueError(f"The SEC filing hash differs from the manifest for {deal}.")
-            if row.get("date_filed"):
-                dates.add(row["date_filed"])
+            if rows and rows[0].get("date_filed"):
+                dates.add(rows[0]["date_filed"])
     if not dates:
         raise ValueError("The SEC filing date is missing. Supply the date from the filing assignment.")
     if len(dates) > 1 or any(spec.parse_iso_date(d) is None for d in dates):
