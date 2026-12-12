@@ -105,7 +105,8 @@ def unit_key(who: Any) -> str:
 
 
 SCHEMA_VERSION = "ledger-json-v2"
-INSTRUCTION_VERSION = "v2.1"
+INSTRUCTION_VERSION = "v2.2"
+REPOSITORY_GUIDE_SHA256 = "b4818f81fecb35ff34a51c4530ee3201a27dc494cdf5d074ff5554b5d9b428b3"
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 SCHEMA_ID = f"https://sec-auction.local/schemas/{SCHEMA_VERSION}.schema.json"
 
@@ -342,7 +343,7 @@ AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({
     "stage_admission",
 })
 
-# Cohort count kinds (Decision A)
+# Cohort count kinds
 COUNT_KINDS = (
     "exact",
     "range",
@@ -439,7 +440,7 @@ CONDITION_BOOL_FIELDS = (
     "cohort_conditions_vary",
 )
 
-# Deadlines (Decision B.2)
+# Deadlines
 DEADLINE_OUTCOME_TO_EXCEL: dict[str, str] = {
     "enforced": "Enforced",
     "extended": "Extended",
@@ -457,7 +458,7 @@ DEADLINE_OUTCOME_TO_CLASS: dict[str, str] = {
 }
 NO_DEADLINE_EXCEL = "No deadline stated"
 
-# Exits (Decision C)
+# Exits
 EXIT_REASON_TO_EXCEL: dict[str, str] = {
     "value_below_market": "Value below market price",
     "value_at_or_below_market": "Value at or below market price",
@@ -1208,7 +1209,7 @@ def build_json_schema() -> dict[str, Any]:
                         "description": "Target/board/special-committee financial and legal advisers.",
                     },
                     "filing_type": _nonempty_str("SEC filing form, e.g. 'DEFM14A', 'SC TO-T', 'PREM14A', 'SC 14D-9'."),
-                    "filing_date": _iso_date_ref("Filing cutoff date (YYYY-MM-DD)."),
+                    "filing_date": _iso_date_ref("Assigned SEC filing date (YYYY-MM-DD). Use the source metadata, never the agreement date."),
                     "background_pages": _nonempty_str("Printed page span of Background section, e.g. '23-35'."),
                     "earlier_approaches": _nonempty_str("Earlier approaches before Process 1; omit if none reported."),
                     "non_whole_scope_note": _nonempty_str(
@@ -1394,7 +1395,7 @@ def build_json_schema() -> dict[str, Any]:
                 "description": "Observable condition primitives at communication (downstream code derives summary Conditions).",
                 "properties": {
                     "due_diligence": {"type": "string", "enum": list(DUE_DILIGENCE_VALUES)},
-                    "financing": {"type": "string", "enum": list(FINANCING_VALUES)},
+                    "financing": {"type": "string", "enum": list(FINANCING_VALUES), "description": "Evidence for this communication. Use not_stated on a silent confirmation even after a prior shortfall."},
                     "regulatory": {"type": "string", "enum": list(REGULATORY_VALUES)},
                     "exclusivity": {"type": "string", "enum": list(EXCLUSIVITY_VALUES)},
                     "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
@@ -1471,7 +1472,7 @@ def build_json_schema() -> dict[str, Any]:
                     "stock": {"$ref": "#/$defs/stock"},
                     "cvr": {"$ref": "#/$defs/cvr"},
                     "has_agreement_markup": _true_flag("Agreement draft or markup delivered with the bid, in response to a joint request, or as a qualifying document confirmation under Section 5."),
-                    "uninvited": _true_flag("Bidder outside the invited group, or unsolicited approach outside a round. An invited bidder's unrequested revision remains invited."),
+                    "uninvited": _true_flag("No invitation to the open round, or unsolicited outside a round. A considered late response to an earlier round also carries the original request_id. An ignored offer has no request_id."),
                     "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
                     "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
                     "conditions": {"$ref": "#/$defs/conditions"},
@@ -1480,10 +1481,10 @@ def build_json_schema() -> dict[str, Any]:
                     "due_date": _iso_date_ref("deadline_set/deadline_revised only: exact bid due date."),
                     "due_date_text": _nonempty_str("deadline_set/deadline_revised only: imprecise due date text."),
                     "prior_due_date": _iso_date_ref("deadline_revised: previous exact due date for this request."),
-                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set event ID. Link a revision, reached deadline or bid to the correct request, including an accepted late response."},
+                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set event ID. Link a revision, reached deadline or response. A considered late response may answer an earlier round without admission to the open round."},
                     "deadline_outcome": {"type": "string", "enum": list(DEADLINE_OUTCOMES)},
                     "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
-                    "exit_reason": {"type": "string", "enum": list(EXIT_REASONS)},
+                    "exit_reason": {"type": "string", "enum": list(EXIT_REASONS), "description": "Compare a departing bidder’s valuation with its own earlier offer. A refusal to raise a standing bid alone does not establish departure."},
                     "inferred_basis": {"type": "string", "enum": list(INFERRED_BASES), "description": "Basis for an inferred exit."},
                     "scope_pivot_partial": _true_flag("withdrew only: whole-company entrant pivoted to partial offer."),
                     "group_change": {"$ref": "#/$defs/groupChange"},

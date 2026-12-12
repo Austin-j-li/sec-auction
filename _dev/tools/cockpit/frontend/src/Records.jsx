@@ -268,7 +268,11 @@ function DerivedStrip({ derivedEvent, derivedBid, readings, onJumpEvent }) {
       </> });
     }
     if (bid.cvr_terms) cells.push({ label: 'Contingent payment', value: [bid.cvr_value, bid.cvr_terms].filter(v => v != null).join(' · ') });
-    if (bid.price_obs_terms__T1 != null) cells.push({ label: 'T1 price observation', value: bid.price_obs_terms__T1 ? 'Yes' : 'No' });
+    if (bid.price_obs_terms__T1 != null) {
+      cells.push({ label: 'Price observation', value: `T1 ${bid.price_obs_terms__T1 ? 'Yes' : 'No'} · T1_T2 ${bid.price_obs_terms__T1_T2 ? 'Yes' : 'No'}` });
+      cells.push({ label: 'With financing persistence',
+        value: [bid.financing_persistent, bid.T1_fin_persist, bid.price_obs_terms__T1_fin_persist ? 'Price included' : 'Price excluded'].join(' · ') });
+    }
     if (bid.response_timing) cells.push({ label: 'Bid timing', value: bid.response_timing });
     if (bid.participation_status) cells.push({ label: 'Participation', value: bid.participation_status });
   }

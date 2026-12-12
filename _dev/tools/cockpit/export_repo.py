@@ -171,7 +171,7 @@ def deal_plan(
                 or _sha(filing_path.read_bytes()) != base["filing_sha256"]):
             raise Refused("the filing differs from the original run or its manifest")
         doc = json.loads(content)
-        report = validate.validate_ledger(doc, filing_path=filing_path)
+        report = validate.validate_ledger(doc, filing_path=filing_path, date_filed=entry.get("date_filed"))
         if not report.ok or report.quote_stats.match_rate != 1:
             raise Refused(f"revision {revision} has {report.error_count} errors or unverified filing quotes")
         if doc["deal"].get("slug", slug) != slug:

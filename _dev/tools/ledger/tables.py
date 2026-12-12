@@ -46,18 +46,18 @@ READINGS_MANIFEST: dict[str, Any] = {
 SWITCHES: list[dict[str, Any]] = [
     {
         "id": "count_ranges",
-        "source": "9 December 2026, item 2",
+        "source": "Current decisions, Competition and project conventions",
         "default": "bounds",
         "question": "How estimation uses counts that are stated ranges or bounds.",
         "variants": {
-            "bounds": "live_lo, live_hi (and count_lo, count_hi): honest hard bounds; stated ranges and qualifiers stay ranges",
-            "point_approx": "live_point (sensitivity: approx N read as N; nearly N read as max(1, N - 1))",
+            "bounds": "Use live_lo, live_hi, count_lo and count_hi. Keep bounds from stated ranges and qualifiers.",
+            "point_approx": "Use live_point only for sensitivity. About N gives N. Nearly N gives max(1, N - 1).",
             "one_bound": "live_lo or live_hi alone",
         },
     },
     {
         "id": "unclear",
-        "source": "9 December 2026, items 3 and 7",
+        "source": "Current decisions, Conditions and Estimation",
         "default": "T1",
         "question": "How to treat Unclear conditions on an otherwise formal bid. Mixed cohort formality stays missing.",
         "variants": {
@@ -67,7 +67,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "formality_reading",
-        "source": "9 December 2026, item 3 and project sensitivities",
+        "source": "Current decisions, Estimation and project conventions",
         "default": "T1",
         "question": "Which Formality reading is primary.",
         "variants": {
@@ -82,7 +82,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "deadline_outcomes",
-        "source": "9 December 2026, item 4",
+        "source": "Current decisions, Rounds and deadlines",
         "default": "de_facto_extended",
         "question": "How Deadline outcome labels map to deadline classes.",
         "variants": {
@@ -91,7 +91,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "same_price_revisions",
-        "source": "9 December 2026, item 8",
+        "source": "Current decisions, Estimation",
         "default": "terms_dedup",
         "question": "Whether a same-price revision of terms is a new price observation.",
         "variants": {
@@ -101,7 +101,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "same_offer_restatements",
-        "source": "9 December 2026, item 8",
+        "source": "Current decisions, Estimation",
         "default": "upgrades_only",
         "question": "Whether a same_offer_as row enters price observations.",
         "variants": {
@@ -111,7 +111,7 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "inferred_exits",
-        "source": "9 December 2026, item 5",
+        "source": "Current decisions, Exit actor",
         "default": "dropout",
         "question": "Whether bidder-side inferred exits enter as dropouts or as censoring (target exclusions are always target_exclusion).",
         "variants": {
@@ -121,11 +121,11 @@ SWITCHES: list[dict[str, Any]] = [
     },
     {
         "id": "estimation_price",
-        "source": "9 December 2026, item 6",
+        "source": "Current decisions, Estimation",
         "default": "upfront_plus_cvr_covariate",
         "question": "How upfront prices and contingent CVR/earnout payments enter estimation.",
         "variants": {
-            "upfront_plus_cvr_covariate": "Option 3 baseline: upfront price_low/price_high paired with cvr_earnout, cvr_unquantified, and cvr_value",
+            "upfront_plus_cvr_covariate": "Pair price_low and price_high with cvr_earnout, cvr_unquantified and cvr_value.",
             "upfront": "price_low, price_high (lambda = 0 robustness)",
             "package": "package_low, package_high (lambda = 1 robustness, compared within one package_basis)",
         },
@@ -864,7 +864,7 @@ def build_deadlines_and_rounds(
     round_val_fn: Callable[[dict[str, Any]], Any],
     filing_date: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, str]]:
-    """Pass 4b: build ``deadlines`` (Decision B.2), ``rounds``, and derived ``due_date_status``."""
+    """Pass 4b: build ``deadlines``, ``rounds``, and derived ``due_date_status``."""
     due_status_by_eid: dict[str, str] = {}
 
     def _who(pid: str) -> str:
@@ -941,7 +941,11 @@ def build_deadlines_and_rounds(
             if cutoff and hi and hi <= cutoff and ref not in scope.late_bid_ids:
                 responses.append(ref)
                 bid["response_timing"] = "by deadline"
-            elif ref in scope.late_bid_ids and cutoff and lo and (lo > cutoff or lo == cutoff == hi):
+            elif ref in scope.late_bid_ids and (
+                (cutoff and lo and (lo > cutoff or lo == cutoff == hi))
+                or (ev_by_id[ref].get("request_id") and "count" not in ev_by_id[ref]
+                    and ev_by_id[ref].get("round_id") != setting.get("round_id"))
+            ):
                 late.append(ref)
                 bid["response_timing"] = "accepted late"
             else:

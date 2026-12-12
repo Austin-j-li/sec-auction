@@ -270,18 +270,8 @@ def _check_instruction_doc(root: Path, errors: list[str]) -> None:
             f"ssot.instruction: guide must declare {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}"
         )
 
-    decisions_path = root / "_dev/alignment_sprint/DECISIONS.md"
-    if decisions_path.is_file():
-        decisions_text = decisions_path.read_text(encoding="utf-8")
-        sha_matches = re.findall(r"Instruction SHA-256 `([0-9a-f]{64})`", decisions_text)
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        if not sha_matches:
-            errors.append("ssot.instruction: DECISIONS.md missing 'Instruction SHA-256 `<sha>`' record")
-        elif sha_matches[-1] != actual_sha:
-            errors.append(
-                f"ssot.instruction: DECISIONS.md latest Instruction SHA-256 ({sha_matches[-1]}) "
-                f"!= SEC_Deal_Ledger_Extraction_Instruction.md ({actual_sha})"
-            )
+    if hashlib.sha256(raw).hexdigest() != spec.REPOSITORY_GUIDE_SHA256:
+        errors.append("ssot.instruction: the guide differs from the approved SHA-256 in ledger.spec")
 
 
 def _check_ssot(root: Path, errors: list[str]) -> None:
@@ -356,7 +346,7 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
             f"!= schema const:false flags {sorted(schema_false_flags)}"
         )
 
-    # 2b. Root instruction hygiene & DECISIONS.md SHA-256 parity
+    # 2b. Approved guide, version declaration and content hash
     _check_instruction_doc(root, errors)
 
     # 3. Trace activity kinds across cockpit Python modules
@@ -399,14 +389,13 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.frontend: Records.jsx BID_TYPES != ledger.spec.BID_EVENT_TYPES")
 
     runs_js = (fe_src / "runs.js").read_text(encoding="utf-8")
-    if _extract_js_string_list(runs_js, "EFFORTS") != list(models.EFFORTS):
-        errors.append("ssot.frontend: runs.js EFFORTS != models.EFFORTS")
-    m_def_effort = re.search(r"\bDEFAULT_EFFORT\s*=\s*['\"]([^'\"]+)['\"]", runs_js)
-    if default_engine_spec and (not m_def_effort or m_def_effort.group(1) != default_engine_spec["default_effort"]):
-        errors.append("ssot.frontend: runs.js DEFAULT_EFFORT != models.ENGINES[DEFAULT_ENGINE]['default_effort']")
-    m_def_engine = re.search(r"\bDEFAULT_ENGINE\s*=\s*\{[^}]*?\bid\s*:\s*['\"]([^'\"]+)['\"]", runs_js, re.S)
-    if not m_def_engine or m_def_engine.group(1) != models.DEFAULT_ENGINE:
-        errors.append("ssot.frontend: runs.js DEFAULT_ENGINE.id != models.DEFAULT_ENGINE")
+    if default_engine_spec and (
+        runs.DEFAULT_ENGINE != models.DEFAULT_ENGINE
+        or models.default_model(run_model.DEFAULT_PROVIDER) != default_engine_spec["model"]
+        or effort_sweep.DEFAULT_ENGINE_SPEC != default_engine_spec
+        or runs.DEFAULT_EFFORT[models.DEFAULT_ENGINE] != default_engine_spec["default_effort"]
+    ):
+        errors.append("ssot.models: the cockpit, runner and sweep must share the same default engine and effort")
     m_def_timeout = re.search(r"\bDEFAULT_TIMEOUT\s*=\s*(\d+)", runs_js)
     m_range = re.search(r"\bTIMEOUT_RANGE\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]", runs_js)
     if not m_def_timeout or int(m_def_timeout.group(1)) != models.TIMEOUT_MINUTES_DEFAULT:
@@ -517,7 +506,7 @@ def _check_hygiene(root: Path, errors: list[str]) -> dict[str, Any]:
 
     # 2. Legacy 24-column / v0 schema fallbacks
     legacy_re = re.compile(r"\b(24[-_ ]col(?:umn)?s?|pre-reset|legacy_schema|v0_schema)\b", re.I)
-    skip_names = {"repo_check.py", "verify_contracts.py"}
+    skip_names = {"repo_check.py"}
     for path in sorted((root / "_dev/tools").rglob("*.py")):
         if "node_modules" in path.parts or path.name in skip_names:
             continue

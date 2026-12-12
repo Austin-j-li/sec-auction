@@ -27,17 +27,19 @@ def covered(groups: Collection[frozenset[str]], ids: Collection[str]) -> bool:
 @dataclass(frozen=True)
 class RoundAccess:
     """Eligibility at one point in the filing. Mere entry need not confer admission."""
-    invited: frozenset[str] | None = None
+    invited: frozenset[str] = frozenset()
     excluded: frozenset[str] = frozenset()
     outreach: bool = False
+    restricted: bool = False
 
     def observe(self, event: dict[str, Any]) -> RoundAccess:
         et = event["event_type"]
         if et == "round_opened":
             return RoundAccess(
-                frozenset(event.get("invited_ids", ())) or None,
+                frozenset(event.get("invited_ids", ())),
                 frozenset(event.get("excluded_ids", ())),
                 event["opening_trigger"] in {"competitive_outreach", "go_shop"},
+                bool(event.get("invited_ids")),
             )
         if et in {"deadline_set", "deadline_revised"}:
             add = frozenset(event.get("recipient_party_ids", ()))
@@ -45,14 +47,16 @@ class RoundAccess:
             add = frozenset([event["party_id"]])
         else:
             return self
-        return RoundAccess(None if self.invited is None else self.invited | add, self.excluded - add, self.outreach)
+        return RoundAccess(self.invited | add, self.excluded - add, self.outreach, self.restricted)
 
-    def admits(self, pid: str, origins: Collection[frozenset[str]]) -> bool:
+    def admits(self, pid: str, origins: Collection[frozenset[str]], *, require_invitation: bool = False) -> bool:
         if pid in self.excluded:
             return False
-        if self.invited is not None and pid in self.invited:
+        if pid in self.invited:
             return True
-        return not covered(origins, self.excluded) and (self.invited is None or covered(origins, self.invited))
+        return not covered(origins, self.excluded) and (
+            not (self.restricted or require_invitation) or covered(origins, self.invited)
+        )
 
 
 @dataclass
@@ -175,9 +179,7 @@ def request_schedule(
                 link_parents(origins, proc, member, (pid,))
         if et != "bid":
             continue
-        if ev.get("uninvited") or (ev.get("unpriced_basis") == "condition_only" and not request):
-            if request:
-                problem(i, "deadline.response", "An uninvited bid cannot answer a bid request.")
+        if not request and (ev.get("uninvited") or ev.get("unpriced_basis") == "condition_only"):
             continue
 
         names = {frozenset([name]) for name in (pid, *ev.get("count", {}).get("named_ids", ()))}
@@ -187,6 +189,10 @@ def request_schedule(
         for scope in active:
             setting = events[scope.setting_index]
             if setting["process_id"] != proc or (request and scope.request_id != request):
+                continue
+            # Uninvited describes the open round. An earlier solicitation can
+            # still receive a response that the target accepts for consideration.
+            if ev.get("uninvited") and setting.get("round_id") == ev.get("round_id"):
                 continue
             if starts.get((proc, pid), 0) > scope.setting_index:
                 continue
@@ -210,6 +216,18 @@ def request_schedule(
                 continue
             # A later-round bid needs a direct link. Never infer acceptance from a sort date.
             if not request and not same_stage(setting, ev):
+                continue
+            if any(
+                row["process_id"] == proc and (
+                    covered(names, row.get("excluded_ids", ()))
+                    or (row["event_type"] == "exclusivity_changed" and row["exclusivity_action"] == "granted"
+                        and not covered(names, {row["party_id"]}))
+                    or (row["event_type"] in spec.EXIT_EVENT_TYPES and row.get("inferred_basis") != "not_invited"
+                        and (("count" not in row and row["party_id"] == pid)
+                             or pid in row.get("count", {}).get("named_ids", ())))
+                )
+                for row in events[scope.setting_index + 1:i]
+            ):
                 continue
             last = reached.get("last_late_bid_date")
             lower, upper = ev.get("date", ev.get("date_from")), ev.get("date", ev.get("date_to"))

@@ -2,6 +2,11 @@
 .ask-view .ask-thread { flex: 1; overflow: auto; padding-bottom: var(--sp-5); overflow-wrap: anywhere; }
 .ask-view .message { margin: var(--sp-4) 0; }
 .ask-context { border-top: var(--divider); padding-top: var(--sp-4); }
+.ask-workbook { margin: var(--sp-4) 0; font-size: var(--fs-14); line-height: var(--lh-14); }
+.ask-workbook summary { cursor: pointer; color: var(--accent); font-weight: var(--fw-medium); }
+.ask-workbook article { padding: var(--sp-3) 0; border-top: var(--hairline); }
+.ask-workbook p, .ask-workbook .fine-print { margin: var(--sp-2) 0; }
+.ask-workbook .ask-event { margin-right: var(--sp-2); }
 .ask-passage { margin: var(--sp-3) 0; padding-left: var(--sp-4); border-left: 2px solid var(--quote-rule); }
 .ask-passage > span { display: block; font: var(--fs-14)/var(--lh-14) var(--font-serif); }
 .ask-passage cite { display: block; color: var(--ink-3); font: var(--fs-12)/var(--lh-12) var(--font-mono); margin-top: var(--sp-2); }

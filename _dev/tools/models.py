@@ -40,6 +40,7 @@ CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."
 # "account" is whose subscription pays ("claude", "chatgpt", "antigravity").
 # Codex's "ultra" level delegates to subagents automatically, so it is never offered.
 # All Codex engines default to standard speed (service_tier=None) with optional Fast ("priority").
+ASTRA_ENGINE = "astra63"
 ENGINES: dict[str, EngineSpec] = {
     "opus55": {
         "label": "Opus 5.5",
@@ -69,7 +70,7 @@ ENGINES: dict[str, EngineSpec] = {
         "experimental": False,
         "note": None,
     },
-    "astra63": {
+    ASTRA_ENGINE: {
         "label": "GPT-6.3-Astra",
         "name": "GPT-6.3-Astra",
         "provider": "sol",
@@ -183,7 +184,7 @@ ENGINES: dict[str, EngineSpec] = {
     },
 }
 
-DEFAULT_ENGINE = "astra63"
+DEFAULT_ENGINE = ASTRA_ENGINE
 DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
 BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
 MODELS: dict[Provider, tuple[str, ...]] = {
@@ -194,6 +195,9 @@ PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": 
 
 
 def default_model(provider: Provider) -> str:
+    primary = ENGINES[DEFAULT_ENGINE]
+    if primary["provider"] == provider:
+        return primary["model"]
     return next(s["model"] for s in ENGINES.values() if s["provider"] == provider and not s["legacy"])
 
 
@@ -205,10 +209,10 @@ def allowed_efforts(provider: Provider, model: str | None) -> tuple[Effort, ...]
 
 
 def default_effort(provider: Provider, model: str | None) -> Effort:
-    spec = BY_MODEL.get(model or "")
-    if spec and spec["provider"] == provider:
-        return spec["default_effort"]
-    return "high"
+    spec = BY_MODEL.get(model or default_model(provider))
+    if not spec or spec["provider"] != provider:
+        raise ValueError(f"Unknown model for {provider}: {model}")
+    return spec["default_effort"]
 
 
 def normalize_service_tier(provider: str, requested: str | None) -> str | None:

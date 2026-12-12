@@ -85,7 +85,7 @@ def unpack_cvr_and_package(
     price_high: float | None,
     price_kind: str,
 ) -> tuple[str, int, float | None, str, int, float | None, float | None, str]:
-    """Decision D upfront vs. CVR separation and package calculation."""
+    """Separate upfront and contingent value and calculate the package."""
     if cvr is None:
         cvr_earnout = ""
         cvr_unquantified = 0
@@ -572,7 +572,8 @@ def derive_bids(
 
         # A new price starts a fresh sequence. Track upgrades separately on
         # each path, even when an intervening amendment changes only conditions.
-        usable = price_kind in USABLE_PRICE_KINDS
+        # Keep ignored post-exit approaches in the evidence, outside the live price sample.
+        usable = price_kind in USABLE_PRICE_KINDS and status_at.get(eid) != "exited"
         price_key = (price_low, price_high, cvr_flag, cvr_value, cvr_partial)
         prior_formal = None
         returns_to_older = False
@@ -590,6 +591,19 @@ def derive_bids(
         selection = _price_observations(
             readings, usable=usable, reaffirmed=bool(same_as), prior_formal=prior_formal,
         )
+        if before.contingent and (fin == "not_stated" or (same_as and fin == "contingent")):
+            message = (
+                "Check for fresh evidence of a shortfall on this confirmation. If silent, use Not stated."
+                if fin == "contingent" else
+                "Check the new communication for financing evidence. Only the persistence sensitivity carries forward the earlier shortfall."
+            )
+            audit.add(
+                "medium", "commitment.financing_evidence",
+                f"{message} T1: {readings['T1']}, price observation {selection['price_obs_terms__T1']}. "
+                f"With persistence: {readings['T1_fin_persist']}, price observation {selection['price_obs_terms__T1_fin_persist']}.",
+                process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
+                event_id=eid, row=row_num, party_id=pid, who=_who(pid),
+            )
 
         live_lo, live_hi, live_pt = live_at.get(eid, (None, None, None))
         status = status_at.get(eid)

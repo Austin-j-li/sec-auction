@@ -3,7 +3,7 @@ import { Button, Checkbox, Field, Input, Select } from '@fluentui/react-componen
 import { StopIcon, WarningIcon, XIcon } from '@phosphor-icons/react';
 import { count } from './api';
 import { defaultInstructionId, instructionOptionLabel, orderInstructions } from './instructions.js';
-import { accountEngines, accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_EFFORT, DEFAULT_TIMEOUT, effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed, jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS, stateTone, TIMEOUT_RANGE, usageText, validTimeout } from './runs.js';
+import { accountEngines, accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_TIMEOUT, effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed, jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS, stateTone, TIMEOUT_RANGE, usageText, validTimeout } from './runs.js';
 import { displayName, shortTime } from './trace';
 import { Dot, Empty, Loading, Message } from './ui';
 
@@ -83,7 +83,7 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
 export function ExtractDialog({ user, account, accountError, instructions, instructionsError, busy, error, onStart, onClose, onSettings, dialogRef, working = null }) {
   const engines = accountEngines(account);
   const [engineId, setEngineId] = useState(null);
-  const [effort, setEffort] = useState(DEFAULT_EFFORT);
+  const [effort, setEffort] = useState(null);
   const [fast, setFast] = useState(false);
   const [showEarlier, setShowEarlier] = useState(false);
   const [instructionId, setInstructionId] = useState(null);

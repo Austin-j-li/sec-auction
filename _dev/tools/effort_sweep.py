@@ -243,6 +243,7 @@ def _ingest_manifest_file(manifest_path: Path, base_dir: Path, catalog: dict[str
                     "resolved_path": resolved_file,
                     "manifest_sha256": manifest_sha,
                     "manifest_bytes": manifest_bytes,
+                    "date_filed": (row.get("date_filed") or "").strip() or None,
                 },
                 str(manifest_path),
             )
@@ -504,12 +505,10 @@ def _load_arms_from_config(
         if provider not in BINARY_ENV:
             raise SystemExit(f"invalid provider on arm {arm_id!r}: {provider}")
         model = str(entry.get("model") or defaults.get("model") or models.default_model(provider))
+        if model not in models.MODELS[provider]:
+            raise SystemExit(f"invalid model on arm {arm_id!r}: {provider}:{model}")
         effort = str(entry.get("effort") or defaults.get("effort") or models.default_effort(provider, model))
-        if (
-            provider not in BINARY_ENV
-            or model not in models.MODELS[provider]
-            or effort not in models.allowed_efforts(provider, model)
-        ):
+        if effort not in models.allowed_efforts(provider, model):
             raise SystemExit(f"invalid provider/model/effort on arm {arm_id!r}: {provider}:{model}:{effort}")
 
         output_format = str(entry.get("output_format") or "json")
@@ -700,6 +699,7 @@ def plan(args: argparse.Namespace) -> None:
             )
         deal_entry: dict[str, Any] = {
             "filing": resolved_file.name,
+            "date_filed": ledger_validate.assigned_filing_date(resolved_file, info.get("date_filed")),
             "filing_sha256": actual_sha,
             "filing_bytes": raw_size,
         }
@@ -791,10 +791,13 @@ def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
             verified_filings[fkey] = {
                 "path": fkey,
                 "sha256": run_model.sha256(fpath),
+                "date_filed": ledger_validate.assigned_filing_date(fpath, cell.get("date_filed")),
                 "bytes": fpath.stat().st_size,
             }
         if verified_filings[fkey]["sha256"] != cell.get("filing_sha256"):
             raise SystemExit(f"filing SHA-256 changed for cell {cell['id']}: {fpath}")
+        if verified_filings[fkey]["date_filed"] != cell.get("date_filed"):
+            raise SystemExit(f"SEC filing date changed for cell {cell['id']}: {fpath}")
     return {
         "runner_sha256": run_model.sha256(RUNNER),
         "schema_sha256": schema_sha_expected,
@@ -884,6 +887,7 @@ def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *,
     expected: dict[str, Any] = {
         "mode": expected_mode,
         "filing_name": cell["filing"],
+        "date_filed": cell.get("date_filed"),
         "timeout_seconds": cell["timeout_minutes"] * 60,
         "runner_sha256": pin["runner_sha256"],
         **{key: cell[key] for key in (
@@ -1159,6 +1163,8 @@ def build_prepare_argv(
     ]
     if inst_name != run_model.INSTRUCTION_NAME:
         argv += ["--instruction-name", inst_name]
+    if cell.get("date_filed"):
+        argv += ["--date-filed", cell["date_filed"]]
     schema_src = cell.get("schema_path") or sweep.get("schema_path")
     if schema_src:
         argv += ["--schema-file", str(Path(schema_src).resolve())]
@@ -1252,7 +1258,8 @@ def record(
             shutil.copy2(pass1_json, dest / f"{deal}.pre_repair.json")
             if pass1_report is None:
                 pass1_report = ledger_validate.validate_file(
-                    pass1_json, filing_path=pass1_run_dir / "input" / "raw_filing" / cell["filing"]
+                    pass1_json, filing_path=pass1_run_dir / "input" / "raw_filing" / cell["filing"],
+                    date_filed=cell.get("date_filed"),
                 )
         if pass1_report is not None:
             pass1_report.write_report(pass1_dest / "validation_report.json")
@@ -1295,7 +1302,7 @@ def record(
         "usage_limit_resets_at": status.get("usage_limit_resets_at"),
         "usage_limit_message": status.get("usage_limit_message"),
         **{key: metadata.get(key) for key in (
-            "schema_version", "schema_sha256", "instruction_version", "instruction_sha256", "filing_sha256"
+            "schema_version", "schema_sha256", "instruction_version", "instruction_sha256", "filing_sha256", "date_filed"
         )},
         "mismatches": mismatches,
         **audited,
@@ -1332,7 +1339,8 @@ def record(
             mismatches.append("output changed during recording")
         receipt["output_path"] = str(output)
         val_report = ledger_validate.validate_file(
-            output, filing_path=run_dir / "input" / "raw_filing" / cell["filing"], out_dir=dest
+            output, filing_path=run_dir / "input" / "raw_filing" / cell["filing"],
+            date_filed=cell.get("date_filed"), out_dir=dest
         )
         receipt["check_summary"] = {
             "errors": val_report.error_count,
@@ -1698,7 +1706,8 @@ def run(args: argparse.Namespace) -> None:
                 val_report = None
                 if auto_repair_once and pass1_json.is_file() and not pass1_json.is_symlink():
                     val_report = ledger_validate.validate_file(
-                        pass1_json, filing_path=run_dir / "input" / "raw_filing" / cell["filing"]
+                        pass1_json, filing_path=run_dir / "input" / "raw_filing" / cell["filing"],
+                        date_filed=cell.get("date_filed"),
                     )
                 if val_report is not None and needs_auto_repair(
                     cell,

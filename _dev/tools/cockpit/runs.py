@@ -25,7 +25,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 
 import models
 from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now, add_column
-from ledger import spec
+from ledger import spec, validate
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, slug TEXT, actor TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL, params TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, input TEXT, pid INTEGER, run_dir TEXT, started_at TEXT, ended_at TEXT, failure_reason TEXT, error TEXT, result TEXT, version_id TEXT, cancelled_by TEXT)",
@@ -427,6 +427,10 @@ class Runs:
             filing_sha = hashlib.sha256(filing.read_bytes()).hexdigest()
             if filing_sha != entry.get("sha256"):
                 raise Conflict("The filing does not match its manifest.")
+            try:
+                date_filed = validate.assigned_filing_date(filing, entry.get("date_filed"))
+            except ValueError as exc:
+                raise Conflict(str(exc)) from exc
 
         def run(conn: sqlite3.Connection) -> None:
             if action == "extract":
@@ -454,6 +458,7 @@ class Runs:
                     raise Conflict("connect your Antigravity account in Settings first")
                 params = {"engine": engine_id, "engine_label": engine["label"], "model": engine["model"], "provider": engine["provider"], "account": engine["account"],
                           "schema_version": spec.SCHEMA_VERSION, "schema_sha256": schema_sha, "filing_sha256": filing_sha,
+                          "date_filed": date_filed,
                           "effort": effort, "timeout_minutes": minutes, "instruction": instruction, "service_tier": service_tier}
                 conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'extract', ?, ?, ?, 'queued', ?)", (uuid.uuid4().hex, slug, user, _now(), json.dumps(params)))
             elif action == "cancel":

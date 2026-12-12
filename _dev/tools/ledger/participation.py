@@ -96,7 +96,7 @@ def types_compatible(bidder_type: str, cohort_type: str) -> bool:
 
 
 def count_bounds(count_obj: dict[str, Any] | None) -> tuple[int | None, int | None, int | None, str]:
-    """Decision A gross count bounds ``(lo, hi, point, kind)`` from typed Layer-1 ``count``."""
+    """Gross count bounds ``(lo, hi, point, kind)`` from typed Layer-1 ``count``."""
     if count_obj is None:
         return 1, 1, 1, "exact"
     kind = str(count_obj.get("kind", "unknown"))
@@ -313,6 +313,7 @@ class ParticipationState:
         self.member_of_cohort: dict[tuple[str, str], str] = {}
         self.origins: dict[tuple[str, str], set[frozenset[str]]] = defaultdict(set)
         self.access: dict[str, RoundAccess] = defaultdict(RoundAccess)
+        self.request_round: dict[str, str] = {}
         self.eligible_at: dict[str, bool] = {}
         self.ancestors_at: dict[str, frozenset[str]] = {}
         self.closed_procs: set[str] = set()
@@ -865,6 +866,8 @@ class ParticipationState:
                 self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
             return
 
+        if record and et == "deadline_set":
+            self.request_round[eid] = rid
         if record and rid:
             self.access[rid] = self.access[rid].observe(ev)
             if et in {"deadline_set", "deadline_revised"} and (proc_id, rid) in self.admissions:
@@ -958,7 +961,7 @@ class ParticipationState:
                     if et != "nda_signed" and c.remaining[1] is not None and net_min > c.remaining[1]:
                         self._flag("high", "block.cohort_overcount", f"{self._who(pid)} reports {net_min} units from at most {c.remaining[1]} still in the cohort.", ev=ev, row_num=row_num)
             elif prior == "exited":
-                if et == "bid" and ev.get("uninvited") is True:
+                if et == "bid" and ev.get("uninvited") and not ev.get("request_id"):
                     self._flag("medium", "participation.bid_after_exit", f"Uninvited offer from excluded {self._who(pid)} in process {pnum}. The bidder stays out.", ev=ev, row_num=row_num)
                 elif et == "bid":
                     self._flag("high", "block.bid_after_exit", f"Bid from excluded {self._who(pid)} in process {pnum} without re-entry.", ev=ev, row_num=row_num)
@@ -1073,6 +1076,14 @@ class ParticipationState:
                 actor = spec.EXIT_ACTOR_BY_EVENT_TYPE[et]
                 is_inf = ev.get("inferred") is True
                 exit_reason_code = str(ev.get("exit_reason") or "not_stated")
+                if exit_reason_code in {"would_not_improve", "value_at_earlier_offer", "value_below_earlier_offer"}:
+                    self._flag(
+                        "medium", "exit.valuation",
+                        "Check who ended talks first. A refusal to raise a standing bid keeps it live. "
+                        "For a departure, compare the valuation with the bidder’s own earlier offer. "
+                        "A forecast of the target’s reaction alone cannot establish a target cut.",
+                        ev=ev, row_num=row_num,
+                    )
                 extra_exit = {
                     "exit_inferred": "inferred exit" if is_inf else "",
                     "exit_actor": actor,
@@ -1175,7 +1186,10 @@ class ParticipationState:
                     self.opening_reentries.add((proc_id, opening_info[0][1], row_num))
 
         key = (proc_id, rid)
-        eligible = self.access[rid].admits(pid, self.origins.get((proc_id, pid), ()))
+        earlier_request = et == "bid" and self.request_round.get(ev.get("request_id"), rid) != rid
+        eligible = self.access[rid].admits(
+            pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request
+        )
         if et == "bid":
             self.eligible_at[eid] = eligible and not ev.get("uninvited")
         if key in self.admissions:
@@ -1497,10 +1511,10 @@ def synthesize_exits(
     def considered(j: int, pid: str, following: list[int]) -> bool:
         """A target response or a subsequent recorded exit can refute a silent exit."""
         bid = events[j]
-        if bid.get("uninvited"):
-            return False
         if bid["id"] in accepted_late:
             return True
+        if bid.get("uninvited"):
+            return False
         for k in following:
             if k <= j:
                 continue
@@ -1586,7 +1600,7 @@ def synthesize_exits(
         trigger = events[i]
         info = {"proc_id": trigger["process_id"], "party_id": pid, "trigger": trigger}
         if bid:
-            info["option_a_bid"] = bid
+            info["later_bid"] = bid
         undo_records.append((i, basis, info))
 
     def cancel_inference(i: int, ev: dict[str, Any]) -> bool:

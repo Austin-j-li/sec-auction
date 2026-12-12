@@ -103,6 +103,11 @@ _LEDGER_HEADERS: tuple[str, ...] = (
     "Exit by",
     "C1",
     "C2",
+    "T1 price observation",
+    "T1_T2 price observation",
+    "Financing with persistence",
+    "T1 with persistence",
+    "Price observation with persistence",
 )
 
 _LEDGER_WIDTH_CAPS: dict[str, tuple[int, int]] = {
@@ -281,7 +286,9 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
     ws.title = "Deal ledger"
     ws.append(list(_LEDGER_HEADERS))
 
+    bids = {bid["event_id"]: bid for bid in derived.bids}
     for ev in derived.events:
+        bid = bids.get(ev["event_id"], {})
         basis = ", ".join(label for key, label in (
             ("basis_documents", "Documents"), ("basis_final_round", "Final round"),
             ("basis_definitive_neg", "Definitive negotiation"),
@@ -333,6 +340,11 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
             ev.get("exit_actor"),
             ev.get("exit__inferred_as_dropout"),
             ev.get("exit__inferred_as_censoring"),
+            bid.get("price_obs_terms__T1"),
+            bid.get("price_obs_terms__T1_T2"),
+            bid.get("financing_persistent"),
+            bid.get("T1_fin_persist"),
+            bid.get("price_obs_terms__T1_fin_persist"),
         ]
         is_syn = bool(ev.get("is_synthetic"))
         _append_styled_row(

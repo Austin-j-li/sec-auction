@@ -70,7 +70,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2"
+DERIVE_VERSION = "ledger-derive-v2.2"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -323,18 +323,12 @@ def derive_deal(
         trig = info["trigger"]
         proc_id = info["proc_id"]
         pid = info["party_id"]
-        opt_a = info.get("option_a_bid")
-        opt_a_eid = opt_a.get("id") if isinstance(opt_a, dict) else None
-        opt_a_txt = (
-            f" (Option A later bid {opt_a_eid} #{eid_to_row.get(opt_a_eid)})"
-            if opt_a_eid
-            else ""
-        )
+        later = (info.get("later_bid") or {}).get("id")
+        evidence = f" Later bid {later} gives evidence of continued participation." if later else ""
         audit.add(
             "low",
             f"auto_exit.undo_{basis}",
-            f"Never-left undo cancelled tentative {basis} exit for {_who(pid)} "
-            f"at {trig['id']} (#{eid_to_row.get(trig['id'])}){opt_a_txt}.",
+            f"{_who(pid)} remained active at {trig['id']}. No exit for {basis.replace('_', ' ')}.{evidence}",
             process_id=proc_id,
             process=process_num_by_id.get(proc_id),
             round_id=trig.get("round_id") or "",

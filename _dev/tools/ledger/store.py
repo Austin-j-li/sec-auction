@@ -353,23 +353,43 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
     for idx_sql in index_ddls:
         conn.execute(idx_sql)
 
-    # Both bid readings and both exit treatments use the same local auction screen.
-    process_fields = "dp.initiation, dp.auction_status, dp.auction_met, dp.estimation_sample, dp.process_outcome"
+    # Preserve the established estimation column positions. Append new audit fields.
+    identity = """deal process_id process round_id round event_id row when sort_date date_from date_to
+                  party_id who unit type event_type event"""
+
+    def projection(alias, columns, order, expressions):
+        names = dict.fromkeys((identity + " " + order).split() + list(columns))
+        return ", ".join(f'{expressions[name]} AS "{name}"' if name in expressions else f'{alias}."{name}"'
+                         for name in names)
+
+    process = {k: f"dp.{k}" for k in ("initiation", "auction_status", "auction_met", "estimation_sample")}
     for reading in ("T1", "T1_T2"):
+        fields = projection("b", derive.BID_COLUMNS, f"""
+            count count_lo count_hi price_low price_high price_point upfront_price_kind
+            cvr_earnout cvr_unquantified cvr_value cvr_terms cvr_cohort_partial package_low package_high package_basis
+            stock_pct stock_kind stock_lo stock_hi all_cash all_cash_persistent formality_reading formal_upgrade_reading
+            price_obs_terms__{reading} price_obs_new__{reading} T0 T1 T1u T2 T1_T2 T3
+            financing_persistent conditions_fin_persist T1_fin_persist conditions h1_financing h2_diligence_2wk
+            h3_walkaway due_diligence financing regulatory antitrust exclusivity round_finality returns_to_older_price
+            same_offer_as same_offer_of live_lo live_hi live_point initiation auction_status auction_met estimation_sample
+        """, {**process, "formality_reading": f"b.{reading}", "formal_upgrade_reading": f"b.formal_upgrade__{reading}"})
         conn.execute(f"""
             CREATE VIEW v_estimation_bids_{reading.lower()} AS
-            SELECT b.*, b.{reading} AS formality_reading,
-                   b.formal_upgrade__{reading} AS formal_upgrade_reading,
-                   {process_fields}, e.from_cohorts, e.named_ids, e.also_pages
+            SELECT {fields}, dp.process_outcome, e.from_cohorts, e.named_ids, e.also_pages
             FROM bids b JOIN deal_processes dp USING (deal, process_id)
             JOIN events e ON e.deal = b.deal AND e.event_id = b.event_id
             WHERE dp.estimation_sample = 1 AND b.price_obs_terms__{reading} = 1
         """)
-    for name, treatment in (("c1", "dropout"), ("c2", "censoring")):
+    for name, treatment, other in (("c1", "dropout", "censoring"), ("c2", "censoring", "dropout")):
+        fields = projection("p", derive.PARTICIPATION_COLUMNS, f"""
+            change inferred exit_inferred exit_actor exit_source inferred_basis exit_reason exit_coding
+            exit__inferred_as_{treatment} exit__inferred_as_{other} count_kind count_lo count_hi count_point
+            delta_lo delta_hi delta_point live_lo live_hi live_point flag note
+        """, {"exit_coding": f"p.exit__inferred_as_{treatment}"})
         conn.execute(f"""
             CREATE VIEW v_bidder_exits_{name} AS
-            SELECT p.*, p.exit__inferred_as_{treatment} AS exit_coding,
-                   {process_fields}, e.from_cohorts, e.named_ids, e.quote, e.page, e.also_pages
+            SELECT {fields}, {", ".join(process.values())}, dp.process_outcome,
+                   e.from_cohorts, e.named_ids, e.quote, e.page, e.also_pages
             FROM participation p JOIN deal_processes dp USING (deal, process_id)
             JOIN events e ON e.deal = p.deal AND e.event_id = p.event_id
             WHERE dp.estimation_sample = 1 AND p.exit_actor = 'bidder'
@@ -465,6 +485,8 @@ def receipt_issues(
     ):
         if not expected or cell.get(key) != expected or receipt.get(key) != expected:
             issues.append(f"receipt.{key}")
+    if receipt.get("date_filed") != cell.get("date_filed"):
+        issues.append("receipt.date_filed")
     check = receipt.get("check_summary")
     if (receipt.get("checker_version") != validate.CHECKER_VERSION or not isinstance(check, dict)
             or check.get("ok") is not True or check.get("errors") != 0 or check.get("mechanical_errors") != 0):
@@ -500,7 +522,7 @@ def receipt_issues(
                     issues.append(f"{mode}.incomplete")
                 if (metadata.get("mode") != mode or metadata.get("filing_name") != cell.get("filing")
                         or any(metadata.get(key) != cell.get(key) for key in (
-                            "deal", "provider", "model", "effort", "service_tier", "filing_sha256",
+                            "deal", "provider", "model", "effort", "service_tier", "filing_sha256", "date_filed",
                             "schema_version", "schema_sha256", "instruction_version", "instruction_sha256",
                         ))):
                     issues.append(f"{mode}.assignment")
@@ -568,7 +590,7 @@ def _assigned_filing(
     filing_map: Mapping[str, Path | str] | None,
     roots: list[Path], plan: dict[str, dict[str, Any]] | None,
     plan_cache: dict[Path, dict[str, dict[str, Any]]],
-) -> tuple[Path, str, str, str]:
+) -> tuple[Path, str, dict[str, Any]]:
     """A standalone ledger needs fresh filing checks. A job must also prove success."""
     if not spec.SLUG_RE.fullmatch(slug) or jpath.stem != slug:
         raise StoreError("Use the assigned <deal>.json filename and matching deal slug.")
@@ -613,6 +635,13 @@ def _assigned_filing(
     sha = _sha256_file(filing)
     if cell and sha != cell["filing_sha256"]:
         raise StoreError("The assigned filing differs from the plan.")
+    if cell:
+        try:
+            assigned = validate.assigned_filing_date(filing, cell.get("date_filed"))
+        except ValueError as exc:
+            raise StoreError(str(exc)) from exc
+        if assigned != cell.get("date_filed"):
+            raise StoreError("The SEC filing date differs from the plan.")
     # The SEC cache can be flat or have one subdirectory per deal.
     manifest = filing.parent / "MANIFEST.csv"
     if filing.parent.name == slug and not manifest.is_file():
@@ -622,7 +651,7 @@ def _assigned_filing(
             rows = [r for r in csv.DictReader(handle) if r.get("file") == filing.name]
         if len(rows) != 1 or rows[0].get("deal") != slug or rows[0].get("sha256") != sha:
             raise StoreError("The assigned filing differs from the SEC filing manifest.")
-    return filing.resolve(), sha, cell.get("id", ""), cell.get("instruction_sha256", "")
+    return filing.resolve(), sha, cell
 
 
 def build_store(
@@ -672,10 +701,11 @@ def build_store(
                 raise ValueError(f"Expected {spec.SCHEMA_VERSION}. Review historical ledgers separately.")
             if isinstance(doc.get("deal"), dict) and doc["deal"].get("slug", slug) != slug:
                 raise ValueError("The ledger slug differs from the assigned filename.")
-            filing, filing_sha, cell_id, guide_sha = _assigned_filing(
+            filing, filing_sha, assignment = _assigned_filing(
                 slug, jpath, digest, filing_map=filing_map, roots=roots, plan=plan, plan_cache=plan_cache,
             )
-            report = validate.validate_ledger(doc, filing_path=filing, input_path=jpath)
+            report = validate.validate_ledger(doc, filing_path=filing, input_path=jpath,
+                                              date_filed=assignment.get("date_filed"))
             if not report.ok:
                 flags = [issue.to_dict() for issue in report.mechanical_errors]
             elif not report.quote_stats.checked or not report.quote_stats.total_events or report.quote_stats.unmatched:
@@ -688,7 +718,7 @@ def build_store(
                     derived_by_slug[slug] = (result, jpath, digest)
                     provenance[slug] = {
                         "filing_path": str(filing), "filing_sha256": filing_sha,
-                        "cell_id": cell_id, "instruction_sha256": guide_sha,
+                        "cell_id": assignment.get("id", ""), "instruction_sha256": assignment.get("instruction_sha256", ""),
                         "schema_version": result.schema_version, "schema_sha256": spec.schema_sha256(),
                     }
                     continue

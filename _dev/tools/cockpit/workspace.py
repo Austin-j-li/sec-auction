@@ -538,6 +538,7 @@ class Workspace:
                 row["at"] if row else None,
                 base["sha256"],
                 data._stat_key(filing_path),
+                entry.get("date_filed"),
                 spec.SCHEMA_VERSION,
                 derive.DERIVE_VERSION,
             )

@@ -9,6 +9,7 @@ domain integrity checks, BS4 verbatim quote grounding, 5 high-signal lints, and
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
 import math
@@ -24,7 +25,7 @@ from . import spec
 from .normalize import normalize
 from .deadlines import request_schedule
 
-CHECKER_VERSION = "ledger.validate.v2"
+CHECKER_VERSION = "ledger.validate.v2.2"
 
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
@@ -155,6 +156,28 @@ def _is_num(v: Any) -> bool:
 def _words(v: str) -> int:
     cleaned = spec.normalize_contiguous(v)
     return len(cleaned.split()) if cleaned else 0
+
+
+def assigned_filing_date(filing_path: Path | str | None, date_filed: str | None = None) -> str | None:
+    """Use the assigned SEC metadata, including the dated filename on a frozen copy."""
+    dates = {date_filed} if date_filed else set()
+    if filing_path:
+        path = Path(filing_path)
+        match = re.fullmatch(r".+_(\d{4}-\d{2}-\d{2})_[^/]+\.(?:html?|txt)", path.name, re.I)
+        if match:
+            dates.add(match[1])
+        if path.is_file():
+            for folder in (path.parent, path.parent.parent):
+                manifest = folder / "MANIFEST.csv"
+                if not manifest.is_file():
+                    continue
+                with manifest.open(encoding="utf-8-sig", newline="") as handle:
+                    dates.update(r["date_filed"] for r in csv.DictReader(handle)
+                                 if r.get("file") == path.name and r.get("date_filed"))
+                break
+    if len(dates) > 1 or any(spec.parse_iso_date(d) is None for d in dates):
+        raise ValueError(f"Invalid or conflicting assigned SEC filing dates: {sorted(dates)}")
+    return next(iter(dates), None)
 
 
 def load_filing_texts(filing_path: Path | str) -> tuple[str, ...]:
@@ -303,11 +326,13 @@ class LedgerValidator:
         filing_texts: tuple[str, ...] | None = None,
         input_path: str | None = None,
         filing_path: str | None = None,
+        date_filed: str | None = None,
     ) -> None:
         self.data = normalize(data)
         self.filing_texts = filing_texts
         self.input_path = input_path
         self.filing_path = filing_path
+        self.date_filed = date_filed
         self.errors: list[ValidationIssue] = []
         self.warnings: list[ValidationIssue] = []
         self.quote_total = 0
@@ -343,6 +368,14 @@ class LedgerValidator:
     def _check_domain(self) -> None:
         deal = self.data.get("deal") if isinstance(self.data.get("deal"), dict) else {}
         filing_date = spec.parse_iso_date(deal.get("filing_date"))
+        try:
+            assigned = assigned_filing_date(self.filing_path, self.date_filed)
+        except (OSError, ValueError, csv.Error) as exc:
+            self.err("input.filing_metadata", "deal.filing_date", str(exc))
+        else:
+            if assigned and assigned != deal.get("filing_date"):
+                self.err("deal.filing_date_mismatch", "deal.filing_date", f"The SEC filing date is {assigned}.")
+                filing_date = spec.parse_iso_date(assigned)
 
         proc_by_id: dict[str, dict[str, Any]] = {}
         proc_nums: list[int] = []
@@ -755,6 +788,7 @@ def validate_ledger(
     data: Any,
     *,
     filing_path: Path | str | None = None,
+    date_filed: str | None = None,
     filing_texts: tuple[str, ...] | None = None,
     input_path: Path | str | None = None,
 ) -> ValidationReport:
@@ -769,13 +803,15 @@ def validate_ledger(
                 input_path=in_str, filing_path=fil_str,
                 mechanical_errors=[ValidationIssue("error", "mechanical", "input.filing_unreadable", "$", f"Could not parse filing HTML: {type(exc).__name__}: {exc}")],
             )
-    return LedgerValidator(data, filing_texts=filing_texts, input_path=in_str, filing_path=fil_str).run()
+    return LedgerValidator(data, filing_texts=filing_texts, input_path=in_str, filing_path=fil_str,
+                           date_filed=date_filed).run()
 
 
 def validate_file(
     json_path: Path | str,
     *,
     filing_path: Path | str | None = None,
+    date_filed: str | None = None,
     filing_texts: tuple[str, ...] | None = None,
     out_dir: Path | str | None = None,
     report_path: Path | str | None = None,
@@ -796,7 +832,8 @@ def validate_file(
             mechanical_errors=[ValidationIssue("error", "mechanical", "input.json_invalid", "$", f"Invalid JSON syntax at line {exc.lineno}, column {exc.colno}: {exc.msg}")],
         )
     else:
-        report = validate_ledger(data, filing_path=filing_path, filing_texts=filing_texts, input_path=path)
+        report = validate_ledger(data, filing_path=filing_path, filing_texts=filing_texts,
+                                 date_filed=date_filed, input_path=path)
 
     if out_dir is not None:
         out = Path(out_dir)

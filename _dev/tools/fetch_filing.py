@@ -292,7 +292,7 @@ def document_bytes(data, filename):
     return hits[0]
 
 
-def main_document(index_url, form_type, document=None):
+def main_document(index_url, form_type, document=None, *, date_filed=None):
     """Return (submission link, document name, document bytes) for the selected document.
 
     The document is cut out of the filing's complete submission text file, not
@@ -305,6 +305,10 @@ def main_document(index_url, form_type, document=None):
     form = (form_type or "").strip().upper()
     url = re.sub(r"-index\.html?$", ".txt", index_url)
     text = get(url)
+    if date_filed:
+        filed = _header_value(text.split(b"<DOCUMENT>", 1)[0].decode("latin-1"), "FILED AS OF DATE")
+        if filed and filed != date_filed.replace("-", ""):
+            raise FetchError(f"EDGAR filed date {filed} differs from the assigned date {date_filed} for {url}")
     entries = []
     for m in DOCUMENT_RE.finditer(text):
         block = m.group(0)
@@ -457,7 +461,7 @@ def fetch(seed_row, manifest, force, raw_dir=RAW, manifest_path=None, *, nested=
             raise FetchError("%s: local file differs from its manifest; inspect it or use --force to refetch" % name)
         return "%s: already present; local hash verified" % name
 
-    url, document, data = main_document(seed_row["index_url"], seed_row["form_type"])
+    url, document, data = main_document(seed_row["index_url"], seed_row["form_type"], date_filed=seed_row["date_filed"])
     if path.exists() and not force:  # a file from before the manifest: keep it, record what EDGAR has now
         if path.read_bytes() != data:
             raise FetchError("%s: differs from EDGAR's copy; rerun with --force to replace it" % name)
@@ -482,7 +486,8 @@ def verify(manifest, raw_dir=RAW, *, nested=None):
             path = Path(raw_dir) / r["file"]
         local = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
         index_url = r["source_url"][:-len(".txt")] + "-index.htm"
-        remote = hashlib.sha256(main_document(index_url, r["form_type"], r.get("document"))[2]).hexdigest()
+        remote = hashlib.sha256(main_document(index_url, r["form_type"], r.get("document"),
+                                              date_filed=r.get("date_filed"))[2]).hexdigest()
         ok = local == r["sha256"] == remote
         bad += not ok
         print("%-60s %s" % (r["file"], "ok" if ok else "MISMATCH (local %s, EDGAR %s)" % (

@@ -12,7 +12,7 @@ const pending = turn => ['queued', 'running'].includes(turn.state);
 function Passage({ cite, onQuote, reliable }) {
   const filing = cite.source === 'filing.txt';
   const source = filing ? (cite.page ? `${reliable ? '' : 'Approx. '}p. ${cite.page}` : `Passage ${cite.line}`)
-    : `${cite.source === 'guide.md' ? 'Guide' : 'Decisions'} · line ${cite.line}`;
+    : cite.location || `${cite.source === 'guide.md' ? 'Guide' : 'Decisions'} · line ${cite.line}`;
   return <blockquote className="ask-passage">
     <span>{cite.quote}</span>
     {filing ? <Button appearance="subtle" className="link-button" onClick={() => onQuote({ text: cite.quote, page: cite.page, block: cite.line - 1 })}>View in filing · {source}</Button>
@@ -90,6 +90,30 @@ function Proposal({ turn, current, disabled, onSave }) {
   </section>;
 }
 
+function WorkbookEvidence({ workbook, eventId, onJumpEvent }) {
+  if (!workbook?.rows?.length) return <p className="fine-print">{workbook?.notice}</p>;
+  const rows = workbook.rows.filter(row => !eventId || row.event_ids.includes(eventId));
+  if (!rows.length) return <p className="fine-print">No direct workbook match. Select the whole deal to check other rows.</p>;
+  return <details className="ask-workbook" open={Boolean(eventId) && rows.length <= 3}>
+    <summary>Alex’s workbook · {count(rows.length, 'candidate row')}</summary>
+    <p className="fine-print">Check the bidder and date. A match can be uncertain. Red cells identify Alex’s edits to the Chicago data.</p>
+    {rows.map(({ row, cells, comparison: c, event_ids: ids }) => <article key={row}>
+      <strong>{[`deal_details!${row}`, cells.BidderName, c.alex_date].filter(Boolean).join(' · ')}</strong>
+      <p>{[cells.bid_note, c.expected_exit_reason, cells.bid_type, cells.bid_value_pershare ?? [cells.bid_value_lower, cells.bid_value_upper].filter(v => v != null).join('–'),
+        cells.additional_note].filter(v => v !== '' && v != null).join(' · ')}</p>
+      {[cells.comments_1, cells.comments_2, cells.comments_3].filter(Boolean).map((note, i) => <p key={i}>{note}</p>)}
+      <div className="fine-print">{c.provenance}{c.red_cells && ` · Red cells · ${c.red_cells}`}</div>
+      <div>{ids.map(id => <button key={id} type="button" className="ask-event mono" onClick={() => onJumpEvent(id)}>{id}</button>)}
+        {[c.ledger_event, c.ledger_exit_reason, c.status === 'agree' ? 'Event codes agree' :
+          c.status === 'exit, other label or reason' ? 'Exit differs' : c.status,
+          c.T1 && `T1 ${c.T1}`, c.agree_T1 === 'N' && 'Bid type differs',
+          c.agree_all_cash === 'N' && 'Cash mix differs', c.per_share_match === 'differs' && 'Price differs',
+          c.date_gap_days > 0 && `${c.date_gap_days} days apart`].filter(Boolean).join(' · ')}
+      </div>
+    </article>)}
+  </details>;
+}
+
 function Answer({ turn, deal, onJumpEvent, onQuote, onSave, disabled }) {
   const { params, result } = turn;
   const current = params.revision === deal.workspace.revision && params.base_sha256 === deal.workspace.base_sha256
@@ -161,10 +185,12 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
   const party = deal.doc?.parties?.find(p => p.id === event?.party_id)?.name;
   const eventLabel = selected && [selected.id, deal.choices?.event_type_labels?.[selected.event_type] || selected.event_type, selected.date || selected.when].filter(Boolean).join(' · ');
   const suggestions = event ? [
+    'How did Alex code this event? Show the row and explain any difference.',
     event.event_type === 'bid' ? 'How do the terms of this offer affect bidder commitment?' : 'What does the filing establish about this event?',
     'Trace the live bidder count here. Does anyone enter or exit twice?',
     'Check this record against the filing. Propose a correction if the evidence supports one.',
   ] : [
+    'Which workbook differences could change the estimates? Show the evidence.',
     'Which judgments could change the competition history or the eligibility of this deal?',
     'Reconcile the bidders admitted, the offers received and the exits in each round.',
   ];
@@ -197,9 +223,10 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     <div className="ask-thread paper-column">
       <header className="section-head">
         <h2>Ask Astra</h2>
-        <span className="head-count">Revision {workspace.revision} · GPT-6.3-Astra</span>
+        <span className="head-count">Revision {workspace.revision}{chat?.model && ` · ${chat.model}`}</span>
       </header>
-      <p className="section-note">Astra can read this filing, the saved ledger, the calculations and the research decisions. Only you can accept a proposal.</p>
+      <p className="section-note">Astra can compare this filing, the saved ledger and the calculations with Alex’s sources and the current decisions. Only you can accept a proposal.</p>
+      <WorkbookEvidence key={event?.id || 'deal'} workbook={deal.workbook} eventId={event?.id} onJumpEvent={onJumpEvent}/>
       {turns.map(turn => <div key={turn.id} ref={turn.id === last?.id ? latest : null}>
         <Answer turn={turn} deal={deal} onJumpEvent={onJumpEvent} onQuote={onQuote} onSave={onSave} disabled={disabled}/>
       </div>)}

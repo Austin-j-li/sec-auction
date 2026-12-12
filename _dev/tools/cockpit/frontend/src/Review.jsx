@@ -171,8 +171,11 @@ function ReviewPriorities({ deal, onJumpEvent, onOpenTab }) {
     if (id) groups.get(title).add(id);
   };
   const first = new Set();
+  const offers = new Map();
+  const source = new Map((deal.doc?.events || []).map(ev => [ev.id, ev]));
   for (const ev of events.values()) {
     const type = ev.event_type, id = ev.source_event_id || ev.event_id;
+    const raw = source.get(id);
     const party = parties.get(ev.party_id);
     const unknown = !party?.bidder_type || party.bidder_type === 'unknown';
     if (deal.row_review?.[id]?.status === 'needs_decision') add('Needs a decision', id);
@@ -183,21 +186,44 @@ function ReviewPriorities({ deal, onJumpEvent, onOpenTab }) {
     }
     if (['round_opened', 'process_restarted', 'process_terminated', 'target_sale_decision', 'stage_admission',
          'dropped_by_target', 'exclusivity_changed'].includes(type) && !ev.is_synthetic) add('Process and round boundaries', id);
-    if (type === 'deadline' || type === 'deadline_revised') add('Deadline decisions and board actions', id);
+    if (['deadline', 'deadline_set', 'deadline_revised'].includes(type) ||
+      ['preferred_bidder', 'admission_refused', 'target_requirement'].includes(raw?.material_kind) ||
+      (['round_opened', 'other_material_event', 'dropped_by_target', 'stage_admission'].includes(type) &&
+        /\b(board|committee)\b/i.test(raw?.quote || ''))) add('Deadlines and board or committee actions', id);
+    if (['merger_agreement_signed', 'merger_announced'].includes(type)) add('Signing and public announcement', id);
     if (type === 'nda_signed' && (ev.count_point == null || ev.count_lo !== ev.count_hi ||
       (party?.role === 'cohort' && (unknown || party.bidder_type === 'mixed')))) add('NDA count or bidder mix', id);
     if (unknown && (ev.whole_company_signing || ev.T0 === 'Formal' || ev.T1 === 'Formal')) add('Unknown winner or formal bidder type', id);
     if (ev.exit_actor && (ev.inferred || !ev.exit_reason_code || ev.exit_reason_code === 'not_stated')) add('Inferred exits or unstated reasons', id);
     if (ev.T0 === 'Formal' && /\b(IOIs?|indications? of interest)\b/i.test(ev.quote + ' ' + ev.note)) add('Formal indications of interest', id);
     if (BID_REVIEW.has(type)) add('Bid commitment', id);
-    if (type === 'other_scope_bid' || ev.unpriced_basis === 'undisclosed' || ev.cvr_earnout) add('Scope, units and contingent payments', id);
+    if (type === 'bid' && raw && !raw.alternative_to && !raw.reaffirms_prior && raw.upfront) {
+      const key = [ev.process_id, ev.party_id, ev.date_from, ev.date_to, ev.price_low, ev.price_high].join('|');
+      if (offers.has(key)) {
+        add('Possible duplicate offers', offers.get(key));
+        add('Possible duplicate offers', id);
+      }
+      offers.set(key, id);
+    }
+    if (type === 'other_scope_bid' || (raw?.unpriced_basis && raw.unpriced_basis !== 'condition_only') || raw?.cvr)
+      add('Scope, units and contingent payments', id);
     if (ev.date_from !== ev.date_to || !ev.date_from) add('Order of events with uncertain dates', id);
   }
   for (const d of derived.deadlines || []) {
-    if (d.request_id && !d.is_reached) add('Deadline decisions and board actions', d.setting_event_id);
+    if (d.request_id && !d.is_reached) add('Deadlines and board or committee actions', d.setting_event_id);
     if (d.uncertain_timing_ids) add('Response timing near the deadline', d.event_id);
   }
+  for (const row of deal.workbook?.rows || []) {
+    const c = row.comparison;
+    if (c.status !== 'agree' || c.agree_T1 === 'N' || c.agree_all_cash === 'N' || c.per_share_match === 'differs')
+      for (const id of row.event_ids) add('Differences from the workbook', id);
+  }
   const noWhole = (derived.processes || []).some(p => !p.whole_bid_count);
+  const advisers = deal.doc?.deal?.advisers || [];
+  const names = advisers.map(a => a.name?.trim().toLowerCase());
+  const duplicateAdviser = new Set(names).size < names.length;
+  const unclearClient = advisers.some(a => /\b(unknown|unclear|unspecified|uncertain)\b/i.test(a.note || ''));
+  const units = deal.doc?.deal?.price_unit_note || (deal.doc?.deal?.price_unit && deal.doc.deal.price_unit !== 'per_share');
   if (!events.size) return null;
   return <section className="review-priorities" aria-label="Research review">
     <h3>Research review</h3>
@@ -214,7 +240,10 @@ function ReviewPriorities({ deal, onJumpEvent, onOpenTab }) {
     </div>)}
     <div className="review-links"><strong>Deal and advisers</strong><span>
       <button type="button" onClick={() => onOpenTab('deal')}>{noWhole ? 'Process without whole-company bids' : 'Process outcomes and units'}</button>
-      <button type="button" onClick={() => onOpenTab('parties')}>Adviser affiliations and bidder types</button>
+      {units && <button type="button" onClick={() => onOpenTab('deal')}>Check offer units and currency</button>}
+      {duplicateAdviser && <button type="button" onClick={() => onOpenTab('deal')}>Possible duplicate advisers</button>}
+      {unclearClient && <button type="button" onClick={() => onOpenTab('deal')}>Unclear adviser affiliation</button>}
+      <button type="button" onClick={() => onOpenTab('parties')}>Bidder types and adviser affiliations</button>
     </span></div>
   </section>;
 }

@@ -104,6 +104,7 @@ def verify_request(slug: str, params: dict[str, Any], folder: Path, *, repair: b
         "provider": engine["provider"], "model": engine["model"], "effort": params["effort"],
         "service_tier": params.get("service_tier"), "timeout_seconds": params["timeout_minutes"] * 60,
         "deal": slug, "filing_sha256": params["filing_sha256"], "mode": "repair" if repair else "extract",
+        "date_filed": params.get("date_filed"),
         "instruction_version": guide["version"], "instruction_sha256": guide["sha256"],
         "schema_version": params["schema_version"], "schema_sha256": params["schema_sha256"],
     }, completed=completed)
@@ -403,6 +404,7 @@ class Worker:
                     filing.name,
                     "--filing-dir",
                     str(filing.parent),
+                    *(["--date-filed", params["date_filed"]] if params.get("date_filed") else []),
                     "--output-format",
                     "json",
                     "--schema-file",
@@ -437,8 +439,9 @@ class Worker:
             self.fail(job, "unknown_deal", "The deal's filing is not available.")
             return False
         if (not filing.is_file() or entry.get("sha256") != params["filing_sha256"]
+                or validate.assigned_filing_date(filing, entry.get("date_filed")) != params.get("date_filed")
                 or hashlib.sha256(filing.read_bytes()).hexdigest() != params["filing_sha256"]):
-            self.fail(job, "filing_corrupt", "The filing does not match its recorded hash.")
+            self.fail(job, "filing_corrupt", "The SEC filing or its date differs from the assignment.")
             return False
         frozen = params.get("instruction")
         if frozen:
@@ -517,7 +520,8 @@ class Worker:
         if not has_cred:
             return False
         _, filing, entry = self.cockpit.resolve(job["slug"])
-        if entry.get("sha256") != params["filing_sha256"]:
+        if (entry.get("sha256") != params["filing_sha256"]
+                or validate.assigned_filing_date(filing, entry.get("date_filed")) != params.get("date_filed")):
             raise ValueError("The manifest changed after the first pass.")
         instruction = self.cockpit.instructions.path(params["instruction"]["sha256"])
         repair_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}-repair"
@@ -628,6 +632,7 @@ class Worker:
         report = validate.validate_file(
             ledger_json,
             filing_path=frozen_filing,
+            date_filed=metadata.get("date_filed"),
             report_path=report_path,
             mechanical_errors_path=mech_errors_path,
         )

@@ -23,6 +23,8 @@ import json
 import re
 import sqlite3
 import sys
+import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -263,21 +265,29 @@ def seed_number(seed: Path, deal: str) -> str:
 
 def alex_rows(path: Path, number: str) -> list[dict[str, Any]]:
     """Alex's rows for one DealNumber, with the columns in red font."""
+    stat = path.stat()
+    return _workbook_rows(path, stat.st_mtime_ns, stat.st_size).get(number, [])
+
+
+@lru_cache(maxsize=1)
+def _workbook_rows(path: Path, mtime_ns: int, size: int) -> dict[str, list[dict[str, Any]]]:
+    """Read this workbook revision once. Recompute matches for every ledger revision."""
     wb = openpyxl.load_workbook(path, read_only=True)
     try:
         ws = wb["deal_details"] if "deal_details" in wb.sheetnames else wb.active
         header = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
         at = header.index("DealNumber")
-        out = []
+        out: dict[str, list[dict[str, Any]]] = {}
         for excel_row, row in enumerate(ws.iter_rows(min_row=2), start=2):
             value = row[at].value
-            if value is None or str(int(value) if isinstance(value, float) else value).strip() != number:
+            if value is None:
                 continue
             red = [str(h) if h is not None else "(index)" for h, c in zip(header, row)
                    if c.font is not None and c.font.color is not None and c.font.color.type == "rgb" and c.font.color.rgb in RED]
             record = {str(h): c.value for h, c in zip(header, row) if h is not None}
             record.update(excel_row=excel_row, red=red)
-            out.append(record)
+            number = str(int(value) if isinstance(value, float) else value).strip()
+            out.setdefault(number, []).append(record)
         return out
     finally:
         wb.close()
@@ -564,34 +574,8 @@ def _load_layer3_dir(folder: Path, deal: str) -> dict[str, Any]:
     }
 
 
-def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]:
-    complete_events = True
-    if workbook.is_dir():
-        loaded = _load_layer3_dir(workbook, deal)
-        bids = loaded["bids"]
-        finality = loaded["finality"]
-        all_rows = loaded["all_rows"]
-        ledger_schema = loaded["ledger_schema"]
-        input_sha256 = loaded["input_sha256"]
-        input_kind = loaded["input_kind"]
-        complete_events = loaded["complete_events"]
-    elif workbook.suffix.lower() == ".json":
-        derived = derive.derive_file(workbook, slug=deal)
-        bids = derived.bids
-        finality = {(r["process"], r["round"]): r["finality"] for r in derived.rounds}
-        all_rows = derived.events
-        ledger_schema = derived.schema_version
-        input_sha256 = _sha256(workbook)
-        input_kind = "json"
-    else:
-        raise DeriveError(
-            f"{workbook}: compare_alex expects a <deal>.json file or Layer 3 CSV directory"
-        )
-
-    number = seed_number(seed, deal)
-    rows = alex_rows(alex, number)
-    if not rows:
-        raise DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+def _compare_rows(deal, rows, bids, all_rows, finality):
+    """Match the source rows to the current ledger, for both CSV and human review."""
     has_corrections = any(r["red"] for r in rows)
     labelled = [r for r in rows if bid_type(r.get("bid_type"))]
     aligned = align(bids, labelled)
@@ -644,6 +628,68 @@ def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]
         else:
             record.update(match_code(row, code, all_rows, finality))
         event_out.append(record)
+    return bid_out, event_out
+
+
+def review_rows(deal: str, derived: dict[str, Any]) -> dict[str, Any]:
+    """Expose original cells and candidate matches separately. Never treat an alignment as evidence."""
+    try:
+        rows = alex_rows(ALEX, seed_number(SEED, deal))
+    except DeriveError:
+        rows = []
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile, openpyxl.utils.exceptions.InvalidFileException) as exc:
+        return {"rows": [], "notice": f"Workbook unavailable ({type(exc).__name__})."}
+    if not rows:
+        return {"rows": [], "notice": "No workbook rows for this deal."}
+    finality = {(r["process"], r["round"]): r["finality"] for r in derived["rounds"]}
+    bids, events = _compare_rows(deal, rows, derived["bids"], derived["events"], finality)
+    by_row = {str(r["row"]): r.get("source_event_id") or r["event_id"] for r in derived["events"]}
+    by_excel = {r["alex_row"]: r for r in bids}
+    result = []
+    for row, match in zip(rows, events):
+        number = row["excel_row"]
+        comparison = {**by_excel.get(number, {}), **match}
+        if reasons := DROP_REASONS.get(match["bid_note"]):
+            comparison["expected_exit_reason"] = " or ".join(sorted(reasons))
+        keys = str(match.get("ledger_row", "")).split("; ")
+        ids = list(dict.fromkeys(by_row[k] for k in keys if k in by_row))
+        cells = {k: cell(v) for k, v in row.items()
+                 if k not in {"excel_row", "red", "URL"} and na(v) is not None}
+        result.append({"row": number, "cells": cells, "event_ids": ids, "comparison": comparison})
+    return {"rows": result, "notice": ""}
+
+
+def compare(workbook: Path, deal: str, alex: Path, seed: Path) -> dict[str, Any]:
+    complete_events = True
+    if workbook.is_dir():
+        loaded = _load_layer3_dir(workbook, deal)
+        bids = loaded["bids"]
+        finality = loaded["finality"]
+        all_rows = loaded["all_rows"]
+        ledger_schema = loaded["ledger_schema"]
+        input_sha256 = loaded["input_sha256"]
+        input_kind = loaded["input_kind"]
+        complete_events = loaded["complete_events"]
+    elif workbook.suffix.lower() == ".json":
+        derived = derive.derive_file(workbook, slug=deal)
+        bids = derived.bids
+        finality = {(r["process"], r["round"]): r["finality"] for r in derived.rounds}
+        all_rows = derived.events
+        ledger_schema = derived.schema_version
+        input_sha256 = _sha256(workbook)
+        input_kind = "json"
+    else:
+        raise DeriveError(
+            f"{workbook}: compare_alex expects a <deal>.json file or Layer 3 CSV directory"
+        )
+
+    number = seed_number(seed, deal)
+    rows = alex_rows(alex, number)
+    if not rows:
+        raise DeriveError(f"{deal}: no rows for DealNumber {number} in {alex}")
+    bid_out, event_out = _compare_rows(deal, rows, bids, all_rows, finality)
+    has_corrections = any(r["red"] for r in rows)
+    labelled = [r for r in rows if bid_type(r.get("bid_type"))]
 
     def tally(column: str) -> dict[str, int]:
         values = [r.get(column, "") for r in bid_out if r["alignment"] != "unaligned"]

@@ -77,8 +77,8 @@ CLAUDE_ENV = {
 # The sandbox has no network of its own (bwrap unshares it). Its one route out is HTTPS to the
 # provider's API hosts: netbridge.py, inside, relays 127.0.0.1:PROXY_PORT to a Unix socket, where
 # AllowlistProxy, outside, opens a CONNECT tunnel only to these hosts on port 443. A run therefore
-# cannot reach the cockpit or another service on the host, or send data anywhere else (Austin,
-# 9 October 2026). Codex's login host auth.openai.com stays out, so a sandboxed Codex cannot refresh
+# cannot reach the cockpit or another service on the host, or send data anywhere else.
+# Codex's login host auth.openai.com stays out, so a sandboxed Codex cannot refresh
 # the read-only login (see CODEX_TOKEN_MARGIN_HOURS). Antigravity consumer OAuth access tokens expire
 # hourly, so oauth2.googleapis.com stays open while the token file is copied into ephemeral state;
 # www.googleapis.com serves OAuth userinfo eligibility and aicode.googleapis.com serves the AI Code Gateway.
@@ -641,9 +641,11 @@ def prepare(args: argparse.Namespace) -> None:
             raise SystemExit(f"schema file differs from the current {ledger_spec.SCHEMA_VERSION} schema")
 
     model = args.model or models.default_model(args.provider)
+    if model not in MODELS[args.provider]:
+        raise SystemExit(f"Unknown model for {args.provider}: {model}")
     effort = args.effort or models.default_effort(args.provider, model)
-    efforts = allowed_efforts(args.provider, model) if model in MODELS[args.provider] else EFFORTS[args.provider]
-    if model not in MODELS[args.provider] or effort not in efforts:
+    efforts = allowed_efforts(args.provider, model)
+    if effort not in efforts:
         raise SystemExit(f"{args.provider} runs one of {', '.join(MODELS[args.provider])} "
                          f"(effort {', '.join(efforts)} for {model})")
     try:
@@ -672,12 +674,19 @@ def prepare(args: argparse.Namespace) -> None:
         raise SystemExit("instruction or filing source is missing")
     if not allowed_filing_file(filing_src):
         raise SystemExit("filing symlink target is outside allowed filing directories")
+    try:
+        date_filed = ledger_validate.assigned_filing_date(filing_src, args.date_filed)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     guide_hash = instruction_sha256(instruction_src)
     if repair_src:
-        if (pass1.get("filing_sha256") != sha256(filing_src) or pass1.get("instruction_sha256") != guide_hash
+        if (pass1.get("filing_sha256") != sha256(filing_src) or pass1.get("date_filed") != date_filed
+                or pass1.get("instruction_sha256") != guide_hash
                 or pass1.get("provider") != args.provider or pass1.get("model") != model):
             raise SystemExit("repair must use the first pass filing, instruction and model")
-        actual_report = ledger_validate.validate_file(repair_src, filing_path=filing_src).to_mechanical_errors_dict()
+        actual_report = ledger_validate.validate_file(
+            repair_src, filing_path=filing_src, date_filed=date_filed
+        ).to_mechanical_errors_dict()
         if not actual_report["errors"] or parsed_report.keys() != actual_report.keys() or any(
             parsed_report.get(key) != value for key, value in actual_report.items() if key not in ("input_path", "filing_path")
         ):
@@ -705,6 +714,8 @@ def prepare(args: argparse.Namespace) -> None:
             f"in extraction/ as {expected_output} conforming strictly to {SCHEMA_NAME}. "
             f"Work only from this instruction, {SCHEMA_NAME}, and this filing."
         )
+    if date_filed:
+        prompt += f" The assigned SEC filing date is {date_filed}."
 
     if dry_run:
         inst_hash_path = instruction_src
@@ -756,6 +767,7 @@ def prepare(args: argparse.Namespace) -> None:
         "provider": args.provider,
         "deal": args.deal,
         "filing_name": args.filing,
+        "date_filed": date_filed,
         "output_format": output_format,
         "instruction_name": instruction_name,
         "instruction_version": ledger_spec.INSTRUCTION_VERSION,
@@ -1700,6 +1712,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--run-dir", required=True)
     p.add_argument("--deal", required=True)
     p.add_argument("--filing", required=True)
+    p.add_argument("--date-filed", help="SEC filing date from the assignment, checked against available source metadata")
     p.add_argument("--filing-dir", help="folder holding the filing: raw_filing/ (default), _dev/cockpit/state/filings/<deal>/, or an RDSS/SEC_FILINGS_DIR folder")
     p.add_argument("--instruction", help="candidate instruction file to test (default: the working instruction)")
     p.add_argument("--instruction-name", help=f"instruction filename inside sandbox (default: {INSTRUCTION_NAME})")

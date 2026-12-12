@@ -4,20 +4,8 @@ import { displayName, shortTime } from './trace';
 // Pure helpers for accounts, extraction runs and versions.
 // Active engines, efforts, defaults and fast_mode come from the server (GET /api/account -> models.py).
 
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-export const DEFAULT_EFFORT = 'high';
 const ACCOUNT_NAMES = { claude: 'Claude', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
 export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
-export const DEFAULT_ENGINE = {
-  id: 'astra63',
-  label: 'GPT-6.3-Astra',
-  account: 'chatgpt',
-  group: 'chatgpt',
-  legacy: false,
-  fast_mode: 'optional',
-  efforts: EFFORTS,
-  default_effort: DEFAULT_EFFORT,
-};
 export const DEFAULT_TIMEOUT = 90;
 export const TIMEOUT_RANGE = [10, 360];
 export const ACTIVE_STATES = new Set(['queued', 'preparing', 'running', 'checking', 'importing']);
@@ -34,28 +22,25 @@ export const STATE_TONES = { completed: 'success', failed: 'error', timed_out: '
 // The engines the signed-in person may choose, from GET /api/account (sourced from _dev/tools/models.py).
 export function accountEngines(account) {
   const list = Array.isArray(account?.engines) ? account.engines : [];
-  return list.map(engine => {
-    const efforts = (engine.efforts?.length ? engine.efforts : EFFORTS).filter(effort => effort !== 'ultra');
-    const fallback = efforts.includes(DEFAULT_EFFORT) ? DEFAULT_EFFORT : efforts[0];
+  return list.filter(engine => engine?.id && Array.isArray(engine.efforts)
+    && engine.efforts.includes(engine.default_effort)).map(engine => {
     return {
       ...engine,
       label: engine.label || engine.id,
       group: engine.group || engine.account,
       legacy: Boolean(engine.legacy),
       fast_mode: engine.fast_mode || null,
-      efforts,
-      default_effort: efforts.includes(engine.default_effort) ? engine.default_effort : fallback,
       connected: Boolean(engine.connected),
     };
   });
 }
 
 // A disconnected default stays visible. Only the researcher can switch accounts.
-export function pickEngine(engines, current = null, defaultId = DEFAULT_ENGINE.id) {
+export function pickEngine(engines, current, defaultId) {
   return (engines || []).find(engine => engine.id === (current ?? defaultId)) || null;
 }
 
-export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort || DEFAULT_EFFORT;
+export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort;
 export const accountLabel = account => ACCOUNT_NAMES[account] || text(account);
 export const connectHint = engine => `connect your ${accountLabel(engine?.account)} account in Settings`;
 
@@ -153,7 +138,7 @@ export function dateWithYear(value) {
   return Number.isNaN(d.getTime()) ? text(value) : `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
 }
 
-export function runSummary(effort, user, engine = DEFAULT_ENGINE, instructionLabel = '') {
+export function runSummary(effort, user, engine, instructionLabel = '') {
   return [engine.label, effort, instructionLabel || 'default instruction', `on ${displayName(user)}’s ${planName(engine.account)}`].join(' · ');
 }
 

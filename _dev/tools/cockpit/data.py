@@ -33,6 +33,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from bs4 import BeautifulSoup, CData, NavigableString, Tag  # noqa: E402
+import compare_alex  # noqa: E402
 from ledger import derive, spec, validate  # noqa: E402
 
 REPO_ROOT = TOOLS_DIR.parents[1]
@@ -586,7 +587,7 @@ def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ())
         return []
 
 
-def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
+def _stats_from_doc(doc: dict[str, Any], slug: str, entry: dict[str, str]) -> dict[str, Any]:
     """Fast zero-HTML stats + quick validation/derivation summary from one ledger JSON dict."""
     deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
@@ -599,7 +600,7 @@ def _stats_from_doc(doc: dict[str, Any], slug: str) -> dict[str, Any]:
         1 for ev in events if isinstance(ev, dict) and not spec.is_blank(ev.get("quote"))
     )
 
-    val = validate.validate_ledger(doc)
+    val = validate.validate_ledger(doc, date_filed=entry.get("date_filed"))
     derive_error: str | None = None
     block_count = 0
     high_count = 0
@@ -820,7 +821,8 @@ class Cockpit:
             raise DealUnavailable(f"{slug}: ledger JSON path is unavailable")
         try:
             doc = _read_json_doc(ledger_path)
-            key = (_stat_key(ledger_path), _stat_key(filing_path), id(filing), spec.SCHEMA_VERSION, derive.DERIVE_VERSION)
+            key = (_stat_key(ledger_path), _stat_key(filing_path), entry.get("date_filed"), id(filing),
+                   spec.SCHEMA_VERSION, derive.DERIVE_VERSION)
         except READ_ERRORS as exc:
             raise DealUnavailable(f"{slug}: the ledger JSON could not be read ({_reason(exc)})") from exc
         with self._lock:
@@ -848,6 +850,7 @@ class Cockpit:
         row: sqlite3.Row | None,
         is_edited: bool,
         filing_path: Path,
+        date_filed: str | None,
         quick_check: dict[str, Any],
     ) -> dict[str, Any]:
         """Fast overview check summary without parsing HTML filings."""
@@ -858,6 +861,7 @@ class Cockpit:
                 row["at"] if row is not None else None,
                 base["sha256"],
                 _stat_key(filing_path),
+                date_filed,
                 spec.SCHEMA_VERSION,
                 derive.DERIVE_VERSION,
             )
@@ -865,7 +869,7 @@ class Cockpit:
             expected_key = None
         if cached and expected_key is not None and cached[0] == expected_key:
             return dict(cached[1])
-        if not is_edited:
+        if not is_edited and not quick_check["errors"]:
             recorded = self.workspace.import_check(slug, base)
             if (recorded and recorded.get("schema_version") == spec.SCHEMA_VERSION
                     and recorded.get("derive_version") == derive.DERIVE_VERSION):
@@ -979,6 +983,7 @@ class Cockpit:
                     rev_row["at"] if rev_row is not None else None,
                     base["sha256"],
                     _stat_key(base_path),
+                    entry.get("date_filed"),
                     spec.SCHEMA_VERSION,
                     derive.DERIVE_VERSION,
                 )
@@ -992,14 +997,15 @@ class Cockpit:
                             raise DealUnavailable(f"{slug}: revision snapshot is not a JSON ledger")
                     else:
                         doc = _read_json_doc(base_path)
-                    stats = _stats_from_doc(doc, slug)
+                    stats = _stats_from_doc(doc, slug, entry)
                     with self._lock:
                         _lru_put(self._overview_stats, stat_key, stats, MAX_CACHED_OVERVIEW)
                 with self._lock:
                     qcounts = _lru_get(self._quote_counts, (slug, revision_num, base["sha256"], filing_stat))
                 quotes_located = qcounts[0] if qcounts is not None else None
                 quotes_total = qcounts[1] if qcounts is not None else stats["quotes_total"]
-                check_summary = self._overview_check(slug, base, rev_row, is_edited, filing_path, stats["quick_check"])
+                check_summary = self._overview_check(slug, base, rev_row, is_edited, filing_path,
+                                                     entry.get("date_filed"), stats["quick_check"])
                 compatible = self.workspace.compatible(stats["quick_check"], base)
                 blocked = bool(
                     not compatible or check_summary.get("errors") or check_summary.get("block_flags")
@@ -1170,7 +1176,8 @@ def build_deal_payload(
 ) -> dict[str, Any]:
     """Assemble the native ledger JSON /api/deal payload with live validation, derivation, and quote locations."""
     filing_texts = (filing.renderings[" "][0], filing.renderings[""][0])
-    val_report = validate.validate_ledger(doc, filing_texts=filing_texts)
+    val_report = validate.validate_ledger(doc, filing_texts=filing_texts, filing_path=entry.get("file"),
+                                          date_filed=entry.get("date_filed"))
 
     derive_error: str | None = None
     derived_dict: dict[str, Any]
@@ -1264,6 +1271,9 @@ def build_deal_payload(
         },
         "doc": doc,
         "derived": derived_dict,
+        "workbook": compare_alex.review_rows(slug, derived_dict) if not derive_error else {
+            "rows": [], "notice": "Resolve the ledger errors before comparison.",
+        },
         "blocked": blocked,
         "block_flags": block_flags,
         "validation": val_report.to_dict(),

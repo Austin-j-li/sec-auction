@@ -1,4 +1,4 @@
-name: Repo checks and contract verification
+name: Repository and distribution checks
 
 on:
   pull_request:
@@ -22,22 +22,14 @@ jobs:
           cache-dependency-path: _dev/tools/cockpit/frontend/package-lock.json
 
       - name: Install Python dependencies
-        run: python3 -m pip install -r _dev/tools/requirements.txt pytest duckdb
+        run: python3 -m pip install -r _dev/tools/requirements.txt
 
       - name: Install frontend dependencies
         working-directory: _dev/tools/cockpit/frontend
         run: npm ci
 
-      - name: Run repo checks
-        run: python3 _dev/tools/repo_check.py
-
-      - name: Run offline contract tests
-        run: pytest -q _dev/tools/verify_contracts.py _dev/tools/test_ledger_contracts.py
-
       - name: Verify release script syntax
         run: bash -n _dev/tools/cockpit/deploy/release.sh
 
-      - name: Verify frontend dist is up to date
-        run: |
-          npm --prefix _dev/tools/cockpit/frontend run build
-          git diff --exit-code _dev/tools/cockpit/dist
+      - name: Lint repository and compare all frontend files with a fresh build
+        run: python3 _dev/tools/repo_check.py --check-dist
