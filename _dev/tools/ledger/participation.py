@@ -1226,6 +1226,14 @@ def _bid_names(ev: dict[str, Any], pid: str) -> bool:
     return ev["party_id"] == pid or pid in ((ev.get("count") or {}).get("named_ids") or ())
 
 
+def _reported_exit(row: dict[str, Any]) -> bool:
+    """Distinguish a reported exit from an inferred or generated one."""
+    return (
+        row["event_type"] in spec.EXIT_EVENT_TYPES
+        and not row.get("inferred") and not row.get("_synthetic")
+    )
+
+
 def _prev_round_for_opening(proc_id: str, round_num: int, rounds_by_proc_num: dict[tuple[str, int], str]) -> tuple[str | None, str | None]:
     if round_num <= 1:
         return None, "pre"
@@ -1336,6 +1344,7 @@ def _index_members(
             )
             reported = et in spec.EXIT_EVENT_TYPES and (
                 _supports_trigger(ev, other) or (scope and rid == stage)
+                or (ev["event_type"] == "round_opened" and _reported_exit(other))
             )
             if admitted or reported or (scope and other["id"] in scope.late_bid_ids):
                 if len(parents) > 1 and state.status.get((proc, pid)) is None:
@@ -1503,6 +1512,17 @@ def synthesize_exits(
             if et == "round_opened" and matches(proc, pid, set(row.get("excluded_ids", ()))):
                 break
             if et == "exclusivity_changed" and row.get("exclusivity_action") == "granted" and not matches(proc, pid, {who}):
+                # A round and its grant can describe one decision. Match only
+                # the cuts at that grant, never subsequent bids or invitations.
+                opening = events[i]
+                if (
+                    opening["event_type"] == "round_opened" and opening["round_id"] == row.get("round_id")
+                    and _supports_trigger(opening, row)
+                ):
+                    rows.extend(
+                        k for k in later(j, pid)
+                        if events[k]["event_type"] == "dropped_by_target" and _supports_trigger(row, events[k])
+                    )
                 break
             rows.append(j)
             if et in spec.EXIT_EVENT_TYPES and (
@@ -1599,15 +1619,15 @@ def synthesize_exits(
                 return True, row
         return False, None
 
-    def record_undo(i: int, pid: str, basis: str, bid: dict[str, Any] | None) -> None:
+    def record_undo(i: int, pid: str, basis: str, evidence: dict[str, Any] | None) -> None:
         trigger = events[i]
         info = {"proc_id": trigger["process_id"], "party_id": pid, "trigger": trigger}
-        if bid:
-            info["later_bid"] = bid
+        if evidence:
+            info["later_bid" if evidence["event_type"] == "bid" else "later_exit"] = evidence
         undo_records.append((i, basis, info))
 
     def cancel_inference(i: int, ev: dict[str, Any]) -> bool:
-        """An inferred omission cannot overrule a documented invitation or response."""
+        """An inferred omission cannot overrule a documented invitation, response or exit."""
         pid, proc = ev["party_id"], ev["process_id"]
         if (
             ev.get("_synthetic") or not ev.get("inferred") or ev.get("inferred_basis") != "not_invited"
@@ -1626,8 +1646,13 @@ def synthesize_exits(
                 continue
             if matches(proc, pid, set(row.get("excluded_ids", ()))):
                 return False
+            after = later(i, pid)
+            report = covering_exit(pid, state.open_cohorts[proc].get(pid), after)
+            if report and _reported_exit(report[1]):
+                record_undo(j, pid, "not_invited", report[1])
+                return True
             between = [k for k in later(j, pid) if k < i]
-            keep, bid = continuation(j, pid, between + later(i, pid), None)
+            keep, bid = continuation(j, pid, between + after, None)
             if keep or invited_at(row, pid):
                 record_undo(j, pid, "not_invited", bid)
                 return True
@@ -1642,6 +1667,23 @@ def synthesize_exits(
             and state.status.get((proc, other)) is None
             and c in state._sources(proc, row.get("from_cohorts", ()))
         )
+
+    def covering_exit(
+        pid: str, c: CohortState | None, after: list[int],
+    ) -> tuple[int, dict[str, Any]] | None:
+        """Find an exit for this bidder or the entire remaining group."""
+        for j in after:
+            row = events[j]
+            if row["event_type"] not in spec.EXIT_EVENT_TYPES:
+                continue
+            if not (_bid_names(row, pid) or (c and draws_from(c, row))):
+                continue
+            if c:
+                lo, _, _, kind, _ = _exit_count_bounds(row.get("count"))
+                if kind != "cohort_remainder" and (c.remaining[1] is None or (lo or 0) < c.remaining[1]):
+                    continue
+            return j, row
+        return None
 
     def cohort_keep(
         i: int, c: CohortState, after: list[int], basis: str, scope: DeadlineScope | None,
@@ -1675,7 +1717,8 @@ def synthesize_exits(
                     break
                 next_opening = row
                 continue
-            if et in spec.EXIT_EVENT_TYPES and pending and _supports_trigger(ev, row):
+            preserve = basis == "not_invited" and can_advance and _reported_exit(row)
+            if et in spec.EXIT_EVENT_TYPES and pending and (preserve or _supports_trigger(ev, row)):
                 reserved.update(pending & {other, *row.get("count", {}).get("named_ids", ())})
             if et in spec.EXIT_EVENT_TYPES and draws_from(c, row):
                 if row.get("_source_event_id") == ev["id"]:
@@ -1685,11 +1728,11 @@ def synthesize_exits(
                         continue
                     if et == "withdrew" and responses and not _supports_trigger(ev, row):
                         continue
-                elif not _supports_trigger(ev, row):
+                elif not preserve and not _supports_trigger(ev, row):
                     continue
                 lo, hi, pt, kind, _ = _exit_count_bounds(row.get("count"))
                 if (
-                    basis in {"rival_exclusivity", "not_invited"} and et in spec.BIDDER_EXIT_EVENT_TYPES
+                    not preserve and basis in {"rival_exclusivity", "not_invited"} and et in spec.BIDDER_EXIT_EVENT_TYPES
                     and (kind == "cohort_remainder" or (c.remaining[1] is not None and (lo or 0) >= c.remaining[1]))
                 ):
                     # The entire later report supplies the reason for the earlier lockout.
@@ -1759,24 +1802,17 @@ def synthesize_exits(
             elif basis in {"rival_exclusivity", "open_at_signing"} and matches(proc, pid, {ev["party_id"]}):
                 continue
             after = later(i, pid)
-            ai_info = None
-            for j in after:
-                row = events[j]
-                if row["event_type"] not in spec.EXIT_EVENT_TYPES:
-                    continue
-                if not (_bid_names(row, pid) or (c and draws_from(c, row))):
-                    continue
-                if c:
-                    lo, _, _, kind, _ = _exit_count_bounds(row.get("count"))
-                    if kind != "cohort_remainder" and (c.remaining[1] is None or (lo or 0) < c.remaining[1]):
-                        continue
-                ai_info = j, row
-                break
+            ai_info = covering_exit(pid, c, after)
             if ai_info:
                 row = ai_info[1]
                 if scope or basis == "open_at_signing" or (
                     row["event_type"] == "dropped_by_target" and _supports_trigger(ev, row)
                 ):
+                    continue
+                # The roster identifies who advanced. An omitted bidder can
+                # still leave the earlier round on its own reported date.
+                if basis == "not_invited" and not explicit and _reported_exit(row):
+                    record_undo(i, pid, why, row)
                     continue
 
             count = hold = None

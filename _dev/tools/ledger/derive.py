@@ -70,7 +70,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.2"
+DERIVE_VERSION = "ledger-derive-v2.2.1"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -323,12 +323,19 @@ def derive_deal(
         trig = info["trigger"]
         proc_id = info["proc_id"]
         pid = info["party_id"]
-        later = (info.get("later_bid") or {}).get("id")
-        evidence = f" Later bid {later} gives evidence of continued participation." if later else ""
+        if report := info.get("later_exit"):
+            message = (
+                f"Retained the reported exit for {_who(pid)} at {report['id']}. "
+                f"Omission from the invitation list at {trig['id']} did not establish exclusion."
+            )
+        else:
+            message = f"{_who(pid)} remained active at {trig['id']}. No exit for {basis.replace('_', ' ')}."
+            if bid := info.get("later_bid"):
+                message += f" Later bid {bid['id']} gives evidence of continued participation."
         audit.add(
             "low",
             f"auto_exit.undo_{basis}",
-            f"{_who(pid)} remained active at {trig['id']}. No exit for {basis.replace('_', ' ')}.{evidence}",
+            message,
             process_id=proc_id,
             process=process_num_by_id.get(proc_id),
             round_id=trig.get("round_id") or "",
