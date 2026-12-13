@@ -32,6 +32,7 @@ class EngineSpec(TypedDict):
 
 EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh", "max")
 AGY_EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh")
+TERMINAL_STATES = ("completed", "failed", "timed_out", "cancelled")
 TIMEOUT_MINUTES_DEFAULT = 90
 TIMEOUT_MINUTES_BOUNDS: tuple[int, int] = (10, 360)
 CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."

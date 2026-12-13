@@ -9,9 +9,9 @@ import { Dot, Empty, Message, SeverityGlyph } from './ui';
 
 const SEVERITY_RANK = { error: 0, warning: 1, high: 1, medium: 2, low: 3, info: 3 };
 const ISSUE_CAP = 6;
-const EXIT_TYPES = new Set(['dropped_by_target', 'withdrew', 'did_not_submit', 'not_selected_at_signing']);
-const WHOLE_BID_TYPES = new Set(['bid']);
-const BID_TYPES = new Set(['bid', 'other_scope_bid']);
+const EXIT_TYPES = new Set(__COCKPIT__.exitTypes);
+const WHOLE_BID_TYPES = new Set(__COCKPIT__.wholeBidTypes);
+const BID_TYPES = new Set(__COCKPIT__.bidTypes);
 
 export function compact(value, length = 118) {
   const s = text(value);

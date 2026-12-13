@@ -41,10 +41,12 @@ AGY_EFFORTS = models.AGY_EFFORTS
 ENGINES = models.ENGINES
 DEFAULT_ENGINE = models.DEFAULT_ENGINE
 DEFAULT_EFFORT = models.DEFAULT_EFFORT
-ACTIVE = ("queued", "preparing", "running", "checking", "importing")
+CANCELLABLE = ("queued", "preparing", "running")
+ACTIVE = (*CANCELLABLE, "checking", "importing")
+TERMINAL = models.TERMINAL_STATES
 CONNECT_ACTIVE = ("queued", "waiting_for_code", "completing")
 CHATGPT_CONNECT_ACTIVE = ("queued", "waiting_for_approval")
-AGY_CONNECT_ACTIVE = ("queued", "waiting_for_code", "completing")
+AGY_CONNECT_ACTIVE = CONNECT_ACTIVE
 TOKEN_RE = re.compile(r"sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}")
 
 
@@ -464,7 +466,7 @@ class Runs:
             elif action == "cancel":
                 job = conn.execute("SELECT * FROM jobs WHERE id=? AND slug=? AND kind='extract'", (request.get("job_id"), slug)).fetchone()
                 if job is None: raise Missing("unknown job")
-                if job["state"] not in ("queued", "preparing", "running"):
+                if job["state"] not in CANCELLABLE:
                     raise Conflict("this job can no longer be cancelled")
                 conn.execute("UPDATE jobs SET cancel_requested=1, cancelled_by=COALESCE(cancelled_by, ?) WHERE id=?", (user, job["id"]))
             else:

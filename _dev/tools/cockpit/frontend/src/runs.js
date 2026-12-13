@@ -1,22 +1,13 @@
 import { count, text } from './api';
 import { displayName, shortTime } from './trace';
 
-// Pure helpers for accounts, extraction runs and versions.
-// Active engines, efforts, defaults and fast_mode come from the server (GET /api/account -> models.py).
-
-const ACCOUNT_NAMES = { claude: 'Claude', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
 export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
-export const DEFAULT_TIMEOUT = 90;
-export const TIMEOUT_RANGE = [10, 360];
-export const ACTIVE_STATES = new Set(['queued', 'preparing', 'running', 'checking', 'importing']);
-export const CANCELLABLE_STATES = new Set(['queued', 'preparing', 'running']);
-export const CONNECT_ACTIVE_STATES = new Set(['queued', 'waiting_for_code', 'completing']);
-export const CHATGPT_CONNECT_ACTIVE_STATES = new Set(['queued', 'waiting_for_approval']);
-export const AGY_CONNECT_ACTIVE_STATES = new Set(['queued', 'waiting_for_code', 'completing']);
-export const STATE_LABELS = {
-  queued: 'Queued', preparing: 'Preparing', running: 'Running', checking: 'Checking', importing: 'Importing',
-  completed: 'Completed', failed: 'Failed', timed_out: 'Timed out', cancelled: 'Cancelled',
-};
+export const { DEFAULT_TIMEOUT, TIMEOUT_RANGE, states: STATE_LABELS } = __COCKPIT__;
+export const ACTIVE_STATES = new Set(__COCKPIT__.active);
+export const CANCELLABLE_STATES = new Set(__COCKPIT__.cancel);
+export const CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.connect);
+export const CHATGPT_CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.chatgpt);
+export const AGY_CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.agy);
 export const STATE_TONES = { completed: 'success', failed: 'error', timed_out: 'error', cancelled: 'muted' };
 
 // The engines the signed-in person may choose, from GET /api/account (sourced from _dev/tools/models.py).
@@ -41,7 +32,7 @@ export function pickEngine(engines, current, defaultId) {
 }
 
 export const effortFor = (engine, current) => engine?.efforts?.includes(current) ? current : engine?.default_effort;
-export const accountLabel = account => ACCOUNT_NAMES[account] || text(account);
+export const accountLabel = account => GROUP_LABELS[account] || text(account);
 export const connectHint = engine => `connect your ${accountLabel(engine?.account)} account in Settings`;
 
 export const isActive = job => ACTIVE_STATES.has(job?.state);

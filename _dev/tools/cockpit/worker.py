@@ -76,7 +76,6 @@ RUN_MARGIN_HOURS = run_model.CODEX_TOKEN_MARGIN_HOURS
 REFRESH_INTERVAL = 3600
 REFRESH_COMMAND = ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-m", models.default_model("sol"),
                    "-c", 'model_reasoning_effort="low"', "Reply with OK."]
-TERMINAL = {"completed", "failed", "timed_out", "cancelled"}
 USAGE_LIMIT_BACKOFF_SECONDS = 900
 USAGE_LIMIT_MAX_BACKOFF = 14400
 USAGE_LIMIT_PAD_SECONDS = 30
@@ -267,7 +266,7 @@ class Worker:
         except Exception as exc:  # noqa: BLE001
             log(f"extraction {job['id']}: {step.__name__} failed: {type(exc).__name__}: {exc}")
             current = self.job(job["id"])
-            if current["state"] in TERMINAL:
+            if current["state"] in runs.TERMINAL:
                 return False
             self.keep_receipts(current, Path(current["run_dir"]) if current["run_dir"] else None)
             self.fail(current, "worker_error", f"{type(exc).__name__}: {exc}"[:500])

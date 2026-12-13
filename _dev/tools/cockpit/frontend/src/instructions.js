@@ -4,9 +4,7 @@ import { displayName, shortTime } from './trace';
 // Order and label instruction versions, validate edits and show line differences.
 
 export const REMINDER = 'A change should be general — the objective, the work process, honesty about uncertainty, a repaired contradiction or a deletion — never a rule justified by one reviewed deal (AGENTS.md).';
-export const NAME_MAX = 40;
-export const NOTE_MAX = 2000;
-export const TEXT_MAX_BYTES = 400 * 1024;
+export const { NAME_MAX, NOTE_MAX, TEXT_MAX_BYTES } = __COCKPIT__;
 const NAME_RE = /^[A-Za-z0-9._ -]+$/;
 
 export const sha7 = sha => text(sha).slice(0, 7);
