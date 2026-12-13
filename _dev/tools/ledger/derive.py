@@ -191,20 +191,11 @@ def derive_deal(
         if end is not None or before:
             previous[pid] = (end or before[0], part.live_at[eid][1])
 
-    bids, other_scope, event_bid_meta = derive_bids(part, audit)
-    deadlines, rounds_out, due_status = build_deadlines_and_rounds(
+    bids, other_scope = derive_bids(part, audit)
+    deadlines, rounds_out, requests = build_deadlines_and_rounds(
         part, bids, spec.parse_iso_date(raw_deal.get("filing_date")),
     )
-    derived_events, info_access = build_events_and_info_access(part, event_bid_meta, due_status)
-    by_id = {e["event_id"]: e for e in derived_events}
-    for deadline in deadlines:
-        if setting_id := deadline.get("setting_event_id"):
-            by_id[setting_id]["request_id"] = deadline["request_id"]
-        if deadline["is_reached"]:
-            by_id[deadline["event_id"]].update(request_id=deadline["request_id"], recipient_party_ids=deadline["recipient_party_ids"])
-    for bid in bids:
-        for key in ("request_id", "response_timing", "live_lo", "live_hi", "live_point"):
-            by_id[bid["event_id"]][key] = bid.get(key)
+    derived_events, info_access = build_events_and_info_access(part, bids, other_scope, requests)
 
     # A terminated agreement remains evidence about its own process only.
     outcomes = {p["id"]: {"process_outcome": "open", "acquirer_id": "", "merger_signed": "",

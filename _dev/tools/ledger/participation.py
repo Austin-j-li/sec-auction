@@ -799,10 +799,23 @@ class ParticipationState:
                 self.questions[eid].append(f"Q{number}")
         self.dates = spec.resolve_events_dates(self.events)
         for row in self.participation:
-            pos = row["row"] - 1
-            day, start, end = self.dates[pos]
-            row.update(when=event_when_display(self.events[pos], day), sort_date=iso_str(day),
-                       date_from=iso_str(start), date_to=iso_str(end), flag=self.flag_text(row["event_id"]))
+            row.update(self.event_dates(row["row"] - 1), flag=self.flag_text(row["event_id"]))
+
+    def event_dates(self, index):
+        day, start, end = self.dates[index]
+        return {"when": event_when_display(self.events[index], day), "sort_date": iso_str(day),
+                "date_from": iso_str(start), "date_to": iso_str(end)}
+
+    def event_context(self, index):
+        """Fields shared by bid, event and information-access rows."""
+        event = self.events[index]
+        proc, party = event["process_id"], event["party_id"]
+        return {
+            "deal": self.deal_slug, "process_id": proc, "process": self.process_num_by_id[proc],
+            "round_id": event.get("round_id") or "", "round": self.round_val(event),
+            "event_id": event["id"], "row": self.eid_to_row[event["id"]], **self.event_dates(index),
+            "party_id": party, "who": self.who(party),
+        }
 
     def _check_signing(self, ev):
         """A same-day reported exit can close the last rival just after signing."""

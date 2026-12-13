@@ -7,7 +7,7 @@ from collections import defaultdict
 from typing import Any, NamedTuple
 
 from . import spec
-from .participation import AuditCollector, ParticipationState, event_when_display, iso_str
+from .participation import AuditCollector, ParticipationState
 
 
 FORMALITY_READINGS = spec.FORMALITY_READINGS
@@ -277,7 +277,7 @@ def _price_observations(
     }
 
 
-def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict], list[dict]]:
     resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at)
 
     # Price history follows the actual offer links, including simultaneous choices.
@@ -308,7 +308,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
 
     bids: list[dict[str, Any]] = []
     other_scope: list[dict[str, Any]] = []
-    event_bid_meta: dict[str, dict[str, Any]] = {}
     for ev_idx, ev in enumerate(part.events):
         eid, proc_id, pid, et = ev["id"], ev["process_id"], ev["party_id"], ev["event_type"]
         key = (proc_id, pid)
@@ -390,22 +389,9 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         if et not in spec.BID_EVENT_TYPES and not candidate:
             continue
 
-        sort_d, from_d, to_d = part.dates[ev_idx]
         count, count_lo, count_hi, _, _ = part.event_count_meta.get(eid, (None, None, None, None, ""))
         common = {
-            "deal": part.deal_slug,
-            "process_id": proc_id,
-            "process": pnum,
-            "round_id": rid,
-            "round": rval,
-            "event_id": eid,
-            "row": row_num,
-            "when": event_when_display(ev, sort_d),
-            "sort_date": iso_str(sort_d),
-            "date_from": iso_str(from_d),
-            "date_to": iso_str(to_d),
-            "party_id": pid,
-            "who": part.who(pid),
+            **part.event_context(ev_idx),
             "unit": spec.unit_key(part.who(pid)),
             "type": spec.BIDDER_TYPE_TO_EXCEL.get(str(party.get("bidder_type", "")), ""),
             "event_type": et,
@@ -463,11 +449,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             partial = ev.get("other_scope") or {}
             scope = partial.get("scope") or ""
             consideration = partial.get("consideration") or ""
-            event_bid_meta[eid] = {
-                **offer, **assessment, "t0": assessment["T0"],
-                "other_scope_text": scope,
-                "other_scope_consideration": consideration,
-            }
             other_scope.append({
                 **common, **offer, **assessment,
                 "reason": "Other-scope bid",
@@ -596,7 +577,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "conditions_fin_persist": persistent_level,
             "participation_status": status,
         }
-        event_bid_meta[eid] = {**result, "t0": t0, "effective_same_offer_as": same_as or ""}
         bids.append({
             **common, **result,
             "count_lo": count_lo,
@@ -606,4 +586,4 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "live_point": live_pt,
         })
 
-    return bids, other_scope, event_bid_meta
+    return bids, other_scope
