@@ -1,7 +1,7 @@
 # SEC auction
 
-- Blind extraction uses only the [guide](SEC_Deal_Ledger_Extraction_Instruction.md), supplied schema and assigned filing. Exclude other ledgers, reviews, history and outside knowledge. A requested repair may also use its own first pass and error report. Fix only those errors.
-- For development, follow the [current decisions](_dev/alignment_sprint/DECISIONS.md#current-decisions). Keep rulings and sources there. Keep the guide general. Excel is for audit only.
-- A human accepts proposed edits and signs off on deals separately. Get Austin’s approval for paid runs, guide changes, exports to `extraction/` and deployment to `~/work/Projects/ledger-live`.
-- Run `python3 _dev/tools/repo_check.py --check-dist`. Exercise changed paths on real inputs, including in a browser for cockpit changes. Report gaps.
-- Use a branch and PR into `extraction-v2`. Keep credentials and `_dev/runs/` out of Git.
+- Blind extraction uses only the [guide](SEC_Deal_Ledger_Extraction_Instruction.md), supplied schema and assigned filing. No `_dev/`, `ref/`, history or outside knowledge. On requested repairs add only the first pass and its error report. Fix only reported errors.
+- In development, follow [current decisions](_dev/alignment_sprint/DECISIONS.md#current-decisions). Record rulings and sources there. Keep the guide general. Use Excel only for audits.
+- A human accepts proposals and signs off separately. Get Austin’s approval for paid runs, guide edits, exports to `extraction/` and deploys to `~/work/Projects/ledger-live`.
+- Run `python3 _dev/tools/repo_check.py --check-dist`. Test changed paths on real inputs and cockpit changes in a browser. Report gaps.
+- Open PRs into `extraction-v2`. Never commit secrets or `_dev/runs/`.
