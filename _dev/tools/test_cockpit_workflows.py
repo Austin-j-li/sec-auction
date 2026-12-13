@@ -391,3 +391,18 @@ def test_blind_guide_rejects_named_examples_without_blocking_ordinary_words(tmp_
     assert repo_check.guide_examples(tmp_path, "Providence & Worcester, PETSMART and Answers Corp.") == [
         "answers corp", "petsmart", "providence worcester",
     ]
+
+
+def test_read_only_version_is_distinct_from_a_calculation_error(tmp_path):
+    app = workspace(tmp_path)
+    catalog = app.workspace.catalog()
+    catalog["deals"]["example"]["versions"][0]["schema_sha256"] = "a" * 64
+    save(app.workspace.catalog_path, render_json(catalog))
+    payload = app.deal("example")
+    assert not payload["workspace"]["editable"]
+    for view in (payload, *app.list_deals()):
+        assert not view["compatible"] and not view["blocked"]
+    with pytest.raises(WorkspaceError):
+        app.trace.set_deal_review("example", dict(status="reviewed", revision=0), "local")
+    assert payload["choices"]["event_type_labels"]["stage_admission"] == "Stage admission"
+    assert spec.EVENT_TYPE_TO_EXCEL["stage_admission"] == "Other material event"

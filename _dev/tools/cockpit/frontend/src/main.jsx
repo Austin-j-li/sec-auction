@@ -920,20 +920,23 @@ function App() {
           </div>
         </header>
 
+        {!deal.pending && deal.compatible === false && <Message type="info"
+          title="Read-only version"
+          detail="This version’s original guide or schema could not be matched to the current format. Download the original JSON or select a compatible version."/>}
         {deal.blocked && !deal.pending && <div className="block-banner" role="alert">
           <XCircleIcon size={18} aria-hidden="true"/>
           <span className="block-banner-text">
             <strong>Excluded from the research store.</strong>{' '}
-            {deal.compatible === false
-              ? <span>Historical schema. Download the original JSON or select a current version.</span>
-              : deal.derived?.error
+            {deal.derived?.error
               ? <span className="mono">{deal.derived.error}</span>
               : <span className="mono">{[deal.check?.errors && count(deal.check.errors, 'validation error'), ...blockCodes].filter(Boolean).join(' · ') || 'Check the source quotes.'}</span>}
           </span>
           <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
         </div>}
 
-        {deal.workspace?.provenance_warning && <Message type="warning" title={deal.workspace.provenance_warning}/>}
+        {deal.workspace?.provenance_warning && <Message type="warning"
+          title="This version uses an earlier guide or schema."
+          detail="You can draft edits in a working copy. Approval and release require the current guide and schema."/>}
         {!immutable && deal.deal_review?.outdated && <Message type="warning"
           title="This deal needs another review."
           detail="The earlier approval could not be verified against the current evidence and calculations."/>}

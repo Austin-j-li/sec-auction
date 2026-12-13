@@ -893,7 +893,7 @@ class Cockpit:
                 quotes_located, quotes_total = stats["quotes_located"], stats["quotes_total"]
                 check_summary = stats["check"]
                 compatible = self.workspace.compatible(check_summary, base)
-                blocked = not compatible or is_blocked(check_summary)
+                blocked = is_blocked(check_summary)
                 deals.append({
                     "slug": slug,
                     "target": stats["target"] or slug,

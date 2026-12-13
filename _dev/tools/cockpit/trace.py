@@ -581,6 +581,8 @@ class Trace:
                 if (request.get("base_sha256", base["sha256"]) != base["sha256"]
                         or request.get("derive_version", payload["derived"]["derive_version"]) != payload["derived"]["derive_version"]):
                     raise Conflict("The base or calculations changed. Reload before sign-off.")
+                if not payload["compatible"]:
+                    raise Conflict("Verify the original guide and schema before sign-off.")
                 if payload["blocked"]:
                     raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
                 _, path, entry = self.workspace.cockpit.resolve(slug)

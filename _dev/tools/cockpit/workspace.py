@@ -102,6 +102,11 @@ def all_entity_ids(doc: dict[str, Any] | None) -> set[str]:
     return ids
 
 
+# The worksheet combines several categories. The editor needs the actual ledger event.
+EVENT_LABELS = {**spec.EVENT_TYPE_TO_EXCEL, "stage_admission": "Stage admission",
+                "differential_info": "Differential information", "merger_of_equals": "Merger of equals"}
+
+
 def record_label(section: str, previous: dict[str, Any] | None, current: dict[str, Any] | None) -> str:
     """A readable label for a JSON ledger entity, used in change lists and comment targets."""
     record = current or previous
@@ -113,7 +118,7 @@ def record_label(section: str, previous: dict[str, Any] | None, current: dict[st
     if section == "events":
         when = str(record.get("date") or record.get("when") or "")
         party = str(record.get("party_id") or "")
-        ev_type = spec.EVENT_TYPE_TO_EXCEL.get(str(record.get("event_type") or ""), str(record.get("event_type") or ""))
+        ev_type = EVENT_LABELS.get(str(record.get("event_type") or ""), str(record.get("event_type") or ""))
         parts = [f"Event {ident}"] + [p for p in (when, party, ev_type) if p]
         return " · ".join(parts)
     if section == "parties":
@@ -193,7 +198,7 @@ def schema_choices() -> dict[str, Any]:
         "cohort_link_event_types": sorted(spec.COHORT_LINK_EVENT_TYPES),
         "outside_cohorts_event_types": sorted(spec.OUTSIDE_COHORTS_EVENT_TYPES),
         "aggregate_cohort_link_event_types": sorted(spec.AGGREGATE_COHORT_LINK_EVENT_TYPES),
-        "event_type_labels": dict(spec.EVENT_TYPE_TO_EXCEL),
+        "event_type_labels": dict(EVENT_LABELS),
         "finality_labels": dict(spec.FINALITY_TO_EXCEL),
         "bidder_type_labels": dict(spec.BIDDER_TYPE_TO_EXCEL),
         "exit_reason_labels": dict(spec.EXIT_REASON_TO_EXCEL),
@@ -500,8 +505,6 @@ class Workspace:
         )
         payload["name"] = item.get("name", slug)
         payload["compatible"] = self.compatible(state["doc"], base)
-        if not payload["compatible"]:
-            payload["blocked"] = True
 
         from cockpit import trace
 

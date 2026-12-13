@@ -170,7 +170,7 @@ export function orderVersions(versions, { baseId = null, showHidden = false, sel
 }
 
 export function versionOptionLabel(version) {
-  if (version.kind === 'working' || version.id === 'working') return 'Working copy · editable';
+  if (version.kind === 'working' || version.id === 'working') return 'Working copy';
   const label = text(version.label || version.id);
   const instruction = version.instruction_version && !label.includes(version.instruction_version) ? ` · ${version.instruction_version}` : '';
   const checker = checkerLabel(version.checker);
