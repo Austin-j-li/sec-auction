@@ -77,6 +77,15 @@ def add_column(conn: sqlite3.Connection, table: str, column: str, kind: str) -> 
             raise
 
 
+def _schema_structure(raw: bytes) -> str:
+    """Ignore annotation text, never a property whose name happens to be 'description'."""
+    def without_description(node):
+        if isinstance(node.get("description"), str):
+            del node["description"]
+        return node
+    return json.dumps(json.loads(raw, object_hook=without_description), sort_keys=True)
+
+
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -517,7 +526,7 @@ class Workspace:
                 "instruction_version": working_base.get("instruction_version"),
                 "kind": "working",
                 "sha256": working_base["sha256"],
-                "review_status": trace._deal_review(conn, slug)["status"],
+                "review_status": trace._deal_review(conn, slug, self)["status"],
             }
         ] + [
             {
@@ -540,6 +549,11 @@ class Workspace:
             "base_instruction_version": working_base.get("instruction_version"),
             "base_instruction_sha256": self.instruction_hash(working_base),
         }
+        if payload["compatible"] and not self.current_contract(base):
+            payload["workspace"]["provenance_warning"] = (
+                "This extraction used an earlier guide or schema. Draft edits are available. "
+                "Sign-off and release require the current contract."
+            )
         payload["row_review"] = state.get("row_review", {})
         if state.get("review_evidence") or payload["derived"]["error"]:
             payload["row_review"] = _display_marks(state, payload["derived"])
@@ -810,7 +824,7 @@ class Workspace:
                 if thread["target_uid"] in live:
                     threads["total"] += 1
                     threads["resolved" if thread["resolved_at"] else "open"] += 1
-            review = trace._deal_review(conn, slug)
+            review = trace._deal_review(conn, slug, self)
         finally:
             if conn:
                 conn.close()
@@ -848,12 +862,42 @@ class Workspace:
         }
 
     @staticmethod
-    def compatible(doc: dict[str, Any], base: dict[str, Any]) -> bool:
-        """Keep the original bytes available for historical versions."""
-        return (doc.get("schema_version") == spec.SCHEMA_VERSION
-                and base.get("schema_version", spec.SCHEMA_VERSION) == spec.SCHEMA_VERSION
-                and base.get("schema_sha256") == spec.schema_sha256()
+    def schema_hash(base: dict[str, Any]) -> str | None:
+        """A trusted import check can supply a missing catalog pin, never override it."""
+        checker = base.get("checker") or {}
+        recorded = checker.get("schema_sha256")
+        pinned = base.get("schema_sha256") or recorded
+        if (recorded and pinned != recorded) or checker.get("schema_version", spec.SCHEMA_VERSION) != spec.SCHEMA_VERSION:
+            return None
+        return pinned
+
+    @classmethod
+    def current_contract(cls, base: dict[str, Any]) -> bool:
+        return (cls.schema_hash(base) == spec.schema_sha256()
                 and base.get("instruction_version", spec.INSTRUCTION_VERSION) == spec.INSTRUCTION_VERSION)
+
+    def compatible(self, doc: dict[str, Any], base: dict[str, Any]) -> bool:
+        """Draft only against a proven schema, allowing changes to descriptions."""
+        if (doc.get("schema_version") != spec.SCHEMA_VERSION
+                or base.get("schema_version", spec.SCHEMA_VERSION) != spec.SCHEMA_VERSION):
+            return False
+        digest = self.schema_hash(base)
+        if not digest or not base.get("instruction_sha256"):
+            return False
+        try:
+            guide = self.cockpit.instructions.text(base["instruction_sha256"])
+            if (spec.header_version(guide) != base.get("instruction_version", spec.INSTRUCTION_VERSION)
+                    or f"`{spec.SCHEMA_VERSION}`" not in guide[:600]):
+                return False
+            if digest == spec.schema_sha256():
+                return True
+            if not base.get("receipts"):
+                return False
+            raw = self._path(f"{base['receipts']}/schema.json").read_bytes()
+            return (hashlib.sha256(raw).hexdigest() == digest
+                    and _schema_structure(raw) == _schema_structure(spec.render_schema_json().encode()))
+        except (OSError, ValueError):
+            return False
 
     @staticmethod
     def instruction_hash(version: dict[str, Any]) -> str | None:

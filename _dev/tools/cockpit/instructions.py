@@ -128,7 +128,10 @@ class Instructions:
 
     def text(self, sha: str) -> str:
         path = self.path(sha)
-        data = path.read_bytes()
+        # Imported catalogs can predate the first write that seeds this store.
+        # Accept the repository copy only if its exact bytes match the recorded hash.
+        source = path if path.is_file() else self.workspace.root / REPOSITORY_INSTRUCTION
+        data = source.read_bytes()
         if hashlib.sha256(data).hexdigest() != sha:
             raise WorkspaceError(f"stored instruction {sha[:7]} does not match its hash")
         return data.decode("utf-8")

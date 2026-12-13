@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -24,22 +25,12 @@ from bs4 import BeautifulSoup
 from . import spec
 from .normalize import normalize
 from .deadlines import request_schedule
+from .derive import standing_offer_terms
 
-CHECKER_VERSION = "ledger.validate.v2.2"
+CHECKER_VERSION = "ledger.validate.v2.3"
 
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
-
-_TARGET_ONLY_EVENTS = frozenset({
-    "target_sale_decision", "round_opened", "deadline_set", "deadline_revised", "deadline", "process_terminated",
-    "process_restarted", "sale_process_announced", "go_shop_changed", "merger_announced",
-})
-_BIDDER_REQUIRED_EVENTS = (
-    spec.BID_EVENT_TYPES
-    | spec.EXIT_EVENT_TYPES
-    | frozenset({"nda_signed", "stage_admission", "re_entered", "bidding_group_changed", "bidder_interest", "target_interest", "contact", "bid_announced"})
-)
-
 
 # ---------------------------------------------------------------------------
 # Public dataclasses & quote helpers
@@ -160,6 +151,7 @@ def _words(v: str) -> int:
 
 def assigned_filing_date(
     filing_path: Path | str | None, date_filed: str | None = None, *, deal: str | None, sha256: str | None = None,
+    repo_root: Path = spec.REPO_ROOT,
 ) -> str:
     """Match the deal, bytes and date before dispatch or use of an assigned filing."""
     dates = {date_filed} if date_filed else set()
@@ -173,15 +165,17 @@ def assigned_filing_date(
             dates.add(match[2])
         local = next((p / "MANIFEST.csv" for p in (path.parent, path.parent.parent)
                       if (p / "MANIFEST.csv").is_file()), None)
-        manifest = local or spec.REPO_ROOT / "raw_filing" / "MANIFEST.csv"
+        manifest = local or repo_root / "raw_filing" / "MANIFEST.csv"
         if path.is_file() and manifest.is_file():
-            digest = sha256 or hashlib.sha256(path.read_bytes()).hexdigest()
+            digest = (sha256 or hashlib.sha256(path.read_bytes()).hexdigest()).strip().lower()
             with manifest.open(encoding="utf-8-sig", newline="") as handle:
                 rows = [
                     r for r in csv.DictReader(handle)
-                    if Path(r.get("file") or "").name == path.name
-                    or (not local and r.get("sha256") == digest)
-                    or (r.get("deal") == deal and r.get("document") == path.name)
+                    if Path(r.get("file") or "").name.casefold() == path.name.casefold()
+                    or ((not local or path.parent.name == r.get("deal"))
+                        and (r.get("sha256") or "").strip().lower() == digest)
+                    or ((r.get("deal") == deal or (not deal and path.parent.name == r.get("deal")))
+                        and (r.get("document") or "").casefold() == path.name.casefold())
                 ]
             if (local and not rows) or len(rows) > 1 or (rows and deal and rows[0].get("deal") != deal):
                 raise ValueError(f"The SEC filing assignment for {path.name} differs from the manifest.")
@@ -282,6 +276,8 @@ def _check_schema(
             fail("schema.range", path, f"Value {node} must be >= {subschema['minimum']}.")
         if "maximum" in subschema and node > subschema["maximum"]:
             fail("schema.range", path, f"Value {node} must be <= {subschema['maximum']}.")
+        if ok and "multipleOf" in subschema and Decimal(str(node)) % Decimal(str(subschema["multipleOf"])):
+            fail("schema.precision", path, f"Value {node} must be a multiple of {subschema['multipleOf']}.")
         if "exclusiveMinimum" in subschema and node <= subschema["exclusiveMinimum"]:
             fail("schema.range", path, f"Value {node} must be > {subschema['exclusiveMinimum']}.")
     elif isinstance(node, list):
@@ -343,12 +339,14 @@ class LedgerValidator:
         input_path: str | None = None,
         filing_path: str | None = None,
         date_filed: str | None = None,
+        repo_root: Path = spec.REPO_ROOT,
     ) -> None:
         self.data = normalize(data)
         self.filing_texts = filing_texts
         self.input_path = input_path
         self.filing_path = filing_path
         self.date_filed = date_filed
+        self.repo_root = repo_root
         self.errors: list[ValidationIssue] = []
         self.warnings: list[ValidationIssue] = []
         self.quote_total = 0
@@ -386,7 +384,7 @@ class LedgerValidator:
         filing_date = spec.parse_iso_date(deal.get("filing_date"))
         try:
             assigned = assigned_filing_date(
-                self.filing_path, self.date_filed, deal=deal.get("slug"),
+                self.filing_path, self.date_filed, deal=deal.get("slug"), repo_root=self.repo_root,
             ) if self.filing_path or self.date_filed else None
         except (OSError, ValueError, csv.Error) as exc:
             self.err("input.filing_metadata", "deal.filing_date", str(exc))
@@ -426,7 +424,6 @@ class LedgerValidator:
 
         events = self.data.get("events") if isinstance(self.data.get("events"), list) else []
         ev_dates = spec.resolve_events_dates(events)
-        resolved_terms = spec.resolve_bid_terms(events)
 
         event_by_id: dict[str, dict[str, Any]] = {}
         event_idx_by_id: dict[str, int] = {}
@@ -444,10 +441,9 @@ class LedgerValidator:
         proc_last_date_any = {}
         round_last_date: dict[tuple[str, str], dt.date | None] = {}
         proc_first_date: dict[str, tuple[dt.date, str]] = {}
-        proc_restart_ev: dict[str, tuple[dt.date, str]] = {}
         proc_last_excl_grantee: dict[str, str] = {}
         round_excl_ended: dict[tuple[str, str], str | None] = {}
-        final_triggers: list[tuple[str, str, str, str]] = []
+        procs_with_final: set[str] = set()
         whole_bids, inferred_openings = 0, False
 
         def check_party_fks(
@@ -513,16 +509,6 @@ class LedgerValidator:
                             party_pivoted.add(pid)
 
             if valid_et and et is not None and role is not None:
-                if et in _TARGET_ONLY_EVENTS and not is_target:
-                    self.err("event.party_role", f"{path}.party_id", f"{et!r} requires party_id='target'.", event_id=eid)
-                elif et == "activist" and role != "activist":
-                    self.err("event.party_role", f"{path}.party_id", "'activist' requires role=='activist'.", event_id=eid)
-                elif et in _BIDDER_REQUIRED_EVENTS and role not in spec.BIDDER_ROLES:
-                    self.err("event.party_role", f"{path}.party_id", f"{et!r} requires a bidder or cohort party.", event_id=eid)
-                elif et == "merger_agreement_signed" and role != "bidder":
-                    self.err("event.party_role", f"{path}.party_id", "The signing party must be a bidder.", event_id=eid)
-                elif et == "exclusivity_changed" and _str(ev.get("exclusivity_action")) in {"granted", "extended"} and role not in spec.BIDDER_ROLES:
-                    self.err("event.party_role", f"{path}.party_id", f"exclusivity_changed({ev.get('exclusivity_action')!r}) forbids party_id='target'.", event_id=eid)
                 if party and party.get("scope_only_partial") is True and et != "other_scope_bid" and not ev.get("partial_signing"):
                     self.err("domain.scope_only_partial", f"{path}.party_id", f"scope_only_partial party {pid!r} may only make a partial bid or sign a partial agreement.", event_id=eid)
 
@@ -550,6 +536,8 @@ class LedgerValidator:
 
             quote_s = _str(ev.get("quote"))
             if quote_s:
+                if re.search(r"(?:\(|\[)\s*(?:pp?\.|pages?)\s*\d+(?:\s*[-–]\s*\d+)?\s*[)\]]\s*$", quote_s, re.I):
+                    self.warn("quote.page_citation", f"{path}.quote", "Check for a trailing page citation. Keep page numbers in page or also_pages.", event_id=eid)
                 wc = _words(quote_s)
                 if wc < spec.QUOTE_MIN_WORDS or wc > spec.QUOTE_MAX_WORDS:
                     self.err("quote.word_count", f"{path}.quote", f"Quote has {wc} word(s); must be {spec.QUOTE_MIN_WORDS}-{spec.QUOTE_MAX_WORDS}.", event_id=eid)
@@ -570,6 +558,10 @@ class LedgerValidator:
             rid, stage = _str(ev.get("round_id")), _str(ev.get("stage"))
             if valid_et and et == "round_opened":
                 inferred_openings = inferred_openings or (ev.get("inferred") is True)
+                if ev.get("opening_trigger") in spec.REOPEN_TRIGGERS:
+                    procs_with_final.discard(proc_id)
+                if ev["finality"] in {"announced_final", "inferred_final"}:
+                    procs_with_final.add(proc_id)
                 rnum = ev.get("round_num")
                 if rid:
                     if rid in round_by_id:
@@ -628,9 +620,6 @@ class LedgerValidator:
                         lo_u, hi_u = ev["upfront"].get("lo"), ev["upfront"].get("hi")
                         if _is_num(lo_u) and _is_num(hi_u) and lo_u > hi_u:
                             self.err("bid.range_order", f"{path}.upfront", "upfront.lo exceeds upfront.hi.", event_id=eid)
-                    terms = resolved_terms.get(eid, {})
-                    if terms.get("error"):
-                        self.err(terms["error"], path, terms["message"], event_id=eid)
                 if isinstance(ev.get("stock"), dict) and _str(ev["stock"].get("kind")) == "range":
                     lo_s, hi_s = ev["stock"].get("lo"), ev["stock"].get("hi")
                     if _is_num(lo_s) and _is_num(hi_s) and lo_s > hi_s:
@@ -660,13 +649,13 @@ class LedgerValidator:
                     self.err("exit.inferred_basis_mismatch", f"{path}.inferred_basis", f"Basis {ib!r} does not match {et!r}.", event_id=eid)
             elif valid_et and et == "bidding_group_changed" and isinstance(ev.get("group_change"), dict):
                 gc = ev["group_change"]
-                f_ids = check_party_fks(gc.get("from_party_ids"), f"{path}.group_change.from_party_ids", eid)
-                t_ids = check_party_fks(gc.get("to_party_ids"), f"{path}.group_change.to_party_ids", eid)
+                f_ids = check_party_fks(gc.get("from_party_ids"), f"{path}.group_change.from_party_ids", eid, ban_partial=True)
+                t_ids = check_party_fks(gc.get("to_party_ids"), f"{path}.group_change.to_party_ids", eid, ban_partial=True)
                 if t_ids and pid and pid != t_ids[0]:
                     self.err("group_change.party_id_mismatch", f"{path}.party_id", f"party_id ({pid!r}) must equal to_party_ids[0] ({t_ids[0]!r}).", event_id=eid)
             elif valid_et and et == "differential_info":
-                rec_s = set(check_party_fks(ev.get("recipient_party_ids"), f"{path}.recipient_party_ids", eid))
-                exc_s = set(check_party_fks(ev.get("excluded_party_ids"), f"{path}.excluded_party_ids", eid))
+                rec_s = set(check_party_fks(ev.get("recipient_party_ids"), f"{path}.recipient_party_ids", eid, ban_partial=True))
+                exc_s = set(check_party_fks(ev.get("excluded_party_ids"), f"{path}.excluded_party_ids", eid, ban_partial=True))
                 if rec_s & exc_s:
                     self.err("differential_info.overlap", path, f"recipient_party_ids and excluded_party_ids overlap on {sorted(rec_s & exc_s)}.", event_id=eid)
             elif valid_et and et == "deadline":
@@ -690,31 +679,31 @@ class LedgerValidator:
                     terminated.add(proc_id)
                 elif et == "merger_agreement_signed" and not ev.get("partial_signing"):
                     proc_signed.add(proc_id)
-                lapse_d = d_to
-                if lapse_d is not None:
-                    proc_first_date.setdefault(proc_id, (lapse_d, eid or f"#{idx + 1}"))
-                    if et == "process_restarted" and proc_id not in proc_restart_ev:
-                        proc_restart_ev[proc_id] = (lapse_d, eid or f"#{idx + 1}")
+                if d_to is not None and spec.sale_activity(ev):
+                    proc_first_date.setdefault(proc_id, (d_to, eid or f"#{idx + 1}"))
                 if et == "deadline_set" and d_from is not None:
                     prev_d = round_last_date.get((proc_id, rid)) if rid else proc_last_date_any.get(proc_id)
                     if prev_d is not None and (d_from - prev_d).days >= 30:
                         self.warn("round.deadline_set_gap_30d", path, f"deadline_set follows a {(d_from - prev_d).days}-day gap (>=30d) since {prev_d}.", event_id=eid)
                 if stage != "post":
                     if et == "exclusivity_changed" and _str(ev.get("exclusivity_action")) == "granted":
-                        final_triggers.append((path, proc_id, eid or f"#{idx + 1}", "exclusivity_changed(granted)"))
+                        if proc_id not in procs_with_final:
+                            self.warn("round.exclusivity_without_final_round", path, "Exclusivity granted before a final round in this stage.", event_id=eid)
                         if pid and not is_target:
                             proc_last_excl_grantee[proc_id] = pid
                     elif et == "other_material_event" and _str(ev.get("material_kind")) == "preferred_bidder":
-                        final_triggers.append((path, proc_id, eid or f"#{idx + 1}", "preferred_bidder"))
+                        if proc_id not in procs_with_final:
+                            self.warn("round.exclusivity_without_final_round", path, "Preferred bidder chosen before a final round in this stage.", event_id=eid)
                     if et == "exclusivity_changed" and _str(ev.get("exclusivity_action")) == "ended" and rid:
                         round_excl_ended[(proc_id, rid)] = pid if (pid and not is_target) else proc_last_excl_grantee.get(proc_id)
                     elif rid and (proc_id, rid) in round_excl_ended and et in {"contact", "target_interest", "nda_signed", "stage_admission"} and role in spec.BIDDER_ROLES and pid:
                         ended_p = round_excl_ended[(proc_id, rid)]
                         if ended_p is None or pid != ended_p:
                             self.warn("round.post_exclusivity_outreach_same_round", path, f"Outreach ({et}) to {pid!r} in round {rid!r} follows exclusivity_changed(ended).", event_id=eid)
-                proc_last_date_any[proc_id] = d_to
-                if rid:
-                    round_last_date[(proc_id, rid)] = d_to
+                if d_to is not None and spec.sale_activity(ev):
+                    proc_last_date_any[proc_id] = d_to
+                    if rid:
+                        round_last_date[(proc_id, rid)] = d_to
 
         for path, eid, ev in alt_refs:
             ref = ev["alternative_to"]
@@ -728,6 +717,13 @@ class LedgerValidator:
             _, c, d = ev_dates[event_idx_by_id[eid]]
             if (a and d and a > d) or (b and c and b < c):
                 self.err("bid.alternative_dates", path, "Simultaneous alternatives have disjoint dates.", event_id=eid)
+
+        if any(e.get("reaffirms_prior") or e.get("same_offer_as") or e.get("alternative_to") for e in events):
+            # Invalid references may prevent replay. Still report independent input errors.
+            resolved = spec.resolve_bid_terms(events) if self.errors else standing_offer_terms(self.data)
+            for eid, terms in resolved.items():
+                if terms.get("error"):
+                    self.err(terms["error"], f"events[{event_idx_by_id[eid]}]", terms["message"], event_id=eid)
 
         def deadline_error(index: int, code: str, message: str) -> None:
             self.err(code, f"events[{index}]", message, event_id=events[index]["id"])
@@ -758,16 +754,12 @@ class LedgerValidator:
                 self.err("process.restart_missing", f"processes[{pid}]", "Record the target action that restarted the sale.")
             if _str(proc.get("restart_basis")) == "lapse_inferred":
                 last_d = spec.parse_iso_date(proc.get("last_acquirer_contact_date"))
-                r_info = proc_restart_ev.get(pid) or proc_first_date.get(pid)
+                r_info = proc_first_date.get(pid)
                 if last_d is not None and r_info is not None and (r_info[0] - last_d).days < 90:
                     self.err("process.lapse_under_90_days", f"processes[{pid}].last_acquirer_contact_date", f"lapse_inferred gap from {last_d} to {r_info[0]} is {(r_info[0] - last_d).days}d (< 90).", event_id=r_info[1])
         for pid, rnums in rounds_by_proc.items():
             if rnums != list(range(1, len(rnums) + 1)):
                 self.err("rounds.num_sequence", f"events[process={pid}]", f"round_num in {pid!r} must be consecutive 1..{len(rnums)}; got {rnums}.")
-        procs_with_final = {r["process_id"] for r in round_by_id.values() if r["process_id"] and r["finality"] in {"announced_final", "inferred_final"}}
-        for path, pid, eid, label in final_triggers:
-            if pid not in procs_with_final:
-                self.warn("round.exclusivity_without_final_round", path, f"Process {pid!r} has {label} ({eid}) with no final round.", event_id=eid)
         for pid in party_by_id:
             if pid not in used_parties:
                 self.warn("party.unused", f"parties[{pid}]", f"Party {pid!r} is never referenced in events[].")
@@ -812,6 +804,7 @@ def validate_ledger(
     date_filed: str | None = None,
     filing_texts: tuple[str, ...] | None = None,
     input_path: Path | str | None = None,
+    repo_root: Path = spec.REPO_ROOT,
 ) -> ValidationReport:
     """Validate an in-memory ``ledger-json-v2`` dict (optionally verifying quotes against HTML)."""
     in_str, fil_str = (str(input_path) if input_path is not None else None), (str(filing_path) if filing_path is not None else None)
@@ -825,7 +818,7 @@ def validate_ledger(
                 mechanical_errors=[ValidationIssue("error", "mechanical", "input.filing_unreadable", "$", f"Could not parse filing HTML: {type(exc).__name__}: {exc}")],
             )
     return LedgerValidator(data, filing_texts=filing_texts, input_path=in_str, filing_path=fil_str,
-                           date_filed=date_filed).run()
+                           date_filed=date_filed, repo_root=repo_root).run()
 
 
 def validate_file(

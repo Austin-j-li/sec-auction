@@ -106,7 +106,12 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "7ed8856dba97bc989f85e781f274bb06bcbeb66392c15b82c9b05eb537b2e256"
+REPOSITORY_GUIDE_SHA256 = "4298b7a73cd702da735f9559dc48842e7debde8bd03f9926a73cebe113e632e9"
+
+# These already-issued ledgers can be checked under today's rules without
+# changing their extraction history. Never use these hashes for dispatch.
+ARCHIVED_SCHEMA_SHA256 = "c70b200ef96b3ac6a8a7daac715c23eae64da58833e3c46e75f58f4aa5377d9a"
+ARCHIVED_GUIDE_SHA256 = "7ed8856dba97bc989f85e781f274bb06bcbeb66392c15b82c9b05eb537b2e256"
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 SCHEMA_ID = f"https://sec-auction.local/schemas/{SCHEMA_VERSION}.schema.json"
 
@@ -288,6 +293,17 @@ EXIT_ACTOR_BY_EVENT_TYPE: dict[str, str] = {
     "not_selected_at_signing": "target",
 }
 PROCESS_MARKER_EVENT_TYPES = frozenset({"process_terminated", "process_restarted"})
+REOPEN_TRIGGERS = frozenset({"pause_reopen", "ended_exclusivity_reopen"})
+
+
+def sale_activity(event: dict[str, Any]) -> bool:
+    """Only whole-company sale activity can bridge a sale-process gap."""
+    return (event.get("stage") != "post" and not event.get("partial_signing")
+            and not event.get("_synthetic") and event["event_type"] not in {
+                "other_scope_bid", "merger_of_equals", "process_terminated", "merger_announced",
+            })
+
+
 INFERRED_EVENT_TYPES = (EXIT_EVENT_TYPES - {"did_not_submit"}) | {"round_opened", "process_restarted"}
 NO_BIDDER_COUNT_EVENT_TYPES = frozenset({
     "target_sale_decision",
@@ -1104,6 +1120,45 @@ def _str_array(description: str, *, unique: bool = False) -> dict[str, Any]:
     return out
 
 
+def _event_constraints() -> list[dict[str, Any]]:
+    """Encode event-specific actor and round rules once for authoring and validation."""
+    target = PROCESS_MARKER_EVENT_TYPES | {
+        "target_sale_decision", "round_opened", "deadline_set", "deadline_revised", "deadline",
+        "sale_process_announced", "go_shop_changed", "merger_announced",
+    }
+    bidders = BID_EVENT_TYPES | EXIT_EVENT_TYPES | {
+        "nda_signed", "stage_admission", "re_entered", "bidding_group_changed",
+        "bidder_interest", "target_interest", "contact",
+    }
+    roles = (
+        (target, {"const": "target"}),
+        (bidders, {"pattern": r"^[bc][1-9]\d*$"}),
+        ({"activist"}, {"pattern": r"^act[1-9]\d*$"}),
+        ({"bid_announced", "merger_agreement_signed"}, {"pattern": r"^b[1-9]\d*$"}),
+        ({"exclusivity_changed", "differential_info"}, {"pattern": r"^(?:target|[bc][1-9]\d*)$"}),
+    )
+    rules = [
+        {"if": {"required": ["event_type"], "properties": {"event_type": {"enum": sorted(kinds)}}},
+         "then": {"properties": {"party_id": constraint}}}
+        for kinds, constraint in roles
+    ]
+    for triggers, required in (
+        (["first_final_request"], {"properties": {"finality": {"const": "announced_final"}}}),
+        (["definitive_negotiation"], {"required": ["invited_ids"], "properties": {"finality": {"const": "inferred_final"}}}),
+        (["competitive_outreach", "single_bidder_launch"], {"properties": {"round_num": {"const": 1}}}),
+        (["inferred_opening"], {"required": ["inferred"]}),
+    ):
+        rules.append({
+            "if": {"required": ["opening_trigger"], "properties": {"opening_trigger": {"enum": triggers}}},
+            "then": required,
+        })
+    rules.append({
+        "if": {"required": ["finality"], "properties": {"finality": {"const": "inferred_final"}}},
+        "then": {"properties": {"opening_trigger": {"const": "definitive_negotiation"}}},
+    })
+    return rules
+
+
 def build_json_schema() -> dict[str, Any]:
     """Build the canonical Draft 2020-12 JSON Schema for ``ledger-json-v2``."""
     return {
@@ -1363,9 +1418,8 @@ def build_json_schema() -> dict[str, Any]:
                 "description": "Upfront stock share strictly from upfront consideration (excludes CVRs).",
                 "properties": {
                     "kind": {"type": "string", "enum": list(STOCK_KINDS)},
-                    "pct": {"type": "number", "minimum": 0, "maximum": 100},
-                    "lo": {"type": "number", "minimum": 0, "maximum": 100},
-                    "hi": {"type": "number", "minimum": 0, "maximum": 100},
+                    **{key: {"type": "number", "minimum": 0, "maximum": 100, "multipleOf": 0.1}
+                       for key in ("pct", "lo", "hi")},
                 },
                 "allOf": [
                     {"if": {"properties": {"kind": {"const": "exact"}}, "required": ["kind"]}, "then": {"required": ["pct"], "not": {"anyOf": [{"required": ["lo"]}, {"required": ["hi"]}]}}},
@@ -1540,16 +1594,7 @@ def build_json_schema() -> dict[str, Any]:
                         "if": {"properties": {"event_type": {"const": "round_opened"}}, "required": ["event_type"]},
                         "then": {"required": ["round_id", "round_num", "opening_trigger", "finality"]},
                     },
-                    {
-                        "if": {
-                            "properties": {
-                                "event_type": {"const": "round_opened"},
-                                "opening_trigger": {"const": "definitive_negotiation"},
-                            },
-                            "required": ["event_type", "opening_trigger"],
-                        },
-                        "then": {"required": ["invited_ids"]},
-                    },
+                    *_event_constraints(),
                     {
                         "if": {"properties": {"event_type": {"const": "bid"}}, "required": ["event_type"]},
                         "then": {

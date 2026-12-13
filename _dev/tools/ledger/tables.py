@@ -845,6 +845,96 @@ def build_events_and_info_access(
     return derived_events, info_access
 
 
+def _round_bidders(
+    bids: list[dict[str, Any]], events: dict[str, dict[str, Any]],
+) -> tuple[int, int | None, list[str]]:
+    """Count distinct respondents. A subset of entrants need not be a subset of respondents."""
+    if not bids:
+        return 0, 0, []
+    # Each count includes its named respondents. Keep them until the final
+    # union, including when the same person appears on two different offers.
+    Count = tuple[int, int | None, set[str]]
+    units: dict[str, Count] = {}
+    labels = {}
+    for bid in bids:
+        pid = bid["party_id"]
+        count = events[bid["event_id"]].get("count")
+        lo, hi, names = units.get(pid, (0, 0, set()))
+        names.update(count.get("named_ids", ()) if count else (pid,))
+        new_hi = bid["count_hi"]
+        units[pid] = (
+            max(lo, bid["count_lo"] or 0, len(names)),
+            None if hi is None or new_hi is None else max(hi, new_hi, len(names)),
+            names,
+        )
+        labels[pid] = bid["who"]
+
+    capacity: dict[str, int | None] = {}
+    parents: dict[str, set[str]] = defaultdict(set)
+    for row in events.values():
+        if row["process_id"] != bids[0]["process_id"]:
+            continue
+        pid = row["party_id"]
+        if row["event_type"] in ENTRY_EVENT_TYPES | {"re_entered"}:
+            if row.get("outside_cohorts") or row["event_type"] == "re_entered":
+                parents.pop(pid, None)
+            parents[pid].update(row.get("from_cohorts", ()))
+            if count := row.get("count"):
+                capacity.setdefault(pid, count_bounds(count)[1])
+                for name in count.get("named_ids", ()):
+                    parents[name].add(pid)
+        if row["id"] == bids[-1]["event_id"]:
+            break
+
+    def combine(rows: list[Count], *, nested: bool = False) -> Count:
+        names = set().union(*(row[2] for row in rows))
+        overlap = sum(len(row[2]) for row in rows) - len(names)
+        lo = max((row[0] for row in rows), default=0) if nested else sum(row[0] for row in rows) - overlap
+        hi = None if any(row[1] is None for row in rows) else sum(row[1] for row in rows) - overlap
+        return max(lo, len(names)), hi, names
+
+    # Include intervening groups even if they made no offer of their own.
+    related: dict[str, set[str]] = defaultdict(set)
+    pending = list(units)
+    while pending:
+        pid = pending.pop()
+        for source in parents[pid] - related[pid]:
+            related[pid].add(source)
+            related[source].add(pid)
+            pending.append(source)
+
+    def tally(remaining: set[str]) -> Count:
+        separate = []
+        while remaining:
+            group = set()
+            frontier = {remaining.pop()}
+            while frontier:
+                group.update(frontier)
+                frontier = remaining & set().union(*(related[p] for p in frontier))
+                remaining -= frontier
+            roots = {p for p in group if not parents[p] & group}
+            if not roots:  # Circular declarations give no evidence of disjointness.
+                separate.append(combine([units[p] for p in group if p in units], nested=True))
+                continue
+            direct = combine([units[p] for p in roots if p in units])
+            # Independent source groups add. A subset of entrants can overlap
+            # their responses, up to the size of the combined population.
+            lo, hi, names = combine([direct, tally(group - roots)], nested=True)
+            if all(capacity.get(p) is not None for p in roots):
+                cap = sum(capacity[p] for p in roots)
+                if cap >= lo:
+                    hi = cap if hi is None else min(hi, cap)
+            separate.append((lo, hi, names))
+        return combine(separate)
+
+    lo, hi, _ = tally(set(related))
+    # A fully named group already represented by individual offers adds no label.
+    return lo, hi, sorted(
+        labels[pid] for pid, (_, upper, names) in units.items()
+        if pid in names or not names or upper != len(names) or not names.issubset(units)
+    )
+
+
 def build_deadlines_and_rounds(
     unified_events: list[dict[str, Any]],
     *,
@@ -1003,35 +1093,11 @@ def build_deadlines_and_rounds(
         deadline_values_str = deadline_outcome_excel or "(blank)"
         deadline_classes_str = "; ".join(d["deadline_class"] for d in reached_evs) or ("not_reached" if due_rows else "no_deadline")
 
-        round_bids = [b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid]
-        round_single_pids = {
-            b["party_id"] for b in round_bids
-            if not isinstance((ev_by_id.get(b["event_id"]) or {}).get("count"), dict)
-        }
-        bid_units: dict[str, tuple[int, int | None]] = {}
-        bid_unit_names: dict[str, str] = {}
-        for b in round_bids:
-            u = b["party_id"]
-            prev_lo, prev_hi = bid_units.get(u, (0, 0))
-            b_lo = b["count_lo"] or 0
-            b_hi = b["count_hi"]
-            cnt_obj = (ev_by_id.get(b["event_id"]) or {}).get("count")
-            if isinstance(cnt_obj, dict):
-                raw_named = set(cnt_obj.get("named_ids") or ())
-                gross_lo = max(b_lo, len(raw_named))
-                if b_hi is not None:
-                    gross_lo = min(b_hi, gross_lo)
-                n_overlap = len(raw_named & round_single_pids)
-                b_lo = max(0, gross_lo - n_overlap)
-                b_hi = None if b_hi is None else max(0, b_hi - n_overlap)
-            bid_units[u] = (
-                max(prev_lo, b_lo),
-                None if (b_hi is None or prev_hi is None) else max(prev_hi, b_hi),
-            )
-            bid_unit_names[u] = b["who"]
-        bid_lo = sum(lo for lo, _ in bid_units.values())
-        bid_hi = None if any(hi is None for _, hi in bid_units.values()) else sum(hi for _, hi in bid_units.values())
-        sorted_bidders = [bid_unit_names[u] for u in sorted(bid_units) if bid_units[u][1] != 0]
+        round_bids = [
+            b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid
+            and b["participation_status"] == "live" and b["unpriced_basis"] != "condition_only"
+        ]
+        bid_lo, bid_hi, sorted_bidders = _round_bidders(round_bids, ev_by_id)
         if bid_hi is not None and bid_lo == bid_hi:
             bids_rec_count: int | None = bid_lo
             if bid_lo == 0:
@@ -1085,7 +1151,7 @@ def build_deadlines_and_rounds(
             "bids_received_count": bids_rec_count,
             "bidders_bid_lo": bid_lo,
             "bidders_bid_hi": bid_hi,
-            "bidders_bid": "; ".join(sorted(bid_unit_names.values())),
+            "bidders_bid": "; ".join(sorted_bidders),
             "bids_received_check": "ok" if bids_rec_count is not None else "not compared",
             "live_open_lo": open_lo,
             "live_open_hi": open_hi,

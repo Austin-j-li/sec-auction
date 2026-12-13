@@ -73,10 +73,14 @@ USAGE_LIMIT_RESET_BUFFER_SECONDS = 30.0
 USAGE_LIMIT_FALLBACK_COOLDOWN_SECONDS = 300.0
 USAGE_LIMIT_MAX_FALLBACK_SECONDS = 3600.0
 
-# List prices per million tokens for USD-priced Claude API models.
+# USD per million tokens, https://platform.claude.com/docs/en/about-claude/pricing (2026-12-13).
 # Subscription/unpriced providers (Codex, Antigravity) stay None and use --allow-unpriced-provider + --max-cells.
 PRICES: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_1h": 8.0, "cache_write_5m": 5.0},
+    "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write_1h": 16.0, "cache_write_5m": 10.0},
+}
+# Reconstruct older receipts using the rates under which those jobs were planned.
+HISTORICAL_PRICES = {
     "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_write_1h": 10.0, "cache_write_5m": 6.25},
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20, "cache_write_1h": 4.0, "cache_write_5m": 2.50},
 }
@@ -972,7 +976,7 @@ def assistant_usage(events_path: Path) -> dict[str, int]:
 
 
 def repriced_cost(model: str, tokens: dict[str, Any], write_1h: int, write_5m: int) -> float | None:
-    prices = PRICES.get(model)
+    prices = PRICES.get(model) or HISTORICAL_PRICES.get(model)
     if not prices or not tokens:
         return None
     unsplit = max((tokens.get("cache_creation_input_tokens") or 0) - write_1h - write_5m, 0)
@@ -1031,10 +1035,11 @@ def _single_attempt_cost(folder: Path, cell: dict[str, Any], status: dict[str, A
                 write_1h = int(tokens.pop("cache_write_1h_tokens", 0))
                 write_5m = int(tokens.pop("cache_write_5m_tokens", 0))
     reported_raw = usage.get("cost_usd")
-    reported = float(reported_raw) if isinstance(reported_raw, (int, float)) and math.isfinite(reported_raw) else None
+    reported = (float(reported_raw) if type(reported_raw) in (int, float)
+                and math.isfinite(reported_raw) and reported_raw >= 0 else None)
     repriced = repriced_cost(cell["model"], tokens, write_1h, write_5m)
     candidates = [c for c in (reported, repriced) if c is not None]
-    effective = round(max(candidates), 4) if candidates else (0.0 if is_usd_priced_cell(cell) and status else None)
+    effective = round(max(candidates), 4) if candidates else None
     return {
         "cost_reported": round(reported, 4) if reported is not None else None,
         "cost_repriced": repriced,
@@ -1046,13 +1051,13 @@ def _single_attempt_cost(folder: Path, cell: dict[str, Any], status: dict[str, A
     }
 
 
-def actual_cell_cost_usd(folder: Path, cell: dict[str, Any], status: dict[str, Any] | None = None) -> float:
-    """Actual USD spend incurred by ``folder`` (including ``folder/pass1`` if auto-repaired)."""
-    total = float(_single_attempt_cost(folder, cell, status)["cost_usd"] or 0.0)
-    pass1_dir = folder / "pass1"
-    if (pass1_dir / "status.json").is_file():
-        total += float(_single_attempt_cost(pass1_dir, cell)["cost_usd"] or 0.0)
-    return round(total, 4)
+def actual_cell_cost_usd(folder: Path, cell: dict[str, Any], status: dict[str, Any] | None = None) -> float | None:
+    """Sum known spend, preserving unknown when neither pass has any cost evidence."""
+    costs = [_single_attempt_cost(folder, cell, status)["cost_usd"]]
+    if (folder / "pass1" / "status.json").is_file():
+        costs.append(_single_attempt_cost(folder / "pass1", cell)["cost_usd"])
+    known = [c for c in costs if c is not None]
+    return round(sum(known), 4) if known else None
 
 
 def packet_incurred_spend_usd(
@@ -1063,16 +1068,19 @@ def packet_incurred_spend_usd(
     """Cumulative actual USD spend across recorded runs, archived retries, and unrecorded run folders."""
     total = 0.0
     recorded_ids: set[str] = set()
-    for sub in ("runs", "retried"):
+    for sub in ("runs", "retried", "retried-repairs"):
         for receipt_path in sorted((packet / sub).glob("*/receipt.json")):
             rec = read_json(receipt_path)
             cell = rec.get("cell") or {}
             if sub == "runs" and cell.get("id"):
                 recorded_ids.add(cell["id"])
-            if isinstance(rec.get("cost_usd"), (int, float)):
+            if sub == "retried-repairs":
+                # The shared first pass is charged to the active cell exactly once.
+                total += _single_attempt_cost(receipt_path.parent, cell)["cost_usd"] or 0.0
+            elif isinstance(rec.get("cost_usd"), (int, float)):
                 total += float(rec["cost_usd"])
             else:
-                total += actual_cell_cost_usd(receipt_path.parent, cell)
+                total += actual_cell_cost_usd(receipt_path.parent, cell) or 0.0
     if runs_dir and runs_dir.is_dir() and cells_by_id:
         for cid, cell in cells_by_id.items():
             if cid in recorded_ids:
@@ -1080,7 +1088,7 @@ def packet_incurred_spend_usd(
             for suffix in ("", "-repair"):
                 rdir = runs_dir / f"{cid}{suffix}"
                 if (rdir / "status.json").is_file():
-                    total += actual_cell_cost_usd(rdir, cell)
+                    total += actual_cell_cost_usd(rdir, cell) or 0.0
     return round(total, 4)
 
 
@@ -1093,6 +1101,7 @@ def validate_budget(
     incurred_usd: float = 0.0,
     active_cells: list[dict[str, Any]] | None = None,
     already_recorded_cells: int = 0,
+    repair_retries: set[str] | None = None,
 ) -> dict[str, Any]:
     """Enforce pre-launch spend ceiling, unpriced-provider guard, and ``--max-cells`` cap."""
     if max_cost_usd is not None and (not math.isfinite(max_cost_usd) or max_cost_usd <= 0):
@@ -1119,7 +1128,9 @@ def validate_budget(
             f"(recorded={already_recorded_cells}, pending={len(in_scope)}), exceeding --max-cells {max_cells}"
         )
 
-    per_cell_estimates = {c["id"]: estimate_cell_cost_usd(c) for c in in_scope}
+    per_cell_estimates = {
+        c["id"]: estimate_cell_cost_usd(c, is_repair=c["id"] in (repair_retries or ())) for c in in_scope
+    }
     estimated_pending_usd = round(sum(est for est in per_cell_estimates.values() if est is not None), 4)
     projected_total_usd = round(incurred_usd + estimated_pending_usd, 4)
 
@@ -1379,22 +1390,41 @@ def record(
         receipt["quote_stats"] = val_report.quote_stats.to_dict()
         receipt["repair"]["final_mechanical_errors"] = val_report.error_count
 
-    receipt["cost_usd"] = actual_cell_cost_usd(dest, cell, status) if is_usd_priced_cell(cell) else None
+    receipt["cost_usd"] = actual_cell_cost_usd(dest, cell, status)
     write_json(dest / "receipt.json", receipt)
     return receipt
 
 
-def _archive_cell_attempt(cell_id: str, packet: Path, runs_dir: Path) -> int:
-    attempt = 1 + len(list((packet / "retried").glob(f"{cell_id}-attempt*")))
+def check_repair_retry(receipt: dict[str, Any], runs_dir: Path) -> None:
+    """Never turn a failed repair into a new extraction or a repair of a repair."""
+    cell, repair = receipt["cell"], receipt["repair"]
+    source = runs_dir / cell["id"] / "extraction" / f"{cell['deal']}.json"
+    run_model.check_repair_source(source, cell["deal"])
+    repair_dir = runs_dir / f"{cell['id']}-repair"
+    status_file = repair_dir / "status.json"
+    status = read_json(status_file) if status_file.is_file() else {}
+    if (source.parent.is_symlink() or source.parent.parent.is_symlink() or repair_dir.is_symlink()
+            or not repair.get("attempted") or repair.get("repair_state") != "failed"
+            or status.get("state") != "failed" or status.get("failure_reason") != receipt.get("failure_reason")
+            or receipt.get("state") != "failed" or receipt.get("failure_reason") not in RETRYABLE
+            or repair.get("repair_depth") != 1 or repair.get("repaired")
+            or repair.get("pre_repair_sha256") != run_model.sha256(source)
+            or any(receipt.get(key) for key in ("mismatches", "network_commands", "web_or_delegation"))):
+        raise SystemExit(f"cannot safely retry repair of {cell['id']}: check the failed receipt and first pass")
+
+
+def _archive_cell_attempt(cell_id: str, packet: Path, runs_dir: Path, *, repair_only: bool = False) -> int:
+    archive = "retried-repairs" if repair_only else "retried"
+    attempt = 1 + len(list((packet / archive).glob(f"{cell_id}-attempt*")))
     receipt_dir = packet / "runs" / cell_id
-    if receipt_dir.exists():
-        (packet / "retried").mkdir(parents=True, exist_ok=True)
-        receipt_dir.rename(packet / "retried" / f"{cell_id}-attempt{attempt}")
-    for suffix in ("", "-repair"):
+    for suffix in (("-repair",) if repair_only else ("", "-repair")):
         rdir = runs_dir / f"{cell_id}{suffix}"
         if rdir.exists():
-            (runs_dir / "retried").mkdir(parents=True, exist_ok=True)
-            rdir.rename(runs_dir / "retried" / f"{cell_id}{suffix}-attempt{attempt}")
+            (runs_dir / archive).mkdir(parents=True, exist_ok=True)
+            rdir.rename(runs_dir / archive / f"{cell_id}{suffix}-attempt{attempt}")
+    if receipt_dir.exists():
+        (packet / archive).mkdir(parents=True, exist_ok=True)
+        receipt_dir.rename(packet / archive / f"{cell_id}-attempt{attempt}")
     return attempt
 
 
@@ -1404,7 +1434,7 @@ def _started(folder: Path) -> bool:
 
 def _launch_count(packet: Path, runs_dir: Path, cells: list[dict[str, Any]]) -> int:
     """Count each provider launch once, including repairs, retries and work in progress."""
-    launches = 0
+    launches = sum(1 for _ in (packet / "retried-repairs").glob("*/receipt.json"))
     for path in (packet / "retried").glob("*/receipt.json"):
         launches += 1 + int(bool((read_json(path).get("repair") or {}).get("attempted")))
     for cell in cells:
@@ -1433,6 +1463,10 @@ def retry_failed(packet: Path, runs_dir: Path, selected: set[str]) -> dict[str, 
             if until_dt > now:
                 prev = cooldowns.get(cell["provider"])
                 cooldowns[cell["provider"]] = max(prev, until_dt) if prev else until_dt
+        if (receipt.get("repair") or {}).get("attempted"):
+            # Leave this receipt in place until the replacement repair is ready.
+            check_repair_retry(receipt, runs_dir)
+            continue
         attempt = _archive_cell_attempt(cell_id, packet, runs_dir)
         print(f"retrying {cell_id} (earlier attempt kept as attempt {attempt})", flush=True)
     return cooldowns
@@ -1487,9 +1521,11 @@ def _dry_run_summary(
     planned_cells = []
     for cell in pending:
         rdir = runs_dir / cell["id"]
-        retry = (packet / "runs" / cell["id"] / "receipt.json").exists()
+        receipt = packet / "runs" / cell["id"] / "receipt.json"
+        retry = receipt.exists()
+        retry_repair = retry and (read_json(receipt).get("repair") or {}).get("attempted")
         resume = not retry and _started(rdir)
-        phase = "repair" if resume and _started(runs_dir / f"{cell['id']}-repair") else "extract"
+        phase = "repair" if retry_repair or (resume and _started(runs_dir / f"{cell['id']}-repair")) else "extract"
         prepared = not retry and (rdir / "metadata.json").is_file()
         planned_cells.append({
             "id": cell["id"],
@@ -1511,8 +1547,8 @@ def _dry_run_summary(
             "schema_version": cell["schema_version"],
             "schema_sha256": cell.get("schema_sha256") or sweep.get("schema_sha256"),
             "estimated_cost_usd": budget["per_cell_estimates_usd"].get(cell["id"]),
-            "prepare_command": None if prepared or resume else [sys.executable, str(RUNNER), *build_prepare_argv(cell, rdir, sweep)],
-            "launch_command": None if resume else [sys.executable, str(RUNNER), *build_launch_argv(cell, rdir, approve_paid=True)],
+            "prepare_command": None if prepared or resume or retry_repair else [sys.executable, str(RUNNER), *build_prepare_argv(cell, rdir, sweep)],
+            "launch_command": None if resume or retry_repair else [sys.executable, str(RUNNER), *build_launch_argv(cell, rdir, approve_paid=True)],
         })
 
     return {
@@ -1563,13 +1599,18 @@ def run(args: argparse.Namespace) -> None:
     if wanted is not None and not any(map(_matches_filter, sweep["cells"])):
         raise SystemExit("--only matches no planned jobs")
     retried_eligible = set()
+    repair_retries: set[str] = set()
     for path in (packet / "runs").glob("*/receipt.json"):
         receipt = read_json(path)
         cell = cells_by_id.get(path.parent.name)
         if not cell or receipt.get("cell") != cell:
             raise SystemExit(f"receipt differs from the plan: {path}")
-        if (args.retry_failed and _matches_filter(cell) and receipt.get("failure_reason") in RETRYABLE
-                and not (receipt.get("repair") or {}).get("attempted")):
+        if args.retry_failed and _matches_filter(cell) and receipt.get("failure_reason") in RETRYABLE:
+            if (receipt.get("repair") or {}).get("attempted"):
+                if not auto_repair_once:
+                    continue
+                check_repair_retry(receipt, runs_dir)
+                repair_retries.add(cell["id"])
             retried_eligible.add(cell["id"])
     launched_cells = _launch_count(packet, runs_dir, sweep["cells"])
     pending = [
@@ -1586,6 +1627,7 @@ def run(args: argparse.Namespace) -> None:
         max_cells=max_cells,
         incurred_usd=incurred_usd,
         already_recorded_cells=launched_cells,
+        repair_retries=repair_retries,
     )
 
     if dry_run:
@@ -1631,10 +1673,13 @@ def run(args: argparse.Namespace) -> None:
             run_dir = runs_dir / cell["id"]
             already_started = _started(run_dir)
             repair_dir = runs_dir / f"{cell['id']}-repair"
+            retry_repair = cell["id"] in repair_retries
+            if retry_repair and not already_started:
+                raise SystemExit(f"missing completed first pass for {cell['id']}")
             if not already_started and _started(repair_dir):
                 raise SystemExit(f"repair without a first pass: {repair_dir}")
 
-            if not already_started and cooldown_until is not None and now < cooldown_until:
+            if (retry_repair or not already_started) and cooldown_until is not None and now < cooldown_until:
                 idx += 1
                 continue
 
@@ -1677,7 +1722,7 @@ def run(args: argparse.Namespace) -> None:
                 launched_cells += 1
 
             pending.pop(idx)
-            if _started(repair_dir):
+            if not retry_repair and _started(repair_dir):
                 repair_attempted_ids.add(cell["id"])
                 active[cell["id"]] = {
                     "cell": cell,
@@ -1749,7 +1794,7 @@ def run(args: argparse.Namespace) -> None:
                         if launched_cells + reserved >= max_cells:
                             can_launch_repair = False
                             print(f"{now_iso()} no launch left under --max-cells for repair of {cell_id}", flush=True)
-                    if max_cost_usd is not None and is_usd_priced_cell(cell):
+                    if max_cost_usd is not None:
                         cur_spend = packet_incurred_spend_usd(packet, runs_dir, cells_by_id)
                         other_active_est = sum(
                             estimate_cell_cost_usd(other["cell"], is_repair=other["is_repair"]) or 0.0
@@ -1764,6 +1809,9 @@ def run(args: argparse.Namespace) -> None:
                                 flush=True,
                             )
                     if can_launch_repair:
+                        cooldown = provider_cooldowns.get(cell["provider"])
+                        if cooldown and now_utc() < cooldown:
+                            continue
                         changed = pin_drift(pin, current_pin(providers, inst, sweep=sweep))
                         if changed:
                             raise SystemExit(f"{', '.join(changed)} changed before repair of {cell_id}")
@@ -1771,6 +1819,10 @@ def run(args: argparse.Namespace) -> None:
                         mech_path = run_dir / run_model.REPAIR_REPORT_NAME
                         val_report.write_mechanical_errors(mech_path)
                         repair_dir = runs_dir / f"{cell_id}-repair"
+                        if cell_id in repair_retries:
+                            check_repair_retry(read_json(packet / "runs" / cell_id / "receipt.json"), runs_dir)
+                            _archive_cell_attempt(cell_id, packet, runs_dir, repair_only=True)
+                            repair_retries.remove(cell_id)
                         if not (repair_dir / "metadata.json").exists():
                             run_command(
                                 pin, *build_prepare_argv(cell, repair_dir, sweep, repair_from=pass1_json, report_path=mech_path)
@@ -1798,6 +1850,8 @@ def run(args: argparse.Namespace) -> None:
                         )
                         continue
 
+            if cell_id in repair_retries:
+                raise SystemExit(f"cannot retry repair of {cell_id} under the current checks or budget")
             receipt = record(
                 cell,
                 run_dir,
@@ -1906,7 +1960,7 @@ def packet_status(packet: Path, runs_dir: Path | None = None) -> dict[str, Any]:
     sweep = read_json(packet / "plan.json")
     runs_root = Path(runs_dir or run_model.RUNS / packet.name).resolve()
     try:
-        ledger_store.planned_cells(sweep)
+        ledger_store.replay_plan(packet / "plan.json")
         plan_issue = None
     except ledger_store.StoreError as exc:
         # Historical plans remain readable with their original labels and outcomes.
@@ -1986,7 +2040,8 @@ def status_cmd(args: argparse.Namespace) -> None:
 
 def summarize(args: argparse.Namespace) -> None:
     packet = Path(args.packet)
-    retried = Counter(read_json(path)["cell"]["arm"] for path in (packet / "retried").glob("*/receipt.json"))
+    retried = Counter(read_json(path)["cell"]["arm"] for sub in ("retried", "retried-repairs")
+                      for path in (packet / sub).glob("*/receipt.json"))
     rows = []
     progress = packet_status(packet, args.runs_dir)
     cells_by_id = {c["id"]: c for c in read_json(packet / "plan.json")["cells"]}
