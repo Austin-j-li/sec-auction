@@ -519,6 +519,7 @@ class Workspace:
 
         working_base = base if selected == "working" else self._revision_base(item, working_row)
         latest = row if selected == "working" else working_row
+        payload["deal_review"] = trace._deal_review(conn, slug, self)
         payload["versions"] = [
             {
                 "id": "working",
@@ -526,7 +527,7 @@ class Workspace:
                 "instruction_version": working_base.get("instruction_version"),
                 "kind": "working",
                 "sha256": working_base["sha256"],
-                "review_status": trace._deal_review(conn, slug, self)["status"],
+                "review_status": payload["deal_review"]["status"],
             }
         ] + [
             {
@@ -554,6 +555,8 @@ class Workspace:
                 "This extraction used an earlier guide or schema. Draft edits are available. "
                 "Sign-off and release require the current contract."
             )
+        elif payload["workspace"]["editable"] and not payload["blocked"]:
+            payload["workspace"]["review_sha256"] = trace._review_hash(slug, state["doc"], base, entry, payload["derived"])
         payload["row_review"] = state.get("row_review", {})
         if state.get("review_evidence") or payload["derived"]["error"]:
             payload["row_review"] = _display_marks(state, payload["derived"])
@@ -886,8 +889,7 @@ class Workspace:
             return False
         try:
             guide = self.cockpit.instructions.text(base["instruction_sha256"])
-            if (spec.header_version(guide) != base.get("instruction_version", spec.INSTRUCTION_VERSION)
-                    or f"`{spec.SCHEMA_VERSION}`" not in guide[:600]):
+            if not spec.instruction_compatible(guide, base.get("instruction_version", spec.INSTRUCTION_VERSION)):
                 return False
             if digest == spec.schema_sha256():
                 return True

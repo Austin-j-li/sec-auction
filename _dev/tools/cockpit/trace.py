@@ -147,20 +147,11 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
         raise
 
 
-def _review_hash(ws: Workspace, slug: str, doc, base, derived=None) -> str:
-    """Bind an approval to the actual assignment, ledger and calculated observations."""
-    _, path, entry = ws.cockpit.resolve(slug)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    if digest != (entry.get("sha256") or "").strip().lower() or digest != (base.get("filing_sha256") or digest):
-        raise Conflict("The filing differs from the source for this revision.")
-    if not ws.current_contract(base) or not ws.compatible(doc, base):
-        raise Conflict("Verify the original schema and instruction before review.")
-    if not spec.instruction_compatible(ws.cockpit.instructions.text(base["instruction_sha256"])):
-        raise Conflict("The extraction guide is incompatible with the current schema.")
-    if derived is None:
-        derived = vars(derive.derive_deal(doc, slug=slug))
+def _review_hash(slug, doc, base, entry, derived) -> str:
+    """The exact evidence and calculations shown to the reviewer."""
+    digest = entry["sha256"].strip().lower()
     evidence = [
-        slug, base["id"], base["sha256"], ws.schema_hash(base), base["instruction_sha256"],
+        slug, base["id"], base["sha256"], Workspace.schema_hash(base), base["instruction_sha256"],
         digest, entry.get("date_filed"), spec.schema_sha256(), validate.CHECKER_VERSION, derive.DERIVE_VERSION,
         doc, list(data.economic_rows(derived)),
     ]
@@ -207,8 +198,16 @@ def _deal_reviews(conn: sqlite3.Connection | None, workspace: Workspace, slug: s
         if row["status"] == "reviewed" and row["revision"] == revision:
             try:
                 state, _, base = workspace._state(name, workspace.item(name), conn)
-                outdated = not row["review_sha256"] or row["review_sha256"] != _review_hash(workspace, name, state["doc"], base)
-            except (OSError, LookupError, ValueError, TypeError, AttributeError, derive.DeriveError):
+                _, path, entry = workspace.cockpit.resolve(name)
+                digest = workspace.cockpit._file_sha256(path)
+                outdated = not (
+                    digest == entry["sha256"].strip().lower() == (base.get("filing_sha256") or digest)
+                    and workspace.current_contract(base) and workspace.compatible(state["doc"], base)
+                    and row["review_sha256"] == _review_hash(
+                        name, state["doc"], base, entry, vars(derive.derive_deal(state["doc"], slug=name))
+                    )
+                )
+            except (OSError, LookupError, ValueError, TypeError, AttributeError):
                 outdated = True
         results[name] = _review_status(revision, row["last_rebase"] or 0, row, outdated=outdated)
     return results
@@ -279,7 +278,6 @@ class Trace:
                 "field_authors": authors,
                 "thread_counts": counts,
                 "seen": self._seen(conn, user, slug),
-                "deal_review": _deal_review(conn, slug, self.workspace),
             }
         finally:
             if conn:
@@ -615,17 +613,11 @@ class Trace:
             if status == "reviewed":
                 state, row, base = self.workspace._state(slug, item, conn)
                 payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
-                if (request.get("base_sha256", base["sha256"]) != base["sha256"]
-                        or request.get("derive_version", payload["derived"]["derive_version"]) != payload["derived"]["derive_version"]):
-                    raise Conflict("The base or calculations changed. Reload before sign-off.")
-                if not payload["compatible"]:
-                    raise Conflict("Verify the original guide and schema before sign-off.")
                 if payload["blocked"]:
                     raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
-                try:
-                    review_sha = _review_hash(self.workspace, slug, state["doc"], base, payload["derived"])
-                except (OSError, ValueError) as exc:
-                    raise Conflict(f"Cannot verify the evidence for this review. {exc}") from exc
+                review_sha = payload["workspace"].get("review_sha256")
+                if not review_sha or request.get("review_sha256") != review_sha:
+                    raise Conflict("The evidence or calculations changed. Reload before sign-off.")
             if before["actor"] and before["status"] == status and before["revision"] == revision:
                 raise WorkspaceError("no change to save")
             now = _now()

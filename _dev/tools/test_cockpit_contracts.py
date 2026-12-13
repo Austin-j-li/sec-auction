@@ -43,7 +43,9 @@ def setup_cockpit(root, doc=None):
 
 
 def approve(app):
-    return app.trace.set_deal_review("example", {"revision": 0, "status": "reviewed"}, "reviewer")["deal_review"]
+    ws = app.deal("example")["workspace"]
+    request = dict(revision=ws["revision"], review_sha256=ws.get("review_sha256"), status="reviewed")
+    return app.trace.set_deal_review("example", request, "reviewer")["deal_review"]
 
 
 def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
@@ -112,9 +114,15 @@ def test_identical_ledger_with_a_changed_calculation_needs_new_approval(tmp_path
     ws = app.workspace
     base = ws.base(ws.item("example"))
     payload = ws.deal("example")
-    before = trace._review_hash(ws, "example", payload["doc"], base, payload["derived"])
+    _, _, entry = app.resolve("example")
+    before = payload["workspace"]["review_sha256"]
+    stale = trace._review_hash("example", payload["doc"], dict(base, sha256="earlier"), entry, payload["derived"])
     payload["derived"]["bids"][0]["live_lo"] += 1
-    assert trace._review_hash(ws, "example", payload["doc"], base, payload["derived"]) != before
+    changed = trace._review_hash("example", payload["doc"], base, entry, payload["derived"])
+    for digest in (stale, changed):
+        assert digest != before
+        with pytest.raises(Conflict, match="Reload before sign-off"):
+            app.trace.set_deal_review("example", dict(status="reviewed", revision=0, review_sha256=digest), "reviewer")
 
 
 def test_only_verified_wording_changes_can_be_edited_as_drafts(tmp_path):

@@ -580,9 +580,9 @@ def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ())
         return []
 
 
-def _stats_from_doc(doc, slug, entry, filing_path, digest, base_digest):
+def _stats_from_doc(doc, slug, entry, filing_path, digest, base_digest, repo_root):
     """Compute quote and economic checks once per revision and filing, without building display blocks."""
-    report, derived, check, _ = _analyze(slug, entry, doc, filing_path, digest, base_digest)
+    report, derived, check, _ = _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root)
     deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
     return {
@@ -887,7 +887,7 @@ class Cockpit:
                             raise DealUnavailable(f"{slug}: revision snapshot is not a JSON ledger")
                     else:
                         doc = _read_json_doc(base_path)
-                    stats = _stats_from_doc(doc, slug, entry, filing_path, filing_digest, base.get("filing_sha256"))
+                    stats = _stats_from_doc(doc, slug, entry, filing_path, filing_digest, base.get("filing_sha256"), self.repo_root)
                     with self._lock:
                         _lru_put(self._overview_stats, stat_key, stats, MAX_CACHED_OVERVIEW)
                 quotes_located, quotes_total = stats["quotes_located"], stats["quotes_total"]
@@ -1056,10 +1056,10 @@ def review_rows(derived):
     return values
 
 
-def _analyze(slug, entry, doc, filing_path, digest, base_digest, filing_texts=None):
+def _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root, filing_texts=None):
     """Use the same source, validation, and blocking rules for summaries and open records."""
     val_report = validate.validate_ledger(doc, filing_texts=filing_texts, filing_path=filing_path.resolve(),
-                                          date_filed=entry.get("date_filed"))
+                                          date_filed=entry.get("date_filed"), repo_root=repo_root)
     verified = digest == (entry.get("sha256") or "").strip().lower() and (not base_digest or digest == base_digest)
     if not verified and not any(i.code == "input.filing_metadata" for i in val_report.mechanical_errors):
         val_report.mechanical_errors.append(validate.ValidationIssue(
@@ -1069,59 +1069,26 @@ def _analyze(slug, entry, doc, filing_path, digest, base_digest, filing_texts=No
         val_report.ok = False
         val_report.status = "fail"
 
-    derive_error: str | None = None
-    derived_dict: dict[str, Any]
-    block_flags: list[dict[str, Any]] = []
-    high_flags: list[dict[str, Any]] = []
     try:
         derived = derive.derive_deal(doc, slug=slug)
-        for flag in derived.audit_flags:
-            code = str(flag.get("code") or "")
-            if code.startswith("block."):
-                block_flags.append(flag)
-            elif flag.get("priority") == "high":
-                high_flags.append(flag)
-        derived_dict = {
-            "derive_version": derive.DERIVE_VERSION,
-            "error": None,
-            "deal": derived.deal,
-            "processes": derived.processes,
-            "parties": derived.parties,
-            "rounds": derived.rounds,
-            "deadlines": derived.deadlines,
-            "bids": derived.bids,
-            "other_scope": derived.other_scope,
-            "participation": derived.participation,
-            "info_access": derived.info_access,
-            "events": derived.events,
-            "questions": derived.questions,
-            "audit_flags": derived.audit_flags,
-        }
-    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        derived_dict = {name: value for name, value in vars(derived).items() if name == "deal" or isinstance(value, list)}
+        block_flags = derived.blockers
+        derive_error = None
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
         derive_error = str(exc)
-        derived_dict = {
-            "derive_version": derive.DERIVE_VERSION,
-            "error": derive_error,
-            "deal": None,
-            "processes": [],
-            "parties": [],
-            "rounds": [],
-            "deadlines": [],
-            "bids": [],
-            "other_scope": [],
-            "participation": [],
-            "info_access": [],
-            "events": [],
-            "questions": [],
-            "audit_flags": [],
-        }
+        derived_dict = {name: [] for name in derive.TABLE_SCHEMAS if name not in ("deals", "deal_processes")}
+        derived_dict.update(deal=None, processes=[])
+        block_flags = []
+    derived_dict.update(derive_version=derive.DERIVE_VERSION, error=derive_error)
+    high_count = sum(flag["priority"] == "high" and not flag["code"].startswith("block.")
+                     for flag in derived_dict["audit_flags"])
 
     check_summary = {
         "status": val_report.status,
         "errors": val_report.error_count,
         "warnings": val_report.warning_count,
         "block_flags": len(block_flags),
-        "high_flags": len(high_flags),
+        "high_flags": high_count,
         "derive_error": derive_error,
         "schema_version": doc.get("schema_version"),
         "quotes_verified": verified and val_report.quote_stats.match_rate == 1,
@@ -1143,7 +1110,7 @@ def build_deal_payload(
     """Assemble the native ledger and locate the checked passages in the same filing."""
     texts = (filing.renderings[" "][0], filing.renderings[""][0])
     val_report, derived_dict, check_summary, block_flags = _analyze(
-        slug, entry, doc, filing_path, filing.sha256, base_digest, texts,
+        slug, entry, doc, filing_path, filing.sha256, base_digest, repo_root, texts,
     )
     event_quotes: dict[str, dict[str, Any] | None] = {}
     for ev in doc.get("events") or []:

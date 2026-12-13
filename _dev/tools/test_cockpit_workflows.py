@@ -287,12 +287,20 @@ def test_save_links_only_the_exact_proposal_to_the_accepting_revision(tmp_path):
 
 def test_signoff_checks_what_the_open_tab_actually_displayed(tmp_path):
     app = workspace(tmp_path)
-    viewed = app.deal("example")
-    request = dict(status="reviewed", revision=0, base_sha256=viewed["workspace"]["base_sha256"],
-                   derive_version=viewed["derived"]["derive_version"])
-    for stale in ("derive_version", "base_sha256"):
-        with pytest.raises(WorkspaceError, match="Reload before sign-off"):
-            app.trace.set_deal_review("example", {**request, stale: "earlier"}, "local")
+    ws = app.workspace
+    request = dict(status="reviewed", revision=0)
+    with pytest.raises(WorkspaceError, match="Reload before sign-off"):
+        app.trace.set_deal_review("example", request, "local")
+    request["review_sha256"] = app.deal("example")["workspace"]["review_sha256"]
+    # Same revision, ledger, schema and engine label, different extraction guide.
+    guide = tmp_path / REPOSITORY_INSTRUCTION
+    catalog = ws.catalog()
+    version = catalog["deals"]["example"]["versions"][0]
+    version["instruction_sha256"] = save(guide, guide.read_bytes() + b"\n")
+    save(ws.catalog_path, render_json(catalog))
+    with pytest.raises(WorkspaceError, match="Reload before sign-off"):
+        app.trace.set_deal_review("example", request, "local")
+    request["review_sha256"] = app.deal("example")["workspace"]["review_sha256"]
     assert app.trace.set_deal_review("example", request, "local")["deal_review"]["status"] == "reviewed"
 
 

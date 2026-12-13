@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import hashlib
 import json
 import re
 import shutil
@@ -17,7 +16,7 @@ import zipfile
 from collections import Counter
 from pathlib import Path
 
-from cockpit import data, instructions, runs
+from cockpit import data, runs
 from cockpit.workspace import SECTIONS, Conflict, WorkspaceError, _now
 from ledger import derive, normalize, spec
 
@@ -201,19 +200,6 @@ def _operations(items):
     return edits
 
 
-def _guide(cockpit, sha):
-    if sha and cockpit.instructions.path(sha).is_file():
-        guide = cockpit.instructions.text(sha)
-    else:
-        source = cockpit.repo_root / instructions.REPOSITORY_INSTRUCTION
-        guide = source.read_text(encoding="utf-8")
-        if sha and sha not in (cockpit._file_sha256(source), hashlib.sha256(guide.encode()).hexdigest()):
-            raise Conflict("The extraction guide for this version is unavailable. Check its provenance.")
-    if not spec.instruction_compatible(guide):
-        raise Conflict("The extraction guide does not match the current schema.")
-    return guide
-
-
 def _voice_notes(path, slug):
     """Pair each named case with Alex's own general summary, retaining source paragraph numbers."""
     section = None
@@ -276,9 +262,12 @@ def review_files(cockpit, folder, deal, filing, params, previous):
         for turn in previous if turn["state"] == "completed" and turn["params"]["base_sha256"] == params["base_sha256"]
     ][-5:]
     decisions = cockpit.repo_root / "_dev/alignment_sprint/DECISIONS.md"
+    guide = cockpit.instructions.text(deal["workspace"]["base_instruction_sha256"])
+    if not spec.instruction_compatible(guide):
+        raise Conflict("The extraction guide does not match the current schema.")
     sources = {
         "filing.txt": filing.texts,
-        "guide.md": _guide(cockpit, deal["workspace"]["base_instruction_sha256"]).splitlines(),
+        "guide.md": guide.splitlines(),
         "decisions.md": decisions.read_text(encoding="utf-8").splitlines() if decisions.is_file() else [],
         **_references(cockpit.repo_root, deal),
     }
@@ -298,7 +287,7 @@ def review_files(cockpit, folder, deal, filing, params, previous):
                           "event_line": event_quote["start"]["block"] + 1 if event_quote.get("located") else None,
                           "revision": params["revision"], "earlier_turns": history,
                           "derive_version": derive.DERIVE_VERSION,
-                          "guide_source": "recorded extraction" if deal["workspace"]["base_instruction_sha256"] else "current repository",
+                          "guide_source": "recorded extraction",
                           "filing": deal["filing"], "pages_reliable": filing.pages_reliable,
                           "background_line": None if filing.background_block is None else filing.background_block + 1},
         "schema.json": spec.build_json_schema(),
