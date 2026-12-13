@@ -13,7 +13,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import spec
-from .deadlines import DeadlineScope, RoundAccess, covered, deadline_scopes, link_parents, observe_entry
+from .deadlines import (
+    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents, observe_entry,
+)
 
 Bounds = tuple[int, int | None, int | None]
 _ZERO: Bounds = (0, 0, 0)
@@ -477,13 +479,15 @@ class ParticipationState:
             self._close_cohort(proc_id, cid)
         return cohort
 
-    def _close_cohort(self, proc_id: str, cid: str) -> None:
+    def _close_cohort(self, proc_id: str, cid: str, *, pooled: bool = False) -> None:
         c = self.open_cohorts[proc_id].get(cid)
         if c is None or c.remainder_closed:
             return
         c.remainder_closed = True
         self.status[(proc_id, cid)] = "exited"
         self.open_units[proc_id].discard(cid)
+        if pooled:
+            return  # These names still belong to the combined population.
         for named_id in c.named_ids - c.emerged:
             if self.status.get((proc_id, named_id)) is None:
                 self.status[(proc_id, named_id)] = "exited"
@@ -515,13 +519,47 @@ class ParticipationState:
         for c in sources:
             pending.update(c.named_ids - c.emerged)
             counted.update(c.already_counted_ids | c.emerged)
-            c.named_ids.clear()
-            self._close_cohort(proc_id, c.cohort_id)
+            self._close_cohort(proc_id, c.cohort_id, pooled=True)
         self._link_ancestor(proc_id, cid, roots)
-        return self._open_cohort(
+        pool = self._open_cohort(
             proc_id, cid, btype, min(c.entry_pos for c in sources),
             _total([c.remaining for c in sources]), pending - counted, counted, source_ids=roots, population=combined,
         )
+        self._constrain_pieces(proc_id, combined)
+        return pool
+
+    def _constrain_pieces(self, proc: str, population: Population) -> None:
+        """Each piece must fit alongside the other live pieces of the same population."""
+        live = [c for c in self.open_cohorts[proc].values() if c.population is population and c.has_remaining()]
+        for c in live:
+            other = _total([p.remaining for p in live if p is not c])
+            c.remaining = _joint_count([c.remaining], _minus(population.remaining, other))
+            if not c.has_remaining():
+                self._close_cohort(proc, c.cohort_id)
+
+    def _separate_sources(self, proc: str, ev: dict[str, Any]) -> None:
+        """Later evidence about one source can narrow an earlier unsplit total."""
+        groups = self.open_cohorts[proc]
+        direct = {ev["party_id"], *ev.get("invited_ids", ()), *ev.get("excluded_ids", ()),
+                  *ev.get("recipient_party_ids", ()), *ev.get("group_change", {}).get("from_party_ids", ())}
+        linked = set(ev.get("from_cohorts", ()))
+        for pool in groups.values():
+            roots = pool.source_ids
+            if not roots or not pool.has_remaining():
+                continue
+            if roots.isdisjoint(direct) and (roots.isdisjoint(linked) or roots <= linked):
+                continue
+            self._close_cohort(proc, pool.cohort_id, pooled=True)
+            for cid in sorted(roots):
+                source = groups[cid]
+                # We know only the original capacity of each source. The
+                # unallocated portion of the loss could come from any of them.
+                source.remaining = (0, source.remaining[1], None)
+                source.named_ids &= pool.named_ids - pool.emerged
+                source.remainder_closed = False
+                self.status[proc, cid] = "live"
+                self.open_units[proc].add(cid)
+            self._constrain_pieces(proc, pool.population)
 
     def _debit(
         self, proc_id: str, cohort: CohortState, count: Bounds, ev: dict[str, Any], row_num: int | None,
@@ -543,6 +581,8 @@ class ParticipationState:
         cohort.remaining = keep if keep is not None else _minus(cohort.remaining, count)
         if not cohort.has_remaining():
             self._close_cohort(proc_id, cohort.cohort_id)
+        if not transfer:
+            self._constrain_pieces(proc_id, cohort.population)
 
     def _split_named_overlap(
         self,
@@ -813,6 +853,7 @@ class ParticipationState:
                 self.ancestors_at[eid] = frozenset(self.ancestors_of(proc_id, pid))
             return
 
+        self._separate_sources(proc_id, ev)
         for individual, links in ev.get("_identified", {}).items():
             if self.status.get((proc_id, individual)) is not None:
                 continue
@@ -871,7 +912,7 @@ class ParticipationState:
         if record and et == "deadline_set":
             self.request_round[eid] = rid
         if record and rid:
-            self.access[rid] = self.access[rid].observe(ev)
+            self.access[rid] = self.access[rid].observe(ev, self.origins)
             if et in {"deadline_set", "deadline_revised"} and (proc_id, rid) in self.admissions:
                 for invited in ev.get("recipient_party_ids", ()):
                     if invited not in self.admissions[(proc_id, rid)]:
@@ -1355,6 +1396,8 @@ def _index_members(
         if pid in stopped or other.get("_synthetic"):
             continue
         parents = tuple(sorted(other.get("from_cohorts") or ()))
+        if not stopped.isdisjoint(parents):
+            continue  # A later return cannot identify members of an earlier spell.
         if state.party_by_id.get(pid, {}).get("role") == "cohort":
             rid = other.get("round_id")
             admitted = et == "stage_admission" and (
@@ -1521,7 +1564,7 @@ def synthesize_exits(
     def locks_out(row: dict[str, Any], pid: str) -> bool:
         proc = row["process_id"]
         if row["event_type"] == "round_opened":
-            return matches(proc, pid, set(row.get("excluded_ids", ())))
+            return explicitly_excluded(row, pid, state.origins.get((proc, pid), ()))
         return (row["event_type"] == "exclusivity_changed" and row.get("exclusivity_action") == "granted"
                 and not matches(proc, pid, {row["party_id"]}))
 
@@ -1746,9 +1789,7 @@ def synthesize_exits(
                 if row["party_id"] == pid and answered(i, pid, j, scope):
                     responses[pid].append(_net_step(row, state))
 
-        can_advance = basis in {"not_invited", "cohort_non_submitter"} and not matches(
-            proc, pid, set(ev.get("excluded_ids", ()))
-        )
+        can_advance = basis in {"not_invited", "cohort_non_submitter"} and not locks_out(ev, pid)
         next_opening = None
         for j in after:
             row = events[j]
@@ -1822,7 +1863,7 @@ def synthesize_exits(
 
     def infer(i: int, ev: dict[str, Any], basis: str, scope: DeadlineScope | None = None) -> None:
         proc, rid, stage = ev["process_id"], ev.get("round_id"), ev.get("stage")
-        invited, excluded = set(ev.get("invited_ids", ())), set(ev.get("excluded_ids", ()))
+        invited = set(ev.get("invited_ids", ()))
         if basis == "not_invited":
             rid, stage = _prev_round_for_opening(proc, ev["round_num"], rounds_by_proc_num)
         for pid, group in state.live_units_for_triggers(proc):
@@ -1830,7 +1871,7 @@ def synthesize_exits(
                 continue
             why = "cohort_non_submitter" if group and scope else basis
             c = state.open_cohorts[proc].get(pid) if group else None
-            explicit = matches(proc, pid, excluded)
+            explicit = basis == "not_invited" and locks_out(ev, pid)
             if scope:
                 names = {frozenset([pid]), *state.origins.get((proc, pid), ())}
                 if scope.extension_ids is None or not scope.includes(pid, names, starts.get((proc, pid), 0), events):

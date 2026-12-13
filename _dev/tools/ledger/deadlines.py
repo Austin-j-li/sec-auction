@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from . import spec
@@ -24,6 +24,12 @@ def covered(groups: Collection[frozenset[str]], ids: Collection[str]) -> bool:
     return any(group.issubset(ids) for group in groups)
 
 
+def explicitly_excluded(opening: dict[str, Any], pid: str, origins: Collection[frozenset[str]]) -> bool:
+    """A direct decision about a bidder takes precedence over its parent's roster."""
+    excluded = opening.get("excluded_ids", ())
+    return pid in excluded or (pid not in opening.get("invited_ids", ()) and covered(origins, excluded))
+
+
 @dataclass(frozen=True)
 class RoundAccess:
     """Eligibility at one point in the filing. Mere entry need not confer admission."""
@@ -31,8 +37,12 @@ class RoundAccess:
     excluded: frozenset[str] = frozenset()
     outreach: bool = False
     restricted: bool = False
+    lapsed: frozenset[str] = frozenset()
 
-    def observe(self, event: dict[str, Any]) -> RoundAccess:
+    def observe(
+        self, event: dict[str, Any],
+        origins: dict[tuple[str, str], set[frozenset[str]]] | None = None,
+    ) -> RoundAccess:
         et = event["event_type"]
         if et == "round_opened":
             return RoundAccess(
@@ -50,24 +60,35 @@ class RoundAccess:
         elif et == "re_entered" or (et == "bid" and event.get("uninvited")):
             # Participation alone cannot place a bidder on a general request.
             absent = {event["party_id"], *event.get("count", {}).get("named_ids", ())} - self.invited
-            return RoundAccess(self.invited, self.excluded | absent, self.outreach, self.restricted)
+            return replace(self, lapsed=self.lapsed | absent)
         elif et in spec.EXIT_EVENT_TYPES:
             count = event.get("count")
             gone = set((count or {}).get("named_ids", ()))
+            retained = set()
             if not count or count["kind"] == "cohort_remainder":
                 gone.add(event["party_id"])
-            return RoundAccess(self.invited - gone, self.excluded | gone, self.outreach, self.restricted)
+            if count and count["kind"] == "cohort_remainder":
+                # Only members already separated from the remainder inherit
+                # this invitation. Do not invite a later return by the same ID.
+                retained = {
+                    name for (proc, name), links in (origins or {}).items()
+                    if proc == event["process_id"] and covered(links, {event["party_id"]})
+                    and self.admits(name, links, require_invitation=True)
+                }
+            return replace(self, invited=(self.invited | retained) - gone, lapsed=self.lapsed | gone)
         else:
             return self
-        return RoundAccess(self.invited | add, self.excluded - add, self.outreach, self.restricted)
+        return replace(self, invited=self.invited | add, excluded=self.excluded - add, lapsed=self.lapsed - add)
 
     def admits(self, pid: str, origins: Collection[frozenset[str]], *, require_invitation: bool = False) -> bool:
-        if pid in self.excluded:
+        if pid in self.excluded or pid in self.lapsed:
             return False
         if pid in self.invited:
             return True
-        return not covered(origins, self.excluded) and (
-            not (self.restricted or require_invitation) or covered(origins, self.invited)
+        if covered(origins, self.excluded):
+            return False
+        return covered(origins, self.invited) or not (
+            self.restricted or require_invitation or covered(origins, self.lapsed)
         )
 
 
@@ -168,7 +189,7 @@ def request_schedule(
         et, eid = ev["event_type"], ev["id"]
         proc, pid = ev["process_id"], ev["party_id"]
         stage = proc, ev.get("round_id"), ev.get("stage")
-        access = stages[stage] = stages[stage].observe(ev)
+        access = stages[stage] = stages[stage].observe(ev, origins)
         observe_entry(starts, ev, i)
         request = ev.get("request_id")
         recipients = frozenset(ev["recipient_party_ids"]) if "recipient_party_ids" in ev else None
@@ -322,7 +343,7 @@ def request_schedule(
                 continue
             if any(
                 row["process_id"] == proc and (
-                    covered(names, row.get("excluded_ids", ()))
+                    explicitly_excluded(row, pid, names)
                     or (row["event_type"] == "exclusivity_changed" and row["exclusivity_action"] == "granted"
                         and not covered(names, {row["party_id"]}))
                     or (row["event_type"] in spec.EXIT_EVENT_TYPES and row.get("inferred_basis") != "not_invited"

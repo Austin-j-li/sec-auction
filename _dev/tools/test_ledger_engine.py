@@ -563,3 +563,75 @@ def test_a_previous_spell_cannot_supply_a_request_for_a_returning_bidder(roster)
                  bid("b1", 6, request_id="e3"), reached(8))
     report = validate.validate_ledger(doc)
     assert ("e6", "deadline.response") in [(e.event_id, e.code) for e in report.mechanical_errors]
+
+
+def test_parent_remainder_can_leave_without_revoking_a_live_subgroups_final_invitation():
+    result = checked(
+        opening(), nda(), nda("c1", n=4),
+        opening(2, 4, ["b1", "c1"], finality="announced_final"),
+        bid("b1", 5, 2), bid("c2", 5, 2, n=2, parent="c1"),
+        event("withdrew", "c1", 5, 2, n="cohort_remainder"),
+        bid("b2", 6, 2, parent="c2"), sign(),
+    )
+    assert [(row["basis_final_round"], row["T1"]) for row in result.bids] == [(1, "Formal")] * 3
+    assert live(result)[-1] == (3, 3)
+
+
+def test_round_labels_do_not_repeat_a_group_entirely_listed_by_name():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"),
+        bid("c1", n=2, names=["b1", "b2"]), sign(r=1),
+    )
+    assert result.rounds[0]["bids_received"] == "2 (Buyer b1, Buyer b2)"
+
+
+def test_direct_final_round_decisions_take_priority_over_parent_lists():
+    result = checked(
+        opening(), nda(), nda("c1", n=2), nda("c2", n=2),
+        bid("b2", parent="c1"), bid("b3", parent="c2"),
+        opening(2, 4, ["b1", "c1", "b3"], "first_final_request", "announced_final",
+                excluded_ids=["b2", "c2"]),
+        bid("b3", 5, 2), bid("b1", 6, 2), sign(),
+    )
+    assert result.bids[-2]["basis_final_round"] == 1
+    assert [row["inferred_basis"] for row in exits(result, "b2")] == ["not_invited"]
+    assert [row["inferred_basis"] for row in exits(result, "b3")] == ["open_at_signing"]
+    assert live(result)[-1] == (3, 3)
+
+
+@pytest.mark.parametrize("first,expected", [("cohort_remainder", (2, 5, None)), (4, (2, 2, 2))])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unsplit_departures_preserve_the_original_groups_and_the_joint_total(first, expected, reverse):
+    a, b = ("c2", "c1") if reverse else ("c1", "c2")
+    result = checked(
+        opening(), nda(), nda("c1", n=4), nda("c2", n=4),
+        event("withdrew", "c3", 3, n=3, from_cohorts=["c1", "c2"]),
+        event("withdrew", a, 4, n=first), event("withdrew", b, 5, n="cohort_remainder"),
+        bid(t=6), sign(r=1),
+    )
+    by_id = {row["event_id"]: row for row in result.participation}
+    assert [(by_id[k]["live_lo"], by_id[k]["live_hi"], by_id[k]["live_point"])
+            for k in ("e5", "e6", "e7", "e9")] == [(6, 6, 6), expected, (1, 1, 1), (0, 0, 0)]
+    assert (by_id["e7"]["count_lo"], by_id["e7"]["count_hi"]) == (1, expected[1] - 1)
+
+
+def test_pooled_subset_and_original_groups_stay_disjoint_until_each_leaves():
+    result = checked(
+        opening(), nda(), nda("c1", n=4), nda("c2", n=4),
+        bid("c3", 3, n=3, from_cohorts=["c1", "c2"]),
+        event("withdrew", "c1", 4, n=4), bid(t=5),
+        event("withdrew", "c2", 6, n="cohort_remainder"), bid(t=7),
+        event("withdrew", "c3", 8, n="cohort_remainder"), bid(t=9), sign(r=1),
+    )
+    assert live(result) == [(9, 9), (5, 5), (4, 4), (1, 1)]
+
+
+def test_members_of_a_returning_group_do_not_borrow_the_first_invitation():
+    result = checked(
+        opening(), nda(), nda("c1", n=4), opening(2, 4, ["b1", "c1"], finality="announced_final"),
+        bid("c2", 5, 2, n=2, parent="c1"), event("withdrew", "c1", 6, 2, n="cohort_remainder"),
+        event("re_entered", "c1", 7, 2, n=2), bid("b2", 8, 2, parent="c1"),
+        bid("b3", 9, 2, parent="c2"), sign(),
+    )
+    assert live(result) == [(5, 5)] * 3
+    assert [row["basis_final_round"] for row in result.bids] == [1, 0, 1]

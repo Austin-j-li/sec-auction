@@ -928,7 +928,11 @@ def _round_bidders(
         return combine(separate)
 
     lo, hi, _ = tally(set(related))
-    return lo, hi, sorted(labels.values())
+    # A fully named group already represented by individual offers adds no label.
+    return lo, hi, sorted(
+        labels[pid] for pid, (_, upper, names) in units.items()
+        if pid in names or not names or upper != len(names) or not names.issubset(units)
+    )
 
 
 def build_deadlines_and_rounds(
