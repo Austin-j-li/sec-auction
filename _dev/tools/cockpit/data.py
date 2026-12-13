@@ -1071,7 +1071,7 @@ def _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root, fili
 
     try:
         derived = derive.derive_deal(doc, slug=slug)
-        derived_dict = {name: value for name, value in vars(derived).items() if name == "deal" or isinstance(value, list)}
+        derived_dict = dict(derived.detail_tables(), deal=derived.deal, processes=derived.processes)
         block_flags = derived.blockers
         derive_error = None
     except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:

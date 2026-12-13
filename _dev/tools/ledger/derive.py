@@ -19,54 +19,21 @@ from typing import Any
 
 from . import spec
 from .bids import (
-    FINAL_ROUND_FINALITIES,
-    FORMALITY_READINGS,
-    NON_SPLIT_PROPAGATE_ACTIONS,
-    T2_FORMAL_PRICE_KINDS,
-    USABLE_PRICE_KINDS,
-    derive_bids,
-    derive_conditions,
-    reading,
-    unpack_cvr_and_package,
-    unpack_stock,
+    FINAL_ROUND_FINALITIES, FORMALITY_READINGS, NON_SPLIT_PROPAGATE_ACTIONS, T2_FORMAL_PRICE_KINDS,
+    USABLE_PRICE_KINDS, derive_bids, derive_conditions, reading, unpack_cvr_and_package, unpack_stock,
     unpack_upfront,
 )
 from .normalize import normalize
 from .participation import (
-    CONTACT_EVENT_TYPES,
-    ENTRY_EVENT_TYPES,
-    OWN_ENTRY_CHANGES,
-    AuditCollector,
-    CohortState,
-    ParticipationResult,
-    ParticipationState,
-    count_bounds,
-    derive_participation,
-    synthesize_exits,
+    CONTACT_EVENT_TYPES, ENTRY_EVENT_TYPES, OWN_ENTRY_CHANGES, AuditCollector, CohortState,
+    ParticipationResult, ParticipationState, count_bounds, derive_participation, synthesize_exits,
 )
 from .tables import (
-    AUDIT_FLAG_COLUMNS,
-    BID_COLUMNS,
-    DEADLINE_COLUMNS,
-    DEAL_COLUMNS,
-    EVENT_COLUMNS,
-    INFO_ACCESS_COLUMNS,
-    INITIATION_CODE_TO_EXCEL,
-    INITIATION_EXCEL_TO_CODE,
-    OTHER_SCOPE_COLUMNS,
-    PARTICIPATION_COLUMNS,
-    PARTY_COLUMNS,
-    PRICE_UNIT_DISPLAY,
-    PROCESS_COLUMNS,
-    QUESTION_COLUMNS,
-    READINGS_MANIFEST,
-    ROUND_COLUMNS,
-    SWITCHES,
-    TABLE_SCHEMAS,
-    build_deadlines_and_rounds,
-    build_events_and_info_access,
-    build_parties,
-    build_processes_questions_and_deal,
+    AUDIT_FLAG_COLUMNS, BID_COLUMNS, DEADLINE_COLUMNS, DEAL_COLUMNS, EVENT_COLUMNS, INFO_ACCESS_COLUMNS,
+    INITIATION_CODE_TO_EXCEL, INITIATION_EXCEL_TO_CODE, OTHER_SCOPE_COLUMNS, PARTICIPATION_COLUMNS,
+    PARTY_COLUMNS, PRICE_UNIT_DISPLAY, PROCESS_COLUMNS, QUESTION_COLUMNS, READINGS_MANIFEST,
+    ROUND_COLUMNS, SWITCHES, TABLE_SCHEMAS, build_deadlines_and_rounds, build_events_and_info_access,
+    build_parties, build_processes_questions_and_deal,
 )
 
 
@@ -114,20 +81,10 @@ class DerivedDeal:
 
     def to_tables(self) -> dict[str, list[dict[str, Any]]]:
         """Return all canonical Layer 3 tables keyed by SQLite table name."""
-        return {
-            "deals": [self.deal],
-            "deal_processes": self.processes,
-            "parties": self.parties,
-            "rounds": self.rounds,
-            "deadlines": self.deadlines,
-            "bids": self.bids,
-            "other_scope": self.other_scope,
-            "participation": self.participation,
-            "info_access": self.info_access,
-            "events": self.events,
-            "questions": self.questions,
-            "audit_flags": self.audit_flags,
-        }
+        return {"deals": [self.deal], "deal_processes": self.processes, **self.detail_tables()}
+
+    def detail_tables(self) -> dict[str, list[dict[str, Any]]]:
+        return {name: getattr(self, name) for name in TABLE_SCHEMAS if name not in {"deals", "deal_processes"}}
 
 
 def cell(value: Any) -> Any:
@@ -545,52 +502,3 @@ def derive_file(path: Path | str, *, slug: str | None = None) -> DerivedDeal:
         issue = report.mechanical_errors[0]
         raise DeriveError(f"{p}: {issue.path}: {issue.message}")
     return derive_deal(data, slug=slug, source_path=str(p))
-
-
-__all__ = [
-    "AUDIT_FLAG_COLUMNS",
-    "AuditCollector",
-    "BID_COLUMNS",
-    "CONTACT_EVENT_TYPES",
-    "CohortState",
-    "DEADLINE_COLUMNS",
-    "DEAL_COLUMNS",
-    "DERIVE_VERSION",
-    "DerivedDeal",
-    "DeriveError",
-    "ENTRY_EVENT_TYPES",
-    "EVENT_COLUMNS",
-    "FINAL_ROUND_FINALITIES",
-    "FORMALITY_READINGS",
-    "INFO_ACCESS_COLUMNS",
-    "INITIATION_CODE_TO_EXCEL",
-    "INITIATION_EXCEL_TO_CODE",
-    "NON_SPLIT_PROPAGATE_ACTIONS",
-    "OTHER_SCOPE_COLUMNS",
-    "OWN_ENTRY_CHANGES",
-    "PARTICIPATION_COLUMNS",
-    "PARTY_COLUMNS",
-    "PRICE_UNIT_DISPLAY",
-    "PROCESS_COLUMNS",
-    "ParticipationResult",
-    "ParticipationState",
-    "QUESTION_COLUMNS",
-    "READINGS_MANIFEST",
-    "ROUND_COLUMNS",
-    "SWITCHES",
-    "T2_FORMAL_PRICE_KINDS",
-    "TABLE_SCHEMAS",
-    "TOOL_VERSION",
-    "USABLE_PRICE_KINDS",
-    "cell",
-    "count_bounds",
-    "derive_conditions",
-    "derive_deal",
-    "derive_file",
-    "derive_participation",
-    "reading",
-    "synthesize_exits",
-    "unpack_cvr_and_package",
-    "unpack_stock",
-    "unpack_upfront",
-]

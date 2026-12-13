@@ -14,7 +14,8 @@ from typing import Any, Callable
 
 from . import spec
 from .deadlines import (
-    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents, observe_entry,
+    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents,
+    observe_entry,
 )
 
 Bounds = tuple[int, int | None, int | None]
@@ -72,9 +73,7 @@ _PARTICIPATION_COUNT_EVENTS = (
 )
 
 
-# ---------------------------------------------------------------------------
 # Shared pure helpers & audit collector
-# ---------------------------------------------------------------------------
 def iso_str(d: dt.date | None) -> str:
     return d.isoformat() if d is not None else ""
 
@@ -223,9 +222,7 @@ def collect_contact_only_cohorts(
     return contacted - entered_c
 
 
-# ---------------------------------------------------------------------------
 # Unified CohortState & ParticipationState (SSOT for Stage 1 and Stage 2)
-# ---------------------------------------------------------------------------
 @dataclass(eq=False)
 class Population:
     """Joint bounds shared by the disjoint pieces of one population."""
@@ -1269,9 +1266,7 @@ class ParticipationState:
             self._record_row(ev, row_num, dates, btype_excel=btype_excel, change=change, count_kind=c_kind, counts=(lo, hi, pt), delta=delta, live_now=live_now, exit_meta=extra_exit)
 
 
-# ---------------------------------------------------------------------------
 # Stage 1 helpers: spell-bounded read-only lookahead & bid consideration
-# ---------------------------------------------------------------------------
 def _bid_names(ev: dict[str, Any], pid: str) -> bool:
     return ev["party_id"] == pid or pid in ((ev.get("count") or {}).get("named_ids") or ())
 
@@ -2003,9 +1998,7 @@ def synthesize_exits(
     return unified, undo_records, superseded_eid_map
 
 
-# ---------------------------------------------------------------------------
 # Stage 2: Pure Lookahead-Free Replay of ParticipationState over unified_events
-# ---------------------------------------------------------------------------
 def derive_participation(
     unified_events: list[dict[str, Any]],
     *,
@@ -2085,12 +2078,3 @@ def derive_participation(
         uncertain_nda_singles=dict(state.uncertain_nda_singles),
         uncertain_nda_cohorts={k: dict(v) for k, v in state.uncertain_nda_cohorts.items()},
     )
-
-
-__all__ = [
-    "AuditCollector", "CONTACT_EVENT_TYPES", "CohortState", "ENTRY_EVENT_TYPES",
-    "OWN_ENTRY_CHANGES", "ParticipationResult", "ParticipationState",
-    "collect_contact_only_cohorts", "count_bounds", "derive_participation",
-    "event_when_display", "exact_count_cell", "iso_str", "live_of",
-    "mmddyyyy", "shift_live_state", "synthesize_exits", "types_compatible",
-]

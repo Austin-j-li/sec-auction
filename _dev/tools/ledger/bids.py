@@ -86,68 +86,33 @@ def unpack_cvr_and_package(
     price_kind: str,
 ) -> tuple[str, int, float | None, str, int, float | None, float | None, str]:
     """Separate upfront and contingent value and calculate the package."""
-    if cvr is None:
-        cvr_earnout = ""
-        cvr_unquantified = 0
-        cvr_value: float | None = None
-        cvr_terms = ""
-        cvr_cohort_partial = 0
-    else:
-        cvr_cohort_partial = 1 if cvr.get("cohort_partial") is True else 0
-        cvr_unquantified = 1 if cvr.get("unquantified") is True else 0
-        raw_cvr_val = valid_pos_num(cvr.get("max_value")) if not cvr_unquantified else None
-        raw_terms = str(cvr.get("terms") or "").strip()
-        if cvr_cohort_partial:
-            cvr_earnout = ""
-            cvr_value = None
-            if raw_cvr_val is not None:
-                val_txt = f"{int(raw_cvr_val) if raw_cvr_val.is_integer() else round(raw_cvr_val, 6)}"
-                if raw_terms and val_txt not in raw_terms:
-                    cvr_terms = f"up to {val_txt}; {raw_terms}"
-                elif raw_terms:
-                    cvr_terms = raw_terms
-                else:
-                    cvr_terms = f"up to {val_txt}"
-            else:
-                cvr_terms = raw_terms
-        else:
-            cvr_earnout = "Y"
-            cvr_value = raw_cvr_val
-            cvr_terms = raw_terms
+    terms = cvr or {}
+    partial = int(terms.get("cohort_partial") is True)
+    unknown = int(terms.get("unquantified") is True)
+    value = None if unknown else valid_pos_num(terms.get("max_value"))
+    text = str(terms.get("terms") or "").strip()
+    if partial and value is not None:
+        amount = str(int(value) if value.is_integer() else round(value, 6))
+        if amount not in text:
+            text = f"up to {amount}; {text}" if text else f"up to {amount}"
+        value = None
+    flag = "Y" if cvr is not None and not partial else ""
+    fields = flag, unknown, value, text, partial
 
     if price_low is None and price_high is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: no upfront price",
-        )
+        return *fields, None, None, "missing: no upfront price"
     if price_kind == "invalid":
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: the price range is reversed",
-        )
-    if cvr_cohort_partial:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None,
-            "unresolved: CVR/earnout applies only to a subset of the cohort (cannot match terms to individual bidders)",
-        )
-    if cvr_earnout == "Y" and cvr_value is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: CVR/earnout marked without a value",
-        )
-    if cvr_value is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            price_low, price_high, "upfront only (no CVR/earnout)",
-        )
-    pkg_lo = None if price_low is None else round(price_low + cvr_value, 6)
-    pkg_hi = None if price_high is None else round(price_high + cvr_value, 6)
-    return (
-        cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-        pkg_lo, pkg_hi,
-        "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 5)",
-    )
+        return *fields, None, None, "missing: the price range is reversed"
+    if partial:
+        return (*fields, None, None,
+                "unresolved: CVR/earnout applies only to a subset of the cohort (cannot match terms to individual bidders)")
+    if flag and value is None:
+        return *fields, None, None, "missing: CVR/earnout marked without a value"
+    if value is None:
+        return *fields, price_low, price_high, "upfront only (no CVR/earnout)"
+    lo = None if price_low is None else round(price_low + value, 6)
+    hi = None if price_high is None else round(price_high + value, 6)
+    return *fields, lo, hi, "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 5)"
 
 
 def _condition_assessment(
@@ -671,19 +636,3 @@ def derive_bids(
         })
 
     return bids, other_scope, event_bid_meta
-
-
-__all__ = [
-    "FINAL_ROUND_FINALITIES",
-    "FORMALITY_READINGS",
-    "NON_SPLIT_PROPAGATE_ACTIONS",
-    "T2_FORMAL_PRICE_KINDS",
-    "USABLE_PRICE_KINDS",
-    "derive_bids",
-    "derive_conditions",
-    "reading",
-    "unpack_cvr_and_package",
-    "unpack_stock",
-    "unpack_upfront",
-    "valid_pos_num",
-]

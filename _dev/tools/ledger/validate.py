@@ -32,9 +32,7 @@ CHECKER_VERSION = "ledger.validate.v2.3"
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
 
-# ---------------------------------------------------------------------------
 # Public dataclasses & quote helpers
-# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ValidationIssue:
     severity: str  # "error" | "warning"
@@ -208,9 +206,7 @@ def quote_in_filing(quote: str, filing_texts: tuple[str, ...]) -> bool:
     return bool(norm) and any(norm in t for t in filing_texts)
 
 
-# ---------------------------------------------------------------------------
 # Pure-stdlib Draft 2020-12 JSON Schema evaluator (SSOT = spec.build_json_schema)
-# ---------------------------------------------------------------------------
 def _compiled_re(pattern: str) -> re.Pattern[str]:
     rx = _RE_CACHE.get(pattern)
     if rx is None:
@@ -327,9 +323,7 @@ def _check_schema(
     return ok
 
 
-# ---------------------------------------------------------------------------
 # Relational, Chronology, Quote & High-Signal Lint Validator
-# ---------------------------------------------------------------------------
 class LedgerValidator:
     def __init__(
         self,
@@ -794,9 +788,7 @@ class LedgerValidator:
             self.warn("questions.process_missing", "questions", "Multiple processes, Trigger-5 reopen, or inferred round opening with no kind=='process' question.")
 
 
-# ---------------------------------------------------------------------------
 # Public validation entry points
-# ---------------------------------------------------------------------------
 def validate_ledger(
     data: Any,
     *,

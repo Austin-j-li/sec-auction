@@ -142,9 +142,7 @@ NOTE_WARN_WORDS = 25
 NOTE_ERROR_WORDS = 50
 SUBSTANTIVE_QUESTION_CAP = 5
 
-# ---------------------------------------------------------------------------
 # Regex patterns
-# ---------------------------------------------------------------------------
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]*$"
 ISO_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
 CURRENCY_PATTERN = r"^[A-Z]{3}$"
@@ -159,55 +157,24 @@ QUESTION_ID_PATTERN = r"^q[1-9]\d*$"
 
 SLUG_RE = re.compile(SLUG_PATTERN)
 ISO_DATE_RE = re.compile(ISO_DATE_PATTERN)
-CURRENCY_RE = re.compile(CURRENCY_PATTERN)
-PROCESS_ID_RE = re.compile(PROCESS_ID_PATTERN)
-ROUND_ID_RE = re.compile(ROUND_ID_PATTERN)
-COHORT_ID_RE = re.compile(COHORT_ID_PATTERN)
-PARTY_ID_RE = re.compile(PARTY_ID_PATTERN)
-EVENT_PARTY_ID_RE = re.compile(EVENT_PARTY_ID_PATTERN)
-EVENT_ID_RE = re.compile(EVENT_ID_PATTERN)
-QUESTION_ID_RE = re.compile(QUESTION_ID_PATTERN)
 
 EXACT_WHEN_DAY_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})$")
 
 
-# ---------------------------------------------------------------------------
 # Controlled vocabularies & canonical Excel SSOT mappings
-# ---------------------------------------------------------------------------
-PRICE_UNITS = (
-    "per_share",
-    "per_unit",
-    "aggregate_equity",
-    "aggregate_ev",
-    "exchange_ratio",
-    "other",
-)
+PRICE_UNITS = ("per_share", "per_unit", "aggregate_equity", "aggregate_ev", "exchange_ratio", "other")
 
 ADVISER_ROLES = ("financial", "legal")
 
-RESTART_BASES = (
-    "reported_termination",
-    "lapse_inferred",
-)
+RESTART_BASES = ("reported_termination", "lapse_inferred")
 
 ROUND_OPENING_TRIGGERS = (
-    "competitive_outreach",
-    "single_bidder_launch",
-    "stage_admission",
-    "selective_request",
-    "first_final_request",
-    "definitive_negotiation",
-    "pause_reopen",
-    "ended_exclusivity_reopen",
-    "inferred_opening",
-    "go_shop",
+    "competitive_outreach", "single_bidder_launch", "stage_admission", "selective_request",
+    "first_final_request", "definitive_negotiation", "pause_reopen", "ended_exclusivity_reopen",
+    "inferred_opening", "go_shop",
 )
 
-PROCESS_QUESTION_TRIGGERS = frozenset({
-    "pause_reopen",
-    "ended_exclusivity_reopen",
-    "inferred_opening",
-})
+PROCESS_QUESTION_TRIGGERS = frozenset({"pause_reopen", "ended_exclusivity_reopen", "inferred_opening"})
 
 FINALITY_TO_EXCEL: dict[str, str] = {
     "announced_final": "Announced as final",
@@ -216,11 +183,7 @@ FINALITY_TO_EXCEL: dict[str, str] = {
 }
 FINALITIES = tuple(FINALITY_TO_EXCEL)
 
-PARTY_ROLES = (
-    "bidder",
-    "cohort",
-    "activist",
-)
+PARTY_ROLES = ("bidder", "cohort", "activist")
 BIDDER_ROLES = frozenset({"bidder", "cohort"})
 PARTY_ROLE_PREFIXES: dict[str, str] = {
     "bidder": "b",
@@ -305,48 +268,20 @@ def sale_activity(event: dict[str, Any]) -> bool:
 
 
 INFERRED_EVENT_TYPES = (EXIT_EVENT_TYPES - {"did_not_submit"}) | {"round_opened", "process_restarted"}
-NO_BIDDER_COUNT_EVENT_TYPES = frozenset({
-    "target_sale_decision",
-    "activist",
-    "round_opened",
-    "deadline_set",
-    "deadline_revised",
-    "deadline",
-    "sale_process_announced",
-    "bid_announced",
-    "merger_announced",
-    "go_shop_changed",
-})
-ANNOUNCING_EVENT_TYPES = frozenset({
-    "sale_process_announced",
-    "bid_announced",
-    "merger_announced",
-})
 COUNT_REQUIRED_FOR_COHORT_EVENT_TYPES = (
     WHOLE_BID_EVENT_TYPES
     | EXIT_EVENT_TYPES
     | frozenset({"nda_signed", "stage_admission", "re_entered", "bidding_group_changed"})
 )
 COUNT_OPTIONAL_FOR_COHORT_EVENT_TYPES = frozenset({
-    "contact",
-    "target_interest",
-    "bidder_interest",
-    "other_scope_bid",
-    "exclusivity_changed",
-    "differential_info",
-    "other_material_event",
-    "merger_of_equals",
+    "contact", "target_interest", "bidder_interest", "other_scope_bid", "exclusivity_changed",
+    "differential_info", "other_material_event", "merger_of_equals",
 })
 COUNT_ALLOWED_EVENT_TYPES = (
     COUNT_REQUIRED_FOR_COHORT_EVENT_TYPES | COUNT_OPTIONAL_FOR_COHORT_EVENT_TYPES
 )
 OUTSIDE_COHORTS_EVENT_TYPES = frozenset({
-    "bid",
-    "nda_signed",
-    "stage_admission",
-    "re_entered",
-    "contact",
-    "target_interest",
+    "bid", "nda_signed", "stage_admission", "re_entered", "contact", "target_interest",
     "bidder_interest",
 })
 COHORT_LINK_EVENT_TYPES = (
@@ -354,46 +289,21 @@ COHORT_LINK_EVENT_TYPES = (
     | EXIT_EVENT_TYPES
     | frozenset({"bidding_group_changed"})
 )
-AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({
-    "bid",
-    "stage_admission",
-})
+AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({"bid", "stage_admission"})
 
 # Cohort count kinds
 COUNT_KINDS = (
-    "exact",
-    "range",
-    "at_least",
-    "more_than",
-    "at_most",
-    "fewer_than",
-    "approx",
-    "nearly",
-    "several",
-    "some",
-    "unknown",
-    "cohort_remainder",
+    "exact", "range", "at_least", "more_than", "at_most", "fewer_than", "approx", "nearly", "several",
+    "some", "unknown", "cohort_remainder",
 )
-COUNT_N_KINDS = frozenset({
-    "exact",
-    "at_least",
-    "more_than",
-    "at_most",
-    "fewer_than",
-    "approx",
-    "nearly",
-})
+COUNT_N_KINDS = frozenset({"exact", "at_least", "more_than", "at_most", "fewer_than", "approx", "nearly"})
 COUNT_N_MIN_TWO_KINDS = frozenset({"nearly", "fewer_than"})
 
 # Upfront price kinds (Decisions B.1 & D)
 UPFRONT_KINDS = ("point", "range", "lower_bound", "upper_bound")
 
 UNPRICED_BASES = (
-    "undisclosed",
-    "imprecise_words",
-    "aggregate_value",
-    "exchange_ratio",
-    "unsplittable_package",
+    "undisclosed", "imprecise_words", "aggregate_value", "exchange_ratio", "unsplittable_package",
     "condition_only",
 )
 
@@ -406,41 +316,20 @@ STOCK_KIND_TO_EXCEL: dict[str, str] = {
     "varies": "Varies",
 }
 
-# Condition primitive enums -> canonical Excel strings
-DUE_DILIGENCE_TO_EXCEL: dict[str, str] = {
-    "not_begun": "Not begun",
-    "complete": "Complete",
-    "confirmatory": "Confirmatory",
-    "incomplete": "Incomplete",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-DUE_DILIGENCE_VALUES = tuple(DUE_DILIGENCE_TO_EXCEL)
+DUE_DILIGENCE_VALUES = ("not_begun", "complete", "confirmatory", "incomplete", "not_stated", "varies")
+FINANCING_VALUES = ("not_needed", "committed", "contingent", "not_stated", "varies")
+REGULATORY_VALUES = ("no_concern", "concern", "not_stated", "varies")
+EXCLUSIVITY_VALUES = ("required", "requested", "not_stated", "varies")
 
-FINANCING_TO_EXCEL: dict[str, str] = {
-    "not_needed": "Not needed",
-    "committed": "Committed",
-    "contingent": "Contingent",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-FINANCING_VALUES = tuple(FINANCING_TO_EXCEL)
 
-REGULATORY_TO_EXCEL: dict[str, str] = {
-    "no_concern": "No concern",
-    "concern": "Concern",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-REGULATORY_VALUES = tuple(REGULATORY_TO_EXCEL)
+def _condition_labels(values):
+    return {value: value.replace("_", " ").capitalize() for value in values}
 
-EXCLUSIVITY_TO_EXCEL: dict[str, str] = {
-    "required": "Required",
-    "requested": "Requested",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-EXCLUSIVITY_VALUES = tuple(EXCLUSIVITY_TO_EXCEL)
+
+DUE_DILIGENCE_TO_EXCEL = _condition_labels(DUE_DILIGENCE_VALUES)
+FINANCING_TO_EXCEL = _condition_labels(FINANCING_VALUES)
+REGULATORY_TO_EXCEL = _condition_labels(REGULATORY_VALUES)
+EXCLUSIVITY_TO_EXCEL = _condition_labels(EXCLUSIVITY_VALUES)
 
 CONDITION_ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "due_diligence": DUE_DILIGENCE_VALUES,
@@ -448,13 +337,6 @@ CONDITION_ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "regulatory": REGULATORY_VALUES,
     "exclusivity": EXCLUSIVITY_VALUES,
 }
-CONDITION_BOOL_FIELDS = (
-    "antitrust",
-    "diligence_2wk_plus",
-    "reprice_or_walkaway",
-    "docs_only_remaining",
-    "cohort_conditions_vary",
-)
 
 # Deadlines
 DEADLINE_OUTCOME_TO_EXCEL: dict[str, str] = {
@@ -498,13 +380,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
 
 # Other event payload enums
-GROUP_CHANGE_ACTIONS = (
-    "merge",
-    "split",
-    "member_joined_nonbidder",
-    "member_left",
-    "rename",
-)
+GROUP_CHANGE_ACTIONS = ("merge", "split", "member_joined_nonbidder", "member_left", "rename")
 
 ACTIVIST_STANCE_TO_EXCEL_PREFIX: dict[str, str] = {
     "demands_sale": "Demands sale",
@@ -512,33 +388,16 @@ ACTIVIST_STANCE_TO_EXCEL_PREFIX: dict[str, str] = {
 }
 ACTIVIST_STANCES = tuple(ACTIVIST_STANCE_TO_EXCEL_PREFIX)
 
-EXCLUSIVITY_ACTIONS = (
-    "requested",
-    "granted",
-    "extended",
-    "ended",
-    "refused",
-)
+EXCLUSIVITY_ACTIONS = ("requested", "granted", "extended", "ended", "refused")
 
 INFO_KINDS = (
-    "data_room",
-    "management_presentation",
-    "projections_selective",
-    "projections_revised",
-    "projections_withheld",
-    "late_catchup",
-    "other",
+    "data_room", "management_presentation", "projections_selective", "projections_revised",
+    "projections_withheld", "late_catchup", "other",
 )
 
 MATERIAL_KINDS = (
-    "admission_refused",
-    "price_feedback",
-    "target_requirement",
-    "bidder_response",
-    "preferred_bidder",
-    "process_request",
-    "valuation_remark",
-    "other",
+    "admission_refused", "price_feedback", "target_requirement", "bidder_response", "preferred_bidder",
+    "process_request", "valuation_remark", "other",
 )
 
 QUESTION_KINDS = ("substantive", "process")
@@ -546,234 +405,50 @@ QUESTION_KINDS = ("substantive", "process")
 FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
 
 
-# ---------------------------------------------------------------------------
-# Table field contracts (additionalProperties: false SSOT)
-# ---------------------------------------------------------------------------
-TOP_LEVEL_REQUIRED = frozenset({
-    "schema_version",
-    "deal",
-    "processes",
-    "parties",
-    "events",
-    "questions",
-})
-TOP_LEVEL_OPTIONAL: frozenset[str] = frozenset()
-TOP_LEVEL_FIELDS = TOP_LEVEL_REQUIRED | TOP_LEVEL_OPTIONAL
-
-DEAL_REQUIRED_FIELDS = frozenset({
-    "target_name",
-    "agreed_consideration",
-    "filing_type",
-    "filing_date",
-    "background_pages",
-    "account",
-})
-DEAL_OPTIONAL_FIELDS = frozenset({
-    "slug",
-    "target_short_name",
-    "acquirer_type_note",
-    "agreed_upfront_price",
-    "agreed_stock_pct",
-    "agreed_cvr_max",
-    "advisers",
-    "earlier_approaches",
-    "non_whole_scope_note",
-    "currency",
-    "price_unit",
-    "price_unit_note",
-})
-DEAL_FIELDS = DEAL_REQUIRED_FIELDS | DEAL_OPTIONAL_FIELDS
-
-DEAL_ADVISER_REQUIRED_FIELDS = frozenset({"name", "role"})
-DEAL_ADVISER_OPTIONAL_FIELDS = frozenset({"engaged_date", "note"})
-DEAL_ADVISER_FIELDS = DEAL_ADVISER_REQUIRED_FIELDS | DEAL_ADVISER_OPTIONAL_FIELDS
-
-PROCESS_REQUIRED_FIELDS = frozenset({"id", "process_num"})
-PROCESS_OPTIONAL_FIELDS = frozenset({
-    "restart_basis",
-    "last_acquirer_contact_date",
-    "initiation_note",
-})
-PROCESS_FIELDS = PROCESS_REQUIRED_FIELDS | PROCESS_OPTIONAL_FIELDS
-
-PARTY_REQUIRED_FIELDS = frozenset({"id", "name", "role"})
-PARTY_OPTIONAL_FIELDS = frozenset({
-    "bidder_type",
-    "scope_only_partial",
-    "aliases",
-    "ownership",
-    "non_us",
-    "advisers",
-    "type_bound_note",
-    "note",
-})
-PARTY_FIELDS = PARTY_REQUIRED_FIELDS | PARTY_OPTIONAL_FIELDS
-
-EVENT_CORE_REQUIRED_FIELDS = frozenset({
-    "id",
-    "process_id",
-    "party_id",
-    "event_type",
-    "quote",
-    "page",
-})
-EVENT_CORE_FIELDS = EVENT_CORE_REQUIRED_FIELDS | frozenset({
-    "round_id",
-    "stage",
-    "date",
-    "when",
-    "date_from",
-    "date_to",
-    "inferred",
-    "also_pages",
-    "note",
-})
-
-BID_COMMITMENT_CUE_FIELDS = frozenset({
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-})
-
-# Payload fields allowed per event_type (beyond EVENT_CORE_FIELDS).
-EVENT_PAYLOAD_FIELDS_BY_TYPE: dict[str, frozenset[str]] = {
-    et: frozenset() for et in EVENT_TYPES
+TOP_LEVEL_REQUIRED = ("schema_version", "deal", "processes", "parties", "events", "questions")
+DEAL_REQUIRED_FIELDS = ("target_name", "agreed_consideration", "filing_type", "filing_date", "background_pages", "account")
+DEAL_ADVISER_REQUIRED_FIELDS = ("name", "role")
+PROCESS_REQUIRED_FIELDS = ("id", "process_num")
+PARTY_REQUIRED_FIELDS = ("id", "name", "role")
+QUESTION_REQUIRED_FIELDS = ("id", "kind", "question", "recommended_answer", "rationale", "pages", "impact")
+EVENT_CORE_REQUIRED_FIELDS = frozenset({"id", "process_id", "party_id", "event_type", "quote", "page"})
+EVENT_CORE_FIELDS = EVENT_CORE_REQUIRED_FIELDS | {
+    "round_id", "stage", "date", "when", "date_from", "date_to", "inferred", "also_pages", "note",
 }
-for _et in COUNT_ALLOWED_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"count"})
-for _et in COHORT_LINK_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"from_cohorts"})
-for _et in OUTSIDE_COHORTS_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"outside_cohorts"})
 
-EVENT_PAYLOAD_FIELDS_BY_TYPE["round_opened"] |= frozenset({
-    "round_num",
-    "opening_trigger",
-    "finality",
-    "invited_ids",
-    "excluded_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["nda_signed"] |= frozenset({"reused_nda"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"] |= frozenset({"request_id"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_set"] |= frozenset({
-    "due_date",
-    "due_date_text",
-    "recipient_party_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_revised"] |= frozenset({
-    "request_id",
-    "recipient_party_ids",
-    "due_date",
-    "due_date_text",
-    "prior_due_date",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline"] |= frozenset({
-    "request_id",
-    "deadline_outcome",
-    "last_late_bid_date",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["bid"] |= frozenset({
-    "request_id",
-    "reaffirms_prior",
-    "same_offer_as",
-    "alternative_to",
-    "upfront",
-    "unpriced_basis",
-    "stock",
-    "cvr",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "conditions",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["other_scope_bid"] |= frozenset({
-    "alternative_to",
-    "other_scope",
-    "stock",
-    "cvr",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "conditions",
-})
-for _et in EXIT_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"exit_reason", "inferred_basis"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["withdrew"] |= frozenset({"scope_pivot_partial"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["bidding_group_changed"] |= frozenset({"group_change"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["activist"] |= frozenset({"activist_stance"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["exclusivity_changed"] |= frozenset({
-    "exclusivity_action",
-    "exclusivity_days",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["differential_info"] |= frozenset({
-    "info_kind",
-    "recipient_party_ids",
-    "excluded_party_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["other_material_event"] |= frozenset({"material_kind"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["merger_agreement_signed"] |= frozenset({"partial_signing"})
-
+# Event payloads are sparse. Extra fields depend on the action and the parties covered.
+_BID_FIELDS = {"alternative_to", "stock", "cvr", "has_agreement_markup", "uninvited", "markup_withdrawn",
+               "mixed_cohort_formality", "conditions"}
+_REQUEST_FIELDS = {"due_date", "due_date_text", "recipient_party_ids"}
+_EVENT_FIELDS = {
+    "round_opened": {"round_num", "opening_trigger", "finality", "invited_ids", "excluded_ids"},
+    "nda_signed": {"reused_nda"},
+    "stage_admission": {"request_id"},
+    "deadline_set": _REQUEST_FIELDS,
+    "deadline_revised": _REQUEST_FIELDS | {"request_id", "prior_due_date"},
+    "deadline": {"request_id", "deadline_outcome", "last_late_bid_date"},
+    "bid": _BID_FIELDS | {"request_id", "reaffirms_prior", "same_offer_as", "upfront", "unpriced_basis"},
+    "other_scope_bid": _BID_FIELDS | {"other_scope"},
+    "withdrew": {"scope_pivot_partial"},
+    "bidding_group_changed": {"group_change"},
+    "activist": {"activist_stance"},
+    "exclusivity_changed": {"exclusivity_action", "exclusivity_days"},
+    "differential_info": {"info_kind", "recipient_party_ids", "excluded_party_ids"},
+    "other_material_event": {"material_kind"},
+    "merger_agreement_signed": {"partial_signing"},
+}
+for _kinds, _fields in (
+    (COUNT_ALLOWED_EVENT_TYPES, {"count"}),
+    (COHORT_LINK_EVENT_TYPES, {"from_cohorts"}),
+    (OUTSIDE_COHORTS_EVENT_TYPES, {"outside_cohorts"}),
+    (EXIT_EVENT_TYPES, {"exit_reason", "inferred_basis"}),
+):
+    for _kind in _kinds:
+        _EVENT_FIELDS[_kind] = _EVENT_FIELDS.get(_kind, set()) | _fields
+EVENT_PAYLOAD_FIELDS_BY_TYPE = {kind: frozenset(_EVENT_FIELDS.get(kind, ())) for kind in EVENT_TYPES}
 EVENT_ALL_PAYLOAD_FIELDS = frozenset().union(*EVENT_PAYLOAD_FIELDS_BY_TYPE.values())
-EVENT_ALL_FIELDS = EVENT_CORE_FIELDS | EVENT_ALL_PAYLOAD_FIELDS
-
-# Sparse boolean polarity SSOT (mirrors const:true / const:false in build_json_schema)
-TRUE_ONLY_FLAGS: frozenset[str] = frozenset({
-    "non_us",
-    "scope_only_partial",
-    "inferred",
-    "reused_nda",
-    "reaffirms_prior",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "antitrust",
-    "diligence_2wk_plus",
-    "reprice_or_walkaway",
-    "docs_only_remaining",
-    "cohort_conditions_vary",
-    "unquantified",
-    "cohort_partial",
-    "scope_pivot_partial",
-    "outside_cohorts",
-    "partial_signing",
-})
-FALSE_ONLY_FLAGS: frozenset[str] = frozenset()
-
-COUNT_FIELDS = frozenset({
-    "kind",
-    "n",
-    "lo",
-    "hi",
-    "named_ids",
-    "raw_phrase",
-})
-UPFRONT_FIELDS = frozenset({"kind", "val", "lo", "hi"})
-OTHER_SCOPE_FIELDS = frozenset({"scope", "consideration"})
-STOCK_FIELDS = frozenset({"kind", "pct", "lo", "hi"})
-CVR_FIELDS = frozenset({"max_value", "unquantified", "terms", "cohort_partial"})
-CONDITIONS_FIELDS = frozenset(CONDITION_ENUM_FIELDS) | frozenset(CONDITION_BOOL_FIELDS)
-GROUP_CHANGE_FIELDS = frozenset({"action", "from_party_ids", "to_party_ids"})
-
-QUESTION_REQUIRED_FIELDS = frozenset({
-    "id",
-    "kind",
-    "question",
-    "recommended_answer",
-    "rationale",
-    "pages",
-    "impact",
-})
-QUESTION_OPTIONAL_FIELDS = frozenset({"event_ids", "omitted_source_ref"})
-QUESTION_FIELDS = QUESTION_REQUIRED_FIELDS | QUESTION_OPTIONAL_FIELDS
 
 
-# ---------------------------------------------------------------------------
-# Shared pure helpers for Layers 1, 2, and 3
-# ---------------------------------------------------------------------------
 def parse_iso_date(value: Any) -> dt.date | None:
     """Strictly parse a ``YYYY-MM-DD`` calendar date, else return ``None``."""
     if not isinstance(value, str) or not ISO_DATE_RE.fullmatch(value):
@@ -824,7 +499,7 @@ def resolve_event_dates(
     return clamp_sort_date(prev_sort, d_from, d_to), d_from, d_to
 
 
-def _as_integral_int(v: Any) -> int | None:
+def integral_int(v: Any) -> int | None:
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
@@ -838,9 +513,9 @@ def _count_sig(cnt: dict[str, Any]) -> tuple[Any, ...]:
     n_named = len(set(x for x in (cnt.get("named_ids") or ()) if isinstance(x, str))) if isinstance(cnt.get("named_ids"), list) else 0
     return (
         cnt.get("kind"),
-        _as_integral_int(cnt.get("n")),
-        _as_integral_int(cnt.get("lo")),
-        _as_integral_int(cnt.get("hi")),
+        integral_int(cnt.get("n")),
+        integral_int(cnt.get("lo")),
+        integral_int(cnt.get("hi")),
         n_named,
     )
 
@@ -848,7 +523,7 @@ def _count_sig(cnt: dict[str, Any]) -> tuple[Any, ...]:
 def _exit_net_exact(cnt: dict[str, Any]) -> int | None:
     if cnt.get("kind") != "exact":
         return None
-    n_val = _as_integral_int(cnt.get("n"))
+    n_val = integral_int(cnt.get("n"))
     if n_val is None:
         return None
     raw_named = cnt.get("named_ids")
@@ -905,7 +580,7 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
             continue
         rid = ev.get("round_id")
         pid = ev.get("process_id")
-        rnum_int = _as_integral_int(ev.get("round_num"))
+        rnum_int = integral_int(ev.get("round_num"))
         if not isinstance(rid, str) or not isinstance(pid, str) or rnum_int is None:
             continue
         rounds.append({
@@ -960,7 +635,7 @@ def resolve_bid_terms(
                 cnt = ev.get("count")
                 if isinstance(cnt, dict):
                     cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
-                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    n_val = integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
                     if n_val is not None:
                         cohort_exact_rem[(proc_id, pid)] = n_val
                     else:
@@ -1014,7 +689,7 @@ def resolve_bid_terms(
             if isinstance(cnt, dict):
                 if (proc_id, pid) not in cohort_entry_cnt:
                     cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
-                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    n_val = integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
                     if n_val is not None:
                         raw_n = cnt.get("named_ids")
                         named_strs = {x for x in raw_n if isinstance(x, str)} if isinstance(raw_n, list) else set()
@@ -1081,9 +756,7 @@ def resolve_bid_terms(
     return resolved
 
 
-# ---------------------------------------------------------------------------
 # Draft 2020-12 JSON Schema builder & exporter
-# ---------------------------------------------------------------------------
 def _nonempty_str(description: str, **extra: Any) -> dict[str, Any]:
     out: dict[str, Any] = {"type": "string", "minLength": 1, "pattern": r"\S", "description": description}
     out.update(extra)
@@ -1695,6 +1368,19 @@ def build_json_schema() -> dict[str, Any]:
             },
         },
     }
+
+
+def _sparse_flags(definitions, polarity):
+    return frozenset(
+        field for node in definitions.values() for field, rule in node.get("properties", {}).items()
+        if rule.get("const") is polarity
+    )
+
+
+_definitions = build_json_schema()["$defs"]
+DEAL_FIELDS = frozenset(_definitions["deal"]["properties"])
+TRUE_ONLY_FLAGS = _sparse_flags(_definitions, True)
+FALSE_ONLY_FLAGS = _sparse_flags(_definitions, False)
 
 
 def render_schema_json() -> str:

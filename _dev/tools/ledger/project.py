@@ -33,11 +33,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from . import derive
 from .derive import DerivedDeal
 from .spec import (
-    FORMALITY_READINGS,
-    FORBIDDEN_FILES,
-    FORBIDDEN_OUT,
-    REPO_ROOT,
-    UnsafeOutputPathError,
+    FORMALITY_READINGS, FORBIDDEN_FILES, FORBIDDEN_OUT, REPO_ROOT, UnsafeOutputPathError,
     ensure_safe_output_path,
 )
 
@@ -647,14 +643,3 @@ def project_xlsx(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(payload)
     return out_path
-
-
-__all__ = [
-    "FORBIDDEN_FILES",
-    "FORBIDDEN_OUT",
-    "REPO_ROOT",
-    "UnsafeOutputPathError",
-    "ensure_safe_output_path",
-    "project_xlsx",
-    "project_xlsx_bytes",
-]
