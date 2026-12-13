@@ -102,6 +102,9 @@ def checked(*events):
     doc = ledger(*events)
     report = validate.validate_ledger(doc)
     assert report.ok, report.mechanical_errors
+    inputs, _ = derive._participation_inputs(doc, "example")
+    expanded, _, _ = derive.synthesize_exits(doc["events"], **inputs)
+    assert derive.synthesize_exits(expanded, **inputs)[0] == expanded
     result = derive.derive_deal(doc)
     assert not result.blockers, result.blockers
     return result
@@ -626,12 +629,34 @@ def test_pooled_subset_and_original_groups_stay_disjoint_until_each_leaves():
     assert live(result) == [(9, 9), (5, 5), (4, 4), (1, 1)]
 
 
-def test_members_of_a_returning_group_do_not_borrow_the_first_invitation():
+@pytest.mark.parametrize("remaining", [2, "cohort_remainder"])
+def test_members_of_a_returning_group_do_not_borrow_the_first_invitation(remaining):
     result = checked(
         opening(), nda(), nda("c1", n=4), opening(2, 4, ["b1", "c1"], finality="announced_final"),
-        bid("c2", 5, 2, n=2, parent="c1"), event("withdrew", "c1", 6, 2, n="cohort_remainder"),
-        event("re_entered", "c1", 7, 2, n=2), bid("b2", 8, 2, parent="c1"),
-        bid("b3", 9, 2, parent="c2"), sign(),
+        bid("c2", 5, 2, n=2, parent="c1"), event("withdrew", "c1", 6, 2, n=remaining),
+        event("re_entered", "c1", 7, 2, n=2), request(8, 10, 2),
+        bid("b2", 8, 2, parent="c1"), bid("b3", 9, 2, parent="c2"),
+        bid("b1", 9, 2), reached(10, r=2), sign(t=11),
     )
-    assert live(result) == [(5, 5)] * 3
-    assert [row["basis_final_round"] for row in result.bids] == [1, 0, 1]
+    assert live(result) == [(5, 5)] * 4
+    assert [row["basis_final_round"] for row in result.bids] == [1, 0, 1, 1]
+    assert [row.get("request_id") for row in result.bids] == [None, None, "e8", "e8"]
+    assert [row["inferred_basis"] for row in exits(result, "c1")] == ["", "open_at_signing"]
+
+
+@pytest.mark.parametrize("cut", [
+    opening(2, 4, ["b1"], excluded_ids=["c1"]),
+    event("exclusivity_changed", "b1", 4, exclusivity_action="granted"),
+])
+@pytest.mark.parametrize("day_of_report", [4, 7])
+def test_lockout_preserves_only_the_reported_groups_reason(cut, day_of_report):
+    r = 2 if cut["round_id"] == "r2" else 1
+    result = checked(
+        opening(), nda(), nda("c1", n=5), cut, bid(t=4, r=r),
+        event("withdrew", "c1", day_of_report, n=2, exit_reason="would_not_improve"),
+        bid(t=8, r=r), sign(r=r),
+    )
+    assert live(result) == [(1, 1), (1, 1)]
+    departures = [row for row in result.events if row["party_id"] == "c1" and row["exit_actor"]]
+    assert {(row["source_event_id"], row["exit_actor"], row["count_lo"], row["exit_reason_code"])
+            for row in departures} == {("e4", "target", 2, "would_not_improve"), ("e4", "target", 3, "not_stated")}

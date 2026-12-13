@@ -38,6 +38,7 @@ class RoundAccess:
     outreach: bool = False
     restricted: bool = False
     lapsed: frozenset[str] = frozenset()
+    counted_exits: frozenset[str] = frozenset()
 
     def observe(
         self, event: dict[str, Any],
@@ -57,17 +58,25 @@ class RoundAccess:
             add = frozenset(event.get("recipient_party_ids", ()))
         elif et == "stage_admission" or (et == "nda_signed" and self.outreach):
             add = frozenset([event["party_id"]])
-        elif et == "re_entered" or (et == "bid" and event.get("uninvited")):
+        elif (et == "re_entered" and event["party_id"] not in self.counted_exits) or (
+            et == "bid" and event.get("uninvited")
+        ):
             # Participation alone cannot place a bidder on a general request.
             absent = {event["party_id"], *event.get("count", {}).get("named_ids", ())} - self.invited
             return replace(self, lapsed=self.lapsed | absent)
-        elif et in spec.EXIT_EVENT_TYPES:
+        elif et in spec.EXIT_EVENT_TYPES or et == "re_entered":
+            # A numbered exit can leave some members live. A return confirms
+            # that the old spell ended, without revoking a subgroup's rights.
             count = event.get("count")
             gone = set((count or {}).get("named_ids", ()))
             retained = set()
-            if not count or count["kind"] == "cohort_remainder":
+            closed = count and (et == "re_entered" or count["kind"] == "cohort_remainder")
+            exits = self.counted_exits
+            if not count or closed:
                 gone.add(event["party_id"])
-            if count and count["kind"] == "cohort_remainder":
+            else:
+                exits = exits | {event["party_id"]}
+            if closed:
                 # Only members already separated from the remainder inherit
                 # this invitation. Do not invite a later return by the same ID.
                 retained = {
@@ -75,10 +84,12 @@ class RoundAccess:
                     if proc == event["process_id"] and covered(links, {event["party_id"]})
                     and self.admits(name, links, require_invitation=True)
                 }
-            return replace(self, invited=(self.invited | retained) - gone, lapsed=self.lapsed | gone)
+            return replace(self, invited=(self.invited | retained) - gone, lapsed=self.lapsed | gone,
+                           counted_exits=exits - gone)
         else:
             return self
-        return replace(self, invited=self.invited | add, excluded=self.excluded - add, lapsed=self.lapsed - add)
+        return replace(self, invited=self.invited | add, excluded=self.excluded - add,
+                       lapsed=self.lapsed - add, counted_exits=self.counted_exits - add)
 
     def admits(self, pid: str, origins: Collection[frozenset[str]], *, require_invitation: bool = False) -> bool:
         if pid in self.excluded or pid in self.lapsed:

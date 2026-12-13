@@ -225,7 +225,6 @@ def derive_deal(
 
     deal_slug = slug or raw_deal.get("slug") or (Path(source_path).stem if source_path else "unknown-deal")
     raw_processes = list(data.get("processes") or ())
-    raw_parties = list(data.get("parties") or ())
     raw_events = list(data.get("events") or ())
     raw_questions = list(data.get("questions") or ())
 
@@ -270,16 +269,6 @@ def derive_deal(
         )
 
     unified_events, undo_records, superseded_eid_map = synthesize_exits(raw_events, **stage1_kw)
-
-    # Replay-idempotence invariant: Stage 1(unified_events) must produce the exact same stream
-    replayed_events, _, _ = synthesize_exits(unified_events, **stage1_kw)
-    if [ev["id"] for ev in replayed_events] != [ev["id"] for ev in unified_events]:
-        audit.add(
-            "high",
-            "block.stage1_replay_mismatch",
-            f"Stage 1 replay-idempotence mismatch on deal {deal_slug!r}: "
-            f"len(unified)={len(unified_events)} vs len(replayed)={len(replayed_events)}.",
-        )
 
     # Final unified sequential row numbers 1..M
     eid_to_row: dict[str, int] = {ev["id"]: row_num for row_num, ev in enumerate(unified_events, start=1)}
@@ -497,7 +486,7 @@ def derive_deal(
         data=data,
         raw_deal=raw_deal,
         raw_processes=raw_processes,
-        raw_parties=raw_parties,
+        raw_parties=data["parties"],
         raw_questions=raw_questions,
         unified_events=unified_events,
         derived_events=derived_events,

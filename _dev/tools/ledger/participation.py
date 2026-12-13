@@ -1405,7 +1405,7 @@ def _index_members(
             )
             reported = et in spec.EXIT_EVENT_TYPES and (
                 _supports_trigger(ev, other) or (scope and rid == stage)
-                or (ev["event_type"] == "round_opened" and _reported_exit(other))
+                or (ev["event_type"] in {"round_opened", "exclusivity_changed"} and _reported_exit(other))
             )
             if admitted or reported or (scope and other["id"] in scope.late_bid_ids):
                 if len(parents) > 1 and state.status.get((proc, pid)) is None:
@@ -1813,12 +1813,6 @@ def synthesize_exits(
                 elif not preserve and not _supports_trigger(ev, row):
                     continue
                 lo, hi, pt, kind, _ = _exit_count_bounds(row.get("count"))
-                if (
-                    not preserve and basis in {"rival_exclusivity", "not_invited"} and et in spec.BIDDER_EXIT_EVENT_TYPES
-                    and (kind == "cohort_remainder" or (c.remaining[1] is not None and (lo or 0) >= c.remaining[1]))
-                ):
-                    # The entire later report supplies the reason for the earlier lockout.
-                    continue
                 if kind == "cohort_remainder":
                     return c.remaining
                 amount = (lo or 0, hi, pt)
@@ -1892,6 +1886,23 @@ def synthesize_exits(
             elif basis in {"rival_exclusivity", "open_at_signing"} and matches(proc, pid, {ev["party_id"]}):
                 continue
             after = later(i, pid)
+            if c and (explicit or basis == "rival_exclusivity"):
+                # A later report explains only its share of a locked-out group.
+                # Debit that share at the cut, then close any unexplained remainder.
+                for j in after:
+                    row = events[j]
+                    if not _reported_exit(row) or not draws_from(c, row):
+                        continue
+                    if row["event_type"] == "dropped_by_target" and _supports_trigger(ev, row):
+                        continue
+                    emit(_make_synth(
+                        proc_id=proc, pid=pid, is_cohort=True, exit_et="dropped_by_target",
+                        basis=why, trig_ev=ev, exit_rid=rid, exit_stage=stage,
+                        ai_exit_info=(j, row), count_override=row["count"],
+                    ))
+                if not c.has_remaining():
+                    continue
+                after = [j for j in after if j not in superseded]
             ai_info = covering_exit(pid, c, after)
             if ai_info:
                 row = ai_info[1]
