@@ -2,10 +2,10 @@
 
 import { dayLabel, displayName } from './trace';
 
-export const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+const SLUG_PATTERN = new RegExp(__COCKPIT__.slug);
 export const validSlug = value => SLUG_PATTERN.test(value || '') && value.length <= 60;
 export const validName = value => Boolean((value || '').trim()) && value.trim().length <= 120;
-export const LOOKUP_ACTIVE = new Set(['queued', 'running']);
+export const LOOKUP_ACTIVE = new Set(__COCKPIT__.lookup);
 
 // "412 KB", "1.6 MB".
 export function formatBytes(bytes) {
@@ -41,8 +41,8 @@ export function hiddenLine(item) {
   return `Hidden by ${displayName(item.hidden_by)}${Number.isNaN(when.getTime()) ? '' : ` on ${dayLabel(when)}`}`;
 }
 
-export const REVIEW_STATUSES = [['unreviewed', 'Unreviewed'], ['in_review', 'In review'], ['reviewed', 'Reviewed']];
-const REVIEW_LABELS = Object.fromEntries(REVIEW_STATUSES);
+const REVIEW_LABELS = __COCKPIT__.reviews;
+export const REVIEW_STATUSES = Object.entries(REVIEW_LABELS);
 
 // Only the current revision can carry sign-off.
 export function reviewText(review) {

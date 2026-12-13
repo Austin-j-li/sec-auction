@@ -32,9 +32,7 @@ CHECKER_VERSION = "ledger.validate.v2.3"
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
 
-# ---------------------------------------------------------------------------
 # Public dataclasses & quote helpers
-# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ValidationIssue:
     severity: str  # "error" | "warning"
@@ -208,9 +206,7 @@ def quote_in_filing(quote: str, filing_texts: tuple[str, ...]) -> bool:
     return bool(norm) and any(norm in t for t in filing_texts)
 
 
-# ---------------------------------------------------------------------------
 # Pure-stdlib Draft 2020-12 JSON Schema evaluator (SSOT = spec.build_json_schema)
-# ---------------------------------------------------------------------------
 def _compiled_re(pattern: str) -> re.Pattern[str]:
     rx = _RE_CACHE.get(pattern)
     if rx is None:
@@ -327,9 +323,7 @@ def _check_schema(
     return ok
 
 
-# ---------------------------------------------------------------------------
 # Relational, Chronology, Quote & High-Signal Lint Validator
-# ---------------------------------------------------------------------------
 class LedgerValidator:
     def __init__(
         self,
@@ -608,7 +602,7 @@ class LedgerValidator:
                 fcs = check_party_fks(ev["from_cohorts"], f"{path}.from_cohorts", eid, roles=frozenset({"cohort"}), code="fk.from_cohorts", ban_partial=True)
                 if pid and pid in fcs:
                     self.err("fk.from_cohorts", f"{path}.from_cohorts", f"Party {pid!r} cannot reference itself in from_cohorts.", event_id=eid)
-                if is_cohort and et not in (spec.AGGREGATE_COHORT_LINK_EVENT_TYPES | spec.EXIT_EVENT_TYPES | {"bidding_group_changed"}):
+                if is_cohort and et not in spec.COHORT_SOURCE_EVENT_TYPES:
                     self.err("count.aggregate_cohort_link_role", f"{path}.from_cohorts", f"Cohort-role from_cohorts forbidden on {et!r}.", event_id=eid)
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
@@ -794,9 +788,7 @@ class LedgerValidator:
             self.warn("questions.process_missing", "questions", "Multiple processes, Trigger-5 reopen, or inferred round opening with no kind=='process' question.")
 
 
-# ---------------------------------------------------------------------------
 # Public validation entry points
-# ---------------------------------------------------------------------------
 def validate_ledger(
     data: Any,
     *,

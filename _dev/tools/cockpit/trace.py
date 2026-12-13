@@ -12,6 +12,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from cockpit import query_rows
 from cockpit import data
 from ledger import derive, spec, validate
 from cockpit.workspace import (
@@ -22,7 +23,6 @@ from cockpit.workspace import (
     Workspace,
     WorkspaceError,
     _now,
-    add_column,
     all_entity_ids,
     has_column,
     record_label,
@@ -53,16 +53,6 @@ KINDS = (
 MAX_BODY = 20000
 # Single shared deal review sign-off per deal (PRIMARY KEY (slug)).
 DEAL_STATUSES = {"unreviewed": "Unreviewed", "in_review": "In review", "reviewed": "Reviewed"}
-
-
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create the trace tables if absent. Called on every write connection."""
-    for statement in SCHEMA:
-        conn.execute(statement)
-    add_column(conn, "deal_review", "review_sha256", "TEXT")
-    add_column(conn, "activity", "version_id", "TEXT")
-    add_column(conn, "threads", "base_id", "TEXT")
-    conn.commit()
 
 
 def record_revision(conn: sqlite3.Connection, slug: str, actor: str, revision: int, reason: str, kind: str, at: str) -> None:
@@ -136,17 +126,6 @@ def _body(value: Any) -> str:
     return value.strip()
 
 
-def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
-    if conn is None:
-        return []
-    try:
-        return conn.execute(query, params).fetchall()
-    except sqlite3.OperationalError as exc:
-        if str(exc).startswith("no such table:"):
-            return []
-        raise
-
-
 def _review_hash(slug, doc, base, entry, derived) -> str:
     """The exact evidence and calculations shown to the reviewer."""
     digest = entry["sha256"].strip().lower()
@@ -158,9 +137,12 @@ def _review_hash(slug, doc, base, entry, derived) -> str:
     return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None, *, outdated: bool = False) -> dict[str, Any]:
+def _review_status(current: int, last_rebase: int, row, evidence: str | None) -> dict[str, Any]:
     recorded = row and row["status"]
     changed = bool(recorded and current != row["revision"])
+    outdated = recorded == "reviewed" and not changed and (
+        not evidence or "review_sha256" not in row.keys() or row["review_sha256"] != evidence
+    )
     status = recorded
     if not recorded or changed:
         status = "in_review" if current > last_rebase else "unreviewed"
@@ -178,59 +160,44 @@ def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None, *, o
     }
 
 
-def _deal_reviews(conn: sqlite3.Connection | None, workspace: Workspace, slug: str | None = None) -> dict[str, dict[str, Any]]:
-    digest = "d.review_sha256" if has_column(conn, "deal_review", "review_sha256") else "NULL"
-    slugs = "SELECT slug FROM revisions UNION SELECT slug FROM deal_review" if slug is None else "SELECT ? AS slug"
-    rows = _rows(
-        conn,
-        f"""
-        SELECT s.slug, d.status, d.revision, d.actor, d.at, {digest} AS review_sha256,
-               (SELECT MAX(r.revision) FROM revisions r WHERE r.slug=s.slug) AS current_revision,
-               (SELECT MAX(a.revision) FROM activity a WHERE a.slug=s.slug AND a.kind='rebase') AS last_rebase
-        FROM ({slugs}) s LEFT JOIN deal_review d ON d.slug=s.slug
-        """,
-        () if slug is None else (slug,),
-    )
-    results = {}
-    for row in rows:
-        name, revision = row["slug"], row["current_revision"] or 0
-        outdated = False
-        if row["status"] == "reviewed" and row["revision"] == revision:
-            try:
-                state, _, base = workspace._state(name, workspace.item(name), conn)
-                _, path, entry = workspace.cockpit.resolve(name)
-                digest = workspace.cockpit._file_sha256(path)
-                outdated = not (
-                    digest == entry["sha256"].strip().lower() == (base.get("filing_sha256") or digest)
-                    and workspace.current_contract(base) and workspace.compatible(state["doc"], base)
-                    and row["review_sha256"] == _review_hash(
-                        name, state["doc"], base, entry, vars(derive.derive_deal(state["doc"], slug=name))
-                    )
-                )
-            except (OSError, LookupError, ValueError, TypeError, AttributeError):
-                outdated = True
-        results[name] = _review_status(revision, row["last_rebase"] or 0, row, outdated=outdated)
-    return results
+def _deal_review(conn, slug: str, workspace: Workspace, working=None):
+    """Read the recorded decision against the working copy, including when viewing another version."""
+    results = query_rows(conn, "SELECT * FROM deal_review WHERE slug=?", (slug,))
+    review = results[0] if results else None
+    rebases = query_rows(conn, "SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'", (slug,))
+    rebase = (rebases[0][0] or 0) if rebases else 0
+    if working is not None:
+        return _review_status(working["revision"], rebase, review, working.get("review_sha256"))
 
-
-def _deal_review(conn: sqlite3.Connection | None, slug: str, workspace: Workspace) -> dict[str, Any]:
-    return _deal_reviews(conn, workspace, slug).get(slug, _review_status(0, 0, None))
+    latest = workspace._latest(conn, slug)
+    revision = latest["revision"] if latest else 0
+    evidence = None
+    if review and review["status"] == "reviewed" and review["revision"] == revision:
+        try:
+            state, _, base = workspace._state(slug, workspace.item(slug), conn)
+            _, path, entry = workspace.cockpit.resolve(slug)
+            digest = workspace.cockpit._file_sha256(path)
+            if (digest == entry["sha256"].strip().lower() == (base.get("filing_sha256") or digest)
+                    and workspace.current_contract(base) and workspace.compatible(state["doc"], base)):
+                derived = derive.derive_deal(state["doc"], slug=slug)
+                evidence = _review_hash(slug, state["doc"], base, entry, vars(derived))
+        except (OSError, LookupError, ValueError, TypeError, AttributeError):
+            pass
+    return _review_status(revision, rebase, review, evidence)
 
 
 class Trace:
     def __init__(self, workspace: Workspace):
         self.workspace = workspace
 
-    # ---- reads ---------------------------------------------------------------
-
     def _seen(self, conn: sqlite3.Connection | None, user: str, slug: str) -> dict[str, Any] | None:
         if user == "unknown":
             return None
-        found = _rows(conn, "SELECT activity_id, at FROM seen WHERE user=? AND slug=?", (user, slug))
+        found = query_rows(conn, "SELECT activity_id, at FROM seen WHERE user=? AND slug=?", (user, slug))
         if not found:
             return None
         activity_id = found[0]["activity_id"]
-        revision = _rows(
+        revision = query_rows(
             conn,
             "SELECT MAX(revision) AS r FROM activity WHERE slug=? AND id<=? AND revision IS NOT NULL",
             (slug, activity_id),
@@ -239,14 +206,13 @@ class Trace:
 
     def deal_extras(self, slug: str, user: str, version: str = "working") -> dict[str, Any]:
         """Additions to GET /api/deal: field authors, thread counts and the reader's seen marker."""
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             # Credit and row threads belong to the working copy's current base; credit restarts after a rebase.
             latest = self.workspace._latest(conn, slug)
             base_id = latest["base_id"] if latest else self.workspace.item(slug).get("default_base")
             authors: dict[str, dict[str, Any]] = {}
             if version == "working":
-                for row in _rows(
+                for row in query_rows(
                     conn,
                     "SELECT revision, at, actor, changes FROM revisions WHERE slug=? AND base_id=? AND revision > "
                     "COALESCE((SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'), 0) ORDER BY revision",
@@ -270,7 +236,7 @@ class Trace:
                 else "SELECT target_kind, target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='deal'"
             )
             thread_params = (slug, base_id) if has_column(conn, "threads", "base_id") else (slug,)
-            for row in _rows(conn, thread_query, thread_params):
+            for row in query_rows(conn, thread_query, thread_params):
                 key = row["target_uid"] if row["target_kind"] != "deal" else "deal"
                 entry = counts.setdefault(key, {"open": 0, "resolved": 0})
                 entry["resolved" if row["resolved_at"] else "open"] += 1
@@ -279,17 +245,13 @@ class Trace:
                 "thread_counts": counts,
                 "seen": self._seen(conn, user, slug),
             }
-        finally:
-            if conn:
-                conn.close()
 
     def _unseen(self, user: str, slug: str | None = None) -> dict[str, dict[str, Any]]:
         if user == "unknown":
             return {}
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             slugs = "SELECT slug FROM activity WHERE slug<>'' UNION SELECT slug FROM seen WHERE user=?" if slug is None else "SELECT ? AS slug"
-            rows = _rows(
+            rows = query_rows(
                 conn,
                 f"""
                 WITH deals AS ({slugs})
@@ -319,9 +281,6 @@ class Trace:
                 counts = entry["by"].setdefault(row["actor"], {"edits": 0, "comments": 0, "runs": 0})
                 counts[category] += row["n"]
             return result
-        finally:
-            if conn:
-                conn.close()
 
     def unseen_all(self, user: str) -> dict[str, dict[str, Any]]:
         return self._unseen(user)
@@ -331,44 +290,28 @@ class Trace:
             return None
         return self._unseen(user, slug).get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
 
-    def deal_reviews_all(self) -> dict[str, dict[str, Any]]:
-        conn = self.workspace.readonly_connection()
-        try:
-            return _deal_reviews(conn, self.workspace)
-        finally:
-            if conn:
-                conn.close()
-
     def deal_review(self, slug: str) -> dict[str, Any]:
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             return _deal_review(conn, slug, self.workspace)
-        finally:
-            if conn:
-                conn.close()
 
     def comments(self, slug: str) -> dict[str, Any]:
         item = self.workspace.item(slug)
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             return self._threads(conn, slug, item)
-        finally:
-            if conn:
-                conn.close()
 
     def _threads(self, conn: sqlite3.Connection | None, slug: str, item: dict[str, Any]) -> dict[str, Any]:
-        threads = _rows(conn, "SELECT * FROM threads WHERE slug=? ORDER BY created_at, rowid", (slug,))
+        threads = query_rows(conn, "SELECT * FROM threads WHERE slug=? ORDER BY created_at, rowid", (slug,))
         if not threads:
             return {"threads": []}
         state, _, base = self.workspace._state(slug, item, conn)
         live = all_entity_ids(state["doc"])
         last_on_base = {
             row["base_id"]: row["revision"]
-            for row in _rows(conn, "SELECT base_id, MAX(revision) AS revision FROM revisions WHERE slug=? GROUP BY base_id", (slug,))
+            for row in query_rows(conn, "SELECT base_id, MAX(revision) AS revision FROM revisions WHERE slug=? GROUP BY base_id", (slug,))
         }
-        edits = {row["comment_id"]: row["n"] for row in _rows(conn, "SELECT comment_id, COUNT(*) AS n FROM comment_edits GROUP BY comment_id")}
+        edits = {row["comment_id"]: row["n"] for row in query_rows(conn, "SELECT comment_id, COUNT(*) AS n FROM comment_edits GROUP BY comment_id")}
         comments: dict[str, list[dict[str, Any]]] = {}
-        for c in _rows(
+        for c in query_rows(
             conn,
             "SELECT c.* FROM comments c JOIN threads t ON c.thread_id=t.id WHERE t.slug=? ORDER BY c.at, c.rowid",
             (slug,),
@@ -436,8 +379,7 @@ class Trace:
         catalog = self.workspace.catalog()["deals"]
         if slug is not None:
             self.workspace.item(slug)
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             clauses, params = [], []
             for column, value in (("a.slug", slug), ("a.actor", actor), ("a.kind", kind)):
                 if value:
@@ -451,7 +393,7 @@ class Trace:
                 clauses.append("a.id<?")
                 params.append(before)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = _rows(
+            rows = query_rows(
                 conn,
                 f"SELECT a.*, t.target_kind, t.target_sheet, t.target_uid, t.target_label "
                 f"FROM activity a LEFT JOIN threads t ON a.thread_id=t.id {where} ORDER BY a.id DESC LIMIT ?",
@@ -485,17 +427,6 @@ class Trace:
             if not account:
                 result["seen"] = self._seen(conn, user, slug)
             return result
-        finally:
-            if conn:
-                conn.close()
-
-    # ---- writes --------------------------------------------------------------
-
-    def _write(self) -> sqlite3.Connection:
-        conn = self.workspace._connect(write=True)
-        assert conn is not None
-        conn.execute("BEGIN IMMEDIATE")
-        return conn
 
     def comment(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
         item = self.workspace.item(slug)
@@ -504,8 +435,7 @@ class Trace:
         if not isinstance(request, dict):
             raise WorkspaceError("comment action required")
         action = request.get("action")
-        conn = self._write()
-        try:
+        with self.workspace.write() as conn:
             now = _now()
             if action == "create":
                 target = request.get("target")
@@ -585,13 +515,7 @@ class Trace:
             else:
                 raise WorkspaceError("unknown comment action")
             payload = self._threads(conn, slug, item)
-            conn.commit()
             return payload
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def set_deal_review(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
         """Set the working copy's review status at the revision the person was looking at."""
@@ -604,15 +528,17 @@ class Trace:
             raise WorkspaceError("invalid review status")
         if type(revision) is not int or revision < 0:
             raise WorkspaceError("revision required")
-        conn = self._write()
-        try:
-            before = _deal_review(conn, slug, self.workspace)
+        with self.workspace.write() as conn:
+            if status == "reviewed":
+                state, row, base = self.workspace._state(slug, item, conn)
+                payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
+                before = payload["deal_review"]
+            else:
+                before = _deal_review(conn, slug, self.workspace)
             if revision != before["current_revision"]:
                 raise Conflict("the working copy has changed; reload before setting its review status")
             review_sha = None
             if status == "reviewed":
-                state, row, base = self.workspace._state(slug, item, conn)
-                payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
                 if payload["blocked"]:
                     raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
                 review_sha = payload["workspace"].get("review_sha256")
@@ -628,22 +554,15 @@ class Trace:
                 (slug, status, revision, actor, now, review_sha),
             )
             _activity(conn, slug, actor, "deal_review", summary=f"Marked {DEAL_STATUSES[status].lower()} at revision {revision}", at=now)
-            result = _deal_review(conn, slug, self.workspace)
-            conn.commit()
-            return {"deal_review": result}
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+            saved = {"revision": revision, "review_sha256": review_sha}
+            return {"deal_review": _deal_review(conn, slug, self.workspace, saved)}
 
     def mark_seen(self, slug: str, request: dict[str, Any], user: str) -> dict[str, Any]:
         self.workspace.item(slug)
         activity_id = request.get("activity_id") if isinstance(request, dict) else None
         if type(activity_id) is not int or not 0 <= activity_id < 2**63:
             raise WorkspaceError("activity_id required")
-        conn = self._write()
-        try:
+        with self.workspace.write() as conn:
             if activity_id and not conn.execute("SELECT 1 FROM activity WHERE id=? AND slug=?", (activity_id, slug)).fetchone():
                 raise Missing("unknown activity id")
             conn.execute(
@@ -651,10 +570,4 @@ class Trace:
                 (user, slug, activity_id, _now()),
             )
             seen = self._seen(conn, user, slug)
-            conn.commit()
             return {"seen": seen}
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()

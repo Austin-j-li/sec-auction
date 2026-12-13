@@ -32,157 +32,38 @@ class EngineSpec(TypedDict):
 
 EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh", "max")
 AGY_EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh")
+TERMINAL_STATES = ("completed", "failed", "timed_out", "cancelled")
 TIMEOUT_MINUTES_DEFAULT = 90
 TIMEOUT_MINUTES_BOUNDS: tuple[int, int] = (10, 360)
-CARBON_NOTE = "Requires a Google AI Ultra or Enterprise plan."
-
-# Ordered by provider group. First non-legacy model per provider is that provider's CLI default.
-# "provider" is the sandbox transport ("opus" Claude Code, "sol" Codex, "agy" Antigravity CLI).
-# "account" is whose subscription pays ("claude", "chatgpt", "antigravity").
-# Codex's "ultra" level delegates to subagents automatically, so it is never offered.
-# All Codex engines default to standard speed (service_tier=None) with optional Fast ("priority").
+ACCOUNTS: dict[Provider, Account] = {"sol": "chatgpt", "opus": "claude", "agy": "antigravity"}
+PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
 ASTRA_ENGINE = "astra63"
-ENGINES: dict[str, EngineSpec] = {
-    "opus55": {
-        "label": "Opus 5.5",
-        "name": "Claude Opus 5.5",
-        "provider": "opus",
-        "model": "claude-opus-5-5",
-        "account": "claude",
-        "group": "claude",
-        "legacy": False,
-        "fast_mode": None,
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "fable52": {
-        "label": "Fable 5.2",
-        "name": "Claude Fable 5.2",
-        "provider": "opus",
-        "model": "claude-fable-5-2",
-        "account": "claude",
-        "group": "claude",
-        "legacy": False,
-        "fast_mode": None,
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    ASTRA_ENGINE: {
-        "label": "GPT-6.3-Astra",
-        "name": "GPT-6.3-Astra",
-        "provider": "sol",
-        "model": "gpt-6.3-astra",
-        "account": "chatgpt",
-        "group": "chatgpt",
-        "legacy": False,
-        "fast_mode": "optional",
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "sol62": {
-        "label": "GPT-6.2-Sol",
-        "name": "GPT-6.2-Sol",
-        "provider": "sol",
-        "model": "gpt-6.2-sol",
-        "account": "chatgpt",
-        "group": "chatgpt",
-        "legacy": True,
-        "fast_mode": "optional",
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "astra62": {
-        "label": "GPT-6.2-Astra",
-        "name": "GPT-6.2-Astra",
-        "provider": "sol",
-        "model": "gpt-6.2-astra",
-        "account": "chatgpt",
-        "group": "chatgpt",
-        "legacy": True,
-        "fast_mode": "optional",
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "neon4": {
-        "label": "Gemini 4 Neon",
-        "name": "Gemini 4 Neon",
-        "provider": "agy",
-        "model": "gemini-4-neon",
-        "account": "antigravity",
-        "group": "antigravity",
-        "legacy": False,
-        "fast_mode": None,
-        "efforts": AGY_EFFORTS,
-        "default_effort": "xhigh",
-        "experimental": False,
-        "note": None,
-    },
-    "carbon4": {
-        "label": "Gemini 4 Carbon",
-        "name": "Gemini 4 Carbon",
-        "provider": "agy",
-        "model": "gemini-4-carbon",
-        "account": "antigravity",
-        "group": "antigravity",
-        "legacy": False,
-        "fast_mode": None,
-        "efforts": ("low", "medium", "high"),
-        "default_effort": "high",
-        "experimental": False,
-        "note": CARBON_NOTE,
-    },
-    "hydrogen4": {
-        "label": "Gemini 4 Hydrogen",
-        "name": "Gemini 4 Hydrogen",
-        "provider": "agy",
-        "model": "gemini-4-hydrogen",
-        "account": "antigravity",
-        "group": "antigravity",
-        "legacy": False,
-        "fast_mode": None,
-        "efforts": AGY_EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "sol61": {
-        "label": "GPT-6.1-Sol",
-        "name": "GPT-6.1-Sol",
-        "provider": "sol",
-        "model": "gpt-6.1-sol",
-        "account": "chatgpt",
-        "group": "chatgpt",
-        "legacy": True,
-        "fast_mode": "optional",
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
-    "astra6": {
-        "label": "GPT-6-Astra",
-        "name": "GPT-6-Astra",
-        "provider": "sol",
-        "model": "gpt-6-astra",
-        "account": "chatgpt",
-        "group": "chatgpt",
-        "legacy": True,
-        "fast_mode": "optional",
-        "efforts": EFFORTS,
-        "default_effort": "high",
-        "experimental": False,
-        "note": None,
-    },
+
+
+def _engine(provider: Provider, model: str, label: str, *, legacy: bool = False, default: Effort = "high",
+            efforts: tuple[Effort, ...] | None = None, note: str | None = None) -> EngineSpec:
+    account = ACCOUNTS[provider]
+    return EngineSpec(
+        label=label, name=f"Claude {label}" if provider == "opus" else label,
+        provider=provider, model=model, account=account, group=account,
+        efforts=efforts or PROVIDER_EFFORTS[provider], default_effort=default,
+        fast_mode="optional" if provider == "sol" else None, legacy=legacy, experimental=False, note=note,
+    )
+
+
+# The first current model per provider is its CLI default, unless DEFAULT_ENGINE overrides it.
+ENGINES = {
+    "opus55": _engine("opus", "claude-opus-5-5", "Opus 5.5"),
+    "fable52": _engine("opus", "claude-fable-5-2", "Fable 5.2"),
+    ASTRA_ENGINE: _engine("sol", "gpt-6.3-astra", "GPT-6.3-Astra"),
+    "sol62": _engine("sol", "gpt-6.2-sol", "GPT-6.2-Sol", legacy=True),
+    "astra62": _engine("sol", "gpt-6.2-astra", "GPT-6.2-Astra", legacy=True),
+    "neon4": _engine("agy", "gemini-4-neon", "Gemini 4 Neon", default="xhigh"),
+    "carbon4": _engine("agy", "gemini-4-carbon", "Gemini 4 Carbon", efforts=("low", "medium", "high"),
+                       note="Requires a Google AI Ultra or Enterprise plan."),
+    "hydrogen4": _engine("agy", "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    "sol61": _engine("sol", "gpt-6.1-sol", "GPT-6.1-Sol", legacy=True),
+    "astra6": _engine("sol", "gpt-6-astra", "GPT-6-Astra", legacy=True),
 }
 
 DEFAULT_ENGINE = ASTRA_ENGINE
@@ -190,9 +71,8 @@ DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, sp
 BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
 MODELS: dict[Provider, tuple[str, ...]] = {
     provider: tuple(spec["model"] for spec in ENGINES.values() if spec["provider"] == provider)
-    for provider in ("sol", "opus", "agy")
+    for provider in ACCOUNTS
 }
-PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
 
 
 def served_model_matches(provider: str, model: str, effort: str, summary: object) -> bool:

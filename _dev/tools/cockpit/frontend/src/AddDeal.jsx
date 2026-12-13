@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, Field, Input } from '@fluentui/react-components';
 import { ArrowLeftIcon, MagnifyingGlassIcon, XIcon } from '@phosphor-icons/react';
 import { dealsAction, json } from './api';

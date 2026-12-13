@@ -38,7 +38,7 @@ from ledger import store as ledger_store  # noqa: E402
 from ledger import validate as ledger_validate  # noqa: E402
 import models  # noqa: E402
 from sandbox import run_model  # noqa: E402
-from sandbox.run_model import TERMINAL_STATES, audit_events  # noqa: E402
+from sandbox.run_model import TERMINAL_STATES, audit_events, now_iso, write_json  # noqa: E402
 
 PROJECT = TOOLS_DIR.parents[1]
 RUNNER = Path(run_model.__file__).resolve()
@@ -62,8 +62,6 @@ RECEIPT_FILES = (
     "launcher.log",
     "network.jsonl",
 )
-# Single source of truth imported directly from sandbox.run_model.
-FINISHED = TERMINAL_STATES
 # Failures of the provider, quota, or worker rather than of the extraction; they can be retried,
 # and a run of them stops the batch.
 RETRYABLE = ("provider_exit", "provider_error", "worker_error", "usage_limit")
@@ -98,17 +96,8 @@ def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-def now_iso() -> str:
-    return now_utc().isoformat()
-
-
 def read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_json(path: Path, value: object) -> None:
-    """Atomically write UTF-8 JSON with LF line endings."""
-    run_model.write_json(path, value)
 
 
 def _check_not_in_ref(path: Path, label: str) -> Path:
@@ -135,9 +124,7 @@ def _split_csv_tokens(raw: str | list[str] | tuple[str, ...] | None) -> list[str
     return [part.strip() for item in items for part in str(item).split(",") if part.strip()]
 
 
-# ---------------------------------------------------------------------------
 # Usage-limit reset parsing & cooldown calculation
-# ---------------------------------------------------------------------------
 def parse_iso_utc(value: object) -> dt.datetime | None:
     """Parse an ISO-8601 timestamp string (including trailing 'Z') or datetime into UTC."""
     if isinstance(value, dt.datetime):
@@ -202,9 +189,7 @@ def compute_usage_limit_wait(
     return max(0.0, (until_dt - now_dt).total_seconds())
 
 
-# ---------------------------------------------------------------------------
 # Filings & manifest resolution
-# ---------------------------------------------------------------------------
 def _register_deal(catalog: dict[str, dict[str, Any]], deal: str, entry: dict[str, Any], source: str) -> None:
     if deal in catalog:
         raise SystemExit(
@@ -254,43 +239,25 @@ def _ingest_manifest_file(manifest_path: Path, base_dir: Path, catalog: dict[str
 
 
 def _discover_filings_dir(root: Path, catalog: dict[str, dict[str, Any]]) -> None:
+    suffixes = (".htm", ".html", ".txt")
     for entry in sorted(root.iterdir()):
         if entry.is_dir():
-            candidates = [
-                p for p in sorted(entry.iterdir())
-                if p.is_file() and p.suffix.lower() in (".htm", ".html", ".txt")
-            ]
-            if len(candidates) > 1:
-                raise SystemExit(f"ambiguous filings in {entry}: {[c.name for c in candidates]}")
-            if len(candidates) == 1:
-                f = _check_not_in_ref(candidates[0], "filing")
-                _register_deal(
-                    catalog,
-                    entry.name,
-                    {
-                        "filing": f.name,
-                        "filing_dir": str(f.parent),
-                        "resolved_path": f,
-                        "manifest_sha256": None,
-                        "manifest_bytes": None,
-                    },
-                    str(entry),
-                )
-        elif entry.is_file() and entry.suffix.lower() in (".htm", ".html", ".txt"):
-            f = _check_not_in_ref(entry, "filing")
-            slug = f.stem.split("_", 1)[0] if "_" in f.stem else f.stem
-            _register_deal(
-                catalog,
-                slug,
-                {
-                    "filing": f.name,
-                    "filing_dir": str(f.parent),
-                    "resolved_path": f,
-                    "manifest_sha256": None,
-                    "manifest_bytes": None,
-                },
-                str(f),
-            )
+            files = [p for p in sorted(entry.iterdir()) if p.is_file() and p.suffix.lower() in suffixes]
+            if len(files) > 1:
+                raise SystemExit(f"ambiguous filings in {entry}: {[p.name for p in files]}")
+            if not files:
+                continue
+            filing = _check_not_in_ref(files[0], "filing")
+            slug, source = entry.name, entry
+        elif entry.is_file() and entry.suffix.lower() in suffixes:
+            filing = _check_not_in_ref(entry, "filing")
+            slug, source = filing.stem.partition("_")[0], filing
+        else:
+            continue
+        _register_deal(catalog, slug, {
+            "filing": filing.name, "filing_dir": str(filing.parent), "resolved_path": filing,
+            "manifest_sha256": None, "manifest_bytes": None,
+        }, str(source))
 
 
 def resolve_filings_catalog(
@@ -351,68 +318,23 @@ def resolve_filings_catalog(
     return catalog, recorded_roots, recorded_manifests
 
 
-def filings(extra_dirs=(), *, filings_roots=(), manifests=()) -> dict[str, dict[str, Any]]:
-    """Return deal -> filing metadata dict across configured filing sources."""
-    catalog, _, _ = resolve_filings_catalog(
-        filings_roots=filings_roots,
-        manifests=manifests,
-        extra_dirs=extra_dirs,
-    )
-    default_raw = str((PROJECT / "raw_filing").resolve())
-    out: dict[str, dict[str, Any]] = {}
-    for deal, info in catalog.items():
-        entry: dict[str, Any] = {"filing": info["filing"]}
-        if info["filing_dir"] != default_raw:
-            entry["filing_dir"] = info["filing_dir"]
-        out[deal] = entry
-    return out
-
-
 def filing_path(cell: dict[str, Any]) -> Path:
     return Path(cell["filing_dir"]) / cell["filing"] if cell.get("filing_dir") else PROJECT / "raw_filing" / cell["filing"]
 
 
-def cell_needs_filing_dir(cell: dict[str, Any]) -> bool:
-    if not cell.get("filing_dir"):
-        return False
-    return Path(cell["filing_dir"]).resolve() != (PROJECT / "raw_filing").resolve()
+def _instructions(sweep):
+    pinned = {}
+    for arm, rec in sorted(sweep["instructions"].items()):
+        path = Path(rec["path"]).resolve()
+        if not path.is_file():
+            raise SystemExit(f"planned instruction for {arm} is missing: {path}")
+        sha = run_model.instruction_sha256(path)
+        if sha != rec["sha256"]:
+            raise SystemExit(f"planned instruction for {arm} changed: {path}")
+        pinned[arm] = {"path": str(path), "sha256": sha}
+    return pinned
 
 
-def cell_instruction_path(cell: dict[str, Any], sweep: dict[str, Any] | None = None) -> Path:
-    if cell.get("instruction_path"):
-        return Path(cell["instruction_path"]).resolve()
-    if sweep and sweep.get("instruction"):
-        return Path(sweep["instruction"]["path"]).resolve()
-    return INSTRUCTION.resolve()
-
-
-def instruction_path(sweep: dict[str, Any]) -> Path:
-    """Validate single or multi-arm instruction paths recorded on a sweep plan."""
-    instructions_map = sweep.get("instructions")
-    if isinstance(instructions_map, dict) and instructions_map:
-        first_path: Path | None = None
-        for arm_id, rec in instructions_map.items():
-            path = Path(rec["path"]).resolve()
-            if not path.is_file():
-                raise SystemExit(f"planned instruction for {arm_id} is missing: {path}")
-            if run_model.instruction_sha256(path) != rec["sha256"]:
-                raise SystemExit(f"planned instruction for {arm_id} changed: {path}")
-            if first_path is None:
-                first_path = path
-        assert first_path is not None
-        return first_path
-    instruction = sweep.get("instruction")
-    path = Path(instruction["path"]).resolve() if instruction else INSTRUCTION.resolve()
-    if not path.is_file():
-        raise SystemExit(f"planned instruction is missing: {path}")
-    if instruction and run_model.sha256(path) != instruction["sha256"]:
-        raise SystemExit(f"planned instruction changed: {path}")
-    return path
-
-
-# ---------------------------------------------------------------------------
-# Arm configuration & batch planning (JSON-only)
-# ---------------------------------------------------------------------------
 def _resolve_config_instruction(raw_path: str, config_path: Path) -> Path:
     candidate = Path(raw_path)
     if candidate.is_absolute():
@@ -433,251 +355,129 @@ def _validate_arm_id(arm_id: object) -> str:
     return arm_id
 
 
-def _parse_arm_spec(spec: str) -> tuple[str, str, str] | None:
-    """Parse ``engine_id``, ``engine_id:effort``, or ``provider:model:effort``."""
-    if spec in models.ENGINES:
-        eng = models.ENGINES[spec]
-        return eng["provider"], eng["model"], eng["default_effort"]
-    if spec.count(":") == 1:
-        eng_id, effort = spec.split(":", 1)
-        if eng_id in models.ENGINES:
-            eng = models.ENGINES[eng_id]
-            if effort in models.allowed_efforts(eng["provider"], eng["model"]):
-                return eng["provider"], eng["model"], effort
-        return None
-    provider, sep1, rest = spec.partition(":")
-    model, sep2, effort = rest.rpartition(":")
-    if (
-        not sep1
-        or not sep2
-        or provider not in BINARY_ENV
-        or model not in models.MODELS[provider]
-        or effort not in models.allowed_efforts(provider, model)
-    ):
-        return None
-    return provider, model, effort
-
-
-def _load_arms_from_config(
-    config_path: Path,
-    selected_ids: list[str],
-    *,
-    cli_service_tier: str | None,
-    cli_timeout_minutes: int | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    _check_not_in_ref(config_path, "--arm-config")
-    if not config_path.is_file():
-        raise SystemExit(f"--arm-config file is missing: {config_path}")
-    config = read_json(config_path)
-    if not isinstance(config, dict) or not isinstance(config.get("arms"), list) or not config["arms"]:
-        raise SystemExit(f"--arm-config must define a non-empty 'arms' list: {config_path}")
-    defaults = config.get("defaults") if isinstance(config.get("defaults"), dict) else {}
-
-    by_id: dict[str, dict[str, Any]] = {}
-    ordered_entries: list[dict[str, Any]] = []
-    for raw_entry in config["arms"]:
-        if not isinstance(raw_entry, dict):
-            raise SystemExit(f"arm entry in {config_path} must be a JSON object")
-        arm_id = _validate_arm_id(raw_entry.get("id"))
-        if arm_id in by_id:
-            raise SystemExit(f"duplicate arm id {arm_id!r} in {config_path}")
-        by_id[arm_id] = raw_entry
-        ordered_entries.append(raw_entry)
-
-    if selected_ids:
-        unknown = [aid for aid in selected_ids if aid not in by_id]
-        if unknown:
-            raise SystemExit(f"unknown arm id(s) in {config_path}: {', '.join(unknown)} (available: {', '.join(by_id)})")
-        chosen_entries = []
-        seen: set[str] = set()
-        for aid in selected_ids:
-            if aid in seen:
-                raise SystemExit(f"duplicate arm id in --arms: {aid}")
-            seen.add(aid)
-            chosen_entries.append(by_id[aid])
+def _arm_spec(raw: str) -> dict[str, str]:
+    """Expand a CLI engine[:effort] or provider:model:effort into the same fields as a configured arm."""
+    parts = raw.split(":")
+    if len(parts) == 3:
+        provider, model, effort = parts
+    elif len(parts) <= 2 and parts[0] in models.ENGINES:
+        engine = models.ENGINES[parts[0]]
+        provider, model = engine["provider"], engine["model"]
+        effort = parts[1] if len(parts) == 2 else engine["default_effort"]
     else:
-        chosen_entries = [entry for entry in ordered_entries if entry.get("default_enabled") is True]
-        if not chosen_entries:
-            raise SystemExit(f"no arms have default_enabled=true in {config_path}; pass --arms explicitly")
+        raise SystemExit(f"unknown arm: {raw}")
+    if not (provider and model and effort):
+        raise SystemExit(f"invalid arm: {raw}")
+    return {"id": f"{model.removeprefix('claude-')}-{effort}", "provider": provider, "model": model, "effort": effort}
 
-    min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
-    arms: list[dict[str, Any]] = []
-    for entry in chosen_entries:
-        arm_id = entry["id"]
-        arm_label = str(entry.get("label") or arm_id)
+
+def _configured_arms(path: Path, selected: list[str]):
+    if not path.is_file():
+        raise SystemExit(f"--arm-config file is missing: {path}")
+    config = read_json(path)
+    if not isinstance(config, dict) or not isinstance(config.get("arms"), list) or not config["arms"]:
+        raise SystemExit(f"--arm-config must define a non-empty 'arms' list: {path}")
+    indexed = {}
+    for entry in config["arms"]:
+        if not isinstance(entry, dict):
+            raise SystemExit(f"arm entry in {path} must be a JSON object")
+        key = _validate_arm_id(entry.get("id"))
+        if key in indexed:
+            raise SystemExit(f"duplicate arm id {key!r} in {path}")
+        indexed[key] = entry
+    chosen = selected or [key for key, entry in indexed.items() if entry.get("default_enabled") is True]
+    if not chosen:
+        raise SystemExit(f"no arms have default_enabled=true in {path}; pass --arms explicitly")
+    unknown = [key for key in chosen if key not in indexed]
+    if unknown:
+        raise SystemExit(f"unknown arm id(s) in {path}: {', '.join(unknown)} (available: {', '.join(indexed)})")
+    meta = {"path": str(path), "sha256": run_model.sha256(path), "config_version": config.get("config_version")}
+    defaults = config.get("defaults") if isinstance(config.get("defaults"), dict) else {}
+    return [indexed[key] for key in chosen], defaults, meta
+
+
+def _plan_arms(args):
+    selected = _split_csv_tokens(args.arms)
+    explicit = config = None
+    defaults = {}
+    guide = INSTRUCTION.resolve()
+    path = _check_not_in_ref(Path(args.arm_config), "--arm-config") if args.arm_config else None
+    if path:
+        if args.instruction:
+            raise SystemExit("--arm-config and --instruction are mutually exclusive")
+        entries, defaults, config = _configured_arms(path, selected)
+    else:
+        entries = [_arm_spec(raw) for raw in selected or [DEFAULT_ARM_SPEC]]
+        if args.instruction:
+            guide = _check_not_in_ref(Path(args.instruction), "--instruction")
+
+    arms = {}
+    for entry in entries:
+        key = _validate_arm_id(entry["id"])
+        if key in arms:
+            raise SystemExit(f"duplicate arm in --arms: {key}")
         provider = str(entry.get("provider") or defaults.get("provider") or DEFAULT_ENGINE_SPEC["provider"])
-        if provider not in BINARY_ENV:
-            raise SystemExit(f"invalid provider on arm {arm_id!r}: {provider}")
+        if provider not in models.MODELS:
+            raise SystemExit(f"invalid provider on arm {key!r}: {provider}")
         model = str(entry.get("model") or defaults.get("model") or models.default_model(provider))
         if model not in models.MODELS[provider]:
-            raise SystemExit(f"invalid model on arm {arm_id!r}: {provider}:{model}")
+            raise SystemExit(f"invalid model on arm {key!r}: {provider}:{model}")
         effort = str(entry.get("effort") or defaults.get("effort") or models.default_effort(provider, model))
         if effort not in models.allowed_efforts(provider, model):
-            raise SystemExit(f"invalid provider/model/effort on arm {arm_id!r}: {provider}:{model}:{effort}")
-
-        output_format = str(entry.get("output_format") or "json")
-        if output_format not in run_model.OUTPUT_FORMATS:
-            raise SystemExit(f"invalid output_format {output_format!r} on arm {arm_id!r}; only 'json' is supported")
-
-        raw_inst = entry.get("instruction_path")
-        inst_path = _resolve_config_instruction(raw_inst.strip(), config_path) if isinstance(raw_inst, str) and raw_inst.strip() else INSTRUCTION.resolve()
-        if not inst_path.is_file():
-            raise SystemExit(f"arm {arm_id!r} instruction file is missing: {inst_path}")
-        inst_name = str(entry.get("instruction_name") or run_model.INSTRUCTION_NAME)
-        run_model._validate_bare_filename(
-            inst_name,
-            f"arm {arm_id} instruction_name",
-            reserved=run_model.RESERVED_WORK_NAMES,
-        )
-
-        arm_tier = entry.get("service_tier")
-        if arm_tier is not None and provider != "sol":
-            raise SystemExit(f"arm {arm_id!r} sets service_tier on non-Codex provider {provider!r}")
-        requested_tier = arm_tier if arm_tier is not None else (cli_service_tier if provider == "sol" else None)
+            raise SystemExit(f"invalid provider/model/effort on arm {key!r}: {provider}:{model}:{effort}")
+        if (entry.get("output_format") or "json") != "json":
+            raise SystemExit(f"arm {key!r} must use JSON")
+        raw = entry.get("instruction_path")
+        source = _resolve_config_instruction(raw.strip(), path) if path and isinstance(raw, str) and raw.strip() else guide
+        if not source.is_file():
+            raise SystemExit(f"arm {key!r} instruction file is missing: {source}")
+        name = str(entry.get("instruction_name") or run_model.INSTRUCTION_NAME)
+        run_model._validate_bare_filename(name, f"arm {key} instruction_name", reserved=run_model.RESERVED_WORK_NAMES)
+        tier = entry.get("service_tier")
+        if tier is None and provider == "sol":
+            tier = args.service_tier
         try:
-            service_tier = models.normalize_service_tier(provider, requested_tier) if provider == "sol" else None
+            tier = models.normalize_service_tier(provider, tier)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-
-        timeout_minutes = (
-            cli_timeout_minutes
-            if cli_timeout_minutes is not None
-            else int(entry.get("timeout_minutes") or defaults.get("timeout_minutes") or models.TIMEOUT_MINUTES_DEFAULT)
-        )
-        if not min_minutes <= timeout_minutes <= max_minutes:
-            raise SystemExit(f"--timeout-minutes must be between {min_minutes} and {max_minutes}")
-
-        arms.append({
-            "arm": arm_id,
-            "arm_id": arm_id,
-            "arm_label": arm_label,
-            "role": entry.get("role") or "primary",
-            "provider": provider,
-            "model": model,
-            "effort": effort,
-            "service_tier": service_tier,
-            "output_format": "json",
-            "instruction_path": str(inst_path),
-            "instruction_name": inst_name,
-            "instruction_sha256": run_model.instruction_sha256(inst_path),
-            "needs_schema_file": True,
-            "timeout_minutes": timeout_minutes,
-        })
-
-    meta = {
-        "path": str(config_path),
-        "sha256": run_model.sha256(config_path),
-        "config_version": config.get("config_version"),
-    }
-    return arms, meta
+        timeout = args.timeout_minutes
+        if timeout is None:
+            timeout = int(entry.get("timeout_minutes") or defaults.get("timeout_minutes") or models.TIMEOUT_MINUTES_DEFAULT)
+        low, high = models.TIMEOUT_MINUTES_BOUNDS
+        if not low <= timeout <= high:
+            raise SystemExit(f"--timeout-minutes must be between {low} and {high}")
+        arms[key] = {
+            "arm": key, "arm_id": key, "arm_label": str(entry.get("label") or key), "role": entry.get("role") or "primary",
+            "provider": provider, "model": model, "effort": effort, "service_tier": tier, "timeout_minutes": timeout,
+            "instruction_path": str(source), "instruction_name": name, "instruction_sha256": run_model.instruction_sha256(source),
+            "output_format": "json", "needs_schema_file": True,
+        }
+    if args.instruction:
+        explicit = {"path": str(guide), "sha256": run_model.sha256(guide)}
+    return list(arms.values()), config, explicit
 
 
 def plan(args: argparse.Namespace) -> None:
     packet = _check_packet_path(Path(args.packet))
     if (packet / "plan.json").exists():
         raise SystemExit(f"refusing to overwrite {packet / 'plan.json'}")
-    if getattr(args, "replicates", 1) < 1:
+    if args.replicates < 1:
         raise SystemExit("--replicates must be >= 1")
-
-    arm_config_arg = getattr(args, "arm_config", None)
-    instruction_arg = getattr(args, "instruction", None)
-    if arm_config_arg and instruction_arg:
-        raise SystemExit("--arm-config and --instruction are mutually exclusive")
-
     catalog, filings_roots, manifests = resolve_filings_catalog(
-        filings_roots=getattr(args, "filings_root", None) or (),
-        manifests=getattr(args, "manifest", None) or (),
-        extra_dirs=getattr(args, "filing_dir", None) or (),
+        filings_roots=args.filings_root or (), manifests=args.manifest or (), extra_dirs=args.filing_dir or (),
     )
-
-    if getattr(args, "all_deals", False):
-        if getattr(args, "deals", None):
-            raise SystemExit("--all-deals and --deals are mutually exclusive")
-        deals = sorted(catalog)
-        if not deals:
-            raise SystemExit("no deals discovered under configured filings roots/manifests")
-    else:
-        deals = _split_csv_tokens(getattr(args, "deals", None))
-        if not deals:
-            raise SystemExit("pass --deals SLUG ... or --all-deals")
-        seen_deals: set[str] = set()
-        for d in deals:
-            if d in seen_deals:
-                raise SystemExit(f"duplicate deal in --deals: {d}")
-            seen_deals.add(d)
-
-    missing_deals = [deal for deal in deals if deal not in catalog]
-    raw_arms = _split_csv_tokens(getattr(args, "arms", None))
-    cli_timeout = getattr(args, "timeout_minutes", None)
-    cli_tier = getattr(args, "service_tier", None)
-    arm_config_meta: dict[str, Any] | None = None
-
-    if arm_config_arg:
-        if missing_deals:
-            raise SystemExit(f"missing deal(s) not found in filings roots/manifests: {', '.join(missing_deals)}")
-        arms, arm_config_meta = _load_arms_from_config(
-            Path(arm_config_arg).resolve(),
-            raw_arms,
-            cli_service_tier=cli_tier,
-            cli_timeout_minutes=cli_timeout,
-        )
-        explicit_instruction_field = None
-    else:
-        if not raw_arms:
-            raw_arms = [DEFAULT_ARM_SPEC]
-        explicit_inst = _check_not_in_ref(Path(instruction_arg), "--instruction") if instruction_arg else None
-        inst_path = explicit_inst if explicit_inst else INSTRUCTION.resolve()
-        if not inst_path.is_file():
-            raise SystemExit(f"instruction is missing: {inst_path}")
-        inst_name = run_model.INSTRUCTION_NAME
-        inst_sha = run_model.instruction_sha256(inst_path)
-
-        timeout_minutes = cli_timeout if cli_timeout is not None else models.TIMEOUT_MINUTES_DEFAULT
-        min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
-        if not min_minutes <= timeout_minutes <= max_minutes:
-            raise SystemExit(f"--timeout-minutes must be between {min_minutes} and {max_minutes}")
-
-        unknown = list(missing_deals)
-        arms = []
-        seen_arm_ids: set[str] = set()
-        for spec in raw_arms:
-            parsed = _parse_arm_spec(spec)
-            if parsed is None:
-                unknown.append(spec)
-                continue
-            provider, model, effort = parsed
-            try:
-                service_tier = models.normalize_service_tier(provider, cli_tier) if provider == "sol" else None
-            except ValueError as exc:
-                raise SystemExit(str(exc)) from exc
-            arm_id = f"{model.removeprefix('claude-')}-{effort}"
-            if arm_id in seen_arm_ids:
-                raise SystemExit(f"duplicate arm in --arms: {spec}")
-            seen_arm_ids.add(arm_id)
-            arms.append({
-                "arm": arm_id,
-                "arm_id": arm_id,
-                "arm_label": arm_id,
-                "role": "primary",
-                "provider": provider,
-                "model": model,
-                "effort": effort,
-                "service_tier": service_tier,
-                "output_format": "json",
-                "instruction_path": str(inst_path),
-                "instruction_name": inst_name,
-                "instruction_sha256": inst_sha,
-                "needs_schema_file": True,
-                "timeout_minutes": timeout_minutes,
-            })
-        if unknown or not arms:
-            raise SystemExit(
-                f"not an available deal or arm (engine, engine:effort, or provider:model:effort): "
-                f"{', '.join(unknown) or 'no arms'}"
-            )
-        explicit_instruction_field = (
-            {"path": str(explicit_inst), "sha256": run_model.sha256(explicit_inst)} if explicit_inst else None
-        )
+    if args.all_deals and args.deals:
+        raise SystemExit("--all-deals and --deals are mutually exclusive")
+    deals = sorted(catalog) if args.all_deals else _split_csv_tokens(args.deals)
+    if not deals:
+        raise SystemExit("no deals discovered" if args.all_deals else "pass --deals SLUG ... or --all-deals")
+    for deal, count in Counter(deals).items():
+        if count > 1:
+            raise SystemExit(f"duplicate deal in --deals: {deal}")
+    missing = [deal for deal in deals if deal not in catalog]
+    if missing:
+        raise SystemExit(f"missing deal(s) not found in filings roots/manifests: {', '.join(missing)}")
+    arms, arm_config_meta, explicit_instruction_field = _plan_arms(args)
 
     # Verify every selected deal's physical filing file and SHA-256 before writing plan.json.
     default_raw = str((PROJECT / "raw_filing").resolve())
@@ -774,9 +574,7 @@ def plan(args: argparse.Namespace) -> None:
     print(f"{len(cells)} cells planned in {packet / 'plan.json'}")
 
 
-# ---------------------------------------------------------------------------
 # Pinning, integrity validation, and budget estimation
-# ---------------------------------------------------------------------------
 def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
     """Verify all planned instructions, schema file, and cell filings exist and match SHA-256."""
     schema_sha_expected = ledger_spec.schema_sha256()
@@ -789,7 +587,7 @@ def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
     spath = Path(sweep["schema_path"]).resolve()
     if not spath.is_file() or run_model.sha256(spath) != schema_sha_expected:
         raise SystemExit(f"planned schema file is missing or changed: {spath}")
-    instruction_path(sweep)
+    _instructions(sweep)
     verified_filings: dict[str, dict[str, Any]] = {}
     for cid, cell in planned.items():
         _validate_arm_id(cid)
@@ -825,49 +623,37 @@ def validate_sweep_inputs(sweep: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _sweep_instructions_pin(sweep: dict[str, Any] | None, fallback_instruction: Path = INSTRUCTION) -> tuple[str, dict[str, dict[str, str]]]:
-    if sweep and isinstance(sweep.get("instructions"), dict) and sweep["instructions"]:
-        by_arm: dict[str, dict[str, str]] = {}
-        shas: list[str] = []
-        for arm_id, rec in sorted(sweep["instructions"].items()):
-            path = Path(rec["path"]).resolve()
-            sha = run_model.sha256(path)
-            by_arm[arm_id] = {"path": str(path), "sha256": sha}
-            shas.append(sha)
-        unique_shas = sorted(set(shas))
-        top_sha = unique_shas[0] if len(unique_shas) == 1 else "multi:" + ",".join(f"{k}={v['sha256'][:12]}" for k, v in sorted(by_arm.items()))
-        return top_sha, by_arm
-    return run_model.sha256(fallback_instruction), {}
-
-
-def current_pin(providers, instruction: Path = INSTRUCTION, *, sweep: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Each provider's binary, planned instruction(s)/schema, and the runner, as they are now."""
+def _binaries(sweep, *, required: bool):
     binaries = {}
-    for provider in sorted(providers):
-        if not os.environ.get(BINARY_ENV[provider]):
-            raise SystemExit(f"set {BINARY_ENV[provider]} to a pinned binary for the whole sweep")
-        binary = Path(os.environ[BINARY_ENV[provider]]).resolve()
-        if not binary.is_file():
-            raise SystemExit(f"{BINARY_ENV[provider]} does not exist: {binary}")
-        binaries[provider] = {"path": str(binary), "sha256": run_model.sha256(binary)}
-    inst_sha, by_arm = _sweep_instructions_pin(sweep, instruction)
-    out: dict[str, Any] = {
-        "binaries": binaries,
-        "instruction_sha256": inst_sha,
-        "runner_sha256": run_model.sha256(RUNNER),
+    for provider in sorted({cell["provider"] for cell in sweep["cells"]}):
+        name = BINARY_ENV[provider]
+        path = Path(os.environ[name]).resolve() if os.environ.get(name) else None
+        if path and not path.is_file():
+            raise SystemExit(f"{name} does not exist: {path}")
+        if not path and required:
+            raise SystemExit(f"set {name} to a pinned binary for the whole sweep")
+        binary = {"path": str(path) if path else None, "sha256": run_model.sha256(path) if path else None}
+        if not required:
+            binary.update(env=name, pinned=bool(path))
+        binaries[provider] = binary
+    return binaries
+
+
+def current_pin(sweep: dict[str, Any]) -> dict[str, Any]:
+    instructions = _instructions(sweep)
+    hashes = {rec["sha256"] for rec in instructions.values()}
+    sha = next(iter(hashes)) if len(hashes) == 1 else "multi:" + ",".join(
+        f"{k}={v['sha256'][:12]}" for k, v in instructions.items()
+    )
+    return {
+        "binaries": _binaries(sweep, required=True), "instructions": instructions, "instruction_sha256": sha,
+        "runner_sha256": run_model.sha256(RUNNER), "schema_sha256": run_model.sha256(Path(sweep["schema_path"])),
     }
-    if by_arm:
-        out["instructions"] = by_arm
-    if sweep and sweep.get("schema_path"):
-        out["schema_sha256"] = run_model.sha256(Path(sweep["schema_path"]))
-    return out
 
 
 def pin_drift(pin: dict[str, Any], now: dict[str, Any]) -> list[str]:
     """What in ``now`` differs from the recorded pin."""
-    changed = [key for key in ("instruction_sha256", "runner_sha256") if pin.get(key) != now.get(key)]
-    if "schema_sha256" in now and pin.get("schema_sha256") != now.get("schema_sha256"):
-        changed.append("schema_sha256")
+    changed = [key for key in ("instruction_sha256", "runner_sha256", "schema_sha256") if pin.get(key) != now.get(key)]
     for arm_id, rec in (now.get("instructions") or {}).items():
         recorded_arm = (pin.get("instructions") or {}).get(arm_id, {})
         if recorded_arm.get("sha256") != rec.get("sha256"):
@@ -879,17 +665,18 @@ def pin_drift(pin: dict[str, Any], now: dict[str, Any]) -> list[str]:
     return changed
 
 
-def pin_sweep(packet: Path, providers, instruction: Path = INSTRUCTION, *, sweep: dict[str, Any] | None = None) -> dict[str, Any]:
+def pin_sweep(packet: Path, sweep: dict[str, Any]) -> dict[str, Any]:
     """Record the pin at the first live run; afterwards refuse anything that differs from it."""
-    now, recorded = current_pin(providers, instruction, sweep=sweep), packet / "pin.json"
+    now, recorded = current_pin(sweep), packet / "pin.json"
     if recorded.exists():
-        changed = pin_drift(read_json(recorded), now)
+        pin = read_json(recorded)
+        changed = pin_drift(pin, now)
         if changed:
             raise SystemExit(
                 f"{', '.join(changed)} differ from {recorded}; the sweep must use one set of "
                 f"binaries, pinned instructions, and one runner"
             )
-        return read_json(recorded)
+        return pin
     for binary in now["binaries"].values():
         binary["version"] = subprocess.run(
             [binary["path"], "--version"],
@@ -936,9 +723,7 @@ def cell_mismatches(cell: dict[str, Any], run_dir: Path, pin: dict[str, Any], *,
     return problems
 
 
-# ---------------------------------------------------------------------------
 # Cost estimation & budget cap enforcement
-# ---------------------------------------------------------------------------
 def is_usd_priced_model(provider: str, model: str) -> bool:
     return provider == "opus" and model in PRICES
 
@@ -1162,52 +947,7 @@ def validate_budget(
     }
 
 
-# ---------------------------------------------------------------------------
 # Event auditing, command building, recording, and 1-pass auto-repair
-# ---------------------------------------------------------------------------
-def build_prepare_argv(
-    cell: dict[str, Any],
-    run_dir: Path,
-    sweep: dict[str, Any],
-    *,
-    repair_from: Path | None = None,
-    report_path: Path | None = None,
-) -> list[str]:
-    """Build exact ``run_model.py prepare`` arguments for a JSON cell (extract or 1-pass repair)."""
-    inst = cell_instruction_path(cell, sweep)
-    inst_name = cell.get("instruction_name") or run_model.INSTRUCTION_NAME
-    argv = [
-        "prepare",
-        "--provider", cell["provider"],
-        "--run-dir", str(run_dir),
-        "--deal", cell["deal"],
-        "--filing", cell["filing"],
-        "--output-format", "json",
-        "--model", cell["model"],
-        "--effort", cell["effort"],
-        "--timeout-minutes", str(cell["timeout_minutes"]),
-        "--instruction", str(inst),
-    ]
-    if inst_name != run_model.INSTRUCTION_NAME:
-        argv += ["--instruction-name", inst_name]
-    if cell.get("date_filed"):
-        argv += ["--date-filed", cell["date_filed"]]
-    schema_src = cell.get("schema_path") or sweep.get("schema_path")
-    if schema_src:
-        argv += ["--schema-file", str(Path(schema_src).resolve())]
-    elif cell.get("needs_schema_file"):
-        raise SystemExit(f"cell {cell['id']} requires schema_path but none is recorded in plan")
-    if cell["provider"] == "sol" and "service_tier" in cell:
-        argv += ["--service-tier", cell["service_tier"] or "standard"]
-    if cell_needs_filing_dir(cell):
-        argv += ["--filing-dir", str(Path(cell["filing_dir"]).resolve())]
-    if repair_from is not None:
-        if report_path is None:
-            raise SystemExit("repair_from requires report_path")
-        argv += ["--repair-from", str(repair_from.resolve()), "--report", str(report_path.resolve())]
-    return argv
-
-
 def build_launch_argv(
     cell: dict[str, Any],
     run_dir: Path,
@@ -1499,22 +1239,9 @@ def _dry_run_summary(
     *,
     auto_repair_once: bool,
 ) -> dict[str, Any]:
-    providers = sorted({cell["provider"] for cell in sweep["cells"]})
-    binaries_info: dict[str, Any] = {}
-    for prov in providers:
-        env_var = BINARY_ENV[prov]
-        raw_bin = os.environ.get(env_var)
-        if raw_bin:
-            bpath = Path(raw_bin).resolve()
-            if not bpath.is_file():
-                raise SystemExit(f"{env_var} points to missing binary: {bpath}")
-            binaries_info[prov] = {"env": env_var, "path": str(bpath), "sha256": run_model.sha256(bpath), "pinned": True}
-        else:
-            binaries_info[prov] = {"env": env_var, "path": None, "sha256": None, "pinned": False}
-
+    binaries_info = _binaries(sweep, required=False)
     if (packet / "pin.json").is_file() and all(info["pinned"] for info in binaries_info.values()):
-        inst = instruction_path(sweep)
-        changed = pin_drift(read_json(packet / "pin.json"), current_pin(providers, inst, sweep=sweep))
+        changed = pin_drift(read_json(packet / "pin.json"), current_pin(sweep))
         if changed:
             raise SystemExit(f"pin drift detected against {packet / 'pin.json'}: {', '.join(changed)}")
 
@@ -1528,26 +1255,16 @@ def _dry_run_summary(
         phase = "repair" if retry_repair or (resume and _started(runs_dir / f"{cell['id']}-repair")) else "extract"
         prepared = not retry and (rdir / "metadata.json").is_file()
         planned_cells.append({
-            "id": cell["id"],
+            **{k: cell[k] for k in (
+                "id", "deal", "arm_id", "output_format", "provider", "model", "effort", "filing_sha256",
+                "instruction_name", "instruction_version", "instruction_sha256", "needs_schema_file", "schema_version", "schema_sha256",
+            )},
             "action": "resume" if resume else "retry" if retry else "start",
             "phase": phase,
-            "deal": cell["deal"],
-            "arm_id": cell.get("arm_id") or cell["arm"],
-            "output_format": "json",
-            "provider": cell["provider"],
-            "model": cell["model"],
-            "effort": cell["effort"],
             "filing": str(filing_path(cell)),
-            "filing_sha256": cell.get("filing_sha256") or run_model.sha256(filing_path(cell)),
-            "instruction": str(cell_instruction_path(cell, sweep)),
-            "instruction_name": cell.get("instruction_name") or run_model.INSTRUCTION_NAME,
-            "instruction_version": cell["instruction_version"],
-            "instruction_sha256": cell.get("instruction_sha256") or run_model.sha256(cell_instruction_path(cell, sweep)),
-            "needs_schema_file": True,
-            "schema_version": cell["schema_version"],
-            "schema_sha256": cell.get("schema_sha256") or sweep.get("schema_sha256"),
+            "instruction": str(Path(cell["instruction_path"]).resolve()),
             "estimated_cost_usd": budget["per_cell_estimates_usd"].get(cell["id"]),
-            "prepare_command": None if prepared or resume or retry_repair else [sys.executable, str(RUNNER), *build_prepare_argv(cell, rdir, sweep)],
+            "prepare_command": None if prepared or resume or retry_repair else [sys.executable, str(RUNNER), *run_model.prepare_argv(cell, rdir, sweep["schema_path"])],
             "launch_command": None if resume or retry_repair else [sys.executable, str(RUNNER), *build_launch_argv(cell, rdir, approve_paid=True)],
         })
 
@@ -1570,14 +1287,14 @@ def _dry_run_summary(
 
 
 def run(args: argparse.Namespace) -> None:
-    dry_run = bool(getattr(args, "dry_run", False))
-    approve_paid = bool(getattr(args, "approve_paid", False))
-    auto_repair_once = bool(getattr(args, "auto_repair_once", True))
-    max_cost_usd = getattr(args, "max_cost_usd", None)
-    allow_unpriced = bool(getattr(args, "allow_unpriced_provider", False))
-    max_cells = getattr(args, "max_cells", None)
+    dry_run = args.dry_run
+    approve_paid = args.approve_paid
+    auto_repair_once = args.auto_repair_once
+    max_cost_usd = args.max_cost_usd
+    allow_unpriced = args.allow_unpriced_provider
+    max_cells = args.max_cells
 
-    if getattr(args, "concurrency", 1) < 1:
+    if args.concurrency < 1:
         raise SystemExit("--concurrency must be >= 1")
 
     packet = _check_packet_path(Path(args.packet))
@@ -1648,9 +1365,7 @@ def run(args: argparse.Namespace) -> None:
             "(explicit approval is required; pass --dry-run to validate plan and budget without launching)"
         )
 
-    inst = instruction_path(sweep)
-    providers = {cell["provider"] for cell in sweep["cells"]}
-    pin = pin_sweep(packet, providers, inst, sweep=sweep)
+    pin = pin_sweep(packet, sweep)
     provider_cooldowns = retry_failed(packet, runs_dir, retried_eligible) if retried_eligible else {}
 
     pending.sort(key=lambda cell: not _started(runs_dir / cell["id"]))
@@ -1707,11 +1422,11 @@ def run(args: argparse.Namespace) -> None:
                         budget_stopped = True
                         break
 
-                changed = pin_drift(pin, current_pin(providers, inst, sweep=sweep))
+                changed = pin_drift(pin, current_pin(sweep))
                 if changed:
                     raise SystemExit(f"{', '.join(changed)} changed during the sweep; stopping before {cell['id']}")
                 if not (run_dir / "metadata.json").exists():
-                    run_command(pin, *build_prepare_argv(cell, run_dir, sweep))
+                    run_command(pin, *run_model.prepare_argv(cell, run_dir, sweep["schema_path"]))
                 problems = cell_mismatches(cell, run_dir, pin, expected_mode="extract")
                 if problems:
                     raise SystemExit(
@@ -1812,7 +1527,7 @@ def run(args: argparse.Namespace) -> None:
                         cooldown = provider_cooldowns.get(cell["provider"])
                         if cooldown and now_utc() < cooldown:
                             continue
-                        changed = pin_drift(pin, current_pin(providers, inst, sweep=sweep))
+                        changed = pin_drift(pin, current_pin(sweep))
                         if changed:
                             raise SystemExit(f"{', '.join(changed)} changed before repair of {cell_id}")
                         repair_attempted_ids.add(cell_id)
@@ -1825,7 +1540,7 @@ def run(args: argparse.Namespace) -> None:
                             repair_retries.remove(cell_id)
                         if not (repair_dir / "metadata.json").exists():
                             run_command(
-                                pin, *build_prepare_argv(cell, repair_dir, sweep, repair_from=pass1_json, report_path=mech_path)
+                                pin, *run_model.prepare_argv(cell, repair_dir, sweep["schema_path"], repair_from=pass1_json, report_path=mech_path)
                             )
                         problems = cell_mismatches(cell, repair_dir, pin, expected_mode="repair")
                         repair_meta = read_json(repair_dir / "metadata.json")
@@ -1917,9 +1632,7 @@ def run(args: argparse.Namespace) -> None:
         raise SystemExit(f"{len(unresolved)} selected jobs are incomplete or unverified. See effort_sweep.py status.")
 
 
-# ---------------------------------------------------------------------------
 # Summary & status reporting (JSON-only)
-# ---------------------------------------------------------------------------
 def words(value: object) -> int:
     return len(str(value).split()) if value not in (None, "") else 0
 
@@ -2034,7 +1747,7 @@ def packet_status(packet: Path, runs_dir: Path | None = None) -> dict[str, Any]:
 
 
 def status_cmd(args: argparse.Namespace) -> None:
-    report = packet_status(Path(args.packet), Path(args.runs_dir) if getattr(args, "runs_dir", None) else None)
+    report = packet_status(Path(args.packet), Path(args.runs_dir) if args.runs_dir else None)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
@@ -2120,11 +1833,14 @@ def summarize(args: argparse.Namespace) -> None:
             )
         rows.append(row)
 
-    by_arm: dict[str, dict[str, Any]] = {}
-    for arm in dict.fromkeys(row["arm"] for row in rows):
-        cells = [row for row in rows if row["arm"] == arm]
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["arm"], []).append(row)
+    by_arm = {}
+    for arm, cells in groups.items():
         done = [row for row in cells if row["verified"]]
-        completed = sum(1 for row in cells if row["state"] == "completed")
+        states = Counter(row["state"] for row in cells)
+        completed = states["completed"]
 
         def mean(key: str):
             values = [row[key] for row in done if isinstance(row.get(key), (int, float))]
@@ -2133,16 +1849,11 @@ def summarize(args: argparse.Namespace) -> None:
         priced = [row["cost_repriced"] for row in cells if row["cost_repriced"] is not None]
         by_arm[arm] = {
             "cells": len(cells),
-            "completed": completed,
+            **{state: states[state] for state in (*TERMINAL_STATES, "pending", "running")},
             "verified": len(done),
-            "pending": sum(1 for row in cells if row["state"] == "pending"),
-            "running": sum(1 for row in cells if row["state"] == "running"),
-            "failed": sum(1 for row in cells if row["state"] == "failed"),
-            "timed_out": sum(1 for row in cells if row["state"] == "timed_out"),
-            "cancelled": sum(1 for row in cells if row["state"] == "cancelled"),
             "retried_attempts": retried.get(arm, 0),
             "repaired_cells": sum(1 for row in cells if (row.get("repair") or {}).get("repaired")),
-            "excluded_mismatched": sum(1 for row in rows if row["arm"] == arm and row["mismatches"]),
+            "excluded_mismatched": sum(1 for row in cells if row["mismatches"]),
             "failures": {
                 row["id"]: row["failure_reason"]
                 for row in cells
@@ -2152,51 +1863,22 @@ def summarize(args: argparse.Namespace) -> None:
             "continuations": sum(row.get("continuations") or 0 for row in cells),
             "total_spend_repriced": round(sum(priced), 2) if priced else None,
             "spend_per_completed": round(sum(priced) / completed, 3) if priced and completed else None,
-            **{
-                f"mean_{key}": mean(key)
-                for key in (
-                    "cost_repriced",
-                    "cost_reported",
-                    "output_tokens",
-                    "thinking_tokens",
-                    "turns",
-                    "api_seconds",
-                    "elapsed_seconds",
-                    "checker_errors",
-                    "checker_warnings",
-                    "events",
-                    "note_words_mean",
-                    "note_words_max",
-                    "questions_counted",
-                )
-            },
-            "max_note_words": max((row.get("note_words_max") or 0 for row in done), default=None) if done else None,
+            **{f"mean_{key}": mean(key) for key in (
+                "cost_repriced", "cost_reported", "output_tokens", "thinking_tokens", "turns", "api_seconds",
+                "elapsed_seconds", "checker_errors", "checker_warnings", "events", "note_words_mean",
+                "note_words_max", "questions_counted",
+            )},
+            "max_note_words": max((row.get("note_words_max") or 0 for row in done), default=None),
         }
 
     write_json(packet / "summary.json", {"generated_at": now_iso(), "runs": rows, "by_arm": by_arm,
                                          "unplanned_receipts": progress["unplanned_receipts"]})
-    columns = [
-        "cells",
-        "pending",
-        "running",
-        "completed",
-        "verified",
-        "failed",
-        "timed_out",
-        "cancelled",
-        "repaired_cells",
-        "spend_per_completed",
-        "mean_output_tokens",
-        "mean_thinking_tokens",
-        "mean_elapsed_seconds",
-        "mean_checker_errors",
-        "mean_checker_warnings",
-        "mean_events",
-        "mean_note_words_mean",
-        "max_note_words",
-        "mean_questions_counted",
-        "continuations",
-    ]
+    columns = (
+        "cells", "pending", "running", "completed", "verified", "failed", "timed_out", "cancelled",
+        "repaired_cells", "spend_per_completed", "mean_output_tokens", "mean_thinking_tokens",
+        "mean_elapsed_seconds", "mean_checker_errors", "mean_checker_warnings", "mean_events",
+        "mean_note_words_mean", "max_note_words", "mean_questions_counted", "continuations",
+    )
     lines = ["| arm | " + " | ".join(columns) + " |", "|---" * (len(columns) + 1) + "|"]
     for arm, values in by_arm.items():
         lines.append(f"| {arm} | " + " | ".join(str(values.get(column)) for column in columns) + " |")

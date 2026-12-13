@@ -1,15 +1,4 @@
-"""Layer 3 Multi-Deal Analysis Store (``deals.sqlite`` + CSV).
-
-Compiles 1 to 389+ ``ledger-json-v2`` deal files via ``ledger.validate`` and
-``ledger.derive.derive_deal`` into:
-1. A relational ``deals.sqlite`` database (stdlib ``sqlite3``, ``PRAGMA foreign_keys = ON``,
-   standard ``TEXT``/``INTEGER``/``REAL`` affinities for zero-friction DuckDB
-   ``ATTACH 'deals.sqlite' (TYPE sqlite)``) with all 13 canonical tables, indexes,
-   and 4 prebuilt SQL estimation views.
-2. Canonical flat CSV tables in ``out_dir`` (strict LF ``\\n`` line endings) compatible
-   with ``compare_alex.py``, plus ``manifest.json`` (including deduplicated ``blocked_deals``
-   for any deal rejected by mechanical validation or ``block.*`` hard-block flags).
-"""
+"""Verify input provenance and write the SQLite and CSV research tables."""
 
 from __future__ import annotations
 
@@ -36,25 +25,13 @@ STORE_VERSION = "ledger-store-v2"
 PLAN_VERSION = "sweep-plan-v4"
 
 ESTIMATION_VIEWS: tuple[str, ...] = (
-    "v_estimation_bids_t1",
-    "v_estimation_bids_t1_t2",
-    "v_bidder_exits_c1",
-    "v_bidder_exits_c2",
+    "v_estimation_bids_t1", "v_estimation_bids_t1_t2", "v_bidder_exits_c1", "v_bidder_exits_c2",
 )
 
 # Non-ledger JSON filenames skipped automatically when scanning a directory.
 _NON_LEDGER_JSON_NAMES: frozenset[str] = frozenset({
-    "catalog.json",
-    "check.json",
-    "manifest.json",
-    "mechanical_errors.json",
-    "mechanical_report.json",
-    "plan.json",
-    "receipt.json",
-    "review.json",
-    "schema.json",
-    "summary.json",
-    "validation_report.json",
+    "catalog.json", "check.json", "manifest.json", "mechanical_errors.json", "mechanical_report.json",
+    "plan.json", "receipt.json", "review.json", "schema.json", "summary.json", "validation_report.json",
 })
 
 # deal.csv combines per-process rows with deal-level summary columns.
@@ -62,136 +39,41 @@ DEAL_CSV_COLUMNS: tuple[str, ...] = derive.PROCESS_COLUMNS + tuple(
     col for col in derive.DEAL_COLUMNS if col not in derive.PROCESS_COLUMNS
 )
 
-CSV_EXPORTS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("deal.csv", DEAL_CSV_COLUMNS),
-    ("parties.csv", derive.PARTY_COLUMNS),
-    ("rounds.csv", derive.ROUND_COLUMNS),
-    ("deadlines.csv", derive.DEADLINE_COLUMNS),
-    ("bids.csv", derive.BID_COLUMNS),
-    ("other_scope.csv", derive.OTHER_SCOPE_COLUMNS),
-    ("participation.csv", derive.PARTICIPATION_COLUMNS),
-    ("info_access.csv", derive.INFO_ACCESS_COLUMNS),
-    ("questions.csv", derive.QUESTION_COLUMNS),
-    ("audit_flags.csv", derive.AUDIT_FLAG_COLUMNS),
+CSV_EXPORTS = (("deal.csv", DEAL_CSV_COLUMNS),) + tuple(
+    (f"{table}.csv", columns) for table, columns in derive.TABLE_SCHEMAS.items()
+    if table not in {"deals", "deal_processes", "events"}
 )
 
 INGEST_MANIFEST_COLUMNS: tuple[str, ...] = (
-    "deal",
-    "source_path",
-    "source_sha256",
-    "filing_path",
-    "filing_sha256",
-    "cell_id",
-    "instruction_sha256",
-    "schema_sha256",
-    "schema_version",
-    "derive_version",
-    "ingested_at",
-    "process_count",
-    "round_count",
-    "party_count",
-    "event_count",
-    "bid_count",
-    "other_scope_count",
-    "participation_count",
-    "deadline_count",
-    "info_access_count",
-    "question_count",
-    "audit_flag_count",
+    "deal", "source_path", "source_sha256", "filing_path", "filing_sha256", "cell_id",
+    "instruction_sha256", "schema_sha256", "schema_version", "derive_version", "ingested_at",
+    "process_count", "round_count", "party_count", "event_count", "bid_count", "other_scope_count",
+    "participation_count", "deadline_count", "info_access_count", "question_count", "audit_flag_count",
     "auto_exit_count",
 )
 
 _REAL_COLUMNS: frozenset[str] = frozenset({
-    "agreed_cvr_max",
-    "agreed_stock_pct",
-    "agreed_upfront_price",
-    "cvr_value",
-    "package_high",
-    "package_low",
-    "price_high",
-    "price_low",
-    "price_point",
-    "stock_hi",
-    "stock_lo",
+    "agreed_cvr_max", "agreed_stock_pct", "agreed_upfront_price", "cvr_value", "package_high",
+    "package_low", "price_high", "price_low", "price_point", "stock_hi", "stock_lo",
 })
 
 _INTEGER_COLUMNS: frozenset[str] = frozenset({
-    "admitted_lo",
-    "admitted_hi",
-    "docs_only_remaining",
-    "all_cash",
-    "all_cash_persistent",
-    "alternative_to_row",
-    "any_process_auction_met",
-    "auction_count_hi",
-    "auction_count_lo",
-    "auction_met",
-    "audit_flag_count",
-    "auto_exit_count",
-    "basis_definitive_neg",
-    "basis_documents",
-    "basis_final_round",
-    "bid_count",
-    "bidders_bid_hi",
-    "bidders_bid_lo",
-    "bids_received_count",
-    "count",
-    "count_hi",
-    "count_lo",
-    "count_point",
-    "cvr_cohort_partial",
-    "cvr_unquantified",
-    "deadline_count",
-    "deadline_rows",
-    "delta_hi",
-    "delta_lo",
-    "delta_point",
-    "estimation_sample",
-    "event_count",
-    "excluded_count",
-    "exclusivity_days",
-    "formal_bid_count_t1",
-    "formal_upgrade",
+    "admitted_lo", "admitted_hi", "docs_only_remaining", "all_cash", "all_cash_persistent",
+    "alternative_to_row", "any_process_auction_met", "auction_count_hi", "auction_count_lo",
+    "auction_met", "audit_flag_count", "auto_exit_count", "basis_definitive_neg", "basis_documents",
+    "basis_final_round", "bid_count", "bidders_bid_hi", "bidders_bid_lo", "bids_received_count", "count",
+    "count_hi", "count_lo", "count_point", "cvr_cohort_partial", "cvr_unquantified", "deadline_count",
+    "deadline_rows", "delta_hi", "delta_lo", "delta_point", "estimation_sample", "event_count",
+    "excluded_count", "exclusivity_days", "formal_bid_count_t1", "formal_upgrade",
     *(f"{prefix}__{r}" for prefix in ("formal_upgrade", "price_obs_new", "price_obs_terms") for r in spec.FORMALITY_READINGS),
-    "formal_upgrade_any",
-    "h1_financing",
-    "h2_diligence_2wk",
-    "h3_walkaway",
-    "info_access_count",
-    "is_acquirer",
-    "is_reached",
-    "is_synthetic",
-    "live_hi",
-    "live_lo",
-    "live_max_hi",
-    "live_open_hi",
-    "live_open_lo",
-    "live_open_point",
-    "live_point",
-    "non_us",
-    "number_of_processes",
-    "other_scope_bid_count",
-    "other_scope_count",
-    "participation_count",
-    "party_count",
-    "position",
-    "price_obs__same_price_as_new",
-    "price_obs__same_price_as_terms",
-    "process",
-    "process_count",
-    "question_count",
-    "recipient_count",
-    "returns_to_older_price",
-    "reused_nda",
-    "round_count",
-    "row",
-    "same_offer_of",
-    "scope_only_partial",
-    "scope_pivot_partial",
-    "who_was_in_count",
-    "whole_bid_count",
-    "whole_company",
-    "whole_company_signing",
+    "formal_upgrade_any", "h1_financing", "h2_diligence_2wk", "h3_walkaway", "info_access_count",
+    "is_acquirer", "is_reached", "is_synthetic", "live_hi", "live_lo", "live_max_hi", "live_open_hi",
+    "live_open_lo", "live_open_point", "live_point", "non_us", "number_of_processes",
+    "other_scope_bid_count", "other_scope_count", "participation_count", "party_count", "position",
+    "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "process", "process_count",
+    "question_count", "recipient_count", "returns_to_older_price", "reused_nda", "round_count", "row",
+    "same_offer_of", "scope_only_partial", "scope_pivot_partial", "who_was_in_count", "whole_bid_count",
+    "whole_company", "whole_company_signing",
 })
 
 _TABLE_PRIMARY_KEYS: dict[str, tuple[str, ...]] = {

@@ -48,8 +48,7 @@ def download(
         review: dict[str, Any] | None = None
         stem = f"{slug}-{version}"
     else:
-        conn = workspace.readonly_connection()
-        try:
+        with workspace.read() as conn:
             if conn:
                 conn.execute("BEGIN")  # one read snapshot so doc, revision, and review status agree
             if past:
@@ -63,9 +62,6 @@ def download(
                 revision = row["revision"] if row else 0
                 raw_bytes = render_json(doc) if row else workspace._path(base["path"]).read_bytes()
             review = _deal_review(conn, slug, workspace)
-        finally:
-            if conn:
-                conn.close()
         stem = f"{slug}-working-r{revision}"
         if fmt == "json":
             return raw_bytes, f"{stem}.json", JSON_MEDIA_TYPE

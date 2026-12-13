@@ -1,22 +1,22 @@
 import { count, text } from './api';
 
-// Pure helpers for attribution, comments and "since your last visit" (phase 1, trace).
-
 const NAMES = { austin: 'Austin', alex: 'Alex', local: 'Local' };
 const INITIALS = { austin: 'AL', alex: 'AG', local: 'LO' };
-export const SESSION_GAP_MS = 30 * 60 * 1000;
+const SESSION_GAP_MS = 30 * 60 * 1000;
 // A rebase saves a revision too, so it opens History like an edit.
-export const EDIT_KINDS = new Set(['revision', 'restore', 'rebase']);
-export const RUN_KINDS = new Set(['extraction', 'extraction_failed']);
+export const EDIT_KINDS = new Set(__COCKPIT__.editKinds);
+export const RUN_KINDS = new Set(__COCKPIT__.runKinds);
 export const VERSION_KINDS = new Set(['hide', 'unhide']);
 // Deal-level metadata events: nothing further to open inside the deal.
 export const DEAL_KINDS = new Set(['deal_added', 'hide_deal', 'unhide_deal', 'deal_review']);
 // Account-wide instruction events (slug ""): they open the Instructions page, not a deal.
-export const INSTRUCTION_KINDS = new Set(['instruction_draft', 'instruction_published', 'instruction_default']);
-export const COMMENT_KINDS = new Set(['comment', 'reply']);
-export const KIND_LABELS = { revision: 'Revision', restore: 'Restore', comment: 'Comment', reply: 'Reply', resolve: 'Resolved', reopen: 'Reopened', comment_edit: 'Comment edited', comment_delete: 'Comment deleted',
-  extraction: 'Extraction', extraction_failed: 'Extraction failed', rebase: 'Rebase', hide: 'Version hidden', unhide: 'Version unhidden', deal_added: 'Deal added', hide_deal: 'Deal hidden', unhide_deal: 'Deal unhidden', deal_review: 'Review status',
-  instruction_draft: 'Instruction draft', instruction_published: 'Instruction published', instruction_default: 'Default instruction' };
+export const INSTRUCTION_KINDS = new Set(__COCKPIT__.instructionKinds);
+const COMMENT_KINDS = new Set(__COCKPIT__.commentKinds);
+export const KIND_LABELS = {
+  ...__COCKPIT__.activity, resolve: 'Resolved', reopen: 'Reopened', comment_edit: 'Comment edited',
+  comment_delete: 'Comment deleted', hide: 'Version hidden', unhide: 'Version unhidden', hide_deal: 'Deal hidden',
+  unhide_deal: 'Deal unhidden', deal_review: 'Review status', instruction_default: 'Default instruction',
+};
 
 export function displayName(actor) {
   const key = text(actor);
@@ -81,7 +81,7 @@ export function changedByOther(authors, user, seenRevision) {
   return latest?.actor || null;
 }
 
-export const threadKey = target => target?.kind === 'deal' ? 'deal' : text(target?.uid);
+const threadKey = target => target?.kind === 'deal' ? 'deal' : text(target?.uid);
 export function countThreads(threads) {
   const counts = {};
   for (const thread of threads || []) {

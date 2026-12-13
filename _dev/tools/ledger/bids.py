@@ -1,18 +1,13 @@
-"""Pass 3 Bid Derivation: Formality (T0-T3), Conditions (H1-H3), CVR/Package, and Price Obs.
-
-Uses eligibility and cohort links as of each event from ``participation.py``,
-tracks whole-company offers within each participation spell, and
-isolates ``other_scope_bid`` rows from whole-company bid state.
-"""
+"""Calculate conditions, formality and price observations within bidder spells."""
 
 from __future__ import annotations
 
 import math
 from collections import defaultdict
-from typing import Any, Callable, NamedTuple
+from typing import Any, NamedTuple
 
 from . import spec
-from .participation import AuditCollector, event_when_display, iso_str
+from .participation import AuditCollector, ParticipationState
 
 
 FORMALITY_READINGS = spec.FORMALITY_READINGS
@@ -86,68 +81,33 @@ def unpack_cvr_and_package(
     price_kind: str,
 ) -> tuple[str, int, float | None, str, int, float | None, float | None, str]:
     """Separate upfront and contingent value and calculate the package."""
-    if cvr is None:
-        cvr_earnout = ""
-        cvr_unquantified = 0
-        cvr_value: float | None = None
-        cvr_terms = ""
-        cvr_cohort_partial = 0
-    else:
-        cvr_cohort_partial = 1 if cvr.get("cohort_partial") is True else 0
-        cvr_unquantified = 1 if cvr.get("unquantified") is True else 0
-        raw_cvr_val = valid_pos_num(cvr.get("max_value")) if not cvr_unquantified else None
-        raw_terms = str(cvr.get("terms") or "").strip()
-        if cvr_cohort_partial:
-            cvr_earnout = ""
-            cvr_value = None
-            if raw_cvr_val is not None:
-                val_txt = f"{int(raw_cvr_val) if raw_cvr_val.is_integer() else round(raw_cvr_val, 6)}"
-                if raw_terms and val_txt not in raw_terms:
-                    cvr_terms = f"up to {val_txt}; {raw_terms}"
-                elif raw_terms:
-                    cvr_terms = raw_terms
-                else:
-                    cvr_terms = f"up to {val_txt}"
-            else:
-                cvr_terms = raw_terms
-        else:
-            cvr_earnout = "Y"
-            cvr_value = raw_cvr_val
-            cvr_terms = raw_terms
+    terms = cvr or {}
+    partial = int(terms.get("cohort_partial") is True)
+    unknown = int(terms.get("unquantified") is True)
+    value = None if unknown else valid_pos_num(terms.get("max_value"))
+    text = str(terms.get("terms") or "").strip()
+    if partial and value is not None:
+        amount = str(int(value) if value.is_integer() else round(value, 6))
+        if amount not in text:
+            text = f"up to {amount}; {text}" if text else f"up to {amount}"
+        value = None
+    flag = "Y" if cvr is not None and not partial else ""
+    fields = flag, unknown, value, text, partial
 
     if price_low is None and price_high is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: no upfront price",
-        )
+        return *fields, None, None, "missing: no upfront price"
     if price_kind == "invalid":
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: the price range is reversed",
-        )
-    if cvr_cohort_partial:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None,
-            "unresolved: CVR/earnout applies only to a subset of the cohort (cannot match terms to individual bidders)",
-        )
-    if cvr_earnout == "Y" and cvr_value is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            None, None, "missing: CVR/earnout marked without a value",
-        )
-    if cvr_value is None:
-        return (
-            cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-            price_low, price_high, "upfront only (no CVR/earnout)",
-        )
-    pkg_lo = None if price_low is None else round(price_low + cvr_value, 6)
-    pkg_hi = None if price_high is None else round(price_high + cvr_value, 6)
-    return (
-        cvr_earnout, cvr_unquantified, cvr_value, cvr_terms, cvr_cohort_partial,
-        pkg_lo, pkg_hi,
-        "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 5)",
-    )
+        return *fields, None, None, "missing: the price range is reversed"
+    if partial:
+        return (*fields, None, None,
+                "unresolved: CVR/earnout applies only to a subset of the cohort (cannot match terms to individual bidders)")
+    if flag and value is None:
+        return *fields, None, None, "missing: CVR/earnout marked without a value"
+    if value is None:
+        return *fields, price_low, price_high, "upfront only (no CVR/earnout)"
+    lo = None if price_low is None else round(price_low + value, 6)
+    hi = None if price_high is None else round(price_high + value, 6)
+    return *fields, lo, hi, "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 5)"
 
 
 def _condition_assessment(
@@ -317,32 +277,8 @@ def _price_observations(
     }
 
 
-def derive_bids(
-    unified_events: list[dict[str, Any]],
-    *,
-    deal_slug: str,
-    process_num_by_id: dict[str, int],
-    process_id_by_num: dict[int, str],
-    round_by_id: dict[str, dict[str, Any]],
-    party_by_id: dict[str, dict[str, Any]],
-    party_names: dict[str, str],
-    eid_to_row: dict[str, int],
-    live_at: dict[str, tuple[int, int | None, int | None]],
-    status_at: dict[str, str | None],
-    event_count_meta: dict[str, tuple[int | None, int | None, int | None, int | None, str]],
-    eligible_at: dict[str, bool],
-    partial_only_candidates: set[tuple[str, str]],
-    audit: AuditCollector,
-    flag_fn: Callable[[str], str],
-    round_val_fn: Callable[[dict[str, Any]], Any],
-    ancestors_at: dict[str, frozenset[str]],
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Run Pass 3 over ``unified_events`` and return ``(bids, other_scope, event_bid_meta)``."""
-    ev_dates = spec.resolve_events_dates(unified_events)
-    resolved_terms = spec.resolve_bid_terms(unified_events, status_at=status_at)
-
-    def _who(pid: str) -> str:
-        return party_names.get(pid, pid)
+def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict], list[dict]]:
+    resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at)
 
     # Price history follows the actual offer links, including simultaneous choices.
     # Documents and sensitivity assumptions may also change on unpriced amendments.
@@ -372,27 +308,26 @@ def derive_bids(
 
     bids: list[dict[str, Any]] = []
     other_scope: list[dict[str, Any]] = []
-    event_bid_meta: dict[str, dict[str, Any]] = {}
-    for ev_idx, ev in enumerate(unified_events):
+    for ev_idx, ev in enumerate(part.events):
         eid, proc_id, pid, et = ev["id"], ev["process_id"], ev["party_id"], ev["event_type"]
         key = (proc_id, pid)
-        row_num, pnum = eid_to_row[eid], process_num_by_id[proc_id]
+        row_num, pnum = part.eid_to_row[eid], part.process_num_by_id[proc_id]
         rid = ev.get("round_id") or ""
-        rnd = round_by_id.get(rid, {})
-        rval = round_val_fn(ev)
-        party = party_by_id.get(pid, {})
+        rnd = part.round_by_id.get(rid, {})
+        rval = part.round_val(ev)
+        party = part.party_by_id.get(pid, {})
         role = party.get("role")
         is_cohort = role == "cohort"
 
         # Carry evidence only within a process and an uninterrupted spell.
         if et in spec.PROCESS_MARKER_EVENT_TYPES:
-            closed_proc = proc_id if et == "process_terminated" else process_id_by_num.get(pnum - 1)
+            closed_proc = proc_id if et == "process_terminated" else part.process_id_by_num.get(pnum - 1)
             for unit in set(evidence) | set(negotiating):
                 if unit[0] == closed_proc:
                     clear_unit(unit)
             continue
         if et in spec.EXIT_EVENT_TYPES:
-            if status_at.get(eid) != "live":
+            if part.status_at.get(eid) != "live":
                 clear_unit(key)
             continue
         if et == "re_entered":
@@ -403,7 +338,7 @@ def derive_bids(
             sources = [(proc_id, p) for p in gc["from_party_ids"]]
             targets = [(proc_id, p) for p in gc["to_party_ids"]]
             prior = [evidence[src] for src in sources if src in evidence]
-            parents = ancestors_at.get(eid, frozenset())
+            parents = part.ancestors_at.get(eid, frozenset())
             carry_bases = set().union(*(negotiation_bases(src, parents) for src in sources))
             past = set().union(*(seen_prices.get(src, set()) for src in sources))
             for unit in set(sources + targets):
@@ -450,33 +385,20 @@ def derive_bids(
             negotiating[key]["grant" if et == "exclusivity_changed" else "selection"] = ev_idx
             continue
 
-        candidate = key in partial_only_candidates and not party.get("scope_only_partial")
+        candidate = key in part.partial_only_candidates and not party.get("scope_only_partial")
         if et not in spec.BID_EVENT_TYPES and not candidate:
             continue
 
-        sort_d, from_d, to_d = ev_dates[ev_idx]
-        count, count_lo, count_hi, _, _ = event_count_meta.get(eid, (None, None, None, None, ""))
+        count, count_lo, count_hi, _, _ = part.event_count_meta.get(eid, (None, None, None, None, ""))
         common = {
-            "deal": deal_slug,
-            "process_id": proc_id,
-            "process": pnum,
-            "round_id": rid,
-            "round": rval,
-            "event_id": eid,
-            "row": row_num,
-            "when": event_when_display(ev, sort_d),
-            "sort_date": iso_str(sort_d),
-            "date_from": iso_str(from_d),
-            "date_to": iso_str(to_d),
-            "party_id": pid,
-            "who": _who(pid),
-            "unit": spec.unit_key(_who(pid)),
+            **part.event_context(ev_idx),
+            "unit": spec.unit_key(part.who(pid)),
             "type": spec.BIDDER_TYPE_TO_EXCEL.get(str(party.get("bidder_type", "")), ""),
             "event_type": et,
             "event": spec.EVENT_TYPE_TO_EXCEL[et],
             "alternative_to": ev.get("alternative_to") or "",
             "count": count,
-            "flag": flag_fn(eid),
+            "flag": part.flag_text(eid),
             "note": ev.get("note") or "",
             "quote": ev.get("quote") or "",
             "page": ev.get("page") or "",
@@ -491,7 +413,7 @@ def derive_bids(
             audit.add(
                 "high", "block.invalid_standing_offer", terms["message"],
                 process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
-                event_id=eid, row=row_num, party_id=pid, who=_who(pid),
+                event_id=eid, row=row_num, party_id=pid, who=part.who(pid),
             )
 
         price_low, price_high, price_point, price_kind = unpack_upfront(terms.get("upfront"))
@@ -527,11 +449,6 @@ def derive_bids(
             partial = ev.get("other_scope") or {}
             scope = partial.get("scope") or ""
             consideration = partial.get("consideration") or ""
-            event_bid_meta[eid] = {
-                **offer, **assessment, "t0": assessment["T0"],
-                "other_scope_text": scope,
-                "other_scope_consideration": consideration,
-            }
             other_scope.append({
                 **common, **offer, **assessment,
                 "reason": "Other-scope bid",
@@ -556,12 +473,12 @@ def derive_bids(
         if ev.get("unpriced_basis") == "condition_only":
             for ref in previous:
                 after_offer[ref] = after_offer[ref].updated(ev, fin, stock_kind, ac)
-        unit_anc = ancestors_at.get(eid, frozenset())
+        unit_anc = part.ancestors_at.get(eid, frozenset())
         finality = rnd.get("finality", "")
         negotiation = bool(negotiation_bases(key, unit_anc))
         assessment = _commitment(
             ev, is_cohort=is_cohort, documents=after.documents,
-            final_round=finality == "announced_final" and eligible_at.get(eid, False),
+            final_round=finality == "announced_final" and part.eligible_at.get(eid, False),
             definitive_negotiation=negotiation,
         )
         persistent_fin = "contingent" if after.contingent else fin
@@ -590,7 +507,7 @@ def derive_bids(
         # A new price starts a fresh sequence. Track upgrades separately on
         # each path, even when an intervening amendment changes only conditions.
         # Keep ignored post-exit approaches in the evidence, outside the live price sample.
-        usable = price_kind in USABLE_PRICE_KINDS and status_at.get(eid) != "exited"
+        usable = price_kind in USABLE_PRICE_KINDS and part.status_at.get(eid) != "exited"
         price_key = (price_low, price_high, cvr_flag, cvr_value, cvr_partial)
         prior_formal = None
         returns_to_older = False
@@ -619,11 +536,11 @@ def derive_bids(
                 f"{message} T1: {readings['T1']}, price observation {selection['price_obs_terms__T1']}. "
                 f"With persistence: {readings['T1_fin_persist']}, price observation {selection['price_obs_terms__T1_fin_persist']}.",
                 process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
-                event_id=eid, row=row_num, party_id=pid, who=_who(pid),
+                event_id=eid, row=row_num, party_id=pid, who=part.who(pid),
             )
 
-        live_lo, live_hi, live_pt = live_at.get(eid, (None, None, None))
-        status = status_at.get(eid)
+        live_lo, live_hi, live_pt = part.live_at.get(eid, (None, None, None))
+        status = part.status_at.get(eid)
         if (
             rval != "post"
             and status != "won"
@@ -633,7 +550,7 @@ def derive_bids(
             audit.add(
                 "high",
                 "block.zero_live_units",
-                f"Pre-signing whole-company bid by {_who(pid)} with zero live units "
+                f"Pre-signing whole-company bid by {part.who(pid)} with zero live units "
                 f"(live [{live_lo}, {live_hi}], point {live_pt}).",
                 process_id=proc_id,
                 process=pnum,
@@ -642,7 +559,7 @@ def derive_bids(
                 event_id=eid,
                 row=row_num,
                 party_id=pid,
-                who=_who(pid),
+                who=part.who(pid),
             )
 
         result = {
@@ -653,14 +570,13 @@ def derive_bids(
             "all_cash_persistent": after.cash,
             "inferred": "Y" if ev.get("inferred") is True else "",
             "same_offer_as": same_as or "",
-            "same_offer_of": eid_to_row.get(same_as),
+            "same_offer_of": part.eid_to_row.get(same_as),
             "returns_to_older_price": int(returns_to_older),
             "round_finality": spec.FINALITY_TO_EXCEL.get(finality, ""),
             "financing_persistent": spec.FINANCING_TO_EXCEL.get(persistent_fin, "Not stated"),
             "conditions_fin_persist": persistent_level,
             "participation_status": status,
         }
-        event_bid_meta[eid] = {**result, "t0": t0, "effective_same_offer_as": same_as or ""}
         bids.append({
             **common, **result,
             "count_lo": count_lo,
@@ -670,20 +586,4 @@ def derive_bids(
             "live_point": live_pt,
         })
 
-    return bids, other_scope, event_bid_meta
-
-
-__all__ = [
-    "FINAL_ROUND_FINALITIES",
-    "FORMALITY_READINGS",
-    "NON_SPLIT_PROPAGATE_ACTIONS",
-    "T2_FORMAL_PRICE_KINDS",
-    "USABLE_PRICE_KINDS",
-    "derive_bids",
-    "derive_conditions",
-    "reading",
-    "unpack_cvr_and_package",
-    "unpack_stock",
-    "unpack_upfront",
-    "valid_pos_num",
-]
+    return bids, other_scope

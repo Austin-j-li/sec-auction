@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, Field, Textarea } from '@fluentui/react-components';
 import { CaretRightIcon } from '@phosphor-icons/react';
 import { count, text } from './api';

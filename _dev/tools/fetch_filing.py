@@ -421,11 +421,6 @@ def _write_manifest_unlocked(rows, manifest_path):
     atomic_write(manifest_path, buffer.getvalue().encode("utf-8"))
 
 
-def write_manifest(rows, manifest_path=MANIFEST):
-    with manifest_lock(manifest_path):
-        _write_manifest_unlocked(rows, manifest_path)
-
-
 def upsert_manifest(manifest_path, entry):
     """Add or update one manifest row (keyed by file/deal) atomically in manifest_path."""
     manifest_path = Path(manifest_path)

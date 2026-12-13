@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { Button } from '@fluentui/react-components';
 import { CaretRightIcon } from '@phosphor-icons/react';
 import { compact } from './Records';

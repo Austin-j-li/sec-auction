@@ -8,9 +8,9 @@ import sqlite3
 import openpyxl
 import pytest
 
-from cockpit import data, export_repo, provenance, trace
+from cockpit import backup, data, export_repo, provenance, trace
 from cockpit.instructions import REPOSITORY_INSTRUCTION
-from cockpit.workspace import Conflict, render_json
+from cockpit.workspace import Conflict, _now, render_json
 from ledger import spec
 from test_ledger_engine import bid, ledger, nda, opening, sign
 
@@ -48,10 +48,63 @@ def approve(app):
     return app.trace.set_deal_review("example", request, "reviewer")["deal_review"]
 
 
+@pytest.mark.parametrize("action", ["cancel", "disconnect", "connect"])
+def test_cancelled_sign_in_cannot_replace_or_restore_an_account(tmp_path, monkeypatch, action):
+    from cockpit import runs, worker
+
+    monkeypatch.setenv("COCKPIT_TOKEN_ROOT", str(tmp_path / "accounts"))
+    app = setup_cockpit(tmp_path)
+    service = worker.Worker(tmp_path)
+    path = runs.token_path("local")
+    write(path, b"original")
+    job_id = app.runs.account_action("local", {"action": "connect"}, "claude")["connect"]["job_id"]
+
+    def finish_after_cancel(job_id, staging, provider):
+        service.update(job_id, state="completing")
+        app.runs.account_action("local", dict(action=action, job_id=job_id), provider)
+        return "replacement"
+
+    monkeypatch.setattr(service, "code_login", finish_after_cancel)
+    service.sign_in(service.job(job_id))
+    assert service.job(job_id)["state"] == "cancelled"
+    if action == "disconnect":
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == b"original"
+    assert not app.runs.account("local")["claude"]["connected"]
+
+
+def test_external_filing_error_rolls_back_the_deal_and_allows_retry(tmp_path, monkeypatch):
+    external = tmp_path / "filings"
+    monkeypatch.setenv("SEC_FILINGS_DIR", str(external))
+    app = setup_cockpit(tmp_path)
+    raw = b"<DOCUMENT>\n<TYPE>DEFM14A\n<FILENAME>offer.htm\n<TEXT>Sale</TEXT>\n</DOCUMENT>\n"
+    digest = write(app.deals.lookup_path("found"), raw)
+    result = dict(sha256=digest, documents=[dict(filename="offer.htm", html=True)], form_type="DEFM14A",
+                  date_filed="2020-12-01", index_url="index", source_url="source")
+    with app.workspace.write() as db:
+        db.execute(
+            "INSERT INTO jobs(id,kind,actor,created_at,ended_at,state,params,result) "
+            "VALUES ('found','lookup','local',?,?,'completed','{}',?)", (_now(), _now(), json.dumps(result)))
+    request = dict(lookup_id="found", document="offer.htm", slug="sample", name="Sample")
+    manifest = external / "MANIFEST.csv"
+    manifest.mkdir()
+    with pytest.raises(OSError):
+        app.deals.add("local", request)
+    assert not app.deals.added("sample") and not (external / "sample").exists()
+    manifest.rmdir()
+    assert app.deals.add("local", request) == {"slug": "sample"}
+    row, = app.deals.added("sample")
+    assert app.deals.filing_path(row).read_bytes() == raw
+    assert row["sha256"] in manifest.read_text()
+    assert app.workspace.history("sample") == {"history": []}
+    assert not backup.rehearse(tmp_path, tmp_path / "backups", None)["differences"]
+
+
 def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
     app = setup_cockpit(tmp_path)
     assert approve(app)["status"] == "reviewed"
-    assert app.trace.deal_reviews_all()["example"]["status"] == "reviewed"
+    assert app.list_deals("local")[0]["deal_review"]["status"] == "reviewed"
     # Assemble the release plan only. Nothing is exported.
     assert export_repo.deal_plan(app, "example", "working")[0][0] == "extraction/example.json"
     with sqlite3.connect(app.workspace.db_path) as db:
@@ -65,6 +118,7 @@ def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
     _, path, _ = app.resolve("example")
     path.write_bytes(path.read_bytes() + b" ")
     assert app.trace.deal_review("example")["status"] != "reviewed"
+    assert app.list_deals("local")[0]["deal_review"]["outdated"]
     with pytest.raises(Conflict):
         approve(app)
 
@@ -72,9 +126,7 @@ def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
 def test_pre_migration_review_is_readable_but_needs_confirmation(tmp_path):
     app = setup_cockpit(tmp_path)
     db_path = app.workspace.db_path
-    conn = app.workspace._connect(write=True)
-    conn.close()
-    with sqlite3.connect(db_path) as db:
+    with app.workspace.write() as db:
         db.execute("ALTER TABLE deal_review DROP COLUMN review_sha256")
         db.execute("INSERT INTO deal_review VALUES('example','reviewed',0,'alex','then')")
     status = app.trace.deal_review("example")
@@ -107,6 +159,17 @@ def test_excel_and_working_copy_preserve_the_last_review_after_an_edit(tmp_path)
     assert rows["Review set by"] == "reviewer"
     assert rows["Review set at"] == old["at"]
     assert "Reviewed at revision 0" in rows["Review status"] and "edited since" in rows["Review status"]
+
+
+def test_restored_revision_with_different_content_needs_review(tmp_path):
+    app = setup_cockpit(tmp_path)
+    edit(app, [dict(type="update", section="events", id="e4", values={"note": "First."})])
+    approve(app)
+    assert app.list_deals("local")[0]["deal_review"]["status"] == "reviewed"
+    with app.workspace.write() as db:
+        db.execute("UPDATE revisions SET snapshot=replace(snapshot,'First.','Other.')")
+    assert app.list_deals("local")[0]["deal_review"]["outdated"]
+    assert app.deal("example")["deal_review"]["outdated"]
 
 
 def test_identical_ledger_with_a_changed_calculation_needs_new_approval(tmp_path):

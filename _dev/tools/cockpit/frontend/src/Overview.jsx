@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { Button, Checkbox, Input, Select } from '@fluentui/react-components';
 import { EyeIcon, PlusIcon, WarningCircleIcon, WarningIcon } from '@phosphor-icons/react';
 import { count } from './api';

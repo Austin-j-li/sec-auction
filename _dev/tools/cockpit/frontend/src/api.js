@@ -39,13 +39,11 @@ export function markSeenOnLeave(slug, session, activityId) {
   try { return fetch(dealPath(slug, 'seen'), { method: 'POST', keepalive: true, headers: writeHeaders(session), body: JSON.stringify({ activity_id: activityId }) }).catch(() => {}); }
   catch { return Promise.resolve(); }
 }
-export function accountAction(session, action) { return post('/api/account/claude', session, action); }
+export function accountAction(session, provider, action) { return post('/api/account/' + provider, session, action); }
 export function jobAction(slug, session, action) { return post(dealPath(slug, 'jobs'), session, action); }
 export function versionAction(slug, session, action) { return post(dealPath(slug, 'versions'), session, action); }
 export function dealsAction(session, action) { return post('/api/deals', session, action); }
 export function dealVisibility(slug, session, action) { return post(`/api/deals/${encodeURIComponent(slug)}/visibility`, session, { action }); }
-export function chatgptAction(session, action) { return post('/api/account/chatgpt', session, action); }
-export function antigravityAction(session, action) { return post('/api/account/antigravity', session, action); }
 export function instructionsAction(session, action) { return post('/api/instructions', session, action); }
 export function instructionPath(id, seq = null) { return `/api/instructions/${encodeURIComponent(id)}${seq != null ? `?seq=${encodeURIComponent(seq)}` : ''}`; }
 export function compareQuery(slug, from, to) { return `${dealPath(slug, 'compare')}?${new URLSearchParams({ from, to })}`; }

@@ -1,11 +1,4 @@
-"""Single source of truth for ``ledger-json-v2`` schema, enum contracts, and text helpers.
-
-Exports a valid Draft 2020-12 JSON Schema (``build_json_schema``,
-``write_schema_file`` / ``export_schema``), deterministic date clamping
-(``clamp_sort_date``, ``resolve_event_dates``, ``resolve_events_dates``),
-bid-term inheritance (``resolve_bid_terms``), pure Unicode/quote text helpers,
-and repository output-path guards with zero third-party dependencies.
-"""
+"""Ledger schema, text normalization, dates and standing offer terms."""
 
 from __future__ import annotations
 
@@ -142,9 +135,7 @@ NOTE_WARN_WORDS = 25
 NOTE_ERROR_WORDS = 50
 SUBSTANTIVE_QUESTION_CAP = 5
 
-# ---------------------------------------------------------------------------
 # Regex patterns
-# ---------------------------------------------------------------------------
 SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]*$"
 ISO_DATE_PATTERN = r"^\d{4}-\d{2}-\d{2}$"
 CURRENCY_PATTERN = r"^[A-Z]{3}$"
@@ -159,55 +150,24 @@ QUESTION_ID_PATTERN = r"^q[1-9]\d*$"
 
 SLUG_RE = re.compile(SLUG_PATTERN)
 ISO_DATE_RE = re.compile(ISO_DATE_PATTERN)
-CURRENCY_RE = re.compile(CURRENCY_PATTERN)
-PROCESS_ID_RE = re.compile(PROCESS_ID_PATTERN)
-ROUND_ID_RE = re.compile(ROUND_ID_PATTERN)
-COHORT_ID_RE = re.compile(COHORT_ID_PATTERN)
-PARTY_ID_RE = re.compile(PARTY_ID_PATTERN)
-EVENT_PARTY_ID_RE = re.compile(EVENT_PARTY_ID_PATTERN)
-EVENT_ID_RE = re.compile(EVENT_ID_PATTERN)
-QUESTION_ID_RE = re.compile(QUESTION_ID_PATTERN)
 
 EXACT_WHEN_DAY_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4})$")
 
 
-# ---------------------------------------------------------------------------
 # Controlled vocabularies & canonical Excel SSOT mappings
-# ---------------------------------------------------------------------------
-PRICE_UNITS = (
-    "per_share",
-    "per_unit",
-    "aggregate_equity",
-    "aggregate_ev",
-    "exchange_ratio",
-    "other",
-)
+PRICE_UNITS = ("per_share", "per_unit", "aggregate_equity", "aggregate_ev", "exchange_ratio", "other")
 
 ADVISER_ROLES = ("financial", "legal")
 
-RESTART_BASES = (
-    "reported_termination",
-    "lapse_inferred",
-)
+RESTART_BASES = ("reported_termination", "lapse_inferred")
 
 ROUND_OPENING_TRIGGERS = (
-    "competitive_outreach",
-    "single_bidder_launch",
-    "stage_admission",
-    "selective_request",
-    "first_final_request",
-    "definitive_negotiation",
-    "pause_reopen",
-    "ended_exclusivity_reopen",
-    "inferred_opening",
-    "go_shop",
+    "competitive_outreach", "single_bidder_launch", "stage_admission", "selective_request",
+    "first_final_request", "definitive_negotiation", "pause_reopen", "ended_exclusivity_reopen",
+    "inferred_opening", "go_shop",
 )
 
-PROCESS_QUESTION_TRIGGERS = frozenset({
-    "pause_reopen",
-    "ended_exclusivity_reopen",
-    "inferred_opening",
-})
+PROCESS_QUESTION_TRIGGERS = frozenset({"pause_reopen", "ended_exclusivity_reopen", "inferred_opening"})
 
 FINALITY_TO_EXCEL: dict[str, str] = {
     "announced_final": "Announced as final",
@@ -216,11 +176,7 @@ FINALITY_TO_EXCEL: dict[str, str] = {
 }
 FINALITIES = tuple(FINALITY_TO_EXCEL)
 
-PARTY_ROLES = (
-    "bidder",
-    "cohort",
-    "activist",
-)
+PARTY_ROLES = ("bidder", "cohort", "activist")
 BIDDER_ROLES = frozenset({"bidder", "cohort"})
 PARTY_ROLE_PREFIXES: dict[str, str] = {
     "bidder": "b",
@@ -305,48 +261,20 @@ def sale_activity(event: dict[str, Any]) -> bool:
 
 
 INFERRED_EVENT_TYPES = (EXIT_EVENT_TYPES - {"did_not_submit"}) | {"round_opened", "process_restarted"}
-NO_BIDDER_COUNT_EVENT_TYPES = frozenset({
-    "target_sale_decision",
-    "activist",
-    "round_opened",
-    "deadline_set",
-    "deadline_revised",
-    "deadline",
-    "sale_process_announced",
-    "bid_announced",
-    "merger_announced",
-    "go_shop_changed",
-})
-ANNOUNCING_EVENT_TYPES = frozenset({
-    "sale_process_announced",
-    "bid_announced",
-    "merger_announced",
-})
 COUNT_REQUIRED_FOR_COHORT_EVENT_TYPES = (
     WHOLE_BID_EVENT_TYPES
     | EXIT_EVENT_TYPES
     | frozenset({"nda_signed", "stage_admission", "re_entered", "bidding_group_changed"})
 )
 COUNT_OPTIONAL_FOR_COHORT_EVENT_TYPES = frozenset({
-    "contact",
-    "target_interest",
-    "bidder_interest",
-    "other_scope_bid",
-    "exclusivity_changed",
-    "differential_info",
-    "other_material_event",
-    "merger_of_equals",
+    "contact", "target_interest", "bidder_interest", "other_scope_bid", "exclusivity_changed",
+    "differential_info", "other_material_event", "merger_of_equals",
 })
 COUNT_ALLOWED_EVENT_TYPES = (
     COUNT_REQUIRED_FOR_COHORT_EVENT_TYPES | COUNT_OPTIONAL_FOR_COHORT_EVENT_TYPES
 )
 OUTSIDE_COHORTS_EVENT_TYPES = frozenset({
-    "bid",
-    "nda_signed",
-    "stage_admission",
-    "re_entered",
-    "contact",
-    "target_interest",
+    "bid", "nda_signed", "stage_admission", "re_entered", "contact", "target_interest",
     "bidder_interest",
 })
 COHORT_LINK_EVENT_TYPES = (
@@ -354,46 +282,22 @@ COHORT_LINK_EVENT_TYPES = (
     | EXIT_EVENT_TYPES
     | frozenset({"bidding_group_changed"})
 )
-AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({
-    "bid",
-    "stage_admission",
-})
+AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({"bid", "stage_admission"})
+COHORT_SOURCE_EVENT_TYPES = AGGREGATE_COHORT_LINK_EVENT_TYPES | EXIT_EVENT_TYPES | {"bidding_group_changed"}
 
 # Cohort count kinds
 COUNT_KINDS = (
-    "exact",
-    "range",
-    "at_least",
-    "more_than",
-    "at_most",
-    "fewer_than",
-    "approx",
-    "nearly",
-    "several",
-    "some",
-    "unknown",
-    "cohort_remainder",
+    "exact", "range", "at_least", "more_than", "at_most", "fewer_than", "approx", "nearly", "several",
+    "some", "unknown", "cohort_remainder",
 )
-COUNT_N_KINDS = frozenset({
-    "exact",
-    "at_least",
-    "more_than",
-    "at_most",
-    "fewer_than",
-    "approx",
-    "nearly",
-})
+COUNT_N_KINDS = frozenset({"exact", "at_least", "more_than", "at_most", "fewer_than", "approx", "nearly"})
 COUNT_N_MIN_TWO_KINDS = frozenset({"nearly", "fewer_than"})
 
 # Upfront price kinds (Decisions B.1 & D)
 UPFRONT_KINDS = ("point", "range", "lower_bound", "upper_bound")
 
 UNPRICED_BASES = (
-    "undisclosed",
-    "imprecise_words",
-    "aggregate_value",
-    "exchange_ratio",
-    "unsplittable_package",
+    "undisclosed", "imprecise_words", "aggregate_value", "exchange_ratio", "unsplittable_package",
     "condition_only",
 )
 
@@ -406,41 +310,20 @@ STOCK_KIND_TO_EXCEL: dict[str, str] = {
     "varies": "Varies",
 }
 
-# Condition primitive enums -> canonical Excel strings
-DUE_DILIGENCE_TO_EXCEL: dict[str, str] = {
-    "not_begun": "Not begun",
-    "complete": "Complete",
-    "confirmatory": "Confirmatory",
-    "incomplete": "Incomplete",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-DUE_DILIGENCE_VALUES = tuple(DUE_DILIGENCE_TO_EXCEL)
+DUE_DILIGENCE_VALUES = ("not_begun", "complete", "confirmatory", "incomplete", "not_stated", "varies")
+FINANCING_VALUES = ("not_needed", "committed", "contingent", "not_stated", "varies")
+REGULATORY_VALUES = ("no_concern", "concern", "not_stated", "varies")
+EXCLUSIVITY_VALUES = ("required", "requested", "not_stated", "varies")
 
-FINANCING_TO_EXCEL: dict[str, str] = {
-    "not_needed": "Not needed",
-    "committed": "Committed",
-    "contingent": "Contingent",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-FINANCING_VALUES = tuple(FINANCING_TO_EXCEL)
 
-REGULATORY_TO_EXCEL: dict[str, str] = {
-    "no_concern": "No concern",
-    "concern": "Concern",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-REGULATORY_VALUES = tuple(REGULATORY_TO_EXCEL)
+def _condition_labels(values):
+    return {value: value.replace("_", " ").capitalize() for value in values}
 
-EXCLUSIVITY_TO_EXCEL: dict[str, str] = {
-    "required": "Required",
-    "requested": "Requested",
-    "not_stated": "Not stated",
-    "varies": "Varies",
-}
-EXCLUSIVITY_VALUES = tuple(EXCLUSIVITY_TO_EXCEL)
+
+DUE_DILIGENCE_TO_EXCEL = _condition_labels(DUE_DILIGENCE_VALUES)
+FINANCING_TO_EXCEL = _condition_labels(FINANCING_VALUES)
+REGULATORY_TO_EXCEL = _condition_labels(REGULATORY_VALUES)
+EXCLUSIVITY_TO_EXCEL = _condition_labels(EXCLUSIVITY_VALUES)
 
 CONDITION_ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "due_diligence": DUE_DILIGENCE_VALUES,
@@ -448,13 +331,6 @@ CONDITION_ENUM_FIELDS: dict[str, tuple[str, ...]] = {
     "regulatory": REGULATORY_VALUES,
     "exclusivity": EXCLUSIVITY_VALUES,
 }
-CONDITION_BOOL_FIELDS = (
-    "antitrust",
-    "diligence_2wk_plus",
-    "reprice_or_walkaway",
-    "docs_only_remaining",
-    "cohort_conditions_vary",
-)
 
 # Deadlines
 DEADLINE_OUTCOME_TO_EXCEL: dict[str, str] = {
@@ -498,13 +374,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
 
 # Other event payload enums
-GROUP_CHANGE_ACTIONS = (
-    "merge",
-    "split",
-    "member_joined_nonbidder",
-    "member_left",
-    "rename",
-)
+GROUP_CHANGE_ACTIONS = ("merge", "split", "member_joined_nonbidder", "member_left", "rename")
 
 ACTIVIST_STANCE_TO_EXCEL_PREFIX: dict[str, str] = {
     "demands_sale": "Demands sale",
@@ -512,33 +382,16 @@ ACTIVIST_STANCE_TO_EXCEL_PREFIX: dict[str, str] = {
 }
 ACTIVIST_STANCES = tuple(ACTIVIST_STANCE_TO_EXCEL_PREFIX)
 
-EXCLUSIVITY_ACTIONS = (
-    "requested",
-    "granted",
-    "extended",
-    "ended",
-    "refused",
-)
+EXCLUSIVITY_ACTIONS = ("requested", "granted", "extended", "ended", "refused")
 
 INFO_KINDS = (
-    "data_room",
-    "management_presentation",
-    "projections_selective",
-    "projections_revised",
-    "projections_withheld",
-    "late_catchup",
-    "other",
+    "data_room", "management_presentation", "projections_selective", "projections_revised",
+    "projections_withheld", "late_catchup", "other",
 )
 
 MATERIAL_KINDS = (
-    "admission_refused",
-    "price_feedback",
-    "target_requirement",
-    "bidder_response",
-    "preferred_bidder",
-    "process_request",
-    "valuation_remark",
-    "other",
+    "admission_refused", "price_feedback", "target_requirement", "bidder_response", "preferred_bidder",
+    "process_request", "valuation_remark", "other",
 )
 
 QUESTION_KINDS = ("substantive", "process")
@@ -546,234 +399,50 @@ QUESTION_KINDS = ("substantive", "process")
 FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
 
 
-# ---------------------------------------------------------------------------
-# Table field contracts (additionalProperties: false SSOT)
-# ---------------------------------------------------------------------------
-TOP_LEVEL_REQUIRED = frozenset({
-    "schema_version",
-    "deal",
-    "processes",
-    "parties",
-    "events",
-    "questions",
-})
-TOP_LEVEL_OPTIONAL: frozenset[str] = frozenset()
-TOP_LEVEL_FIELDS = TOP_LEVEL_REQUIRED | TOP_LEVEL_OPTIONAL
-
-DEAL_REQUIRED_FIELDS = frozenset({
-    "target_name",
-    "agreed_consideration",
-    "filing_type",
-    "filing_date",
-    "background_pages",
-    "account",
-})
-DEAL_OPTIONAL_FIELDS = frozenset({
-    "slug",
-    "target_short_name",
-    "acquirer_type_note",
-    "agreed_upfront_price",
-    "agreed_stock_pct",
-    "agreed_cvr_max",
-    "advisers",
-    "earlier_approaches",
-    "non_whole_scope_note",
-    "currency",
-    "price_unit",
-    "price_unit_note",
-})
-DEAL_FIELDS = DEAL_REQUIRED_FIELDS | DEAL_OPTIONAL_FIELDS
-
-DEAL_ADVISER_REQUIRED_FIELDS = frozenset({"name", "role"})
-DEAL_ADVISER_OPTIONAL_FIELDS = frozenset({"engaged_date", "note"})
-DEAL_ADVISER_FIELDS = DEAL_ADVISER_REQUIRED_FIELDS | DEAL_ADVISER_OPTIONAL_FIELDS
-
-PROCESS_REQUIRED_FIELDS = frozenset({"id", "process_num"})
-PROCESS_OPTIONAL_FIELDS = frozenset({
-    "restart_basis",
-    "last_acquirer_contact_date",
-    "initiation_note",
-})
-PROCESS_FIELDS = PROCESS_REQUIRED_FIELDS | PROCESS_OPTIONAL_FIELDS
-
-PARTY_REQUIRED_FIELDS = frozenset({"id", "name", "role"})
-PARTY_OPTIONAL_FIELDS = frozenset({
-    "bidder_type",
-    "scope_only_partial",
-    "aliases",
-    "ownership",
-    "non_us",
-    "advisers",
-    "type_bound_note",
-    "note",
-})
-PARTY_FIELDS = PARTY_REQUIRED_FIELDS | PARTY_OPTIONAL_FIELDS
-
-EVENT_CORE_REQUIRED_FIELDS = frozenset({
-    "id",
-    "process_id",
-    "party_id",
-    "event_type",
-    "quote",
-    "page",
-})
-EVENT_CORE_FIELDS = EVENT_CORE_REQUIRED_FIELDS | frozenset({
-    "round_id",
-    "stage",
-    "date",
-    "when",
-    "date_from",
-    "date_to",
-    "inferred",
-    "also_pages",
-    "note",
-})
-
-BID_COMMITMENT_CUE_FIELDS = frozenset({
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-})
-
-# Payload fields allowed per event_type (beyond EVENT_CORE_FIELDS).
-EVENT_PAYLOAD_FIELDS_BY_TYPE: dict[str, frozenset[str]] = {
-    et: frozenset() for et in EVENT_TYPES
+TOP_LEVEL_REQUIRED = ("schema_version", "deal", "processes", "parties", "events", "questions")
+DEAL_REQUIRED_FIELDS = ("target_name", "agreed_consideration", "filing_type", "filing_date", "background_pages", "account")
+DEAL_ADVISER_REQUIRED_FIELDS = ("name", "role")
+PROCESS_REQUIRED_FIELDS = ("id", "process_num")
+PARTY_REQUIRED_FIELDS = ("id", "name", "role")
+QUESTION_REQUIRED_FIELDS = ("id", "kind", "question", "recommended_answer", "rationale", "pages", "impact")
+EVENT_CORE_REQUIRED_FIELDS = frozenset({"id", "process_id", "party_id", "event_type", "quote", "page"})
+EVENT_CORE_FIELDS = EVENT_CORE_REQUIRED_FIELDS | {
+    "round_id", "stage", "date", "when", "date_from", "date_to", "inferred", "also_pages", "note",
 }
-for _et in COUNT_ALLOWED_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"count"})
-for _et in COHORT_LINK_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"from_cohorts"})
-for _et in OUTSIDE_COHORTS_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"outside_cohorts"})
 
-EVENT_PAYLOAD_FIELDS_BY_TYPE["round_opened"] |= frozenset({
-    "round_num",
-    "opening_trigger",
-    "finality",
-    "invited_ids",
-    "excluded_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["nda_signed"] |= frozenset({"reused_nda"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["stage_admission"] |= frozenset({"request_id"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_set"] |= frozenset({
-    "due_date",
-    "due_date_text",
-    "recipient_party_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline_revised"] |= frozenset({
-    "request_id",
-    "recipient_party_ids",
-    "due_date",
-    "due_date_text",
-    "prior_due_date",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["deadline"] |= frozenset({
-    "request_id",
-    "deadline_outcome",
-    "last_late_bid_date",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["bid"] |= frozenset({
-    "request_id",
-    "reaffirms_prior",
-    "same_offer_as",
-    "alternative_to",
-    "upfront",
-    "unpriced_basis",
-    "stock",
-    "cvr",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "conditions",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["other_scope_bid"] |= frozenset({
-    "alternative_to",
-    "other_scope",
-    "stock",
-    "cvr",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "conditions",
-})
-for _et in EXIT_EVENT_TYPES:
-    EVENT_PAYLOAD_FIELDS_BY_TYPE[_et] |= frozenset({"exit_reason", "inferred_basis"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["withdrew"] |= frozenset({"scope_pivot_partial"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["bidding_group_changed"] |= frozenset({"group_change"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["activist"] |= frozenset({"activist_stance"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["exclusivity_changed"] |= frozenset({
-    "exclusivity_action",
-    "exclusivity_days",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["differential_info"] |= frozenset({
-    "info_kind",
-    "recipient_party_ids",
-    "excluded_party_ids",
-})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["other_material_event"] |= frozenset({"material_kind"})
-EVENT_PAYLOAD_FIELDS_BY_TYPE["merger_agreement_signed"] |= frozenset({"partial_signing"})
-
+# Event payloads are sparse. Extra fields depend on the action and the parties covered.
+_BID_FIELDS = {"alternative_to", "stock", "cvr", "has_agreement_markup", "uninvited", "markup_withdrawn",
+               "mixed_cohort_formality", "conditions"}
+_REQUEST_FIELDS = {"due_date", "due_date_text", "recipient_party_ids"}
+_EVENT_FIELDS = {
+    "round_opened": {"round_num", "opening_trigger", "finality", "invited_ids", "excluded_ids"},
+    "nda_signed": {"reused_nda"},
+    "stage_admission": {"request_id"},
+    "deadline_set": _REQUEST_FIELDS,
+    "deadline_revised": _REQUEST_FIELDS | {"request_id", "prior_due_date"},
+    "deadline": {"request_id", "deadline_outcome", "last_late_bid_date"},
+    "bid": _BID_FIELDS | {"request_id", "reaffirms_prior", "same_offer_as", "upfront", "unpriced_basis"},
+    "other_scope_bid": _BID_FIELDS | {"other_scope"},
+    "withdrew": {"scope_pivot_partial"},
+    "bidding_group_changed": {"group_change"},
+    "activist": {"activist_stance"},
+    "exclusivity_changed": {"exclusivity_action", "exclusivity_days"},
+    "differential_info": {"info_kind", "recipient_party_ids", "excluded_party_ids"},
+    "other_material_event": {"material_kind"},
+    "merger_agreement_signed": {"partial_signing"},
+}
+for _kinds, _fields in (
+    (COUNT_ALLOWED_EVENT_TYPES, {"count"}),
+    (COHORT_LINK_EVENT_TYPES, {"from_cohorts"}),
+    (OUTSIDE_COHORTS_EVENT_TYPES, {"outside_cohorts"}),
+    (EXIT_EVENT_TYPES, {"exit_reason", "inferred_basis"}),
+):
+    for _kind in _kinds:
+        _EVENT_FIELDS[_kind] = _EVENT_FIELDS.get(_kind, set()) | _fields
+EVENT_PAYLOAD_FIELDS_BY_TYPE = {kind: frozenset(_EVENT_FIELDS.get(kind, ())) for kind in EVENT_TYPES}
 EVENT_ALL_PAYLOAD_FIELDS = frozenset().union(*EVENT_PAYLOAD_FIELDS_BY_TYPE.values())
-EVENT_ALL_FIELDS = EVENT_CORE_FIELDS | EVENT_ALL_PAYLOAD_FIELDS
-
-# Sparse boolean polarity SSOT (mirrors const:true / const:false in build_json_schema)
-TRUE_ONLY_FLAGS: frozenset[str] = frozenset({
-    "non_us",
-    "scope_only_partial",
-    "inferred",
-    "reused_nda",
-    "reaffirms_prior",
-    "has_agreement_markup",
-    "uninvited",
-    "markup_withdrawn",
-    "mixed_cohort_formality",
-    "antitrust",
-    "diligence_2wk_plus",
-    "reprice_or_walkaway",
-    "docs_only_remaining",
-    "cohort_conditions_vary",
-    "unquantified",
-    "cohort_partial",
-    "scope_pivot_partial",
-    "outside_cohorts",
-    "partial_signing",
-})
-FALSE_ONLY_FLAGS: frozenset[str] = frozenset()
-
-COUNT_FIELDS = frozenset({
-    "kind",
-    "n",
-    "lo",
-    "hi",
-    "named_ids",
-    "raw_phrase",
-})
-UPFRONT_FIELDS = frozenset({"kind", "val", "lo", "hi"})
-OTHER_SCOPE_FIELDS = frozenset({"scope", "consideration"})
-STOCK_FIELDS = frozenset({"kind", "pct", "lo", "hi"})
-CVR_FIELDS = frozenset({"max_value", "unquantified", "terms", "cohort_partial"})
-CONDITIONS_FIELDS = frozenset(CONDITION_ENUM_FIELDS) | frozenset(CONDITION_BOOL_FIELDS)
-GROUP_CHANGE_FIELDS = frozenset({"action", "from_party_ids", "to_party_ids"})
-
-QUESTION_REQUIRED_FIELDS = frozenset({
-    "id",
-    "kind",
-    "question",
-    "recommended_answer",
-    "rationale",
-    "pages",
-    "impact",
-})
-QUESTION_OPTIONAL_FIELDS = frozenset({"event_ids", "omitted_source_ref"})
-QUESTION_FIELDS = QUESTION_REQUIRED_FIELDS | QUESTION_OPTIONAL_FIELDS
 
 
-# ---------------------------------------------------------------------------
-# Shared pure helpers for Layers 1, 2, and 3
-# ---------------------------------------------------------------------------
 def parse_iso_date(value: Any) -> dt.date | None:
     """Strictly parse a ``YYYY-MM-DD`` calendar date, else return ``None``."""
     if not isinstance(value, str) or not ISO_DATE_RE.fullmatch(value):
@@ -824,7 +493,7 @@ def resolve_event_dates(
     return clamp_sort_date(prev_sort, d_from, d_to), d_from, d_to
 
 
-def _as_integral_int(v: Any) -> int | None:
+def integral_int(v: Any) -> int | None:
     if isinstance(v, bool):
         return None
     if isinstance(v, int):
@@ -838,9 +507,9 @@ def _count_sig(cnt: dict[str, Any]) -> tuple[Any, ...]:
     n_named = len(set(x for x in (cnt.get("named_ids") or ()) if isinstance(x, str))) if isinstance(cnt.get("named_ids"), list) else 0
     return (
         cnt.get("kind"),
-        _as_integral_int(cnt.get("n")),
-        _as_integral_int(cnt.get("lo")),
-        _as_integral_int(cnt.get("hi")),
+        integral_int(cnt.get("n")),
+        integral_int(cnt.get("lo")),
+        integral_int(cnt.get("hi")),
         n_named,
     )
 
@@ -848,7 +517,7 @@ def _count_sig(cnt: dict[str, Any]) -> tuple[Any, ...]:
 def _exit_net_exact(cnt: dict[str, Any]) -> int | None:
     if cnt.get("kind") != "exact":
         return None
-    n_val = _as_integral_int(cnt.get("n"))
+    n_val = integral_int(cnt.get("n"))
     if n_val is None:
         return None
     raw_named = cnt.get("named_ids")
@@ -905,7 +574,7 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
             continue
         rid = ev.get("round_id")
         pid = ev.get("process_id")
-        rnum_int = _as_integral_int(ev.get("round_num"))
+        rnum_int = integral_int(ev.get("round_num"))
         if not isinstance(rid, str) or not isinstance(pid, str) or rnum_int is None:
             continue
         rounds.append({
@@ -960,7 +629,7 @@ def resolve_bid_terms(
                 cnt = ev.get("count")
                 if isinstance(cnt, dict):
                     cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
-                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    n_val = integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
                     if n_val is not None:
                         cohort_exact_rem[(proc_id, pid)] = n_val
                     else:
@@ -1014,7 +683,7 @@ def resolve_bid_terms(
             if isinstance(cnt, dict):
                 if (proc_id, pid) not in cohort_entry_cnt:
                     cohort_entry_cnt[(proc_id, pid)] = _count_sig(cnt)
-                    n_val = _as_integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
+                    n_val = integral_int(cnt.get("n")) if cnt.get("kind") == "exact" else None
                     if n_val is not None:
                         raw_n = cnt.get("named_ids")
                         named_strs = {x for x in raw_n if isinstance(x, str)} if isinstance(raw_n, list) else set()
@@ -1081,13 +750,47 @@ def resolve_bid_terms(
     return resolved
 
 
-# ---------------------------------------------------------------------------
 # Draft 2020-12 JSON Schema builder & exporter
-# ---------------------------------------------------------------------------
+def _object(required, properties, *, description=None, **constraints):
+    schema = {"type": "object", "additionalProperties": False, "required": required}
+    if description:
+        schema["description"] = description
+    return {**schema, "properties": properties, **constraints}
+
+
+def _when(field, constraint, then, *, otherwise=None):
+    rule = {"if": {"properties": {field: constraint}, "required": [field]}, "then": then}
+    if otherwise is not None:
+        rule["else"] = otherwise
+    return rule
+
+
+def _kind(kind, required, excluded):
+    """Conditional fields for counts, upfront amounts and stock shares."""
+    match = {"const": kind} if isinstance(kind, str) else {"enum": kind}
+    fields = {"required": required} if required else {}
+    banned = [{"required": [field]} for field in excluded]
+    fields["not"] = banned[0] if len(banned) == 1 else {"anyOf": banned}
+    return _when("kind", match, fields)
+
+
+def _choice(values, description=None):
+    rule = {"type": "string", "enum": list(values)}
+    if description:
+        rule["description"] = description
+    return rule
+
+
+def _pattern(pattern, description):
+    return {"type": "string", "pattern": pattern, "description": description}
+
+
+def _array(item, description):
+    return {"type": "array", "minItems": 1, "items": {"$ref": f"#/$defs/{item}"}, "description": description}
+
+
 def _nonempty_str(description: str, **extra: Any) -> dict[str, Any]:
-    out: dict[str, Any] = {"type": "string", "minLength": 1, "pattern": r"\S", "description": description}
-    out.update(extra)
-    return out
+    return {"type": "string", "minLength": 1, "pattern": r"\S", "description": description, **extra}
 
 
 def _iso_date_ref(description: str) -> dict[str, Any]:
@@ -1109,12 +812,7 @@ def _id_array(pattern: str, description: str) -> dict[str, Any]:
 
 
 def _str_array(description: str, *, unique: bool = False) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "type": "array",
-        "minItems": 1,
-        "items": {"$ref": "#/$defs/nonEmptyString"},
-        "description": description,
-    }
+    out = _array("nonEmptyString", description)
     if unique:
         out["uniqueItems"] = True
     return out
@@ -1183,24 +881,9 @@ def build_json_schema() -> dict[str, Any]:
                 "description": f"Must equal {SCHEMA_VERSION!r}.",
             },
             "deal": {"$ref": "#/$defs/deal"},
-            "processes": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"$ref": "#/$defs/process"},
-                "description": "Separate sale attempts (process_num consecutive 1..P).",
-            },
-            "parties": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"$ref": "#/$defs/party"},
-                "description": "All non-target actors: bidders (b*), cohorts (c*), activists (act*).",
-            },
-            "events": {
-                "type": "array",
-                "minItems": 1,
-                "items": {"$ref": "#/$defs/event"},
-                "description": "Chronological event stream (array order = canonical # 1..N).",
-            },
+            "processes": _array("process", "Separate sale attempts (process_num consecutive 1..P)."),
+            "parties": _array("party", "All non-target actors: bidders (b*), cohorts (c*), activists (act*)."),
+            "events": _array("event", "Chronological event stream (array order = canonical # 1..N)."),
             "questions": {
                 "type": "array",
                 "items": {"$ref": "#/$defs/question"},
@@ -1221,480 +904,331 @@ def build_json_schema() -> dict[str, Any]:
                 "pattern": ISO_DATE_PATTERN,
                 "format": "date",
             },
-            "dealAdviser": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(DEAL_ADVISER_REQUIRED_FIELDS),
-                "properties": {
-                    "name": _nonempty_str("Canonical name of the target/board/special-committee adviser."),
-                    "role": {"type": "string", "enum": list(ADVISER_ROLES), "description": "'financial' or 'legal'."},
-                    "engaged_date": _nonempty_str("Engagement date (YYYY-MM-DD or approximate date text)."),
-                    "note": _nonempty_str("Client/committee/prior-engagement detail if stated."),
+            "dealAdviser": _object(sorted(DEAL_ADVISER_REQUIRED_FIELDS), {
+                "name": _nonempty_str("Canonical name of the target/board/special-committee adviser."),
+                "role": _choice(ADVISER_ROLES, "'financial' or 'legal'."),
+                "engaged_date": _nonempty_str("Engagement date (YYYY-MM-DD or approximate date text)."),
+                "note": _nonempty_str("Client/committee/prior-engagement detail if stated."),
+            }),
+            "deal": _object(sorted(DEAL_REQUIRED_FIELDS), {
+                "slug": _nonempty_str("Optional deal slug.", pattern=SLUG_PATTERN),
+                "target_name": _nonempty_str("Legal name of the target company."),
+                "target_short_name": _nonempty_str("Short target name for display/prose (default 'Target')."),
+                "acquirer_type_note": _nonempty_str("Optional extra context on acquirer type."),
+                "agreed_consideration": _nonempty_str("Plain-English agreed price and consideration."),
+                "agreed_upfront_price": {"type": "number", "exclusiveMinimum": 0, "description": "Agreed guaranteed upfront per-share price if stated."},
+                "agreed_stock_pct": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "Agreed upfront stock percentage (0..100) if stated.",
                 },
-            },
-            "deal": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(DEAL_REQUIRED_FIELDS),
-                "properties": {
-                    "slug": _nonempty_str("Optional deal slug.", pattern=SLUG_PATTERN),
-                    "target_name": _nonempty_str("Legal name of the target company."),
-                    "target_short_name": _nonempty_str("Short target name for display/prose (default 'Target')."),
-                    "acquirer_type_note": _nonempty_str("Optional extra context on acquirer type."),
-                    "agreed_consideration": _nonempty_str("Plain-English agreed price and consideration."),
-                    "agreed_upfront_price": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "description": "Agreed guaranteed upfront per-share price if stated.",
-                    },
-                    "agreed_stock_pct": {
-                        "type": "number",
-                        "minimum": 0,
-                        "maximum": 100,
-                        "description": "Agreed upfront stock percentage (0..100) if stated.",
-                    },
-                    "agreed_cvr_max": {
-                        "type": "number",
-                        "exclusiveMinimum": 0,
-                        "description": "Agreed per-share CVR/earnout maximum if stated.",
-                    },
-                    "advisers": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {"$ref": "#/$defs/dealAdviser"},
-                        "description": "Target/board/special-committee financial and legal advisers.",
-                    },
-                    "filing_type": _nonempty_str("SEC filing form, e.g. 'DEFM14A', 'SC TO-T', 'PREM14A', 'SC 14D-9'."),
-                    "filing_date": _iso_date_ref("Assigned SEC filing date (YYYY-MM-DD). Use the source metadata, never the agreement date."),
-                    "background_pages": _nonempty_str("Printed page span of Background section, e.g. '23-35'."),
-                    "earlier_approaches": _nonempty_str("Earlier approaches before Process 1; omit if none reported."),
-                    "non_whole_scope_note": _nonempty_str(
-                        "What was bid for; required iff the deal has zero whole-company bids."
-                    ),
-                    "currency": {
-                        "type": "string",
-                        "pattern": CURRENCY_PATTERN,
-                        "description": "ISO 4217 currency code; default 'USD' (omit when USD).",
-                    },
-                    "price_unit": {
-                        "type": "string",
-                        "enum": list(PRICE_UNITS),
-                        "description": "Unit of bid prices; default 'per_share' (omit when per_share).",
-                    },
-                    "price_unit_note": _nonempty_str("Clarification when price_unit is non-standard."),
-                    "account": _nonempty_str("4-6 plain-English sentences summarizing the sale process."),
+                "agreed_cvr_max": {"type": "number", "exclusiveMinimum": 0, "description": "Agreed per-share CVR/earnout maximum if stated."},
+                "advisers": _array("dealAdviser", "Target/board/special-committee financial and legal advisers."),
+                "filing_type": _nonempty_str("SEC filing form, e.g. 'DEFM14A', 'SC TO-T', 'PREM14A', 'SC 14D-9'."),
+                "filing_date": _iso_date_ref("Assigned SEC filing date (YYYY-MM-DD). Use the source metadata, never the agreement date."),
+                "background_pages": _nonempty_str("Printed page span of Background section, e.g. '23-35'."),
+                "earlier_approaches": _nonempty_str("Earlier approaches before Process 1; omit if none reported."),
+                "non_whole_scope_note": _nonempty_str(
+                    "What was bid for; required iff the deal has zero whole-company bids."
+                ),
+                "currency": _pattern(CURRENCY_PATTERN, "ISO 4217 currency code; default 'USD' (omit when USD)."),
+                "price_unit": _choice(PRICE_UNITS, "Unit of bid prices; default 'per_share' (omit when per_share)."),
+                "price_unit_note": _nonempty_str("Clarification when price_unit is non-standard."),
+                "account": _nonempty_str("4-6 plain-English sentences summarizing the sale process."),
+            }),
+            "process": _object(sorted(PROCESS_REQUIRED_FIELDS), {
+                "id": _pattern(PROCESS_ID_PATTERN, "Unique process ID (p1, p2, ...)."),
+                "process_num": {"type": "integer", "minimum": 1, "description": "Consecutive process number 1..P."},
+                "restart_basis": _choice(RESTART_BASES, "Required iff process_num >= 2."),
+                "last_acquirer_contact_date": _iso_date_ref("Required when restart_basis == 'lapse_inferred'."),
+                "initiation_note": _nonempty_str("Optional factual context if initiation sequence is subtle."),
+            }, allOf=[
+                _when("process_num", {"minimum": 2}, {"required": ["restart_basis"]}),
+                _when("process_num", {"const": 1}, {
+                    "not": {"anyOf": [{"required": ["restart_basis"]}, {"required": ["last_acquirer_contact_date"]}]}
+                }),
+                _when("restart_basis", {"const": "lapse_inferred"}, {"required": ["last_acquirer_contact_date"]}),
+            ]),
+            "party": _object(sorted(PARTY_REQUIRED_FIELDS), {
+                "id": _pattern(PARTY_ID_PATTERN, "Unique party ID (b1 bidder, c1 cohort, act1 activist)."),
+                "name": _nonempty_str("Canonical name (later resolved name if renamed; plural for cohorts)."),
+                "role": _choice(PARTY_ROLES, "Actor role ('bidder', 'cohort', or 'activist')."),
+                "bidder_type": _choice(BIDDER_TYPES, "Required iff role in {'bidder', 'cohort'}."),
+                "scope_only_partial": _true_flag("Partial-only counterparty. Use only on other_scope_bid or a partial signing."),
+                "aliases": _str_array("Earlier or alternate names for this canonical party.", unique=True),
+                "ownership": _choice(OWNERSHIP_TYPES, "Public or private ownership if stated."),
+                "non_us": _true_flag("Emit only when stated non-US."),
+                "advisers": _str_array("Bidder's or activist's own advisers.", unique=True),
+                "type_bound_note": _nonempty_str("For cohort with bidder_type=='unknown', e.g. 'at least 2 financial'."),
+                "note": _nonempty_str("Concise factual descriptor."),
+            }, allOf=[
+                _when("role", {"enum": ["bidder", "cohort"]}, {"required": ["bidder_type"]}, otherwise={"not": {"required": ["bidder_type"]}}),
+                {
+                    "if": {"required": ["scope_only_partial"]},
+                    "then": {"properties": {"role": {"enum": ["bidder", "cohort"]}}},
                 },
-            },
-            "process": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(PROCESS_REQUIRED_FIELDS),
-                "properties": {
-                    "id": {"type": "string", "pattern": PROCESS_ID_PATTERN, "description": "Unique process ID (p1, p2, ...)."},
-                    "process_num": {"type": "integer", "minimum": 1, "description": "Consecutive process number 1..P."},
-                    "restart_basis": {"type": "string", "enum": list(RESTART_BASES), "description": "Required iff process_num >= 2."},
-                    "last_acquirer_contact_date": _iso_date_ref("Required when restart_basis == 'lapse_inferred'."),
-                    "initiation_note": _nonempty_str("Optional factual context if initiation sequence is subtle."),
-                },
-                "allOf": [
-                    {
-                        "if": {"properties": {"process_num": {"minimum": 2}}, "required": ["process_num"]},
-                        "then": {"required": ["restart_basis"]},
+                {
+                    "if": {"required": ["type_bound_note"]},
+                    "then": {
+                        "properties": {"role": {"const": "cohort"}, "bidder_type": {"const": "unknown"}},
+                        "required": ["role", "bidder_type"],
                     },
-                    {
-                        "if": {"properties": {"process_num": {"const": 1}}, "required": ["process_num"]},
-                        "then": {
-                            "not": {"anyOf": [{"required": ["restart_basis"]}, {"required": ["last_acquirer_contact_date"]}]}
+                },
+            ]),
+            "count": _object(["kind"], {
+                "kind": _choice(COUNT_KINDS, "Count precision kind; use 'cohort_remainder' on cohort exits to close all remaining members of an imprecise or partially-emerged cohort."),
+                **{key: {"type": "integer", "minimum": 1} for key in ("n", "lo", "hi")},
+                "named_ids": _id_array(
+                    PARTY_ID_PATTERN,
+                    "All separately-tracked named bidders included inside this gross cohort count (regardless of timing).",
+                ),
+                "raw_phrase": _nonempty_str("Exact count phrase from filing, e.g. '10 to 12 parties'."),
+            }, allOf=[
+                _kind(sorted(COUNT_N_KINDS), ["n"], ["lo", "hi"]),
+                _kind("range", ["lo", "hi"], ["n"]),
+                _kind(["several", "some", "unknown", "cohort_remainder"], [], ["n", "lo", "hi"]),
+            ], description="Cohort count object (cohorts only; forbidden on single bidders and target)."),
+            "upfront": _object(["kind"], {
+                "kind": _choice(UPFRONT_KINDS),
+                **{key: {"type": "number", "exclusiveMinimum": 0} for key in ("val", "lo", "hi")},
+            }, allOf=[
+                _kind("point", ["val"], ["lo", "hi"]),
+                _kind("range", ["lo", "hi"], ["val"]),
+                _kind("lower_bound", ["lo"], ["val", "hi"]),
+                _kind("upper_bound", ["hi"], ["val", "lo"]),
+            ], description="Strictly guaranteed upfront per-share value (never add CVRs/earnouts)."),
+            "otherScope": _object(["scope", "consideration"], {
+                "scope": _nonempty_str("Asset, segment, minority stake, or unresolved scope bid for."),
+                "consideration": _nonempty_str("Reported consideration amount and units."),
+            }),
+            "stock": _object(["kind"], {
+                "kind": _choice(STOCK_KINDS),
+                **{key: {"type": "number", "minimum": 0, "maximum": 100, "multipleOf": 0.1}
+                   for key in ("pct", "lo", "hi")},
+            }, allOf=[
+                _kind("exact", ["pct"], ["lo", "hi"]),
+                _kind("range", ["lo", "hi"], ["pct"]),
+                _kind(["part_unquantified", "not_stated", "varies"], [], ["pct", "lo", "hi"]),
+            ], description="Upfront stock share strictly from upfront consideration (excludes CVRs)."),
+            "cvr": _object(["terms"], {
+                "max_value": {"type": "number", "exclusiveMinimum": 0, "description": "Stated maximum per-share contingent payout."},
+                "unquantified": _true_flag("Set true when no per-share CVR maximum is stated."),
+                "terms": _nonempty_str("Brief factual description of contingent payout terms."),
+                "cohort_partial": _true_flag("Cohort-only: only some cohort members included a CVR/earnout."),
+            }, oneOf=[
+                {"required": ["max_value"], "not": {"required": ["unquantified"]}},
+                {"required": ["unquantified"], "not": {"required": ["max_value"]}},
+            ], description="Contingent CVR/earnout/milestone payment separate from upfront price."),
+            "conditions": _object(list(CONDITION_ENUM_FIELDS), {
+                "due_diligence": _choice(DUE_DILIGENCE_VALUES),
+                "financing": _choice(FINANCING_VALUES, "Evidence for this communication. Use not_stated on a silent confirmation even after a prior shortfall."),
+                "regulatory": _choice(REGULATORY_VALUES),
+                "exclusivity": _choice(EXCLUSIVITY_VALUES),
+                "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
+                "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
+                "reprice_or_walkaway": _true_flag("Set true only for stated right to reprice or non-standard walkaway condition."),
+                "docs_only_remaining": _true_flag("Set true when only documentation remains."),
+                "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
+            }, allOf=[
+                {"if": {"required": ["antitrust"]}, "then": {"properties": {"regulatory": {"const": "concern"}}}},
+                {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
+                {
+                    "if": {"required": ["docs_only_remaining"]},
+                    "then": {
+                        "properties": {
+                            "due_diligence": {"enum": ["complete", "not_stated"]},
+                            "financing": {"not": {"const": "contingent"}},
                         },
+                        "not": {"required": ["reprice_or_walkaway"]},
                     },
-                    {
-                        "if": {"properties": {"restart_basis": {"const": "lapse_inferred"}}, "required": ["restart_basis"]},
-                        "then": {"required": ["last_acquirer_contact_date"]},
-                    },
-                ],
-            },
-            "party": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(PARTY_REQUIRED_FIELDS),
-                "properties": {
-                    "id": {"type": "string", "pattern": PARTY_ID_PATTERN, "description": "Unique party ID (b1 bidder, c1 cohort, act1 activist)."},
-                    "name": _nonempty_str("Canonical name (later resolved name if renamed; plural for cohorts)."),
-                    "role": {"type": "string", "enum": list(PARTY_ROLES), "description": "Actor role ('bidder', 'cohort', or 'activist')."},
-                    "bidder_type": {"type": "string", "enum": list(BIDDER_TYPES), "description": "Required iff role in {'bidder', 'cohort'}."},
-                    "scope_only_partial": _true_flag("Partial-only counterparty. Use only on other_scope_bid or a partial signing."),
-                    "aliases": _str_array("Earlier or alternate names for this canonical party.", unique=True),
-                    "ownership": {"type": "string", "enum": list(OWNERSHIP_TYPES), "description": "Public or private ownership if stated."},
-                    "non_us": _true_flag("Emit only when stated non-US."),
-                    "advisers": _str_array("Bidder's or activist's own advisers.", unique=True),
-                    "type_bound_note": _nonempty_str("For cohort with bidder_type=='unknown', e.g. 'at least 2 financial'."),
-                    "note": _nonempty_str("Concise factual descriptor."),
                 },
-                "allOf": [
-                    {
-                        "if": {"properties": {"role": {"enum": ["bidder", "cohort"]}}, "required": ["role"]},
-                        "then": {"required": ["bidder_type"]},
-                        "else": {"not": {"required": ["bidder_type"]}},
-                    },
-                    {
-                        "if": {"required": ["scope_only_partial"]},
-                        "then": {"properties": {"role": {"enum": ["bidder", "cohort"]}}},
-                    },
-                    {
-                        "if": {"required": ["type_bound_note"]},
-                        "then": {
-                            "properties": {"role": {"const": "cohort"}, "bidder_type": {"const": "unknown"}},
-                            "required": ["role", "bidder_type"],
+            ], description="Observable condition primitives at communication (downstream code derives summary Conditions)."),
+            "groupChange": _object(["action", "from_party_ids", "to_party_ids"], {
+                "action": _choice(GROUP_CHANGE_ACTIONS),
+                "from_party_ids": _id_array(PARTY_ID_PATTERN, "Independent party ID(s) before group change."),
+                "to_party_ids": _id_array(PARTY_ID_PATTERN, "Resulting party ID(s) after group change; event.party_id must equal to_party_ids[0]."),
+            }),
+            "event": _object(sorted(EVENT_CORE_REQUIRED_FIELDS), {
+                "id": _pattern(EVENT_ID_PATTERN, "Unique event ID (e1, e2, ...)."),
+                "process_id": _pattern(PROCESS_ID_PATTERN, "FK to processes.id."),
+                "round_id": _pattern(ROUND_ID_PATTERN, "Deal-unique round identifier (r1, r2, ...; never reuse across processes); mutually exclusive with stage."),
+                "stage": _choice(EVENT_STAGES, "'pre' (before round 1) or 'post' (post-signing); mutually exclusive with round_id."),
+                "date": _iso_date_ref("Exact-day shorthand (omit when/date_from/date_to)."),
+                "when": _nonempty_str("Imprecise/ranged timing expression from filing (omit when exact 'date' is used)."),
+                "date_from": _iso_date_ref("Lower calendar bound for imprecise/ranged event."),
+                "date_to": _iso_date_ref("Upper calendar bound for imprecise/ranged event."),
+                "party_id": _pattern(EVENT_PARTY_ID_PATTERN, "FK to parties.id or reserved literal 'target'."),
+                "event_type": _choice(EVENT_TYPES),
+                "inferred": _true_flag("Use for exact residual withdrawals, supported target exclusions, round openings and restarts."),
+                "quote": _nonempty_str("Exact contiguous verbatim substring from filing (1-30 words)."),
+                "page": _nonempty_str("Printed page number/reference for quote."),
+                "also_pages": _str_array("Secondary supporting printed pages."),
+                "note": _nonempty_str("Optional concise factual note (on round_opened, summarizes how the round opened and any stated admitted count)."),
+                # Payload 1: Cohort count & cohort links
+                "count": {"$ref": "#/$defs/count"},
+                "from_cohorts": _id_array(
+                    COHORT_ID_PATTERN,
+                    "Cohort party ID(s) (c*) this bidder, exit, group change, or subset cohort draws from.",
+                ),
+                "outside_cohorts": _true_flag("Single bidder entered outside all open cohorts (mutually exclusive with from_cohorts)."),
+                # Payload 2: round_opened metadata (absorbs rounds[])
+                "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
+                "opening_trigger": _choice(ROUND_OPENING_TRIGGERS, "round_opened only: observable target action opening the round."),
+                "finality": _choice(FINALITIES, "round_opened only: substantive finality of the round."),
+                "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
+                "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
+                # Payload 3: Bid payload
+                "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Assess conditions afresh."),
+                "same_offer_as": _pattern(EVENT_ID_PATTERN, "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."),
+                "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
+                "upfront": {"$ref": "#/$defs/upfront"},
+                "unpriced_basis": _choice(UNPRICED_BASES),
+                "other_scope": {"$ref": "#/$defs/otherScope"},
+                "stock": {"$ref": "#/$defs/stock"},
+                "cvr": {"$ref": "#/$defs/cvr"},
+                "has_agreement_markup": _true_flag("Agreement draft or markup delivered with the bid, in response to a joint request, or as a qualifying document confirmation under Section 5."),
+                "uninvited": _true_flag("No invitation to the open round, or unsolicited outside a round. A considered late response to an earlier round also carries the original request_id. An ignored offer has no request_id."),
+                "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
+                "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
+                "conditions": {"$ref": "#/$defs/conditions"},
+                # Payload 4: Deadlines, exits & other payloads
+                "reused_nda": _true_flag("nda_signed only: expressly reused earlier NDA."),
+                "due_date": _iso_date_ref("deadline_set/deadline_revised only: exact bid due date."),
+                "due_date_text": _nonempty_str("deadline_set/deadline_revised only: imprecise due date text."),
+                "prior_due_date": _iso_date_ref("deadline_revised: previous exact due date for this request."),
+                "request_id": _pattern(EVENT_ID_PATTERN, "Original deadline_set ID for a revision, deadline or bid. On stage_admission, link a later delivery of that request to this party. A late response can answer an earlier round without admission to the open round."),
+                "deadline_outcome": _choice(DEADLINE_OUTCOMES),
+                "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
+                "exit_reason": _choice(EXIT_REASONS, "Compare a departing bidder’s valuation with its own earlier offer. A refusal to raise a standing bid alone does not establish departure."),
+                "inferred_basis": _choice(INFERRED_BASES, "Basis for an inferred exit."),
+                "scope_pivot_partial": _true_flag("withdrew only: whole-company entrant pivoted to partial offer."),
+                "group_change": {"$ref": "#/$defs/groupChange"},
+                "activist_stance": _choice(ACTIVIST_STANCES),
+                "exclusivity_action": _choice(EXCLUSIVITY_ACTIONS),
+                "exclusivity_days": {"type": "integer", "minimum": 1, "description": "Stated exclusivity duration in calendar days (integer >= 1)."},
+                "info_kind": _choice(INFO_KINDS),
+                "recipient_party_ids": {
+                    **_id_array(PARTY_ID_PATTERN, "Information or bid request recipients. Omit for all eligible bidders on a new request or unchanged recipients on a revision. Use [] for unknown bid request recipients."),
+                    "minItems": 0,
+                },
+                "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),
+                "material_kind": _choice(MATERIAL_KINDS),
+                "partial_signing": _true_flag("merger_agreement_signed only: emit true for non-whole-company signing (omit for whole-company signing)."),
+            }, allOf=[
+                {
+                    "oneOf": [
+                        {"required": ["round_id"], "not": {"required": ["stage"]}},
+                        {"required": ["stage"], "not": {"required": ["round_id"]}},
+                    ]
+                },
+                {
+                    "oneOf": [
+                        {
+                            "required": ["date"],
+                            "not": {"anyOf": [{"required": ["when"]}, {"required": ["date_from"]}, {"required": ["date_to"]}]},
                         },
-                    },
-                ],
-            },
-            "count": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["kind"],
-                "description": "Cohort count object (cohorts only; forbidden on single bidders and target).",
-                "properties": {
-                    "kind": {
-                        "type": "string",
-                        "enum": list(COUNT_KINDS),
-                        "description": "Count precision kind; use 'cohort_remainder' on cohort exits to close all remaining members of an imprecise or partially-emerged cohort.",
-                    },
-                    "n": {"type": "integer", "minimum": 1},
-                    "lo": {"type": "integer", "minimum": 1},
-                    "hi": {"type": "integer", "minimum": 1},
-                    "named_ids": _id_array(
-                        PARTY_ID_PATTERN,
-                        "All separately-tracked named bidders included inside this gross cohort count (regardless of timing).",
-                    ),
-                    "raw_phrase": _nonempty_str("Exact count phrase from filing, e.g. '10 to 12 parties'."),
-                },
-                "allOf": [
-                    {
-                        "if": {"properties": {"kind": {"enum": sorted(COUNT_N_KINDS)}}, "required": ["kind"]},
-                        "then": {"required": ["n"], "not": {"anyOf": [{"required": ["lo"]}, {"required": ["hi"]}]}},
-                    },
-                    {
-                        "if": {"properties": {"kind": {"const": "range"}}, "required": ["kind"]},
-                        "then": {"required": ["lo", "hi"], "not": {"required": ["n"]}},
-                    },
-                    {
-                        "if": {"properties": {"kind": {"enum": ["several", "some", "unknown", "cohort_remainder"]}}, "required": ["kind"]},
-                        "then": {"not": {"anyOf": [{"required": ["n"]}, {"required": ["lo"]}, {"required": ["hi"]}]}},
-                    },
-                ],
-            },
-            "upfront": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["kind"],
-                "description": "Strictly guaranteed upfront per-share value (never add CVRs/earnouts).",
-                "properties": {
-                    "kind": {"type": "string", "enum": list(UPFRONT_KINDS)},
-                    "val": {"type": "number", "exclusiveMinimum": 0},
-                    "lo": {"type": "number", "exclusiveMinimum": 0},
-                    "hi": {"type": "number", "exclusiveMinimum": 0},
-                },
-                "allOf": [
-                    {"if": {"properties": {"kind": {"const": "point"}}, "required": ["kind"]}, "then": {"required": ["val"], "not": {"anyOf": [{"required": ["lo"]}, {"required": ["hi"]}]}}},
-                    {"if": {"properties": {"kind": {"const": "range"}}, "required": ["kind"]}, "then": {"required": ["lo", "hi"], "not": {"required": ["val"]}}},
-                    {"if": {"properties": {"kind": {"const": "lower_bound"}}, "required": ["kind"]}, "then": {"required": ["lo"], "not": {"anyOf": [{"required": ["val"]}, {"required": ["hi"]}]}}},
-                    {"if": {"properties": {"kind": {"const": "upper_bound"}}, "required": ["kind"]}, "then": {"required": ["hi"], "not": {"anyOf": [{"required": ["val"]}, {"required": ["lo"]}]}}},
-                ],
-            },
-            "otherScope": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["scope", "consideration"],
-                "properties": {
-                    "scope": _nonempty_str("Asset, segment, minority stake, or unresolved scope bid for."),
-                    "consideration": _nonempty_str("Reported consideration amount and units."),
-                },
-            },
-            "stock": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["kind"],
-                "description": "Upfront stock share strictly from upfront consideration (excludes CVRs).",
-                "properties": {
-                    "kind": {"type": "string", "enum": list(STOCK_KINDS)},
-                    **{key: {"type": "number", "minimum": 0, "maximum": 100, "multipleOf": 0.1}
-                       for key in ("pct", "lo", "hi")},
-                },
-                "allOf": [
-                    {"if": {"properties": {"kind": {"const": "exact"}}, "required": ["kind"]}, "then": {"required": ["pct"], "not": {"anyOf": [{"required": ["lo"]}, {"required": ["hi"]}]}}},
-                    {"if": {"properties": {"kind": {"const": "range"}}, "required": ["kind"]}, "then": {"required": ["lo", "hi"], "not": {"required": ["pct"]}}},
-                    {"if": {"properties": {"kind": {"enum": ["part_unquantified", "not_stated", "varies"]}}, "required": ["kind"]}, "then": {"not": {"anyOf": [{"required": ["pct"]}, {"required": ["lo"]}, {"required": ["hi"]}]}}},
-                ],
-            },
-            "cvr": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["terms"],
-                "description": "Contingent CVR/earnout/milestone payment separate from upfront price.",
-                "properties": {
-                    "max_value": {"type": "number", "exclusiveMinimum": 0, "description": "Stated maximum per-share contingent payout."},
-                    "unquantified": _true_flag("Set true when no per-share CVR maximum is stated."),
-                    "terms": _nonempty_str("Brief factual description of contingent payout terms."),
-                    "cohort_partial": _true_flag("Cohort-only: only some cohort members included a CVR/earnout."),
-                },
-                "oneOf": [
-                    {"required": ["max_value"], "not": {"required": ["unquantified"]}},
-                    {"required": ["unquantified"], "not": {"required": ["max_value"]}},
-                ],
-            },
-            "conditions": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": list(CONDITION_ENUM_FIELDS),
-                "description": "Observable condition primitives at communication (downstream code derives summary Conditions).",
-                "properties": {
-                    "due_diligence": {"type": "string", "enum": list(DUE_DILIGENCE_VALUES)},
-                    "financing": {"type": "string", "enum": list(FINANCING_VALUES), "description": "Evidence for this communication. Use not_stated on a silent confirmation even after a prior shortfall."},
-                    "regulatory": {"type": "string", "enum": list(REGULATORY_VALUES)},
-                    "exclusivity": {"type": "string", "enum": list(EXCLUSIVITY_VALUES)},
-                    "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
-                    "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
-                    "reprice_or_walkaway": _true_flag("Set true only for stated right to reprice or non-standard walkaway condition."),
-                    "docs_only_remaining": _true_flag("Set true when only documentation remains."),
-                    "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
-                },
-                "allOf": [
-                    {"if": {"required": ["antitrust"]}, "then": {"properties": {"regulatory": {"const": "concern"}}}},
-                    {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
-                    {
-                        "if": {"required": ["docs_only_remaining"]},
-                        "then": {
-                            "properties": {
-                                "due_diligence": {"enum": ["complete", "not_stated"]},
-                                "financing": {"not": {"const": "contingent"}},
-                            },
-                            "not": {"required": ["reprice_or_walkaway"]},
+                        {
+                            "required": ["when"],
+                            "not": {"required": ["date"]},
                         },
-                    },
-                ],
-            },
-            "groupChange": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["action", "from_party_ids", "to_party_ids"],
-                "properties": {
-                    "action": {"type": "string", "enum": list(GROUP_CHANGE_ACTIONS)},
-                    "from_party_ids": _id_array(PARTY_ID_PATTERN, "Independent party ID(s) before group change."),
-                    "to_party_ids": _id_array(PARTY_ID_PATTERN, "Resulting party ID(s) after group change; event.party_id must equal to_party_ids[0]."),
+                    ]
                 },
-            },
-            "event": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(EVENT_CORE_REQUIRED_FIELDS),
-                "properties": {
-                    "id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Unique event ID (e1, e2, ...)."},
-                    "process_id": {"type": "string", "pattern": PROCESS_ID_PATTERN, "description": "FK to processes.id."},
-                    "round_id": {"type": "string", "pattern": ROUND_ID_PATTERN, "description": "Deal-unique round identifier (r1, r2, ...; never reuse across processes); mutually exclusive with stage."},
-                    "stage": {"type": "string", "enum": list(EVENT_STAGES), "description": "'pre' (before round 1) or 'post' (post-signing); mutually exclusive with round_id."},
-                    "date": _iso_date_ref("Exact-day shorthand (omit when/date_from/date_to)."),
-                    "when": _nonempty_str("Imprecise/ranged timing expression from filing (omit when exact 'date' is used)."),
-                    "date_from": _iso_date_ref("Lower calendar bound for imprecise/ranged event."),
-                    "date_to": _iso_date_ref("Upper calendar bound for imprecise/ranged event."),
-                    "party_id": {"type": "string", "pattern": EVENT_PARTY_ID_PATTERN, "description": "FK to parties.id or reserved literal 'target'."},
-                    "event_type": {"type": "string", "enum": list(EVENT_TYPES)},
-                    "inferred": _true_flag("Use for exact residual withdrawals, supported target exclusions, round openings and restarts."),
-                    "quote": _nonempty_str("Exact contiguous verbatim substring from filing (1-30 words)."),
-                    "page": _nonempty_str("Printed page number/reference for quote."),
-                    "also_pages": _str_array("Secondary supporting printed pages."),
-                    "note": _nonempty_str("Optional concise factual note (on round_opened, summarizes how the round opened and any stated admitted count)."),
-                    # Payload 1: Cohort count & cohort links
-                    "count": {"$ref": "#/$defs/count"},
-                    "from_cohorts": _id_array(
-                        COHORT_ID_PATTERN,
-                        "Cohort party ID(s) (c*) this bidder, exit, group change, or subset cohort draws from.",
-                    ),
-                    "outside_cohorts": _true_flag("Single bidder entered outside all open cohorts (mutually exclusive with from_cohorts)."),
-                    # Payload 2: round_opened metadata (absorbs rounds[])
-                    "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
-                    "opening_trigger": {"type": "string", "enum": list(ROUND_OPENING_TRIGGERS), "description": "round_opened only: observable target action opening the round."},
-                    "finality": {"type": "string", "enum": list(FINALITIES), "description": "round_opened only: substantive finality of the round."},
-                    "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
-                    "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
-                    # Payload 3: Bid payload
-                    "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Assess conditions afresh."),
-                    "same_offer_as": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."},
-                    "alternative_to": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "FK to simultaneous alternative bid event."},
-                    "upfront": {"$ref": "#/$defs/upfront"},
-                    "unpriced_basis": {"type": "string", "enum": list(UNPRICED_BASES)},
-                    "other_scope": {"$ref": "#/$defs/otherScope"},
-                    "stock": {"$ref": "#/$defs/stock"},
-                    "cvr": {"$ref": "#/$defs/cvr"},
-                    "has_agreement_markup": _true_flag("Agreement draft or markup delivered with the bid, in response to a joint request, or as a qualifying document confirmation under Section 5."),
-                    "uninvited": _true_flag("No invitation to the open round, or unsolicited outside a round. A considered late response to an earlier round also carries the original request_id. An ignored offer has no request_id."),
-                    "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
-                    "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
-                    "conditions": {"$ref": "#/$defs/conditions"},
-                    # Payload 4: Deadlines, exits & other payloads
-                    "reused_nda": _true_flag("nda_signed only: expressly reused earlier NDA."),
-                    "due_date": _iso_date_ref("deadline_set/deadline_revised only: exact bid due date."),
-                    "due_date_text": _nonempty_str("deadline_set/deadline_revised only: imprecise due date text."),
-                    "prior_due_date": _iso_date_ref("deadline_revised: previous exact due date for this request."),
-                    "request_id": {"type": "string", "pattern": EVENT_ID_PATTERN, "description": "Original deadline_set ID for a revision, deadline or bid. On stage_admission, link a later delivery of that request to this party. A late response can answer an earlier round without admission to the open round."},
-                    "deadline_outcome": {"type": "string", "enum": list(DEADLINE_OUTCOMES)},
-                    "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
-                    "exit_reason": {"type": "string", "enum": list(EXIT_REASONS), "description": "Compare a departing bidder’s valuation with its own earlier offer. A refusal to raise a standing bid alone does not establish departure."},
-                    "inferred_basis": {"type": "string", "enum": list(INFERRED_BASES), "description": "Basis for an inferred exit."},
-                    "scope_pivot_partial": _true_flag("withdrew only: whole-company entrant pivoted to partial offer."),
-                    "group_change": {"$ref": "#/$defs/groupChange"},
-                    "activist_stance": {"type": "string", "enum": list(ACTIVIST_STANCES)},
-                    "exclusivity_action": {"type": "string", "enum": list(EXCLUSIVITY_ACTIONS)},
-                    "exclusivity_days": {"type": "integer", "minimum": 1, "description": "Stated exclusivity duration in calendar days (integer >= 1)."},
-                    "info_kind": {"type": "string", "enum": list(INFO_KINDS)},
-                    "recipient_party_ids": {
-                        **_id_array(PARTY_ID_PATTERN, "Information or bid request recipients. Omit for all eligible bidders on a new request or unchanged recipients on a revision. Use [] for unknown bid request recipients."),
-                        "minItems": 0,
-                    },
-                    "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),
-                    "material_kind": {"type": "string", "enum": list(MATERIAL_KINDS)},
-                    "partial_signing": _true_flag("merger_agreement_signed only: emit true for non-whole-company signing (omit for whole-company signing)."),
+                {
+                    "if": {"required": ["inferred"]},
+                    "then": {"properties": {"event_type": {"enum": sorted(INFERRED_EVENT_TYPES)}}},
                 },
-                "allOf": [
-                    {
-                        "oneOf": [
-                            {"required": ["round_id"], "not": {"required": ["stage"]}},
-                            {"required": ["stage"], "not": {"required": ["round_id"]}},
-                        ]
-                    },
-                    {
-                        "oneOf": [
-                            {
-                                "required": ["date"],
-                                "not": {"anyOf": [{"required": ["when"]}, {"required": ["date_from"]}, {"required": ["date_to"]}]},
-                            },
-                            {
-                                "required": ["when"],
-                                "not": {"required": ["date"]},
-                            },
-                        ]
-                    },
-                    {
-                        "if": {"required": ["inferred"]},
-                        "then": {"properties": {"event_type": {"enum": sorted(INFERRED_EVENT_TYPES)}}},
-                    },
-                    {"if": {"required": ["inferred_basis"]}, "then": {"required": ["inferred"]}},
-                    {
-                        "if": {"required": ["inferred"], "properties": {"event_type": {"const": "withdrew"}}},
-                        "then": {"required": ["note"], "properties": {
-                            "exit_reason": {"const": "not_stated"},
-                            "count": {"properties": {"kind": {"const": "exact"}}},
-                        }},
-                    },
-                    {
-                        "if": {"required": ["inferred"], "properties": {"event_type": {"enum": ["dropped_by_target", "not_selected_at_signing"]}}},
-                        "then": {"required": ["inferred_basis"], "properties": {"exit_reason": {"not": {"const": "not_stated"}}}},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "round_opened"}}, "required": ["event_type"]},
-                        "then": {"required": ["round_id", "round_num", "opening_trigger", "finality"]},
-                    },
-                    *_event_constraints(),
-                    {
-                        "if": {"properties": {"event_type": {"const": "bid"}}, "required": ["event_type"]},
-                        "then": {
-                            "required": ["conditions"],
-                            "if": {"required": ["reaffirms_prior"]},
-                            "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr", "unpriced_basis")]}},
-                            "else": {"required": ["stock"], "oneOf": [{"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
-                        },
-                    },
-                    {"if": {"required": ["same_offer_as"]}, "then": {"required": ["reaffirms_prior"]}},
-                    {"if": {"required": ["markup_withdrawn"]}, "then": {"not": {"required": ["has_agreement_markup"]}}},
-                    {
-                        "if": {"properties": {"event_type": {"const": "other_scope_bid"}}, "required": ["event_type"]},
-                        "then": {
-                            "required": ["other_scope", "stock", "conditions"],
-                            "not": {"anyOf": [{"required": ["reaffirms_prior"]}, {"required": ["same_offer_as"]}, {"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
-                        },
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"enum": ["deadline_set", "deadline_revised"]}}, "required": ["event_type"]},
-                        "then": {
-                            "oneOf": [
-                                {"required": ["due_date"], "not": {"required": ["due_date_text"]}},
-                                {"required": ["due_date_text"], "not": {"required": ["due_date"]}},
-                            ]
-                        },
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "deadline"}}, "required": ["event_type"]},
-                        "then": {"required": ["deadline_outcome"]},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"enum": sorted(EXIT_EVENT_TYPES)}}, "required": ["event_type"]},
-                        "then": {"required": ["exit_reason"]},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "bidding_group_changed"}}, "required": ["event_type"]},
-                        "then": {"required": ["group_change"]},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "activist"}}, "required": ["event_type"]},
-                        "then": {"required": ["activist_stance"]},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "exclusivity_changed"}}, "required": ["event_type"]},
-                        "then": {"required": ["exclusivity_action"]},
-                    },
-                    {
-                        "if": {
-                            "properties": {
-                                "event_type": {"const": "exclusivity_changed"},
-                                "exclusivity_action": {"enum": ["granted", "extended"]},
-                            },
-                            "required": ["event_type", "exclusivity_action"],
-                        },
-                        "then": {"properties": {"party_id": {"not": {"const": "target"}}}},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "differential_info"}}, "required": ["event_type"]},
-                        "then": {"required": ["info_kind", "recipient_party_ids"],
-                                 "properties": {"recipient_party_ids": {"minItems": 1}}},
-                    },
-                    {
-                        "if": {"properties": {"event_type": {"const": "other_material_event"}}, "required": ["event_type"]},
-                        "then": {"required": ["material_kind"]},
-                    },
-                    {
-                        "if": {"required": ["from_cohorts"]},
-                        "then": {
-                            "properties": {"event_type": {"enum": sorted(COHORT_LINK_EVENT_TYPES)}},
-                            "not": {"required": ["outside_cohorts"]},
-                        },
-                    },
-                    {
-                        "if": {"required": ["outside_cohorts"]},
-                        "then": {
-                            "properties": {"event_type": {"enum": sorted(OUTSIDE_COHORTS_EVENT_TYPES)}},
-                            "not": {"required": ["from_cohorts"]},
-                        },
-                    },
-                ],
-            },
-            "question": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": sorted(QUESTION_REQUIRED_FIELDS),
-                "properties": {
-                    "id": {"type": "string", "pattern": QUESTION_ID_PATTERN, "description": "Unique question ID (q1, q2, ...)."},
-                    "kind": {"type": "string", "enum": list(QUESTION_KINDS), "description": "'substantive' (at most 5) or 'process'."},
-                    "question": _nonempty_str("Concise unresolved economic/coding question."),
-                    "recommended_answer": _nonempty_str("Recommended coding choice."),
-                    "rationale": _nonempty_str("Why, grounded in the filing text."),
-                    "pages": _str_array("Printed page reference(s) supporting the question."),
-                    "event_ids": _id_array(EVENT_ID_PATTERN, "Affected event IDs."),
-                    "omitted_source_ref": _nonempty_str("Optional reference to an omitted source event."),
-                    "impact": _nonempty_str("What changes econometrically if answered differently."),
+                {"if": {"required": ["inferred_basis"]}, "then": {"required": ["inferred"]}},
+                {
+                    "if": {"required": ["inferred"], "properties": {"event_type": {"const": "withdrew"}}},
+                    "then": {"required": ["note"], "properties": {
+                        "exit_reason": {"const": "not_stated"},
+                        "count": {"properties": {"kind": {"const": "exact"}}},
+                    }},
                 },
-            },
+                {
+                    "if": {"required": ["inferred"], "properties": {"event_type": {"enum": ["dropped_by_target", "not_selected_at_signing"]}}},
+                    "then": {"required": ["inferred_basis"], "properties": {"exit_reason": {"not": {"const": "not_stated"}}}},
+                },
+                _when("event_type", {"const": "round_opened"}, {"required": ["round_id", "round_num", "opening_trigger", "finality"]}),
+                *_event_constraints(),
+                _when("event_type", {"const": "bid"}, {
+                    "required": ["conditions"],
+                    "if": {"required": ["reaffirms_prior"]},
+                    "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr", "unpriced_basis")]}},
+                    "else": {"required": ["stock"], "oneOf": [{"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
+                }),
+                {"if": {"required": ["same_offer_as"]}, "then": {"required": ["reaffirms_prior"]}},
+                {"if": {"required": ["markup_withdrawn"]}, "then": {"not": {"required": ["has_agreement_markup"]}}},
+                _when("event_type", {"const": "other_scope_bid"}, {
+                    "required": ["other_scope", "stock", "conditions"],
+                    "not": {"anyOf": [{"required": ["reaffirms_prior"]}, {"required": ["same_offer_as"]}, {"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
+                }),
+                _when("event_type", {"enum": ["deadline_set", "deadline_revised"]}, {
+                    "oneOf": [
+                        {"required": ["due_date"], "not": {"required": ["due_date_text"]}},
+                        {"required": ["due_date_text"], "not": {"required": ["due_date"]}},
+                    ]
+                }),
+                _when("event_type", {"const": "deadline"}, {"required": ["deadline_outcome"]}),
+                _when("event_type", {"enum": sorted(EXIT_EVENT_TYPES)}, {"required": ["exit_reason"]}),
+                _when("event_type", {"const": "bidding_group_changed"}, {"required": ["group_change"]}),
+                _when("event_type", {"const": "activist"}, {"required": ["activist_stance"]}),
+                _when("event_type", {"const": "exclusivity_changed"}, {"required": ["exclusivity_action"]}),
+                {
+                    "if": {
+                        "properties": {
+                            "event_type": {"const": "exclusivity_changed"},
+                            "exclusivity_action": {"enum": ["granted", "extended"]},
+                        },
+                        "required": ["event_type", "exclusivity_action"],
+                    },
+                    "then": {"properties": {"party_id": {"not": {"const": "target"}}}},
+                },
+                _when("event_type", {"const": "differential_info"}, {"required": ["info_kind", "recipient_party_ids"],
+                             "properties": {"recipient_party_ids": {"minItems": 1}}}),
+                _when("event_type", {"const": "other_material_event"}, {"required": ["material_kind"]}),
+                {
+                    "if": {"required": ["from_cohorts"]},
+                    "then": {
+                        "properties": {"event_type": {"enum": sorted(COHORT_LINK_EVENT_TYPES)}},
+                        "not": {"required": ["outside_cohorts"]},
+                    },
+                },
+                {
+                    "if": {"required": ["outside_cohorts"]},
+                    "then": {
+                        "properties": {"event_type": {"enum": sorted(OUTSIDE_COHORTS_EVENT_TYPES)}},
+                        "not": {"required": ["from_cohorts"]},
+                    },
+                },
+            ]),
+            "question": _object(sorted(QUESTION_REQUIRED_FIELDS), {
+                "id": _pattern(QUESTION_ID_PATTERN, "Unique question ID (q1, q2, ...)."),
+                "kind": _choice(QUESTION_KINDS, "'substantive' (at most 5) or 'process'."),
+                "question": _nonempty_str("Concise unresolved economic/coding question."),
+                "recommended_answer": _nonempty_str("Recommended coding choice."),
+                "rationale": _nonempty_str("Why, grounded in the filing text."),
+                "pages": _str_array("Printed page reference(s) supporting the question."),
+                "event_ids": _id_array(EVENT_ID_PATTERN, "Affected event IDs."),
+                "omitted_source_ref": _nonempty_str("Optional reference to an omitted source event."),
+                "impact": _nonempty_str("What changes econometrically if answered differently."),
+            }),
         },
     }
+
+
+def _sparse_flags(definitions, polarity):
+    return frozenset(
+        field for node in definitions.values() for field, rule in node.get("properties", {}).items()
+        if rule.get("const") is polarity
+    )
+
+
+_definitions = build_json_schema()["$defs"]
+DEAL_FIELDS = frozenset(_definitions["deal"]["properties"])
+TRUE_ONLY_FLAGS = _sparse_flags(_definitions, True)
+FALSE_ONLY_FLAGS = _sparse_flags(_definitions, False)
 
 
 def render_schema_json() -> str:

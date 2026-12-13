@@ -20,6 +20,7 @@ backup through the same data layer the server uses.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import csv
 import datetime as dt
 import hashlib
@@ -38,6 +39,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+from cockpit import query_rows
 from cockpit import data, runs  # noqa: E402
 
 REPO = HERE.parents[2]
@@ -73,11 +75,8 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
-def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[dict[str, Any]]:
-    """Read backup state without masking database errors."""
-    if conn is None:
-        return []
-    return [dict(row) for row in conn.execute(query, params)]
+def _rows(conn, query, params=()):
+    return [dict(row) for row in query_rows(conn, query, params)]
 
 
 def _error(exc: BaseException) -> dict[str, str]:
@@ -104,8 +103,7 @@ def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
     """Per deal: the working revision, its base and a hash of its JSON doc; thread and comment counts and a hash of the comment rows."""
     ws = cockpit.workspace
     summary: dict[str, Any] = {}
-    conn = ws.readonly_connection()
-    try:
+    with ws.read() as conn:
         for slug in slugs(cockpit):
             try:
                 item = ws.item(slug)
@@ -118,8 +116,6 @@ def summarize(cockpit: data.Cockpit) -> dict[str, Any]:
                 entry = _error(exc)
             rows = comment_rows(conn, slug)
             summary[slug] = {**entry, "threads": len(rows["threads"]), "comments": len(rows["comments"]), "comments_sha256": _digest(rows)}
-    finally:
-        if conn: conn.close()
     return summary
 
 
@@ -135,8 +131,7 @@ def _working(cockpit: data.Cockpit, slug: str) -> dict[str, Any]:
 def snapshot(cockpit: data.Cockpit) -> dict[str, Any]:
     """Everything a restore must reproduce, read only through the cockpit's read paths."""
     ws = cockpit.workspace
-    conn = ws.readonly_connection()
-    try:
+    with ws.read() as conn:
         deals = {}
         added = _rows(conn, "SELECT * FROM added_deals ORDER BY added_at, slug")
         for slug in sorted(set(ws.catalog()["deals"]) | {row["slug"] for row in added}):
@@ -157,8 +152,6 @@ def snapshot(cockpit: data.Cockpit) -> dict[str, Any]:
                 "hidden deals": _rows(conn, "SELECT * FROM hidden_deals ORDER BY slug"),
                 "deal review": _rows(conn, "SELECT * FROM deal_review ORDER BY slug"),
                 "instructions": instructions, "summary": summarize(cockpit)}
-    finally:
-        if conn: conn.close()
 
 
 def _differ(before: Any, after: Any) -> str:
@@ -200,28 +193,24 @@ def compare_snapshots(source: dict[str, Any], restored: dict[str, Any]) -> list[
             if left[part] != right.get(part):
                 differences.append({"deal": slug, "part": part, "detail": _differ(left[part], right.get(part))})
     differences += compare_summaries(source["summary"], restored["summary"])
-    for part in ("added deals", "hidden deals", "instructions"):
+    for part in sorted(source.keys() - {"deals", "summary"}):
         if source[part] != restored[part]:
             differences.append({"deal": None, "part": part, "detail": _differ(source[part], restored[part])})
     return differences
 
 
-def compare(source: data.Cockpit, restored: data.Cockpit) -> list[dict[str, Any]]:
-    """Differences between two cockpits' states, per deal and overall. Empty when they match."""
-    return compare_snapshots(snapshot(source), snapshot(restored))
+def _readonly(db: Path):
+    return closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30))
 
 
 def table_rows(db: Path) -> dict[str, Any]:
     """Every user table's schema and rows, in a stable order."""
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
+    with _readonly(db) as conn:
         tables = {}
         for name, sql in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"):
             rows = conn.execute(f'SELECT * FROM "{name}"').fetchall()
             tables[name] = {"sql": sql, "rows": sorted(rows, key=repr)}
         return tables
-    finally:
-        conn.close()
 
 
 def compare_tables(source: Path, restored: Path) -> list[dict[str, Any]]:
@@ -256,15 +245,9 @@ def _added_filing_index(db: Path | None) -> dict[tuple[str, str], tuple[int, str
     """Map (slug, filename) -> (bytes, sha256) from added_deals in a workspace database."""
     if db is None or not db.is_file():
         return {}
-    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-    try:
-        try:
-            rows = conn.execute("SELECT slug, file, bytes, sha256 FROM added_deals").fetchall()
-        except sqlite3.OperationalError:
-            return {}
+    with _readonly(db) as conn:
+        rows = query_rows(conn, "SELECT slug, file, bytes, sha256 FROM added_deals")
         return {(r[0], r[1]): (int(r[2]), str(r[3])) for r in rows if r[0] and r[1] and r[3]}
-    finally:
-        conn.close()
 
 
 def _manifest_lookup(target: Path, cache: dict[Path, dict[str, tuple[int, str]]]) -> tuple[int, str] | None:
@@ -357,21 +340,14 @@ def _code_on_disk(root: Path) -> dict[str, str | None]:
 
 def _copy_database(source: Path, target: Path) -> dict[str, int]:
     """Copy with the online backup API, as a rollback-journal file, and check its integrity."""
-    src = sqlite3.connect(source, timeout=30)
-    try:
-        dst = sqlite3.connect(target)
-        try:
-            src.backup(dst)
-            dst.execute("PRAGMA journal_mode=DELETE")
-            result = [row[0] for row in dst.execute("PRAGMA integrity_check")]
-            if result != ["ok"]:
-                raise BackupError(f"integrity check of the copy failed: {'; '.join(map(str, result))[:200]}")
-            names = [row[0] for row in dst.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
-            return {name: dst.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in names}
-        finally:
-            dst.close()
-    finally:
-        src.close()
+    with _readonly(source) as src, closing(sqlite3.connect(target)) as dst:
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")
+        result = [row[0] for row in dst.execute("PRAGMA integrity_check")]
+        if result != ["ok"]:
+            raise BackupError(f"integrity check of the copy failed: {'; '.join(map(str, result))[:200]}")
+        names = [row[0] for row in dst.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        return {name: dst.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] for name in names}
 
 
 def _summary_of(repo_root: Path, db: Path) -> dict[str, Any]:

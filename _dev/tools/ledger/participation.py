@@ -1,8 +1,4 @@
-"""Infer exits, then replay source and inferred events through one participation state.
-
-A named bidder and a linked subset each draw from the live stock once. A
-transfer changes identities, never the number of entrants or economic exits.
-"""
+"""Apply reported and inferred events in sequence. Linked subsets draw from the live pool once."""
 
 from __future__ import annotations
 
@@ -10,11 +6,12 @@ import datetime as dt
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
 from . import spec
 from .deadlines import (
-    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents, observe_entry,
+    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents,
+    observe_entry,
 )
 
 Bounds = tuple[int, int | None, int | None]
@@ -72,9 +69,7 @@ _PARTICIPATION_COUNT_EVENTS = (
 )
 
 
-# ---------------------------------------------------------------------------
 # Shared pure helpers & audit collector
-# ---------------------------------------------------------------------------
 def iso_str(d: dt.date | None) -> str:
     return d.isoformat() if d is not None else ""
 
@@ -223,9 +218,6 @@ def collect_contact_only_cohorts(
     return contacted - entered_c
 
 
-# ---------------------------------------------------------------------------
-# Unified CohortState & ParticipationState (SSOT for Stage 1 and Stage 2)
-# ---------------------------------------------------------------------------
 @dataclass(eq=False)
 class Population:
     """Joint bounds shared by the disjoint pieces of one population."""
@@ -257,53 +249,36 @@ class CohortState:
         return max(0, hi - pending)
 
 
-@dataclass
-class ParticipationResult:
-    participation: list[dict[str, Any]]
-    live_at: dict[str, tuple[int, int | None, int | None]]
-    status_at: dict[str, str | None]
-    changed_eids: set[str]
-    event_count_meta: dict[str, tuple[int | None, int | None, int | None, int | None, str]]
-    event_exit_meta: dict[str, dict[str, Any]]
-    openings: dict[tuple[str, str], dict[str, Any]]
-    admitted_at: dict[tuple[str, str], Bounds]
-    member_of_cohort: dict[tuple[str, str], str]
-    eligible_at: dict[str, bool]
-    ancestors_at: dict[str, frozenset[str]]
-    nda_singles: dict[str, set[str]]
-    nda_cohorts: dict[str, dict[str, tuple[int, int | None, int | None]]]
-    uncertain_nda_singles: dict[str, set[str]]
-    uncertain_nda_cohorts: dict[str, dict[str, int | None]]
-
-
 class ParticipationState:
-    """Single source of truth for participation & NDA accounting across Stage 1 and Stage 2."""
+    """Live bidders, admissions and exits at each step in the expanded ledger."""
 
-    def __init__(
-        self,
-        *,
-        deal_slug: str,
-        party_by_id: dict[str, dict[str, Any]],
-        party_names: dict[str, str],
-        process_num_by_id: dict[str, int],
-        process_id_by_num: dict[int, str],
-        round_by_id: dict[str, dict[str, Any]],
-        scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]],
-        contact_only_cohorts: set[tuple[str, str]] | frozenset[tuple[str, str]],
-        audit: AuditCollector | None = None,
-        flag_fn: Callable[[str], str] | None = None,
-    ) -> None:
-        self.deal_slug = deal_slug
-        self.party_by_id = party_by_id
-        self.party_names = party_names
-        self.process_num_by_id = process_num_by_id
-        self.process_id_by_num = process_id_by_num
-        self.round_by_id = round_by_id
-        self.scope_uncertain = scope_uncertain
-        self.contact_only_cohorts = contact_only_cohorts
-        self.audit = audit
-        self._flag_fn = flag_fn or (lambda _eid: "")
-        self._prev_sort: dt.date | None = None
+    def __init__(self, data: dict[str, Any], slug: str):
+        self.data = data
+        self.deal_slug = slug
+        self.party_by_id = {p["id"]: p for p in data["parties"]}
+        self.party_names = {pid: str(p["name"]) for pid, p in self.party_by_id.items()}
+        self.party_names[spec.TARGET_PARTY_ID] = str(data["deal"].get("target_short_name") or spec.DEFAULT_TARGET_SHORT_NAME)
+        self.process_num_by_id = {p["id"]: int(p["process_num"]) for p in data["processes"]}
+        self.process_id_by_num = {num: pid for pid, num in self.process_num_by_id.items()}
+        self.round_by_id = {r["id"]: r for r in spec.extract_rounds_from_events(data["events"])}
+        self.contact_only_cohorts = collect_contact_only_cohorts(data["events"], self.party_by_id)
+        activity = defaultdict(set)
+        for ev in data["events"]:
+            if ev["party_id"] != spec.TARGET_PARTY_ID and not ev.get("partial_signing"):
+                activity[ev["process_id"], ev["party_id"]].add(ev["event_type"])
+        self.partial_only_candidates = {key for key, kinds in activity.items() if kinds & spec.BID_EVENT_TYPES == {"other_scope_bid"}}
+        self.scope_uncertain = {
+            key for key in self.partial_only_candidates if len(activity[key]) > 1
+            and not activity[key] & (spec.EXIT_EVENT_TYPES | {"re_entered"})
+            and not self.party_by_id.get(key[1], {}).get("scope_only_partial")
+        }
+        self.audit = AuditCollector(slug)
+        self.events: list[dict[str, Any]] = []
+        self.superseded: dict[str, str] = {}
+        self.kept: list[tuple[dict[str, Any], str, str, dict[str, Any] | None]] = []
+        self.eid_to_row: dict[str, int] = {}
+        self.questions: dict[str, list[str]] = defaultdict(list)
+        self.pending_signings = {}
 
         self.status: dict[tuple[str, str], str] = {}
         self.live_single: dict[str, set[str]] = defaultdict(set)
@@ -337,10 +312,10 @@ class ParticipationState:
         self.event_count_meta: dict[str, tuple[int | None, int | None, int | None, int | None, str]] = {}
         self.event_exit_meta: dict[str, dict[str, Any]] = {}
 
-    def _who(self, pid: str) -> str:
+    def who(self, pid: str) -> str:
         return self.party_names.get(pid, pid)
 
-    def _round_val(self, ev: dict[str, Any]) -> Any:
+    def round_val(self, ev: dict[str, Any]) -> Any:
         rid = ev.get("round_id")
         if rid is not None and rid in self.round_by_id:
             return int(self.round_by_id[rid]["round_num"])
@@ -348,22 +323,19 @@ class ParticipationState:
         return 0 if st == "pre" else ("post" if st == "post" else "")
 
     def _flag(self, priority: str, code: str, message: str, *, ev: dict[str, Any], row_num: int | None, pid: str | None = None) -> None:
-        if self.audit is None:
-            return
         proc_id = ev["process_id"]
         use_pid = pid if pid is not None else ev["party_id"]
         self.audit.add(
             priority, code, message,
             process_id=proc_id, process=self.process_num_by_id[proc_id],
-            round_id=ev.get("round_id") or "", round_val=self._round_val(ev),
-            event_id=ev["id"], row=row_num, party_id=use_pid, who=self._who(use_pid),
+            round_id=ev.get("round_id") or "", round_val=self.round_val(ev),
+            event_id=ev["id"], row=row_num, party_id=use_pid, who=self.who(use_pid),
         )
 
     def _record_row(
         self,
         ev: dict[str, Any],
         row_num: int | None,
-        dates: tuple[dt.date | None, dt.date | None, dt.date | None],
         *,
         proc_id: str | None = None,
         rid: str | None = None,
@@ -378,17 +350,14 @@ class ParticipationState:
         note: str | None = None,
     ) -> None:
         use_proc = proc_id if proc_id is not None else ev["process_id"]
-        sort_d, from_d, to_d = dates
         pid, et, ex = ev["party_id"], ev["event_type"], (exit_meta or {})
         self.participation.append({
             "deal": self.deal_slug, "process_id": use_proc, "process": self.process_num_by_id[use_proc],
             "round_id": (ev.get("round_id") or "") if rid is None else rid,
-            "round": self._round_val(ev) if rval is None else rval,
+            "round": self.round_val(ev) if rval is None else rval,
             "event_id": ev["id"], "row": row_num,
             "source_event_id": str(ev.get("_source_event_id") or ""),
-            "when": event_when_display(ev, sort_d),
-            "sort_date": iso_str(sort_d), "date_from": iso_str(from_d), "date_to": iso_str(to_d),
-            "party_id": pid, "who": self._who(pid), "unit": spec.unit_key(self._who(pid)),
+            "party_id": pid, "who": self.who(pid), "unit": spec.unit_key(self.who(pid)),
             "type": btype_excel, "event_type": et, "event": spec.EVENT_TYPE_TO_EXCEL[et],
             "change": change, "inferred": "Y" if ev.get("inferred") is True else "",
             "exit_inferred": ex.get("exit_inferred", ""), "exit_actor": ex.get("exit_actor", ""),
@@ -399,7 +368,7 @@ class ParticipationState:
             "count_kind": count_kind, "count_lo": counts[0], "count_hi": counts[1], "count_point": counts[2],
             "delta_lo": delta[0] if delta else None, "delta_hi": delta[1] if delta else None, "delta_point": delta[2] if delta else None,
             "live_lo": live_now[0], "live_hi": live_now[1], "live_point": live_now[2],
-            "flag": self._flag_fn(ev["id"]), "note": str(ev.get("note") or "") if note is None else note,
+            "note": str(ev.get("note") or "") if note is None else note,
         })
 
     def _link_ancestor(self, proc_id: str, child: str, parents: str | Collection[str]) -> None:
@@ -573,7 +542,7 @@ class ParticipationState:
         if capacity is not None and count[0] > capacity:
             self._flag(
                 "high", "block.cohort_overcount",
-                f"{self._who(cohort.cohort_id)} has at most {capacity} units left, but {ev['id']} uses {count[0]}.",
+                f"{self.who(cohort.cohort_id)} has at most {capacity} units left, but {ev['id']} uses {count[0]}.",
                 ev=ev, row_num=row_num,
             )
         if not transfer:
@@ -608,7 +577,7 @@ class ParticipationState:
             pnum = self.process_num_by_id[proc_id]
             self._flag(
                 "high", "block.cohort_overcount",
-                f"Cohort {self._who(pid)} has upper count {hi} smaller than {n_raw} named party(ies) in process {pnum}.",
+                f"Cohort {self.who(pid)} has upper count {hi} smaller than {n_raw} named party(ies) in process {pnum}.",
                 ev=ev, row_num=row_num,
             )
         gross_lo = max(lo or 0, n_raw)
@@ -817,40 +786,92 @@ class ParticipationState:
             or (et == "re_entered" and ev_round == open_round_num)
         )
 
-    def apply(
-        self,
-        ev: dict[str, Any],
-        pos: int,
-        events: list[dict[str, Any]],
-        *,
-        row_num: int | None = None,
-        record: bool = False,
-        resolved_dates: tuple[dt.date | None, dt.date | None, dt.date | None] | None = None,
-    ) -> None:
-        """Apply one chronological event to ``ParticipationState`` (identical in Stage 1 & 2)."""
+    def flag_text(self, eid: str) -> str:
+        return ", ".join(self.questions.get(eid, ()))
+
+    def annotate(self, questions):
+        """Dates and question references can depend on later events or replaced exits."""
+        for old, new in self.superseded.items():
+            self.eid_to_row[old] = self.eid_to_row[new]
+        for number, question in enumerate(questions, 1):
+            related = {self.superseded.get(eid, eid) for eid in question.get("event_ids") or ()}
+            for eid in related:
+                self.questions[eid].append(f"Q{number}")
+        self.dates = spec.resolve_events_dates(self.events)
+        for row in self.participation:
+            row.update(self.event_dates(row["row"] - 1), flag=self.flag_text(row["event_id"]))
+
+    def event_dates(self, index):
+        day, start, end = self.dates[index]
+        return {"when": event_when_display(self.events[index], day), "sort_date": iso_str(day),
+                "date_from": iso_str(start), "date_to": iso_str(end)}
+
+    def event_context(self, index):
+        """Fields shared by bid, event and information-access rows."""
+        event = self.events[index]
+        proc, party = event["process_id"], event["party_id"]
+        return {
+            "deal": self.deal_slug, "process_id": proc, "process": self.process_num_by_id[proc],
+            "round_id": event.get("round_id") or "", "round": self.round_val(event),
+            "event_id": event["id"], "row": self.eid_to_row[event["id"]], **self.event_dates(index),
+            "party_id": party, "who": self.who(party),
+        }
+
+    def _check_signing(self, ev):
+        """A same-day reported exit can close the last rival just after signing."""
+        proc, kind = ev["process_id"], ev["event_type"]
+        if kind == "merger_agreement_signed" and not ev.get("partial_signing"):
+            signing = ev
+            self.pending_signings.pop(proc, None)
+        elif proc in self.pending_signings:
+            signing, warning = self.pending_signings[proc]
+            if (ev.get("stage") == "post" or not _supports_trigger(signing, ev)
+                    or kind in ENTRY_EVENT_TYPES | {"re_entered", "merger_agreement_signed"} | spec.PROCESS_MARKER_EVENT_TYPES):
+                del self.pending_signings[proc]
+                return
+            if kind not in spec.EXIT_EVENT_TYPES or self.party_by_id.get(ev["party_id"], {}).get("scope_only_partial"):
+                return
+            self.audit.flags.remove(warning)
+            del self.pending_signings[proc]
+        else:
+            return
+        live, units = self.live(proc), self.open_units[proc]
+        if live == _ZERO and not units:
+            return
+        lo, hi, point = live
+        names = ", ".join(sorted(self.who(u) for u in units)) or "unnamed cohort members"
+        number = self.eid_to_row[signing["id"]]
+        self._flag("high", "block.live_after_signing",
+                   f"Process {self.process_num_by_id[proc]} still has live rivals [{lo}, {hi if hi is not None else 'open'}] "
+                   f"(point {point if point is not None else 'open'}) after signing {signing['id']} (#{number}); open units: {names}.",
+                   ev=signing, row_num=number)
+        self.pending_signings[proc] = signing, self.audit.flags[-1]
+
+    def apply(self, ev):
+        self.events.append(ev)
+        self.eid_to_row[ev["id"]] = len(self.events)
+        self._apply(ev, len(self.events))
+        self._check_signing(ev)
+
+    def _apply(self, ev: dict[str, Any], row_num: int) -> None:
+        pos = row_num - 1
         eid, proc_id, pid, et = ev["id"], ev["process_id"], ev["party_id"], ev["event_type"]
         pnum = self.process_num_by_id[proc_id]
-        rid, rval = ev.get("round_id") or "", self._round_val(ev)
+        rid, rval = ev.get("round_id") or "", self.round_val(ev)
         party = self.party_by_id.get(pid)
         role = party.get("role") if party else None
         is_cohort = role == "cohort"
         btype_raw = str(party.get("bidder_type", "")) if party and role in spec.BIDDER_ROLES else ""
         btype_excel = spec.BIDDER_TYPE_TO_EXCEL.get(btype_raw, "")
-        dates = resolved_dates if resolved_dates is not None else spec.resolve_event_dates(ev, prev_sort=self._prev_sort)
-        sort_d = dates[0]
-        if sort_d is not None:
-            self._prev_sort = sort_d
-
         # Partial-only / other_scope_bid never mutate whole-company live counts.
         if et == "other_scope_bid" or (party and party.get("scope_only_partial") is True):
-            if record:
-                if is_cohort and "count" in ev:
-                    c_lo, c_hi, c_pt, c_kind = count_bounds(ev.get("count"))
-                    self.event_count_meta[eid] = (exact_count_cell(ev.get("count"), lo=c_lo, hi=c_hi), c_lo, c_hi, c_pt, c_kind)
-                elif role == "bidder":
-                    self.event_count_meta[eid] = (1, 1, 1, 1, "exact")
-                self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
-                self.ancestors_at[eid] = frozenset(self.ancestors_of(proc_id, pid))
+            if is_cohort and "count" in ev:
+                c_lo, c_hi, c_pt, c_kind = count_bounds(ev.get("count"))
+                self.event_count_meta[eid] = (exact_count_cell(ev.get("count"), lo=c_lo, hi=c_hi), c_lo, c_hi, c_pt, c_kind)
+            elif role == "bidder":
+                self.event_count_meta[eid] = (1, 1, 1, 1, "exact")
+            self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
+            self.ancestors_at[eid] = frozenset(self.ancestors_of(proc_id, pid))
             return
 
         self._separate_sources(proc_id, ev)
@@ -888,30 +909,28 @@ class ParticipationState:
                 self.open_units[target_proc].clear()
                 self.live_single[target_proc].clear()
                 self.open_cohorts[target_proc].clear()
-                if record:
-                    t_pnum = self.process_num_by_id[target_proc]
-                    if before == (0, 0, 0):
-                        ex_c, c_kind = None, "blank"
-                    elif before[1] is not None and before[0] == before[1]:
-                        ex_c, c_kind = before[0], "exact"
-                    else:
-                        ex_c, c_kind = None, ("range" if before[1] is not None else "at_least")
-                    self.event_count_meta[eid] = (ex_c, before[0], before[1], before[2], c_kind)
-                    restart_txt = f" (via process_restarted of process {pnum})" if target_proc != proc_id else ""
-                    self._record_row(
-                        ev, row_num, dates, proc_id=target_proc,
-                        rid=rid if target_proc == proc_id else "", rval=rval if target_proc == proc_id else "",
-                        btype_excel=btype_excel, change="process closure", count_kind=c_kind, counts=before,
-                        delta=_loss(before),
-                        live_now=(0, 0, 0), note=f"closes process {t_pnum}{restart_txt}; live before: {before}",
-                    )
-            if record:
-                self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
+                t_pnum = self.process_num_by_id[target_proc]
+                if before == (0, 0, 0):
+                    ex_c, c_kind = None, "blank"
+                elif before[1] is not None and before[0] == before[1]:
+                    ex_c, c_kind = before[0], "exact"
+                else:
+                    ex_c, c_kind = None, ("range" if before[1] is not None else "at_least")
+                self.event_count_meta[eid] = (ex_c, before[0], before[1], before[2], c_kind)
+                restart_txt = f" (via process_restarted of process {pnum})" if target_proc != proc_id else ""
+                self._record_row(
+                    ev, row_num, proc_id=target_proc,
+                    rid=rid if target_proc == proc_id else "", rval=rval if target_proc == proc_id else "",
+                    btype_excel=btype_excel, change="process closure", count_kind=c_kind, counts=before,
+                    delta=_loss(before),
+                    live_now=(0, 0, 0), note=f"closes process {t_pnum}{restart_txt}; live before: {before}",
+                )
+            self.live_at[eid], self.status_at[eid] = self.live(proc_id), self.status.get((proc_id, pid))
             return
 
-        if record and et == "deadline_set":
+        if et == "deadline_set":
             self.request_round[eid] = rid
-        if record and rid:
+        if rid:
             self.access[rid] = self.access[rid].observe(ev, self.origins)
             if et in {"deadline_set", "deadline_revised"} and (proc_id, rid) in self.admissions:
                 for invited in ev.get("recipient_party_ids", ()):
@@ -919,27 +938,25 @@ class ParticipationState:
                         self._admit((proc_id, rid), invited)
 
         if et == "round_opened":
-            if record:
-                self.openings[(proc_id, rid)] = self.recount(proc_id)
-                if rid in self.round_by_id:
-                    self.opened_on[proc_id] = ((proc_id, rid), int(self.round_by_id[rid]["round_num"]), spec.exact_date(ev), eid)
-                self.admissions[(proc_id, rid)] = {}
-                invitees = ev.get("invited_ids", ())
-                if not invitees and self.access[rid].outreach:
-                    invitees = [
-                        unit for unit, _ in self.live_units_for_triggers(proc_id)
-                        if self.access[rid].admits(unit, self.origins.get((proc_id, unit), ()))
-                    ]
-                for invited in invitees:
-                    self._admit((proc_id, rid), invited)
-                live_now = self.live(proc_id)
-                self.live_at[eid], self.status_at[eid] = live_now, None
-                self._record_row(ev, row_num, dates, btype_excel=btype_excel, change="round opening", live_now=live_now)
+            self.openings[(proc_id, rid)] = self.recount(proc_id)
+            if rid in self.round_by_id:
+                self.opened_on[proc_id] = ((proc_id, rid), int(self.round_by_id[rid]["round_num"]), spec.exact_date(ev), eid)
+            self.admissions[(proc_id, rid)] = {}
+            invitees = ev.get("invited_ids", ())
+            if not invitees and self.access[rid].outreach:
+                invitees = [
+                    unit for unit, _ in self.live_units_for_triggers(proc_id)
+                    if self.access[rid].admits(unit, self.origins.get((proc_id, unit), ()))
+                ]
+            for invited in invitees:
+                self._admit((proc_id, rid), invited)
+            live_now = self.live(proc_id)
+            self.live_at[eid], self.status_at[eid] = live_now, None
+            self._record_row(ev, row_num, btype_excel=btype_excel, change="round opening", live_now=live_now)
             return
 
         if role not in spec.BIDDER_ROLES:
-            if record:
-                self.live_at[eid], self.status_at[eid] = self.live(proc_id), None
+            self.live_at[eid], self.status_at[eid] = self.live(proc_id), None
             return
 
         if et in (spec.WHOLE_BID_EVENT_TYPES | {"nda_signed"}):
@@ -982,7 +999,7 @@ class ParticipationState:
         if et in ENTRY_EVENT_TYPES or et == "re_entered":
             if et == "re_entered":
                 if prior != "exited":
-                    self._flag("high", "block.reentry_without_exit", f"Re-entry for {self._who(pid)} without a prior exit in process {pnum}.", ev=ev, row_num=row_num)
+                    self._flag("high", "block.reentry_without_exit", f"Re-entry for {self.who(pid)} without a prior exit in process {pnum}.", ev=ev, row_num=row_num)
                 if is_cohort:
                     net, pending, prior_live = self._split_named_overlap(
                         proc_id, pid, lo, hi, pt, count_obj, live_only=True, ev=ev, row_num=row_num,
@@ -1010,14 +1027,14 @@ class ParticipationState:
                     c.named_ids.update(x for x in named if self.status.get((proc_id, x)) is None)
                     net_min = max(0, (lo or 0) - len(live_members | (named & self.live_single[proc_id])))
                     if et != "nda_signed" and c.remaining[1] is not None and net_min > c.remaining[1]:
-                        self._flag("high", "block.cohort_overcount", f"{self._who(pid)} reports {net_min} units from at most {c.remaining[1]} still in the cohort.", ev=ev, row_num=row_num)
+                        self._flag("high", "block.cohort_overcount", f"{self.who(pid)} reports {net_min} units from at most {c.remaining[1]} still in the cohort.", ev=ev, row_num=row_num)
             elif prior == "exited":
                 if et == "bid" and ev.get("uninvited") and not ev.get("request_id"):
-                    self._flag("medium", "participation.bid_after_exit", f"Uninvited offer from excluded {self._who(pid)} in process {pnum}. The bidder stays out.", ev=ev, row_num=row_num)
+                    self._flag("medium", "participation.bid_after_exit", f"Uninvited offer from excluded {self.who(pid)} in process {pnum}. The bidder stays out.", ev=ev, row_num=row_num)
                 elif et == "bid":
-                    self._flag("high", "block.bid_after_exit", f"Bid from excluded {self._who(pid)} in process {pnum} without re-entry.", ev=ev, row_num=row_num)
+                    self._flag("high", "block.bid_after_exit", f"Bid from excluded {self.who(pid)} in process {pnum} without re-entry.", ev=ev, row_num=row_num)
                 else:
-                    self._flag("medium", "participation.activity_after_exit", f"{et} for excluded {self._who(pid)} without re-entry in process {pnum}.", ev=ev, row_num=row_num)
+                    self._flag("medium", "participation.activity_after_exit", f"{et} for excluded {self.who(pid)} without re-entry in process {pnum}.", ev=ev, row_num=row_num)
             elif (proc_id, pid) in self.scope_uncertain:
                 change, delta = "entry (scope uncertain)", (0, hi, 0)
                 self.status[(proc_id, pid)] = "live"
@@ -1040,31 +1057,31 @@ class ParticipationState:
                     change, delta = "entry (from cohorts)", _ZERO
                 else:
                     if net[0] and any((proc_id, c) not in self.contact_only_cohorts for c in from_cohorts):
-                        self._flag("high", "block.cohort_overcount", f"{self._who(pid)} draws {net[0]} units from closed cohorts {from_cohorts}.", ev=ev, row_num=row_num)
+                        self._flag("high", "block.cohort_overcount", f"{self.who(pid)} draws {net[0]} units from closed cohorts {from_cohorts}.", ev=ev, row_num=row_num)
                     if et == "bid" and not from_cohorts and self.has_open_cohort(proc_id):
-                        self._flag("high", "cohort.unlinked_bid_cohort", f"Check whether {self._who(pid)} belongs to an open cohort in process {pnum}.", ev=ev, row_num=row_num)
+                        self._flag("high", "cohort.unlinked_bid_cohort", f"Check whether {self.who(pid)} belongs to an open cohort in process {pnum}.", ev=ev, row_num=row_num)
                     change, delta = "entry", net
                 self._open_cohort(
                     proc_id, pid, btype_raw, pos, net, pending, counted,
                     population=source.population if sources else None,
                 )
                 if c_kind == "range":
-                    self._flag("medium", "count.range_cohort", f"Cohort {self._who(pid)} entered with range [{lo}, {hi}].", ev=ev, row_num=row_num)
+                    self._flag("medium", "count.range_cohort", f"Cohort {self.who(pid)} entered with range [{lo}, {hi}].", ev=ev, row_num=row_num)
             else:
                 label, matched = self._classify_single_entry_cohort(
-                    ev, pos, events, proc_id=proc_id, pid=pid, bidder_type=btype_raw or "unknown", from_cohorts=from_cohorts,
+                    ev, pos, self.events, proc_id=proc_id, pid=pid, bidder_type=btype_raw or "unknown", from_cohorts=from_cohorts,
                 )
                 if matched is not None:
                     self._emerge_from_cohort(proc_id, pid, self.open_cohorts[proc_id][matched], ev, row_num)
                     change, delta = label, _ZERO
                     if label == "entry (presumed cohort member)":
-                        self._flag("medium", "cohort.presumed_member", f"{self._who(pid)} entered after {self._who(matched)} without a source link. The count includes this bidder in that cohort.", ev=ev, row_num=row_num)
+                        self._flag("medium", "cohort.presumed_member", f"{self.who(pid)} entered after {self.who(matched)} without a source link. The count includes this bidder in that cohort.", ev=ev, row_num=row_num)
                 elif label == "entry (late contact)":
                     change, delta = label, _ONE
-                    self._flag("medium", "cohort.late_contact_entrant", f"{self._who(pid)} had a separate later contact and no cohort link. Counted as a new entrant.", ev=ev, row_num=row_num)
+                    self._flag("medium", "cohort.late_contact_entrant", f"{self.who(pid)} had a separate later contact and no cohort link. Counted as a new entrant.", ev=ev, row_num=row_num)
                 else:
                     if label == "entry (from_cohort_closed)":
-                        self._flag("high", "block.cohort_overcount", f"{self._who(pid)} claims an unavailable slot in {from_cohorts!r} in process {pnum}.", ev=ev, row_num=row_num)
+                        self._flag("high", "block.cohort_overcount", f"{self.who(pid)} claims an unavailable slot in {from_cohorts!r} in process {pnum}.", ev=ev, row_num=row_num)
                     change, delta = "entry", _ONE
                 self.status[(proc_id, pid)] = "live"
                 self.open_units[proc_id].add(pid)
@@ -1083,13 +1100,13 @@ class ParticipationState:
             sources = self._sources(proc_id, from_cohorts) if is_cohort and prior is None else []
             if signing and prior is None and member is None:
                 code = "block.signing_no_entry" if proc_id in self.proc_has_prior_nda_or_bid else "participation.signing_no_entry"
-                self._flag("high", code, f"Signing acquirer {self._who(pid)} has no recorded entry in process {pnum}.", ev=ev, row_num=row_num)
+                self._flag("high", code, f"Signing acquirer {self.who(pid)} has no recorded entry in process {pnum}.", ev=ev, row_num=row_num)
 
             if fully_named and not signing:
                 # Separate rows (reported or expanded below) carry all units.
                 lo, hi, pt = _ZERO
             elif prior in ("exited", "won"):
-                self._flag("high", "block.duplicate_exit", f"Second exit or signing for {self._who(pid)} without re-entry in process {pnum}.", ev=ev, row_num=row_num)
+                self._flag("high", "block.duplicate_exit", f"Second exit or signing for {self.who(pid)} without re-entry in process {pnum}.", ev=ev, row_num=row_num)
             elif is_cohort and (pid in self.open_cohorts[proc_id] or sources):
                 c = self._pool(proc_id, sources) if sources else self.open_cohorts[proc_id][pid]
                 if c_kind == "cohort_remainder":
@@ -1111,7 +1128,7 @@ class ParticipationState:
                 delta = _loss((lo or 0, hi, pt))
             elif prior is None and member is None:
                 if not signing:
-                    self._flag("high", "block.exit_no_entry", f"{self._who(pid)} has no recorded entry or supported cohort membership in process {pnum}.", ev=ev, row_num=row_num)
+                    self._flag("high", "block.exit_no_entry", f"{self.who(pid)} has no recorded entry or supported cohort membership in process {pnum}.", ev=ev, row_num=row_num)
                 change = "win (no recorded entry)" if signing else "exit (no recorded entry)"
                 self.status[(proc_id, pid)] = "won" if signing else "exited"
             else:
@@ -1123,7 +1140,7 @@ class ParticipationState:
                 if member is not None:
                     self._emerge_from_cohort(proc_id, pid, member, ev, row_num)
 
-            if et in spec.EXIT_EVENT_TYPES and record:
+            if et in spec.EXIT_EVENT_TYPES:
                 actor = spec.EXIT_ACTOR_BY_EVENT_TYPE[et]
                 is_inf = ev.get("inferred") is True
                 exit_reason_code = str(ev.get("exit_reason") or "not_stated")
@@ -1206,7 +1223,7 @@ class ParticipationState:
                         if t_role == "bidder":
                             self.live_single[proc_id].add(tid)
             elif any(prior_statuses.get(f) in ("exited", "won") for f in from_ids):
-                self._flag("high", "block.reentry_without_exit", f"bidding_group_changed for {self._who(pid)} has no live from_party_ids (all already exited/won) in process {pnum}; not re-entered.", ev=ev, row_num=row_num)
+                self._flag("high", "block.reentry_without_exit", f"bidding_group_changed for {self.who(pid)} has no live from_party_ids (all already exited/won) in process {pnum}; not re-entered.", ev=ev, row_num=row_num)
 
             change = "group change"
             live_after_gc = self.live(proc_id)
@@ -1217,9 +1234,6 @@ class ParticipationState:
             )
             if not is_cohort:
                 lo, hi, pt, c_kind = len(to_ids), len(to_ids), len(to_ids), "exact"
-
-        if not record:
-            return
 
         if delta is not None:
             state_after = self.recount(proc_id)
@@ -1266,12 +1280,9 @@ class ParticipationState:
         self.ancestors_at[eid] = frozenset(self.ancestors_of(proc_id, pid))
         if change:
             self.changed_eids.add(eid)
-            self._record_row(ev, row_num, dates, btype_excel=btype_excel, change=change, count_kind=c_kind, counts=(lo, hi, pt), delta=delta, live_now=live_now, exit_meta=extra_exit)
+            self._record_row(ev, row_num, btype_excel=btype_excel, change=change, count_kind=c_kind, counts=(lo, hi, pt), delta=delta, live_now=live_now, exit_meta=extra_exit)
 
 
-# ---------------------------------------------------------------------------
-# Stage 1 helpers: spell-bounded read-only lookahead & bid consideration
-# ---------------------------------------------------------------------------
 def _bid_names(ev: dict[str, Any], pid: str) -> bool:
     return ev["party_id"] == pid or pid in ((ev.get("count") or {}).get("named_ids") or ())
 
@@ -1349,7 +1360,6 @@ def _index_members(
 
     Only use a name actually linked to the cohort. A late response preserves
     that member at the deadline without keeping the whole residual alive.
-    The replay uses these recorded links and needs no lookahead.
     """
     ev = events[i]
     proc = ev["process_id"]
@@ -1434,20 +1444,12 @@ def _index_members(
     return {**ev, "_identified": members, "_pools": sorted(pools)}
 
 
-def synthesize_exits(
-    events: list[dict[str, Any]],
-    *,
-    deal_slug: str,
-    process_num_by_id: dict[str, int],
-    process_id_by_num: dict[int, str],
-    round_by_id: dict[str, dict[str, Any]],
-    rounds_by_proc_num: dict[tuple[str, int], str],
-    party_by_id: dict[str, dict[str, Any]],
-    party_names: dict[str, str],
-    scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
-    exit_status: dict[str, str | None] | None = None,
-) -> tuple[list[dict[str, Any]], list[tuple[int, str, dict[str, Any]]], dict[str, str]]:
-    """Close silent participations in event order, bounded by each participation spell."""
+def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
+    """Emit each source action and inferred exit exactly where it affects the live count."""
+    state = ParticipationState(data, slug)
+    events = data["events"]
+    party_by_id, round_by_id = state.party_by_id, state.round_by_id
+    rounds_by_proc_num = {(r["process_id"], int(r["round_num"])): rid for rid, r in round_by_id.items()}
     scopes = deadline_scopes(events)
     linked = {eid: s for s in scopes.values() for eid in s.response_ids | s.late_bid_ids}
     accepted_late = {eid for s in scopes.values() for eid in s.late_bid_ids}
@@ -1469,16 +1471,7 @@ def synthesize_exits(
         if ev.get("_synthetic"):
             existing.add((ev.get("_source_event_id"), ev["party_id"]))
 
-    state = ParticipationState(
-        deal_slug=deal_slug, party_by_id=party_by_id, party_names=party_names,
-        process_num_by_id=process_num_by_id, process_id_by_num=process_id_by_num,
-        round_by_id=round_by_id, scope_uncertain=scope_uncertain,
-        contact_only_cohorts=collect_contact_only_cohorts(events, party_by_id),
-    )
     superseded: set[int] = set()
-    superseded_eid_map: dict[str, str] = {}
-    undo_records: list[tuple[int, str, dict[str, Any]]] = []
-    unified: list[dict[str, Any]] = []
     auto_seq = 0
 
     def emit(ev: dict[str, Any]) -> None:
@@ -1489,11 +1482,8 @@ def synthesize_exits(
             sup = ev.pop("_superseded_ai_idx", None)
             if sup is not None:
                 superseded.add(sup)
-                superseded_eid_map[events[sup]["id"]] = ev["id"]
-        unified.append(ev)
-        state.apply(ev, len(unified) - 1, unified)
-        if exit_status is not None and ev["event_type"] in spec.EXIT_EVENT_TYPES:
-            exit_status[ev["id"]] = state.status.get((ev["process_id"], ev["party_id"]))
+                state.superseded[events[sup]["id"]] = ev["id"]
+        state.apply(ev)
 
     def _make_synth(
         *,
@@ -1698,11 +1688,7 @@ def synthesize_exits(
         return False, None
 
     def record_undo(i: int, pid: str, basis: str, evidence: dict[str, Any] | None) -> None:
-        trigger = events[i]
-        info = {"proc_id": trigger["process_id"], "party_id": pid, "trigger": trigger}
-        if evidence:
-            info["later_bid" if evidence["event_type"] == "bid" else "later_exit"] = evidence
-        undo_records.append((i, basis, info))
+        state.kept.append((events[i], pid, basis, evidence))
 
     def cancel_inference(i: int, ev: dict[str, Any]) -> bool:
         """An inferred omission cannot overrule a documented invitation, response or exit."""
@@ -2000,97 +1986,4 @@ def synthesize_exits(
             infer(i, ev, "rival_exclusivity")
         elif scope:
             infer(i, ev, "missed_deadline", scope)
-    return unified, undo_records, superseded_eid_map
-
-
-# ---------------------------------------------------------------------------
-# Stage 2: Pure Lookahead-Free Replay of ParticipationState over unified_events
-# ---------------------------------------------------------------------------
-def derive_participation(
-    unified_events: list[dict[str, Any]],
-    *,
-    deal_slug: str,
-    raw_processes: list[dict[str, Any]],
-    process_num_by_id: dict[str, int],
-    process_id_by_num: dict[int, str],
-    round_by_id: dict[str, dict[str, Any]],
-    party_by_id: dict[str, dict[str, Any]],
-    party_names: dict[str, str],
-    eid_to_row: dict[str, int],
-    audit: AuditCollector,
-    flag_fn: Callable[[str], str],
-    scope_uncertain: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset(),
-) -> ParticipationResult:
-    """Stage 2: pure lookahead-free replay of ``ParticipationState`` over ``unified_events``."""
-    ev_dates = spec.resolve_events_dates(unified_events)
-    state = ParticipationState(
-        deal_slug=deal_slug, party_by_id=party_by_id, party_names=party_names,
-        process_num_by_id=process_num_by_id, process_id_by_num=process_id_by_num,
-        round_by_id=round_by_id, scope_uncertain=scope_uncertain,
-        contact_only_cohorts=collect_contact_only_cohorts(unified_events, party_by_id),
-        audit=audit, flag_fn=flag_fn,
-    )
-
-    signing_checkpoints: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for s_pos, s_ev in enumerate(unified_events):
-        if s_ev["event_type"] == "merger_agreement_signed" and s_ev.get("partial_signing") is not True:
-            s_proc = s_ev["process_id"]
-            chk = s_pos
-            for k in range(s_pos + 1, len(unified_events)):
-                ev_k = unified_events[k]
-                if ev_k["process_id"] != s_proc:
-                    continue
-                if ev_k.get("stage") == "post" or not _supports_trigger(s_ev, ev_k):
-                    break
-                et_k = ev_k["event_type"]
-                if et_k in (ENTRY_EVENT_TYPES | {"re_entered", "merger_agreement_signed"} | spec.PROCESS_MARKER_EVENT_TYPES):
-                    break
-                p_k = party_by_id.get(ev_k["party_id"])
-                if et_k in spec.EXIT_EVENT_TYPES and not (p_k and p_k.get("scope_only_partial") is True):
-                    chk = k
-            signing_checkpoints[chk].append(s_ev)
-
-    for pos, ev in enumerate(unified_events):
-        state.apply(ev, pos, unified_events, row_num=eid_to_row[ev["id"]], record=True, resolved_dates=ev_dates[pos])
-        for s_ev in signing_checkpoints.get(pos, ()):
-            s_proc = s_ev["process_id"]
-            end_lo, end_hi, end_pt = state.live(s_proc)
-            if (end_lo, end_hi, end_pt) != (0, 0, 0) or bool(state.open_units[s_proc]):
-                open_names = ", ".join(sorted(state._who(u) for u in state.open_units[s_proc])) or "unnamed cohort members"
-                state._flag(
-                    "high", "block.live_after_signing",
-                    f"Process {process_num_by_id[s_proc]} still has live rivals [{end_lo}, {end_hi if end_hi is not None else 'open'}] "
-                    f"(point {end_pt if end_pt is not None else 'open'}) after signing {s_ev['id']} (#{eid_to_row[s_ev['id']]}); open units: {open_names}.",
-                    ev=s_ev, row_num=eid_to_row[s_ev["id"]],
-                )
-
-    for proc in raw_processes:
-        proc_id, pnum = proc["id"], process_num_by_id[proc["id"]]
-        end_lo, end_hi, end_pt = state.live(proc_id)
-        if proc_id not in state.closed_procs and ((end_lo, end_hi, end_pt) != (0, 0, 0) or bool(state.open_units[proc_id])):
-            open_names = ", ".join(sorted(state._who(u) for u in state.open_units[proc_id])) or "unnamed cohort members"
-            audit.add(
-                "medium", "participation.open_at_end",
-                f"Process {pnum} ends with live bounds [{end_lo}, {end_hi if end_hi is not None else 'open'}] (point {end_pt if end_pt is not None else 'open'}); open units: {open_names}.",
-                process_id=proc_id, process=pnum,
-            )
-
-    return ParticipationResult(
-        participation=state.participation, live_at=state.live_at, status_at=state.status_at,
-        changed_eids=state.changed_eids, event_count_meta=state.event_count_meta, event_exit_meta=state.event_exit_meta,
-        openings=state.openings, admitted_at=state.admitted_at(),
-        member_of_cohort=state.member_of_cohort, ancestors_at=state.ancestors_at,
-        eligible_at=state.eligible_at,
-        nda_singles=dict(state.nda_singles), nda_cohorts={k: dict(v) for k, v in state.nda_cohorts.items()},
-        uncertain_nda_singles=dict(state.uncertain_nda_singles),
-        uncertain_nda_cohorts={k: dict(v) for k, v in state.uncertain_nda_cohorts.items()},
-    )
-
-
-__all__ = [
-    "AuditCollector", "CONTACT_EVENT_TYPES", "CohortState", "ENTRY_EVENT_TYPES",
-    "OWN_ENTRY_CHANGES", "ParticipationResult", "ParticipationState",
-    "collect_contact_only_cohorts", "count_bounds", "derive_participation",
-    "event_when_display", "exact_count_cell", "iso_str", "live_of",
-    "mmddyyyy", "shift_live_state", "synthesize_exits", "types_compatible",
-]
+    return state

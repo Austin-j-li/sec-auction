@@ -135,6 +135,29 @@ def test_failed_repair_reuses_only_an_intact_first_pass_and_counts_each_launch_o
         sweep.check_repair_retry(receipt, runs)
 
 
+def test_cli_and_config_plan_the_same_job_and_detect_changed_guide(tmp_path):
+    guide = tmp_path / "guide.md"
+    guide.write_bytes(sweep.INSTRUCTION.read_bytes())
+    engine = models.ENGINES[models.DEFAULT_ENGINE]
+    arm = dict(id=engine["model"].removeprefix("claude-") + "-" + engine["default_effort"],
+               provider=engine["provider"], model=engine["model"], instruction_path=str(guide), default_enabled=True)
+    config = save(tmp_path / "arms.json", {"arms": [arm]})
+
+    def plan(name, *options):
+        dest = tmp_path / name
+        sweep.plan(sweep.parser().parse_args(["plan", "--deals", "penford", "--packet", str(dest), *options]))
+        return sweep.read_json(dest / "plan.json")
+
+    direct = plan("cli", "--instruction", str(guide))
+    configured = plan("config", "--arm-config", str(config))
+    a, b = direct["cells"][0], configured["cells"][0]
+    assert a == dict(b, schema_path=a["schema_path"])
+    guide.write_bytes(guide.read_bytes() + b"\n")
+    for batch in (direct, configured):
+        with pytest.raises(SystemExit, match="changed"):
+            sweep.validate_sweep_inputs(batch)
+
+
 def test_archived_assignment_cannot_be_launched_or_substitute_an_unverified_schema(tmp_path):
     arm = dict(arm_id="one", model=models.default_model("sol"), provider="sol")
     guide = dict(name=run_model.INSTRUCTION_NAME, sha256=spec.ARCHIVED_GUIDE_SHA256, path="guide.md")
