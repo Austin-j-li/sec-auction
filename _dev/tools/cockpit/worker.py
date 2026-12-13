@@ -53,7 +53,7 @@ import fetch_filing  # noqa: E402
 import models  # noqa: E402
 from cockpit import ask, data, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
-from ledger import derive, spec, store, validate  # noqa: E402
+from ledger import derive, normalize, spec, store, validate  # noqa: E402
 from sandbox import run_model  # noqa: E402
 
 REPO = HERE.parents[2]
@@ -592,11 +592,11 @@ class Worker:
             if params.get("repair_failed"):
                 reason = "repair_failed"
             self.keep_receipts(job, run_dir)
-            if final == "failed" and reason == "usage_limit" and not repaired:
+            if final == "failed" and reason == "usage_limit":
                 account = engine_of(params)[1]["account"]
                 retries = int(params.get("usage_limit_retries") or 0)
-                if retries < USAGE_LIMIT_MAX_RETRIES:
-                    until = self.note_usage_limit(job["actor"], account, status.get("usage_limit_resets_at"))
+                until = self.note_usage_limit(job["actor"], account, status.get("usage_limit_resets_at"))
+                if not repaired and retries < USAGE_LIMIT_MAX_RETRIES:
                     until_iso = dt.datetime.fromtimestamp(until, dt.timezone.utc).isoformat(timespec="seconds")
                     params["usage_limit_retries"] = retries + 1
                     result["requeued_until"] = until_iso
@@ -645,7 +645,7 @@ class Worker:
             self.fail(job, "validation_failed", f"{report.error_count} mechanical errors remain. The original files are kept for review.")
             return
 
-        doc = json.loads(ledger_json.read_text(encoding="utf-8"))
+        doc = normalize(json.loads(ledger_json.read_text(encoding="utf-8")))
         if doc.get("deal", {}).get("slug", job["slug"]) != job["slug"]:
             raise ValueError("This ledger belongs to a different deal.")
 
@@ -657,7 +657,7 @@ class Worker:
             blockers = derived.blockers
             block_flags = len(blockers)
             high_flags = sum(flag.get("priority") == "high" and flag not in blockers for flag in derived.audit_flags)
-        except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
+        except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
             derive_error = str(exc)
             block_flags = 1
 
@@ -815,6 +815,7 @@ class Worker:
             "status.json",
             "validation.json",
             "validation_report.json",
+            "input/schema.json",
             "mechanical_errors.json",
             "provider-results.json",
             "network.jsonl",

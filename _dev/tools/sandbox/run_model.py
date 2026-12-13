@@ -1393,7 +1393,6 @@ def classify_outcome(
     usage_limited: bool,
 ) -> tuple[str, str | None]:
     """Classify a JSON extraction or repair run's terminal state and failure_reason."""
-    finished = not unfinished(run_dir, metadata)
     if cancelled:
         return "cancelled", "cancelled"
     if timed_out:
@@ -1402,15 +1401,19 @@ def classify_outcome(
         return "failed", "provider_refusal"
     if provider == "agy" and summary and (summary.get("forbidden_tools") or summary.get("subagents_spawned")):
         return "failed", "isolation_violation"
-    if usage_limited and not finished:
+    # The CLI can leave a valid draft before a failed turn, or recover from a
+    # transient limit. A successful final turn with a complete output still wins.
+    provider_error = (
+        not summary
+        or (provider == "opus" and (summary.get("subtype") != "success" or summary.get("is_error")))
+        or (provider == "agy" and summary.get("status") != "SUCCESS")
+        or (provider == "sol" and not summary.get("turn_completed"))
+    )
+    if usage_limited and (exit_code != 0 or provider_error or not validation.get("valid_json")):
         return "failed", "usage_limit"
     if exit_code != 0:
         return "failed", "provider_exit"
-    if provider == "opus" and summary is not None and (summary.get("subtype") != "success" or summary.get("is_error")):
-        return "failed", "provider_error"
-    if provider == "agy" and summary is not None and summary.get("status") != "SUCCESS":
-        return "failed", "provider_error"
-    if not summary or (provider == "sol" and not summary.get("turn_completed")):
+    if provider_error:
         return "failed", "provider_error"
     if not models.served_model_matches(provider, metadata["model"], metadata["effort"], summary):
         return "failed", "model_mismatch"
