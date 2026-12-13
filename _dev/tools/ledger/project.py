@@ -1,20 +1,4 @@
-"""Layer 2 Read-Only Excel Audit Export (``<deal>.xlsx``).
-
-Projects a ``DerivedDeal`` (or raw ``ledger-json-v2`` dict / JSON file) into a
-clean, readable audit workbook in a single ``openpyxl.Workbook()`` pass via
-``io.BytesIO`` (zero temp files, zero resave, zero Excel-mangling hacks).
-
-Sheets:
-1. ``Deal ledger``: chronological event table with derived formality, conditions,
-   and live bidder counts alongside clean un-mangled party names and notes.
-2. ``Rounds``: round summary with requests.
-3. ``Parties``: deduplicated party roster with bid counts.
-4. ``Questions & Flags``: hard blocks (``block.*``), extraction questions, and
-   non-blocking high/medium audit flags.
-5. ``Deal facts``: deal summary fields and schema/derive/export metadata.
-6. ``Source`` *(optional, when ``source_rows`` is provided)*: filing provenance
-   and clickable EDGAR links.
-"""
+"""Write the read-only Excel audit workbook from the same tables used for estimation."""
 
 from __future__ import annotations
 
@@ -32,10 +16,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from . import derive
 from .derive import DerivedDeal
-from .spec import (
-    FORMALITY_READINGS, FORBIDDEN_FILES, FORBIDDEN_OUT, REPO_ROOT, UnsafeOutputPathError,
-    ensure_safe_output_path,
-)
+from .spec import FORMALITY_READINGS, ensure_safe_output_path
 
 _LEADING_PAGE_PREFIX_RE = re.compile(r"^\s*pp?\.\s*", re.IGNORECASE)
 
@@ -54,95 +35,57 @@ _HEADER_BORDER = Border(bottom=Side(style="thin", color="9CA3AF"))
 _HEADER_ALIGN = Alignment(wrap_text=True, vertical="center", horizontal="left")
 _BODY_ALIGN = Alignment(wrap_text=True, vertical="top", horizontal="left")
 
-_LEDGER_HEADERS: tuple[str, ...] = (
-    "#",
-    "When",
-    "Who",
-    "Type",
-    "Event",
-    "Process",
-    "Round",
-    "Price low",
-    "Price high",
-    "Stock %",
-    "CVR/earnout",
-    "CVR/earnout value",
-    "Formality (T0)",
-    "T1",
-    "T1_T2",
-    "Conditions",
-    "Due diligence",
-    "Financing",
-    "Regulatory",
-    "Antitrust",
-    "Exclusivity",
-    "Count",
-    "Live bidders",
-    "Exit reason",
-    "Inferred",
-    "Note",
-    "Quote and page",
-    "Flag",
-    "Sort date",
-    "Date from",
-    "Date to",
-    "Event ID",
-    "Basis for T0",
-    "Basis for Conditions",
-    "Heavy triggers",
-    "Formal upgrades",
-    "Other readings vs T1",
-    "Participation",
-    "Request",
-    "Response timing",
-    "Contingent terms",
-    "Exit by",
-    "C1",
-    "C2",
-    "T1 price observation",
-    "T1_T2 price observation",
-    "Financing with persistence",
-    "T1 with persistence",
-    "Price observation with persistence",
+_LEDGER_COLUMNS = (
+    ("#", "row", (5, 7)),
+    ("When", "when", (12, 18)),
+    ("Who", "who", (14, 30)),
+    ("Type", "type", (11, 14)),
+    ("Event", "event", (16, 24)),
+    ("Process", "process", (8, 10)),
+    ("Round", "round", (8, 10)),
+    ("Price low", "price_low", (10, 14)),
+    ("Price high", "price_high", (10, 14)),
+    ("Stock %", "stock_pct", (10, 14)),
+    ("CVR/earnout", "cvr_earnout", (12, 14)),
+    ("CVR/earnout value", "cvr_value", (16, 18)),
+    ("Formality (T0)", "formality", (13, 15)),
+    ("T1", "T1", (10, 12)),
+    ("T1_T2", "T1_T2", (10, 12)),
+    ("Conditions", "conditions", (11, 14)),
+    ("Due diligence", "due_diligence", (13, 16)),
+    ("Financing", "financing", (12, 16)),
+    ("Regulatory", "regulatory", (12, 16)),
+    ("Antitrust", "antitrust", (10, 12)),
+    ("Exclusivity", "exclusivity", (12, 16)),
+    ("Count", "count", (8, 12)),
+    ("Live bidders", "live", (11, 14)),
+    ("Exit reason", "exit_reason", (18, 28)),
+    ("Inferred", "inferred", (9, 11)),
+    ("Note", "note", (28, 56)),
+    ("Quote and page", "source", (34, 60)),
+    ("Flag", "flag", (8, 14)),
+    ("Sort date", "sort_date", (12, 14)),
+    ("Date from", "date_from", (12, 14)),
+    ("Date to", "date_to", (12, 14)),
+    ("Event ID", "event_id", (12, 48)),
+    ("Basis for T0", "basis", (17, 32)),
+    ("Basis for Conditions", "conditions_basis", (20, 45)),
+    ("Heavy triggers", "heavy_triggers", (12, 48)),
+    ("Formal upgrades", "formal_upgrade_readings", (12, 48)),
+    ("Other readings vs T1", "differences", (20, 38)),
+    ("Participation", "participation_status", (12, 48)),
+    ("Request", "request_id", (12, 48)),
+    ("Response timing", "response_timing", (12, 48)),
+    ("Contingent terms", "cvr_terms", (18, 46)),
+    ("Exit by", "exit_actor", (12, 48)),
+    ("C1", "exit__inferred_as_dropout", (12, 48)),
+    ("C2", "exit__inferred_as_censoring", (12, 48)),
+    ("T1 price observation", "price_obs_terms__T1", (12, 48)),
+    ("T1_T2 price observation", "price_obs_terms__T1_T2", (12, 48)),
+    ("Financing with persistence", "financing_persistent", (12, 48)),
+    ("T1 with persistence", "T1_fin_persist", (12, 48)),
+    ("Price observation with persistence", "price_obs_terms__T1_fin_persist", (12, 48)),
 )
-
-_LEDGER_WIDTH_CAPS: dict[str, tuple[int, int]] = {
-    "#": (5, 7),
-    "When": (12, 18),
-    "Who": (14, 30),
-    "Type": (11, 14),
-    "Event": (16, 24),
-    "Process": (8, 10),
-    "Round": (8, 10),
-    "Price low": (10, 14),
-    "Price high": (10, 14),
-    "Stock %": (10, 14),
-    "CVR/earnout": (12, 14),
-    "CVR/earnout value": (16, 18),
-    "Formality (T0)": (13, 15),
-    "T1": (10, 12),
-    "T1_T2": (10, 12),
-    "Conditions": (11, 14),
-    "Due diligence": (13, 16),
-    "Financing": (12, 16),
-    "Regulatory": (12, 16),
-    "Antitrust": (10, 12),
-    "Exclusivity": (12, 16),
-    "Count": (8, 12),
-    "Live bidders": (11, 14),
-    "Exit reason": (18, 28),
-    "Inferred": (9, 11),
-    "Note": (28, 56),
-    "Quote and page": (34, 60),
-    "Flag": (8, 14),
-    "Sort date": (12, 14),
-    "Date from": (12, 14),
-    "Date to": (12, 14),
-    "Basis for Conditions": (20, 45),
-    "Basis for T0": (17, 32),
-    "Other readings vs T1": (20, 38),
-    "Contingent terms": (18, 46),
-}
 
 
 def _coerce_derived(
@@ -280,7 +223,8 @@ def _append_styled_row(
 
 def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
     ws.title = "Deal ledger"
-    ws.append(list(_LEDGER_HEADERS))
+    headers, fields, widths = zip(*_LEDGER_COLUMNS)
+    ws.append(headers)
 
     bids = {bid["event_id"]: bid for bid in derived.bids}
     for ev in derived.events:
@@ -291,86 +235,27 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
         ) if ev.get(key))
         differences = ", ".join(f"{key} {ev[key]}" for key in FORMALITY_READINGS
                                 if ev.get(key) and ev[key] != ev.get("T1"))
-        row_vals = [
-            ev.get("row"),
-            ev.get("when", ""),
-            ev.get("who", ""),
-            ev.get("type", ""),
-            ev.get("event", ""),
-            ev.get("process"),
-            ev.get("round", ""),
-            ev.get("price_low"),
-            ev.get("price_high"),
-            ev.get("stock_pct", ""),
-            ev.get("cvr_earnout", ""),
-            ev.get("cvr_value"),
-            ev.get("formality", ""),
-            ev.get("T1", ""),
-            ev.get("T1_T2", ""),
-            ev.get("conditions", ""),
-            ev.get("due_diligence", ""),
-            ev.get("financing", ""),
-            ev.get("regulatory", ""),
-            ev.get("antitrust", ""),
-            ev.get("exclusivity", ""),
-            _fmt_count(ev),
-            _fmt_range(ev.get("live_lo"), ev.get("live_hi")),
-            ev.get("exit_reason", ""),
-            ev.get("inferred", ""),
-            _fmt_note(ev),
-            _fmt_quote_and_page(ev),
-            ev.get("flag", ""),
-            ev.get("sort_date", ""),
-            ev.get("date_from", ""),
-            ev.get("date_to", ""),
-            ev["event_id"],
-            basis,
-            ev.get("conditions_basis"),
-            ev.get("heavy_triggers"),
-            ev.get("formal_upgrade_readings"),
-            differences,
-            ev.get("participation_status"),
-            ev.get("request_id"),
-            ev.get("response_timing"),
-            ev.get("cvr_terms"),
-            ev.get("exit_actor"),
-            ev.get("exit__inferred_as_dropout"),
-            ev.get("exit__inferred_as_censoring"),
-            bid.get("price_obs_terms__T1"),
-            bid.get("price_obs_terms__T1_T2"),
-            bid.get("financing_persistent"),
-            bid.get("T1_fin_persist"),
-            bid.get("price_obs_terms__T1_fin_persist"),
-        ]
-        is_syn = bool(ev.get("is_synthetic"))
-        _append_styled_row(
-            ws,
-            row_vals,
-            font=_SYNTHETIC_FONT if is_syn else _BODY_FONT,
-            fill=_SYNTHETIC_FILL if is_syn else None,
-        )
+        values = {
+            **bid, **ev, "basis": basis, "differences": differences, "count": _fmt_count(ev),
+            "live": _fmt_range(ev.get("live_lo"), ev.get("live_hi")), "note": _fmt_note(ev),
+            "source": _fmt_quote_and_page(ev),
+        }
+        synthetic = ev.get("is_synthetic")
+        _append_styled_row(ws, [values.get(field) for field in fields],
+                           font=_SYNTHETIC_FONT if synthetic else _BODY_FONT,
+                           fill=_SYNTHETIC_FILL if synthetic else None)
 
-    _style_sheet(ws, _LEDGER_HEADERS, width_caps=_LEDGER_WIDTH_CAPS, autofilter=True)
+    _style_sheet(ws, headers, width_caps=dict(zip(headers, widths)))
     ws.freeze_panes = "D2"
 
 
 def _write_rounds_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
     headers = (
-        "Process",
-        "Round",
-        "Opened",
-        "How opened",
-        "Finality",
-        "Who was in",
-        "Due dates",
-        "Deadline outcome",
-        "Bids received",
-        "At opening",
-        "Admitted",
-        "Requests and responses",
+        "Process", "Round", "Opened", "How opened", "Finality", "Who was in", "Due dates",
+        "Deadline outcome", "Bids received", "At opening", "Admitted", "Requests and responses",
     )
     ws = wb.create_sheet("Rounds")
-    ws.append(list(headers))
+    ws.append(headers)
     for r in derived.rounds:
         requests = []
         for d in derived.deadlines:
@@ -405,23 +290,16 @@ def _write_rounds_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
                 "\n".join(requests),
             ],
         )
-    _style_sheet(ws, headers, autofilter=True)
+    _style_sheet(ws, headers)
 
 
 def _write_parties_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
     headers = (
-        "Party ID",
-        "Name",
-        "Role",
-        "Type",
-        "Partial only",
-        "Whole bids",
-        "Formal bids (T1)",
-        "Advisers",
+        "Party ID", "Name", "Role", "Type", "Partial only", "Whole bids", "Formal bids (T1)", "Advisers",
         "Note",
     )
     ws = wb.create_sheet("Parties")
-    ws.append(list(headers))
+    ws.append(headers)
     for p in derived.parties:
         _append_styled_row(
             ws,
@@ -437,83 +315,36 @@ def _write_parties_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
                 p.get("note", ""),
             ],
         )
-    _style_sheet(ws, headers, autofilter=True)
+    _style_sheet(ws, headers)
 
 
 def _write_questions_and_flags_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
     headers = (
-        "Kind",
-        "Severity / Type",
-        "ID / Code",
-        "Rows affected",
-        "Question / Message",
-        "Recommended answer",
-        "Impact / Rationale",
+        "Kind", "Severity / Type", "ID / Code", "Rows affected", "Question / Message",
+        "Recommended answer", "Impact / Rationale",
     )
     ws = wb.create_sheet("Questions & Flags")
-    ws.append(list(headers))
+    ws.append(headers)
 
-    block_flags = [
-        f for f in derived.audit_flags if str(f.get("code") or "").startswith("block.")
-    ]
-    non_block_flags = [
-        f
-        for f in derived.audit_flags
-        if not str(f.get("code") or "").startswith("block.")
-        and f.get("priority") in ("high", "medium")
-    ]
-    non_block_flags.sort(key=lambda f: (0 if f.get("priority") == "high" else 1, f.get("row") or 0))
+    def flag_row(flag, *, block=False):
+        level = "block" if block else flag["priority"]
+        row = f"#{flag['row']}" if flag.get("row") else ""
+        values = ["HARD BLOCK" if block else "Audit flag", level, flag["code"], row,
+                  flag.get("message"), "", flag.get("who")]
+        _append_styled_row(ws, values, font=_BLOCK_FONT if block else _BODY_FONT,
+                           fill=_BLOCK_FILL if block else _HIGH_FILL if level == "high" else None)
 
-    for f in block_flags:
-        row_ref = f"#{f['row']}" if f.get("row") else ""
-        _append_styled_row(
-            ws,
-            [
-                "HARD BLOCK",
-                "block",
-                f.get("code", ""),
-                row_ref,
-                f.get("message", ""),
-                "",
-                f.get("who", ""),
-            ],
-            font=_BLOCK_FONT,
-            fill=_BLOCK_FILL,
-        )
-
+    for flag in derived.blockers:
+        flag_row(flag, block=True)
     for q in derived.questions:
         rationale = str(q.get("why_with_page") or "").strip()
         impact = str(q.get("what_changes_if_answered_differently") or "").strip()
-        detail = f"{rationale} | If different: {impact}" if (rationale and impact) else (rationale or impact)
-        _append_styled_row(
-            ws,
-            [
-                "Question",
-                q.get("kind", ""),
-                q.get("q", ""),
-                q.get("rows_affected", ""),
-                q.get("question", ""),
-                q.get("recommended_answer", ""),
-                detail,
-            ],
-        )
-
-    for f in non_block_flags:
-        row_ref = f"#{f['row']}" if f.get("row") else ""
-        prio = str(f.get("priority") or "")
-        _append_styled_row(
-            ws,
-            [
-                "Audit flag",
-                prio,
-                f.get("code", ""),
-                row_ref,
-                f.get("message", ""),
-                "",
-                f.get("who", ""),
-            ],
-            fill=_HIGH_FILL if prio == "high" else None,
-        )
+        detail = f"{rationale} | If different: {impact}" if rationale and impact else rationale or impact
+        _append_styled_row(ws, ["Question", q.get("kind"), q.get("q"), q.get("rows_affected"),
+                                q.get("question"), q.get("recommended_answer"), detail])
+    warnings = (f for f in derived.audit_flags if f["priority"] in ("high", "medium") and not f["code"].startswith("block."))
+    for flag in sorted(warnings, key=lambda f: (f["priority"] != "high", f.get("row") or 0)):
+        flag_row(flag)
 
     _style_sheet(
         ws,
@@ -527,14 +358,13 @@ def _write_questions_and_flags_sheet(wb: openpyxl.Workbook, derived: DerivedDeal
             "Recommended answer": (24, 48),
             "Impact / Rationale": (30, 56),
         },
-        autofilter=True,
     )
 
 
 def _write_deal_facts_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None:
     headers = ("Field", "Value")
     ws = wb.create_sheet("Deal facts")
-    ws.append(list(headers))
+    ws.append(headers)
     d = derived.deal
     exported_utc = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     fact_rows = (
@@ -580,7 +410,7 @@ def _write_source_sheet(
 ) -> None:
     headers = ("Field", "Value")
     ws = wb.create_sheet("Source")
-    ws.append(list(headers))
+    ws.append(headers)
     for field, value, is_hyperlink in source_rows:
         row_idx = ws.max_row + 1
         c_field = ws.cell(row=row_idx, column=1)

@@ -1,11 +1,4 @@
-"""Single source of truth for ``ledger-json-v2`` schema, enum contracts, and text helpers.
-
-Exports a valid Draft 2020-12 JSON Schema (``build_json_schema``,
-``write_schema_file`` / ``export_schema``), deterministic date clamping
-(``clamp_sort_date``, ``resolve_event_dates``, ``resolve_events_dates``),
-bid-term inheritance (``resolve_bid_terms``), pure Unicode/quote text helpers,
-and repository output-path guards with zero third-party dependencies.
-"""
+"""Ledger schema, text normalization, dates and standing offer terms."""
 
 from __future__ import annotations
 

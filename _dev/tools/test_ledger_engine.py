@@ -102,9 +102,8 @@ def checked(*events):
     doc = ledger(*events)
     report = validate.validate_ledger(doc)
     assert report.ok, report.mechanical_errors
-    inputs, _ = derive._participation_inputs(doc, "example")
-    expanded, _, _ = derive.synthesize_exits(doc["events"], **inputs)
-    assert derive.synthesize_exits(expanded, **inputs)[0] == expanded
+    expanded = derive.synthesize_exits(doc, "example").events
+    assert derive.synthesize_exits(dict(doc, events=expanded), "example").events == expanded
     result = derive.derive_deal(doc)
     assert not result.blockers, result.blockers
     return result
@@ -164,6 +163,14 @@ def test_reported_departure_after_rival_grant_closes_once_at_grant(kind, gap):
     only, = exits(result, "b2")
     assert only["event_type"] == "dropped_by_target"
     assert only["source_event_id"] == "e5" or only["event_id"] == "e6"
+
+
+@pytest.mark.parametrize("when, blocked", [(4, False), (5, True), ((3, 5), True), (None, True)])
+def test_only_a_linked_exit_can_close_the_remaining_rival_at_signing(when, blocked):
+    doc = ledger(opening(), nda(), nda("b2"), bid(), sign(t=4, r=1), event("withdrew", "b2", when))
+    result = derive.derive_deal(doc)
+    assert [row["live_lo"] for row in result.participation[-2:]] == [1, 0]
+    assert [f["code"] for f in result.blockers] == (["block.live_after_signing"] if blocked else [])
 
 
 def test_range_dated_rival_cut_is_not_reassigned_to_opening():

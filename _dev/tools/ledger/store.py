@@ -1,15 +1,4 @@
-"""Layer 3 Multi-Deal Analysis Store (``deals.sqlite`` + CSV).
-
-Compiles 1 to 389+ ``ledger-json-v2`` deal files via ``ledger.validate`` and
-``ledger.derive.derive_deal`` into:
-1. A relational ``deals.sqlite`` database (stdlib ``sqlite3``, ``PRAGMA foreign_keys = ON``,
-   standard ``TEXT``/``INTEGER``/``REAL`` affinities for zero-friction DuckDB
-   ``ATTACH 'deals.sqlite' (TYPE sqlite)``) with all 13 canonical tables, indexes,
-   and 4 prebuilt SQL estimation views.
-2. Canonical flat CSV tables in ``out_dir`` (strict LF ``\\n`` line endings) compatible
-   with ``compare_alex.py``, plus ``manifest.json`` (including deduplicated ``blocked_deals``
-   for any deal rejected by mechanical validation or ``block.*`` hard-block flags).
-"""
+"""Verify input provenance and write the SQLite and CSV research tables."""
 
 from __future__ import annotations
 
