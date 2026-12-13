@@ -13,8 +13,8 @@ Rules for `sec-auction` (Austin Li and Alex Gorbenko)
 - **Data.** Use one `ledger-json-v2` ledger per deal. Generate the schema from `ledger.spec`.
   Check the assigned SEC filing date and the actual guide and schema hashes. A version label alone cannot establish compatibility.
   Derive the economic measures once. Project Excel from the ledger for audit only. Keep earlier formats read-only.
-- **Verification.** Do not write or extend tests. Do not run test suites.
-  Run the repository lint command `python3 _dev/tools/repo_check.py --check-dist`. Use the real CLI with real data.
-  Use browser tools for the cockpit. Inspect the results and report what you saw.
+- **Verification.** For development changes, run `python3 _dev/tools/repo_check.py --check-dist`.
+  Check the affected workflow with real inputs. Use a browser for cockpit changes.
+  Choose additional checks that fit the risk. Report results and gaps.
 - **Git.** Open a pull request from your branch into `extraction-v2`. Never push directly to the base.
   Never commit secrets or `_dev/runs/`.
