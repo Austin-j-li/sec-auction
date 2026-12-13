@@ -39,7 +39,7 @@ from cockpit import data  # noqa: E402
 from cockpit.instructions import ID_RE, REPOSITORY_INSTRUCTION  # noqa: E402
 from cockpit.trace import _deal_review  # noqa: E402
 from cockpit.workspace import WorkspaceError, render_json  # noqa: E402
-from ledger import derive, spec, store, validate  # noqa: E402
+from ledger import derive, normalize, spec, store, validate  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
 
@@ -153,7 +153,7 @@ def deal_plan(
                 conn.execute("BEGIN")
             state, row, base = ws._state(slug, item, conn)
             revision = row["revision"] if row else 0
-            review = _deal_review(conn, slug)
+            review = _deal_review(conn, slug, ws)
             if version not in ("working", f"rev:{revision}") and (revision or version != base["id"]):
                 raise Refused("only the current working revision can be released. Download historical versions in the cockpit")
             if review.get("status") != "reviewed" or review.get("revision") != revision or not review.get("actor"):
@@ -162,7 +162,7 @@ def deal_plan(
         finally:
             if conn:
                 conn.close()
-        if not ws.compatible(state["doc"], base) or not base.get("instruction_sha256"):
+        if not ws.current_contract(base) or not ws.compatible(state["doc"], base):
             raise Refused("the original run lacks a verified instruction or the current schema")
         if base.get("receipts"):
             checker = base.get("checker") or {}
@@ -173,11 +173,11 @@ def deal_plan(
         if not spec.instruction_compatible(cockpit.instructions.text(base["instruction_sha256"])):
             raise Refused("the original instruction belongs to a different schema")
         _, filing_path, entry = cockpit.resolve(slug)
-        if (not base.get("filing_sha256") or entry.get("sha256") != base["filing_sha256"]
+        if (not base.get("filing_sha256") or (entry.get("sha256") or "").strip().lower() != base["filing_sha256"]
                 or _sha(filing_path.read_bytes()) != base["filing_sha256"]):
             raise Refused("the filing differs from the original run or its manifest")
-        doc = json.loads(content)
-        report = validate.validate_ledger(doc, filing_path=filing_path, date_filed=entry.get("date_filed"))
+        doc = normalize(json.loads(content))
+        report = validate.validate_ledger(doc, filing_path=filing_path, date_filed=entry.get("date_filed"), repo_root=ws.root)
         if not report.ok or report.quote_stats.match_rate != 1:
             raise Refused(f"revision {revision} has {report.error_count} errors or unverified filing quotes")
         if doc["deal"].get("slug", slug) != slug:
