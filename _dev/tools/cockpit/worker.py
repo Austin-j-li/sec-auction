@@ -36,6 +36,8 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import CancelledError
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -65,10 +67,8 @@ AGY = os.environ.get("COCKPIT_AGY_BIN") or shutil.which("agy") or "agy"
 LINK_RE = re.compile(r"https://claude\.com/cai/oauth/authorize\S+")
 AGY_LINK_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\S+")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-z0-9]|\x1b[=>]")
-CLAUDE_ERROR_RE = re.compile(r"(OAuth error:.*?)(?:Press Enter|$)", re.S)
 CONNECT_TIMEOUT = 10 * 60
 CHATGPT_CONNECT_TIMEOUT = 15 * 60
-AGY_CONNECT_TIMEOUT = 10 * 60
 DEVICE_LINK_RE = re.compile(r"https://auth\.openai\.com/\S+")
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 # A sandboxed run cannot write back a refreshed Codex login, so the runner refuses one within
@@ -158,6 +158,37 @@ def alive(pid: int | None, run_dir: str | None) -> bool:
     return bool(run_dir) and run_dir.encode() in command
 
 
+@contextmanager
+def login_process(command, staging, env, *, terminal=False):
+    """Give interactive CLIs a terminal and device login a pipe. Stop either on cancellation."""
+    master = slave = -1
+    process = None
+    try:
+        if terminal:
+            master, slave = pty.openpty()
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
+        process = subprocess.Popen(
+            command, cwd=staging, env={"PATH": os.environ.get("PATH", ""), **env}, start_new_session=True,
+            stdin=slave if terminal else subprocess.DEVNULL, stdout=slave if terminal else subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        if terminal:
+            os.close(slave)
+            slave = -1
+        yield process, master if terminal else process.stdout.fileno()
+    finally:
+        if process and process.poll() is None:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            with suppress(subprocess.TimeoutExpired):
+                process.wait(timeout=1)
+        if process and process.stdout:
+            process.stdout.close()
+        for fd in (master, slave):
+            if fd >= 0:
+                os.close(fd)
+
+
 class Worker:
     def __init__(self, repo: Path = REPO):
         self.cockpit = data.Cockpit(repo)
@@ -165,7 +196,6 @@ class Worker:
         self.repo = repo
         self.children: dict[str, subprocess.Popen] = {}
         self.signalled: set[str] = set()
-        self.connects: dict[str, threading.Thread] = {}
         self.lookup_lock = threading.Lock()
         self.pruned = 0.0
         # ChatGPT login refreshes, per user: the running thread and the last attempt's time.
@@ -224,11 +254,7 @@ class Worker:
             self.fail(job, "worker_restart", "The worker restarted while preparing this run.")
         for job in self.jobs("kind='extract' AND state IN ('checking','importing')"):
             self.guarded(job, self.finish)
-        for job in self.jobs("kind='connect_claude' AND (state IN ('waiting_for_code','completing') OR (state='queued' AND started_at IS NOT NULL))"):
-            self.update(job["id"], state="failed", input=None, error="Interrupted by a server restart; connect again.", ended_at=_now())
-        for job in self.jobs("kind='connect_chatgpt' AND (state='waiting_for_approval' OR (state='queued' AND started_at IS NOT NULL))"):
-            self.update(job["id"], state="failed", error="Interrupted by a server restart; connect again.", ended_at=_now())
-        for job in self.jobs("kind='connect_antigravity' AND (state IN ('waiting_for_code','completing') OR (state='queued' AND started_at IS NOT NULL))"):
+        for job in self.jobs("kind GLOB 'connect_*' AND started_at IS NOT NULL AND ended_at IS NULL"):
             self.update(job["id"], state="failed", input=None, error="Interrupted by a server restart; connect again.", ended_at=_now())
         for job in self.jobs("kind='lookup' AND (state='running' OR (state='queued' AND started_at IS NOT NULL))"):
             self.update(job["id"], state="failed", error="Interrupted by a server restart; look the filing up again.", ended_at=_now())
@@ -300,26 +326,12 @@ class Worker:
                 continue
             if self.guarded(job, self.start):
                 running = self.jobs("kind IN ('extract','ask') AND state='running'")
-        for job in self.jobs("kind='connect_claude' AND state='queued' AND started_at IS NULL"):
-            if job["cancel_requested"]:
-                self.update(job["id"], state="cancelled", ended_at=_now())
-                continue
-            thread = threading.Thread(target=self.sign_in, args=(job["id"], job["actor"]), daemon=True)
-            self.update(job["id"], started_at=_now())
-            self.connects[job["id"]] = thread
-            thread.start()
-        for job in self.jobs("kind='connect_chatgpt' AND state='queued' AND started_at IS NULL"):
+        for job in self.jobs("kind GLOB 'connect_*' AND state='queued' AND started_at IS NULL"):
             if job["cancel_requested"]:
                 self.update(job["id"], state="cancelled", ended_at=_now())
                 continue
             self.update(job["id"], started_at=_now())
-            threading.Thread(target=self.chatgpt_sign_in, args=(job["id"], job["actor"]), daemon=True).start()
-        for job in self.jobs("kind='connect_antigravity' AND state='queued' AND started_at IS NULL"):
-            if job["cancel_requested"]:
-                self.update(job["id"], state="cancelled", ended_at=_now())
-                continue
-            self.update(job["id"], started_at=_now())
-            threading.Thread(target=self.antigravity_sign_in, args=(job["id"], job["actor"]), daemon=True).start()
+            threading.Thread(target=self.sign_in, args=(job,), daemon=True).start()
         for job in self.jobs("kind='lookup' AND state='queued' AND started_at IS NULL"):
             self.update(job["id"], started_at=_now())
             threading.Thread(target=self.lookup, args=(job["id"],), daemon=True).start()
@@ -842,282 +854,147 @@ class Worker:
         with self.workspace.write() as conn:
             conn.execute("INSERT INTO plan_usage VALUES (?, 'claude', ?, ?) ON CONFLICT(user, provider) DO UPDATE SET at=excluded.at, info=excluded.info", (user, _now(), json.dumps(info)))
 
-    def sign_in(self, job_id: str, user: str) -> None:
-        """Drive `claude setup-token`: publish its link, feed the pasted code, save the token."""
-        home = Path(tempfile.mkdtemp(prefix="cockpit-signin-"))
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
-        process = None
+    def sign_in(self, job: sqlite3.Row) -> None:
+        job_id, user = job["id"], job["actor"]
+        provider = job["kind"].removeprefix("connect_")
         try:
-            process = subprocess.Popen([CLAUDE, "setup-token"], stdin=slave, stdout=slave, stderr=slave, cwd=home, start_new_session=True, close_fds=True,
-                                       env={"HOME": str(home), "PATH": os.environ.get("PATH", ""), "TERM": "xterm-256color", "BROWSER": "/bin/false"})
-            os.close(slave)
-            slave = -1
-            output = ""
-            deadline = time.monotonic() + CONNECT_TIMEOUT
-
-            def read(seconds: float) -> bool:
-                nonlocal output
-                ready, _, _ = select.select([master], [], [], seconds)
-                if not ready:
-                    return True
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:
-                    return False
-                if not chunk:
-                    return False
-                output = ANSI_RE.sub("", output + chunk.decode("utf-8", "replace"))
-                return True
-
-            link = None
-            while link is None:
-                if time.monotonic() > deadline or self.job(job_id)["cancel_requested"]:
-                    raise TimeoutError("cancelled" if self.job(job_id)["cancel_requested"] else "Claude did not offer a sign-in link.")
-                if not read(0.5) and process.poll() is not None:
-                    raise RuntimeError("Claude exited before offering a sign-in link.")
-                found = LINK_RE.search(output)
-                if found and "Paste" in output[found.end():]:
-                    link = found.group(0)
-            self.update(job_id, state="waiting_for_code", result=json.dumps({"link": link}))
-            while True:
-                job = self.job(job_id)
-                if job["cancel_requested"]:
-                    raise TimeoutError("cancelled")
-                if job["input"]:
-                    code = job["input"]
-                    break
-                if time.monotonic() > deadline:
-                    raise TimeoutError("No code was entered within ten minutes.")
-                read(1.0)
-            self.update(job_id, state="completing", input=None)
-            output_before = len(output)
-            # Claude's input reads a multi-character write as a paste, so an Enter in the same
-            # write never submits. Let the pasted code settle, then press Enter on its own.
-            os.write(master, code.encode())
-            read(0.5)
-            os.write(master, b"\r")
-            finish = time.monotonic() + 90
-            token = None
-            refused = None
-            while token is None and refused is None and time.monotonic() < finish:
-                if not read(0.5) and process.poll() is not None:
-                    break
-                after = output[output_before:]
-                found = runs.TOKEN_RE.search(after)
-                if found:
-                    token = found.group(0)
-                elif "Press Enter to retry" in after:
-                    message = CLAUDE_ERROR_RE.search(after)
-                    refused = " ".join(message.group(1).split()) if message else "an error"
-            if token is None:
-                tail = " ".join(runs.TOKEN_RE.sub("[token]", output[output_before:]).replace(code, "[code]").split())[-400:]
-                log(f"sign-in {job_id} for {user}: no token; Claude printed: {tail!r}")
-                raise RuntimeError(f"Claude refused the code ({refused or 'no token returned'}). Codes expire within minutes and must be copied whole; connect again and paste the new code.")
-            runs.save_token(user, token)
-            with self.workspace.write() as conn:
-                runs.connected(conn, user)
-                conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-            log(f"Claude account connected for {user}")
-        except TimeoutError as exc:
-            cancelled = str(exc) == "cancelled"
-            self.update(job_id, state="cancelled" if cancelled else "failed", input=None, error=None if cancelled else str(exc), ended_at=_now())
-        except Exception as exc:  # noqa: BLE001 - report every sign-in failure to the page
+            parent = None
+            if provider == "chatgpt":
+                parent = runs.user_folder(user)
+                parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(parent, 0o700)
+            with tempfile.TemporaryDirectory(prefix="cockpit-signin-", dir=parent) as folder:
+                staging = Path(folder)
+                if provider == "chatgpt":
+                    self.device_login(job_id, staging)
+                    token = None
+                else:
+                    token = self.code_login(job_id, staging, provider)
+                self.install_login(job_id, user, provider, staging, token)
+        except CancelledError:
+            self.update(job_id, state="cancelled", input=None, error=None, ended_at=_now())
+        except Exception as exc:
             self.update(job_id, state="failed", input=None, error=str(exc) or type(exc).__name__, ended_at=_now())
-        finally:
-            if process and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            for descriptor in (master, slave):
-                if descriptor >= 0:
-                    try:
-                        os.close(descriptor)
-                    except OSError:
-                        pass
-            shutil.rmtree(home, ignore_errors=True)
-            self.connects.pop(job_id, None)
 
+    def install_login(self, job_id: str, user: str, provider: str, staging: Path, token: str | None) -> None:
+        # The account action and this final claim take the same write lock. A late cancellation wins.
+        with self.workspace.write() as conn:
+            claimed = conn.execute(
+                "UPDATE jobs SET state='completed', input=NULL, ended_at=? WHERE id=? AND cancel_requested=0",
+                (_now(), job_id),
+            )
+            if not claimed.rowcount:
+                raise CancelledError
+            expires = None
+            if token is not None:
+                runs.save_private(runs.token_path(user), (token + "\n").encode())
+            elif provider == "antigravity":
+                path = staging / ".gemini/antigravity-cli/antigravity-oauth-token"
+                login = runs.antigravity_login(path)
+                if not login:
+                    raise RuntimeError("Antigravity did not save a valid login.")
+                expires = login["expires_at"]
+                runs.save_private(runs.antigravity_token_path(user), path.read_bytes())
+            elif provider == "chatgpt":
+                auth = staging / "auth.json"
+                login = runs.codex_login(auth)
+                if not login:
+                    raise RuntimeError("ChatGPT did not save a valid login.")
+                expires = login["expires_at"]
+                os.chmod(auth, 0o600)
+                home = runs.codex_home(user)
+                old = home.with_name(f"codex-old-{job_id}")
+                if home.exists():
+                    os.replace(home, old)
+                os.replace(staging, home)
+                shutil.rmtree(old, ignore_errors=True)
+                self.refreshed.pop(user, None)
+            runs.connected(conn, user, provider, expires)
+        log(f"{provider} account connected for {user}")
 
-    def chatgpt_sign_in(self, job_id: str, user: str) -> None:
-        """Drive `codex login --device-auth` in a fresh folder; on approval it becomes the user's Codex login."""
-        home = runs.codex_home(user)
-        home.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(home.parent, 0o700)
-        staging = Path(tempfile.mkdtemp(prefix="codex-signin-", dir=home.parent))
-        process = None
-        try:
-            process = subprocess.Popen([CODEX, "login", "--device-auth"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       cwd=staging, start_new_session=True, close_fds=True,
-                                       env={"HOME": os.environ.get("HOME", str(Path.home())), "PATH": os.environ.get("PATH", ""), "CODEX_HOME": str(staging), "NO_COLOR": "1"})
-            output, shown, ended = "", False, False
+    def device_login(self, job_id: str, staging: Path) -> None:
+        env = {"HOME": str(Path.home()), "CODEX_HOME": str(staging), "NO_COLOR": "1"}
+        with login_process([CODEX, "login", "--device-auth"], staging, env) as (process, fd):
+            output, shown = "", False
             deadline = time.monotonic() + CHATGPT_CONNECT_TIMEOUT
-            os.set_blocking(process.stdout.fileno(), False)
-            while not ended:
-                ready, _, _ = select.select([process.stdout], [], [], 0.5)
-                if ready:
-                    chunk = process.stdout.read()
-                    if chunk == b"":
-                        ended = True  # end of output: the login finished or failed
-                    elif chunk:
-                        output = ANSI_RE.sub("", output + chunk.decode("utf-8", "replace"))
-                if not shown:
-                    link, code = DEVICE_LINK_RE.search(output), DEVICE_CODE_RE.search(output.split("one-time code", 1)[-1]) if "one-time code" in output else None
-                    if link and code:
-                        self.update(job_id, state="waiting_for_approval", result=json.dumps({"link": link.group(0), "code": code.group(0)}))
-                        shown = True
+            while True:
                 if self.job(job_id)["cancel_requested"]:
-                    raise TimeoutError("cancelled")
+                    raise CancelledError
                 if time.monotonic() > deadline:
                     raise TimeoutError("The sign-in was not approved within fifteen minutes.")
-            process.wait(timeout=30)
-            auth = staging / "auth.json"
-            if process.returncode != 0 or runs.codex_login(auth) is None:
-                last = " ".join(output.strip().splitlines()[-1:]).strip() if output.strip() else ""
-                raise RuntimeError(f"ChatGPT sign-in did not complete{': ' + last[:300] if last else '.'}")
-            os.chmod(staging, 0o700)
-            os.chmod(auth, 0o600)
-            old = home.with_name(f"codex-old-{job_id}")
-            if home.exists():
-                os.replace(home, old)
-            os.replace(staging, home)
-            shutil.rmtree(old, ignore_errors=True)
-            login = runs.codex_login(home / "auth.json")
-            with self.workspace.write() as conn:
-                conn.execute("INSERT INTO accounts VALUES (?, 'chatgpt', ?, ?) ON CONFLICT(user, provider) DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at",
-                             (user, _now(), login["expires_at"]))
-                conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-            self.refreshed.pop(user, None)
-            log(f"ChatGPT account connected for {user}")
-        except TimeoutError as exc:
-            cancelled = str(exc) == "cancelled"
-            self.update(job_id, state="cancelled" if cancelled else "failed", error=None if cancelled else str(exc), ended_at=_now())
-        except Exception as exc:  # noqa: BLE001 - report every sign-in failure to the page
-            self.update(job_id, state="failed", error=str(exc) or type(exc).__name__, ended_at=_now())
-        finally:
-            if process and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            shutil.rmtree(staging, ignore_errors=True)
+                if not select.select([fd], [], [], 0.5)[0]:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                if not shown:
+                    output = ANSI_RE.sub("", output + chunk.decode("utf-8", "replace"))
+                    link = DEVICE_LINK_RE.search(output)
+                    code = DEVICE_CODE_RE.search(output.partition("one-time code")[2])
+                    if link and code:
+                        result = {"link": link.group(), "code": code.group()}
+                        self.update(job_id, state="waiting_for_approval", result=json.dumps(result))
+                        shown = True
+            if process.wait(timeout=30):
+                raise RuntimeError("ChatGPT sign-in did not complete. Connect again.")
 
-    def antigravity_sign_in(self, job_id: str, user: str) -> None:
-        """Drive `agy acp --login`: publish the Google OAuth URL, feed the pasted code/URL, save the token."""
-        staging = Path(tempfile.mkdtemp(prefix="cockpit-agy-signin-"))
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 500, 0, 0))
-        process = None
-        try:
-            env = {
-                "HOME": str(staging),
-                "PATH": os.environ.get("PATH", ""),
-                "TERM": "xterm-256color",
-                "NO_COLOR": "1",
-                "BROWSER": "/bin/false",
-                "SSH_CONNECTION": "1 2 3 4",
-                "ANTIGRAVITY_REMOTE_OOB_AUTH": "1",
-            }
-            process = subprocess.Popen(
-                [AGY, "acp", "--login"],
-                stdin=slave, stdout=slave, stderr=slave, cwd=staging,
-                start_new_session=True, close_fds=True, env=env,
-            )
-            os.close(slave)
-            slave = -1
+    def code_login(self, job_id: str, staging: Path, provider: str) -> str | None:
+        env = {"HOME": str(staging), "TERM": "xterm-256color", "BROWSER": "/bin/false"}
+        if provider == "claude":
+            command, link_re = [CLAUDE, "setup-token"], LINK_RE
+        elif provider == "antigravity":
+            command, link_re = [AGY, "acp", "--login"], AGY_LINK_RE
+            env.update(NO_COLOR="1", SSH_CONNECTION="1 2 3 4", ANTIGRAVITY_REMOTE_OOB_AUTH="1")
+        else:
+            raise ValueError("Unknown sign-in provider")
+        with login_process(command, staging, env, terminal=True) as (process, fd):
             output = ""
-            deadline = time.monotonic() + AGY_CONNECT_TIMEOUT
 
             def read(seconds: float) -> bool:
                 nonlocal output
-                ready, _, _ = select.select([master], [], [], seconds)
-                if not ready:
+                if not select.select([fd], [], [], seconds)[0]:
                     return True
                 try:
-                    chunk = os.read(master, 65536)
+                    chunk = os.read(fd, 65536)
                 except OSError:
                     return False
-                if not chunk:
-                    return False
                 output = ANSI_RE.sub("", output + chunk.decode("utf-8", "replace"))
-                return True
+                return bool(chunk)
 
-            link = None
-            while link is None:
-                if time.monotonic() > deadline or self.job(job_id)["cancel_requested"]:
-                    raise TimeoutError("cancelled" if self.job(job_id)["cancel_requested"] else "Antigravity did not offer a sign-in link.")
-                if not read(0.5) and process.poll() is not None:
-                    raise RuntimeError("Antigravity exited before offering a sign-in link.")
-                found = AGY_LINK_RE.search(output)
-                if found and "paste the authorization code" in output.lower():
-                    link = found.group(0)
-            self.update(job_id, state="waiting_for_code", result=json.dumps({"link": link}))
+            deadline = time.monotonic() + CONNECT_TIMEOUT
             while True:
                 job = self.job(job_id)
                 if job["cancel_requested"]:
-                    raise TimeoutError("cancelled")
+                    raise CancelledError
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Sign-in timed out after ten minutes. Connect again.")
                 if job["input"]:
                     code = job["input"]
                     break
-                if time.monotonic() > deadline:
-                    raise TimeoutError("No authorization code was entered within ten minutes.")
-                read(1.0)
+                if not read(0.5):
+                    raise RuntimeError(f"{provider.capitalize()} exited before receiving the code.")
+                if job["state"] == "queued" and (link := link_re.search(output)):
+                    ready = "Paste" in output[link.end():] if provider == "claude" else "paste the authorization code" in output.lower()
+                    if ready:
+                        self.update(job_id, state="waiting_for_code", result=json.dumps({"link": link.group()}))
             self.update(job_id, state="completing", input=None)
-            output_before = len(output)
-            os.write(master, code.encode())
+            output = ""
+            # A pasted code and Enter must be separate writes in the interactive CLI.
+            os.write(fd, code.encode())
             read(0.5)
-            os.write(master, b"\r")
+            os.write(fd, b"\r")
             finish = time.monotonic() + 90
-            while process.poll() is None and time.monotonic() < finish:
-                read(0.5)
-            if process.poll() is None:
-                raise RuntimeError("Antigravity timed out while completing the sign-in.")
-            while read(0.1):
-                pass
-            token_file = staging / ".gemini/antigravity-cli/antigravity-oauth-token"
-            login = runs.antigravity_login(token_file)
-            if process.returncode != 0 or login is None:
-                after = output[output_before:].replace(code, "[code]")
-                lines = [ln.strip() for ln in after.splitlines() if ln.strip()]
-                detail = lines[-1][:240] if lines else f"exit {process.returncode}"
-                log(f"Antigravity sign-in {job_id} for {user} failed: {detail!r}")
-                raise RuntimeError(f"Antigravity sign-in did not complete ({detail}). Connect again and paste a fresh code or callback URL.")
-            dest = runs.antigravity_token_path(user)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            os.chmod(dest.parent, 0o700)
-            tmp = dest.with_name(f".tmp-{job_id}")
-            descriptor = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(token_file.read_bytes())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, dest)
-            with self.workspace.write() as conn:
-                conn.execute(
-                    "INSERT INTO accounts VALUES (?, 'antigravity', ?, ?) ON CONFLICT(user, provider) "
-                    "DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at",
-                    (user, _now(), login["expires_at"]),
-                )
-                conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-            log(f"Antigravity account connected for {user}")
-        except TimeoutError as exc:
-            cancelled = str(exc) == "cancelled"
-            self.update(job_id, state="cancelled" if cancelled else "failed", input=None, error=None if cancelled else str(exc), ended_at=_now())
-        except Exception as exc:  # noqa: BLE001 - report every sign-in failure to the page
-            self.update(job_id, state="failed", input=None, error=str(exc) or type(exc).__name__, ended_at=_now())
-        finally:
-            if process and process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            for descriptor in (master, slave):
-                if descriptor >= 0:
-                    try:
-                        os.close(descriptor)
-                    except OSError:
-                        pass
-            shutil.rmtree(staging, ignore_errors=True)
+            while time.monotonic() < finish and read(0.5):
+                if provider == "claude":
+                    if token := runs.TOKEN_RE.search(output):
+                        return token.group()
+                    if "Press Enter to retry" in output:
+                        break
+                elif process.poll() is not None:
+                    break
+            if provider == "antigravity" and process.wait(timeout=5) == 0:
+                return None
+            raise RuntimeError(f"{provider.capitalize()} refused the code. Connect again and paste a fresh code.")
 
     def gpt_running(self, user: str) -> bool:
         jobs = self.jobs("kind IN ('extract','ask') AND actor=? AND state IN ('preparing','running','checking','importing')", (user,))

@@ -16,6 +16,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -63,39 +64,33 @@ if CAPS["per_user"] > CAPS["total"]:
     raise ValueError("COCKPIT_PARALLEL_PER_USER must not exceed COCKPIT_PARALLEL_TOTAL")
 
 
-def token_root() -> Path:
-    return Path(os.environ.get("COCKPIT_TOKEN_ROOT") or Path.home() / ".config/sec-extraction/users")
+def user_folder(user: str) -> Path:
+    if user not in USERS:
+        raise WorkspaceError("unknown user")
+    return Path(os.environ.get("COCKPIT_TOKEN_ROOT") or Path.home() / ".config/sec-extraction/users") / user
 
 
 def token_path(user: str) -> Path:
-    if user not in USERS:
-        raise WorkspaceError("unknown user")
-    return token_root() / user / "claude-oauth-token"
+    return user_folder(user) / "claude-oauth-token"
 
 
-def save_token(user: str, token: str) -> None:
-    """Write a token readable only by the service user (the runner refuses anything looser)."""
-    path = token_path(user)
+def save_private(path: Path, content: bytes) -> None:
+    """Replace a login only after its owner-only file is complete."""
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w") as handle:
-        handle.write(token.strip() + "\n")
-    os.chmod(path, 0o600)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        incoming = Path(folder) / path.name
+        incoming.write_bytes(content)
+        os.chmod(incoming, 0o600)
+        os.replace(incoming, path)
 
 
 def codex_home(user: str) -> Path:
-    """The user's own Codex login folder (CODEX_HOME), holding auth.json."""
-    if user not in USERS:
-        raise WorkspaceError("unknown user")
-    return token_root() / user / "codex"
+    return user_folder(user) / "codex"
 
 
 def antigravity_home(user: str) -> Path:
-    """The user's own Antigravity folder, holding antigravity-oauth-token."""
-    if user not in USERS:
-        raise WorkspaceError("unknown user")
-    return token_root() / user / "antigravity"
+    return user_folder(user) / "antigravity"
 
 
 def antigravity_token_path(user: str) -> Path:
@@ -236,9 +231,10 @@ class Runs:
         action = request.get("action") if isinstance(request, dict) else None
         kind, active = f"connect_{provider}", CONNECT_ACTIVE[provider]
         with self.workspace.write() as conn:
-            if action == "connect":
+            if action in ("connect", "disconnect", "token"):
                 states = ",".join("?" * len(active))
                 conn.execute(f"UPDATE jobs SET cancel_requested=1 WHERE kind=? AND actor=? AND state IN ({states})", (kind, user, *active))
+            if action == "connect":
                 conn.execute("INSERT INTO jobs (id, kind, actor, created_at, state, params) VALUES (?, ?, ?, ?, 'queued', '{}')",
                              (uuid.uuid4().hex, kind, user, _now()))
             elif action == "cancel" or (action == "code" and "waiting_for_code" in active):
@@ -261,8 +257,8 @@ class Runs:
                 token = request.get("token")
                 if not isinstance(token, str) or not TOKEN_RE.fullmatch(token.strip()):
                     raise WorkspaceError("that does not look like a token from `claude setup-token`")
-                save_token(user, token)
-                connected(conn, user)
+                save_private(token_path(user), (token.strip() + "\n").encode())
+                connected(conn, user, provider)
             elif action == "disconnect":
                 if active_jobs_on(conn, user, provider):
                     raise Conflict("your runs are still using this account; wait for them or cancel them first")
@@ -388,11 +384,14 @@ class Runs:
         return {"versions": imported_versions(self.workspace, slug)}
 
 
-def connected(conn: sqlite3.Connection, user: str) -> None:
-    """Record a newly saved Claude token (valid for a year from setup-token)."""
-    now = _now()
-    expires = _days_ahead(365)
-    conn.execute("INSERT INTO accounts VALUES (?, 'claude', ?, ?) ON CONFLICT(user, provider) DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at", (user, now, expires))
+def connected(conn: sqlite3.Connection, user: str, provider: str, expires: str | None = None) -> None:
+    if provider == "claude":
+        expires = _days_ahead(365)
+    conn.execute(
+        "INSERT INTO accounts VALUES (?, ?, ?, ?) ON CONFLICT(user, provider) "
+        "DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at",
+        (user, provider, _now(), expires),
+    )
 
 
 def _minutes_ago(minutes: int) -> str:

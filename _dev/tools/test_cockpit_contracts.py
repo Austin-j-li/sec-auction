@@ -48,6 +48,32 @@ def approve(app):
     return app.trace.set_deal_review("example", request, "reviewer")["deal_review"]
 
 
+@pytest.mark.parametrize("action", ["cancel", "disconnect", "connect"])
+def test_cancelled_sign_in_cannot_replace_or_restore_an_account(tmp_path, monkeypatch, action):
+    from cockpit import runs, worker
+
+    monkeypatch.setenv("COCKPIT_TOKEN_ROOT", str(tmp_path / "accounts"))
+    app = setup_cockpit(tmp_path)
+    service = worker.Worker(tmp_path)
+    path = runs.token_path("local")
+    write(path, b"original")
+    job_id = app.runs.account_action("local", {"action": "connect"}, "claude")["connect"]["job_id"]
+
+    def finish_after_cancel(job_id, staging, provider):
+        service.update(job_id, state="completing")
+        app.runs.account_action("local", dict(action=action, job_id=job_id), provider)
+        return "replacement"
+
+    monkeypatch.setattr(service, "code_login", finish_after_cancel)
+    service.sign_in(service.job(job_id))
+    assert service.job(job_id)["state"] == "cancelled"
+    if action == "disconnect":
+        assert not path.exists()
+    else:
+        assert path.read_bytes() == b"original"
+    assert not app.runs.account("local")["claude"]["connected"]
+
+
 def test_external_filing_error_rolls_back_the_deal_and_allows_retry(tmp_path, monkeypatch):
     external = tmp_path / "filings"
     monkeypatch.setenv("SEC_FILINGS_DIR", str(external))
