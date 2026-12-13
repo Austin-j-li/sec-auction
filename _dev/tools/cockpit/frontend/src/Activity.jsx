@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Button, Field, Select } from '@fluentui/react-components';
 import { activityQuery, json, text } from './api';
 import { displayName, INSTRUCTION_KINDS, KIND_LABELS, shortTime } from './trace';

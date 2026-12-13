@@ -602,7 +602,7 @@ class LedgerValidator:
                 fcs = check_party_fks(ev["from_cohorts"], f"{path}.from_cohorts", eid, roles=frozenset({"cohort"}), code="fk.from_cohorts", ban_partial=True)
                 if pid and pid in fcs:
                     self.err("fk.from_cohorts", f"{path}.from_cohorts", f"Party {pid!r} cannot reference itself in from_cohorts.", event_id=eid)
-                if is_cohort and et not in (spec.AGGREGATE_COHORT_LINK_EVENT_TYPES | spec.EXIT_EVENT_TYPES | {"bidding_group_changed"}):
+                if is_cohort and et not in spec.COHORT_SOURCE_EVENT_TYPES:
                     self.err("count.aggregate_cohort_link_role", f"{path}.from_cohorts", f"Cohort-role from_cohorts forbidden on {et!r}.", event_id=eid)
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)

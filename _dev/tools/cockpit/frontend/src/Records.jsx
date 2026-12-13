@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Checkbox, Field, Input, Select, Textarea } from '@fluentui/react-components';
 import { ArrowDownIcon, ArrowsSplitIcon, ArrowUpIcon, ChatCircleIcon, InfoIcon, PlusIcon, QuotesIcon, TrashIcon, WarningIcon } from '@phosphor-icons/react';
 import SplitPane from './SplitPane';
@@ -9,7 +9,8 @@ import { Dot, Empty, Message, SeverityGlyph } from './ui';
 
 const SEVERITY_RANK = { error: 0, warning: 1, high: 1, medium: 2, low: 3, info: 3 };
 const ISSUE_CAP = 6;
-const EXIT_TYPES = new Set(__COCKPIT__.exitTypes);
+const EVENT_FIELDS = new Map(Object.entries(__COCKPIT__.eventFields));
+const PAYLOAD = [...new Set(['inferred', ...Object.values(__COCKPIT__.eventFields).flat()])];
 const WHOLE_BID_TYPES = new Set(__COCKPIT__.wholeBidTypes);
 const BID_TYPES = new Set(__COCKPIT__.bidTypes);
 
@@ -91,44 +92,27 @@ function shownFields(groups) {
   return new Set(groups.filter(([on]) => on).flatMap(([, fields]) => fields));
 }
 
-function hiddenFieldClears(record, groups) {
-  const shown = shownFields(groups);
-  return Object.fromEntries(groups.flatMap(([, fields]) => fields)
-    .filter(field => !shown.has(field) && record[field] != null)
-    .map(field => [field, null]));
+function clearHidden(record, fields, shown) {
+  return Object.fromEntries(fields.filter(field => !shown.has(field) && record[field] != null).map(field => [field, null]));
 }
 
-function eventFieldGroups(et, role, choices) {
-  const cohortLinkTypes = new Set(choices?.cohort_link_event_types || []);
-  const outsideCohortTypes = new Set(choices?.outside_cohorts_event_types || []);
-  const aggCohortLinkTypes = new Set(choices?.aggregate_cohort_link_event_types || []);
-  const cohortFromAllowed = aggCohortLinkTypes.has(et) || EXIT_TYPES.has(et) || et === 'bidding_group_changed';
-  return [
-    [choices?.inferred_event_types?.includes(et), ['inferred']],
-    [et === 'nda_signed', ['reused_nda']],
-    [et === 'withdrew', ['scope_pivot_partial']],
-    [et === 'merger_agreement_signed', ['partial_signing']],
-    [role === 'cohort', ['count']],
-    [(role === 'bidder' && cohortLinkTypes.has(et)) || (role === 'cohort' && cohortFromAllowed), ['from_cohorts']],
-    [role === 'bidder' && outsideCohortTypes.has(et), ['outside_cohorts']],
-    [et === 'round_opened', ['round_num', 'opening_trigger', 'finality', 'invited_ids', 'excluded_ids']],
-    [et === 'deadline_set' || et === 'deadline_revised', ['due_date', 'due_date_text', 'recipient_party_ids']],
-    [et === 'deadline_revised', ['prior_due_date']],
-    [['deadline_revised', 'deadline', 'bid', 'stage_admission'].includes(et), ['request_id']],
-    [et === 'deadline', ['deadline_outcome', 'last_late_bid_date']],
-    [EXIT_TYPES.has(et), ['exit_reason']],
-    [Object.values(choices?.basis_event_type || {}).includes(et), ['inferred_basis']],
-    [BID_TYPES.has(et), ['alternative_to', 'stock', 'cvr', 'has_agreement_markup', 'uninvited', 'markup_withdrawn', 'conditions']],
-    [WHOLE_BID_TYPES.has(et), ['reaffirms_prior', 'same_offer_as']],
-    [et === 'other_scope_bid', ['other_scope']],
-    [BID_TYPES.has(et) && et !== 'other_scope_bid', ['upfront', 'unpriced_basis']],
-    [role === 'cohort' && (et === 'bid' || et === 'other_scope_bid'), ['mixed_cohort_formality']],
-    [et === 'bidding_group_changed', ['group_change']],
-    [et === 'activist', ['activist_stance']],
-    [et === 'exclusivity_changed', ['exclusivity_action', 'exclusivity_days']],
-    [et === 'differential_info', ['info_kind', 'recipient_party_ids', 'excluded_party_ids']],
-    [et === 'other_material_event', ['material_kind']],
-  ];
+function hiddenFieldClears(record, groups) {
+  return clearHidden(record, groups.flatMap(([, fields]) => fields), shownFields(groups));
+}
+
+function eventFields(et, role, choices) {
+  const fields = new Set(EVENT_FIELDS.get(et));
+  if (choices.inferred_event_types.includes(et)) fields.add('inferred');
+  if (!Object.values(choices.basis_event_type).includes(et)) fields.delete('inferred_basis');
+  if (role !== 'cohort') {
+    fields.delete('count');
+    fields.delete('mixed_cohort_formality');
+  }
+  if (role !== 'bidder') {
+    fields.delete('outside_cohorts');
+    if (role !== 'cohort' || !__COCKPIT__.cohortSources.includes(et)) fields.delete('from_cohorts');
+  }
+  return fields;
 }
 
 function partyFieldGroups(role, bidderType) {
@@ -143,11 +127,10 @@ function processFieldGroups(processNum) {
   return [[processNum >= 2, ['restart_basis', 'last_acquirer_contact_date']]];
 }
 
-const COUNT_KINDS_WITHOUT_N = ['several', 'some', 'unknown', 'cohort_remainder'];
 function countFieldGroups(kind) {
   return [
     [kind === 'range', ['lo', 'hi']],
-    [Boolean(kind) && kind !== 'range' && !COUNT_KINDS_WITHOUT_N.includes(kind), ['n']],
+    [__COCKPIT__.numberCounts.includes(kind), ['n']],
   ];
 }
 
@@ -179,7 +162,7 @@ function useRevealSelected(listRef, selector, horizontalChild, selectedKey) {
   }, [selectedKey]);
 }
 
-export function fieldLabel(label, dirty = false) {
+function fieldLabel(label, dirty = false) {
   if (!dirty) return label;
   return { children: <>{label}<span className="edited-mark" aria-hidden="true"> · edited</span></> };
 }
@@ -469,37 +452,24 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const set = (patch) => onEdit('events', ev.id, patch);
   const setNested = (key, subPatch) => set({ [key]: { ...(ev[key] || {}), ...subPatch } });
   const setClearing = patch => {
-    const next = { ...ev, ...patch };
     if (patch.event_type === 'round_opened') {
-      if (!next.round_id) {
-        patch = { ...patch, round_id: nextRoundId, stage: null };
-        next.round_id = nextRoundId;
-        next.stage = null;
-      }
-      if (next.round_num == null) {
-        const rn = nextRoundNum(next.process_id);
-        patch = { ...patch, round_num: rn };
-        next.round_num = rn;
-      }
-      if (!next.opening_trigger) {
-        patch = { ...patch, opening_trigger: 'competitive_outreach' };
-        next.opening_trigger = 'competitive_outreach';
-      }
-      if (!next.finality) {
-        patch = { ...patch, finality: 'not_final' };
-        next.finality = 'not_final';
-      }
+      patch = {
+        ...patch,
+        ...(!ev.round_id && { round_id: nextRoundId, stage: null }),
+        ...(ev.round_num == null && { round_num: nextRoundNum(ev.process_id) }),
+        ...(!ev.opening_trigger && { opening_trigger: 'competitive_outreach' }),
+        ...(!ev.finality && { finality: 'not_final' }),
+      };
     }
-    const nextRole = roleOf(next.party_id);
-    const clears = hiddenFieldClears(next, eventFieldGroups(next.event_type || '', nextRole, choices));
-    if (nextRole !== 'cohort') {
-      if (next.cvr?.cohort_partial != null && !('cvr' in clears)) {
-        const { cohort_partial, ...restCvr } = next.cvr;
-        clears.cvr = Object.keys(restCvr).length ? restCvr : null;
-      }
-      if (next.conditions?.cohort_conditions_vary != null && !('conditions' in clears)) {
-        const { cohort_conditions_vary, ...restCond } = next.conditions;
-        clears.conditions = restCond;
+    const next = { ...ev, ...patch };
+    const role = roleOf(next.party_id);
+    const clears = clearHidden(next, PAYLOAD, eventFields(next.event_type, role, choices));
+    if (role !== 'cohort') {
+      for (const [key, flag] of [['cvr', 'cohort_partial'], ['conditions', 'cohort_conditions_vary']]) {
+        if (next[key]?.[flag] == null || key in clears) continue;
+        const rest = { ...next[key] };
+        delete rest[flag];
+        clears[key] = key === 'cvr' && !Object.keys(rest).length ? null : rest;
       }
     }
     set({ ...patch, ...clears });
@@ -507,7 +477,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const isDirty = field => dirtyFields?.has(field);
 
   const isCohort = roleOf(ev.party_id) === 'cohort';
-  const shown = shownFields(eventFieldGroups(et, roleOf(ev.party_id), choices));
+  const shown = eventFields(et, roleOf(ev.party_id), choices);
   const show = field => shown.has(field);
   // A stale count stays visible so it can still be cleared by hand.
   const showCount = show('count') || Boolean(ev.count);

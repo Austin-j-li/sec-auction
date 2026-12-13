@@ -3,28 +3,9 @@ import { displayName, shortTime } from './trace';
 
 export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
 export const { DEFAULT_TIMEOUT, TIMEOUT_RANGE, states: STATE_LABELS } = __COCKPIT__;
-export const ACTIVE_STATES = new Set(__COCKPIT__.active);
+const ACTIVE_STATES = new Set(__COCKPIT__.active);
 export const CANCELLABLE_STATES = new Set(__COCKPIT__.cancel);
-export const CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.connect);
-export const CHATGPT_CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.chatgpt);
-export const AGY_CONNECT_ACTIVE_STATES = new Set(__COCKPIT__.agy);
-export const STATE_TONES = { completed: 'success', failed: 'error', timed_out: 'error', cancelled: 'muted' };
-
-// The engines the signed-in person may choose, from GET /api/account (sourced from _dev/tools/models.py).
-export function accountEngines(account) {
-  const list = Array.isArray(account?.engines) ? account.engines : [];
-  return list.filter(engine => engine?.id && Array.isArray(engine.efforts)
-    && engine.efforts.includes(engine.default_effort)).map(engine => {
-    return {
-      ...engine,
-      label: engine.label || engine.id,
-      group: engine.group || engine.account,
-      legacy: Boolean(engine.legacy),
-      fast_mode: engine.fast_mode || null,
-      connected: Boolean(engine.connected),
-    };
-  });
-}
+const STATE_TONES = { completed: 'success', failed: 'error', timed_out: 'error', cancelled: 'muted' };
 
 // A disconnected default stays visible. Only the researcher can switch accounts.
 export function pickEngine(engines, current, defaultId) {
@@ -38,7 +19,7 @@ export const connectHint = engine => `connect your ${accountLabel(engine?.accoun
 export const isActive = job => ACTIVE_STATES.has(job?.state);
 export const stateTone = state => ACTIVE_STATES.has(state) ? 'warning' : STATE_TONES[state] || 'muted';
 
-export const planName = account => account === 'chatgpt' ? 'ChatGPT plan' : account === 'claude' ? 'Claude plan' : 'Google AI plan';
+const planName = account => account === 'chatgpt' ? 'ChatGPT plan' : account === 'claude' ? 'Claude plan' : 'Google AI plan';
 export const jobEngineLabel = job => `${text(job?.params?.engine_label || job?.params?.model || job?.params?.engine) || 'Model not recorded'}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
 export const jobInstructionLabel = job => text(job?.params?.instruction?.label) || 'instruction not recorded';
 

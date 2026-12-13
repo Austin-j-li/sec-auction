@@ -2,7 +2,7 @@ import { count, text } from './api';
 
 const NAMES = { austin: 'Austin', alex: 'Alex', local: 'Local' };
 const INITIALS = { austin: 'AL', alex: 'AG', local: 'LO' };
-export const SESSION_GAP_MS = 30 * 60 * 1000;
+const SESSION_GAP_MS = 30 * 60 * 1000;
 // A rebase saves a revision too, so it opens History like an edit.
 export const EDIT_KINDS = new Set(__COCKPIT__.editKinds);
 export const RUN_KINDS = new Set(__COCKPIT__.runKinds);
@@ -11,7 +11,7 @@ export const VERSION_KINDS = new Set(['hide', 'unhide']);
 export const DEAL_KINDS = new Set(['deal_added', 'hide_deal', 'unhide_deal', 'deal_review']);
 // Account-wide instruction events (slug ""): they open the Instructions page, not a deal.
 export const INSTRUCTION_KINDS = new Set(__COCKPIT__.instructionKinds);
-export const COMMENT_KINDS = new Set(__COCKPIT__.commentKinds);
+const COMMENT_KINDS = new Set(__COCKPIT__.commentKinds);
 export const KIND_LABELS = {
   ...__COCKPIT__.activity, resolve: 'Resolved', reopen: 'Reopened', comment_edit: 'Comment edited',
   comment_delete: 'Comment deleted', hide: 'Version hidden', unhide: 'Version unhidden', hide_deal: 'Deal hidden',
@@ -81,7 +81,7 @@ export function changedByOther(authors, user, seenRevision) {
   return latest?.actor || null;
 }
 
-export const threadKey = target => target?.kind === 'deal' ? 'deal' : text(target?.uid);
+const threadKey = target => target?.kind === 'deal' ? 'deal' : text(target?.uid);
 export function countThreads(threads) {
   const counts = {};
   for (const thread of threads || []) {

@@ -283,6 +283,7 @@ COHORT_LINK_EVENT_TYPES = (
     | frozenset({"bidding_group_changed"})
 )
 AGGREGATE_COHORT_LINK_EVENT_TYPES = frozenset({"bid", "stage_admission"})
+COHORT_SOURCE_EVENT_TYPES = AGGREGATE_COHORT_LINK_EVENT_TYPES | EXIT_EVENT_TYPES | {"bidding_group_changed"}
 
 # Cohort count kinds
 COUNT_KINDS = (

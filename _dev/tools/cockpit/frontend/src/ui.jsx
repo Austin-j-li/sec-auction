@@ -1,4 +1,3 @@
-import React from 'react';
 import { Spinner } from '@fluentui/react-components';
 import { InfoIcon, TrayIcon, WarningIcon, XCircleIcon } from '@phosphor-icons/react';
 

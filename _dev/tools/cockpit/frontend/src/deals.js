@@ -2,7 +2,7 @@
 
 import { dayLabel, displayName } from './trace';
 
-export const SLUG_PATTERN = new RegExp(__COCKPIT__.slug);
+const SLUG_PATTERN = new RegExp(__COCKPIT__.slug);
 export const validSlug = value => SLUG_PATTERN.test(value || '') && value.length <= 60;
 export const validName = value => Boolean((value || '').trim()) && value.trim().length <= 120;
 export const LOOKUP_ACTIVE = new Set(__COCKPIT__.lookup);

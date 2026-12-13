@@ -1,4 +1,4 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Checkbox, Field, Input, Textarea } from '@fluentui/react-components';
 import { CopySimpleIcon, FloppyDiskIcon, PaperPlaneTiltIcon, StarIcon, XIcon } from '@phosphor-icons/react';
 import { count, instructionPath, instructionsAction, json, text } from './api';

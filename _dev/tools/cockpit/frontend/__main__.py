@@ -7,7 +7,9 @@ from cockpit import data, deals, instructions, runs, trace
 from ledger import spec
 
 print(json.dumps({
-    "exitTypes": sorted(spec.EXIT_EVENT_TYPES),
+    "eventFields": {kind: sorted(fields) for kind, fields in spec.EVENT_PAYLOAD_FIELDS_BY_TYPE.items()},
+    "cohortSources": sorted(spec.COHORT_SOURCE_EVENT_TYPES),
+    "numberCounts": sorted(spec.COUNT_N_KINDS),
     "bidTypes": sorted(spec.BID_EVENT_TYPES),
     "wholeBidTypes": sorted(spec.WHOLE_BID_EVENT_TYPES),
     "slug": f"^{data.SLUG_RE.pattern}$",
@@ -25,8 +27,6 @@ print(json.dumps({
     "TIMEOUT_RANGE": models.TIMEOUT_MINUTES_BOUNDS,
     "active": runs.ACTIVE,
     "cancel": runs.CANCELLABLE,
-    "connect": runs.CONNECT_ACTIVE["claude"],
-    "chatgpt": runs.CONNECT_ACTIVE["chatgpt"],
-    "agy": runs.CONNECT_ACTIVE["antigravity"],
+    "connect": runs.CONNECT_ACTIVE,
     "states": {k: k.replace("_", " ").capitalize() for k in (*runs.ACTIVE, *runs.TERMINAL)},
 }))
