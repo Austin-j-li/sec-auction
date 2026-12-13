@@ -5,7 +5,7 @@ import SplitPane from './SplitPane';
 import Comments from './Comments';
 import { count, text } from './api';
 import { changedByOther, displayName, initials, shortTime } from './trace';
-import { Dot, Empty, SeverityGlyph } from './ui';
+import { Dot, Empty, Message, SeverityGlyph } from './ui';
 
 const SEVERITY_RANK = { error: 0, warning: 1, high: 1, medium: 2, low: 3, info: 3 };
 const ISSUE_CAP = 6;
@@ -937,6 +937,7 @@ export function EventsTab({ deal, selectedId, onSelect, onShowFiling, onOpenQues
                   <Button appearance="subtle" className="icon-button" aria-label="Next event" icon={<ArrowDownIcon size={16}/>} disabled={realIndex < 0 || realIndex >= docEvents.length - 1} onClick={() => onStep(1)}/>
                 </div>
               </div>
+              {review.pending && <Message type="warning" title="This review mark is pending until the calculations can be checked again."/>}
               <RecordActions editable={editable} canUp={realIndex > 0} canDown={realIndex >= 0 && realIndex < docEvents.length - 1}
                 onUp={() => onMove('events', ev.id, -1)} onDown={() => onMove('events', ev.id, 1)}
                 onClone={() => onAdd('events', ev.id)} onDelete={() => onDelete('events', ev.id)}/>

@@ -337,11 +337,11 @@ export function ChangesTab({ data, loading, compare, onCompare }) {
   </div>;
 }
 
-function RevisionDownloads({ slug, revision }) {
+function RevisionDownloads({ slug, revision, compatible }) {
   const links = exportLinks(slug, `rev:${revision}`);
   return <>
     <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.json.href} title={links.json.title} download>JSON</Button>
-    <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.xlsx.href} title={links.xlsx.title} download>Excel</Button>
+    {compatible && <Button as="a" appearance="subtle" className="link-button" icon={<DownloadSimpleIcon size={16}/>} href={links.xlsx.href} title={links.xlsx.title} download>Excel</Button>}
   </>;
 }
 
@@ -366,9 +366,9 @@ export function HistoryTab({ data, loading, editable, onRestore, lastSaved, focu
           {(item.at || item.actor) && <span className="mono">{[friendlyDate(item.at), item.actor].filter(Boolean).join(' · ')}</span>}
         </div>
         <div className="history-actions">
-          {slug && <RevisionDownloads slug={slug} revision={item.revision}/>}
+          {slug && <RevisionDownloads slug={slug} revision={item.revision} compatible={item.compatible}/>}
           {onCompareRevision && item.revision !== data.history[0]?.revision && <Button appearance="subtle" className="link-button" onClick={() => onCompareRevision(item.revision)}>Compare with working copy</Button>}
-          {editable && <Button appearance="secondary" icon={<ArrowClockwiseIcon size={16}/>} onClick={() => onRestore(item.revision)}>Restore</Button>}
+          {editable && item.compatible && <Button appearance="secondary" icon={<ArrowClockwiseIcon size={16}/>} onClick={() => onRestore(item.revision)}>Restore</Button>}
         </div>
       </div>
       <p>{item.reason || 'Saved edit'}</p>

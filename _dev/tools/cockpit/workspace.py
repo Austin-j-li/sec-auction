@@ -34,11 +34,6 @@ VERSION_FIELDS = (
     "checker",
 )
 
-# Guardrail #1: sparse booleans sourced from ledger.spec (const:true / const:false SSOT).
-TRUE_ONLY_FLAGS = spec.TRUE_ONLY_FLAGS
-FALSE_ONLY_FLAGS = spec.FALSE_ONLY_FLAGS
-
-
 class WorkspaceError(ValueError):
     status = 400
 
@@ -116,6 +111,11 @@ def all_entity_ids(doc: dict[str, Any] | None) -> set[str]:
     return ids
 
 
+# The worksheet combines several categories. The editor needs the actual ledger event.
+EVENT_LABELS = {**spec.EVENT_TYPE_TO_EXCEL, "stage_admission": "Stage admission",
+                "differential_info": "Differential information", "merger_of_equals": "Merger of equals"}
+
+
 def record_label(section: str, previous: dict[str, Any] | None, current: dict[str, Any] | None) -> str:
     """A readable label for a JSON ledger entity, used in change lists and comment targets."""
     record = current or previous
@@ -127,7 +127,7 @@ def record_label(section: str, previous: dict[str, Any] | None, current: dict[st
     if section == "events":
         when = str(record.get("date") or record.get("when") or "")
         party = str(record.get("party_id") or "")
-        ev_type = spec.EVENT_TYPE_TO_EXCEL.get(str(record.get("event_type") or ""), str(record.get("event_type") or ""))
+        ev_type = EVENT_LABELS.get(str(record.get("event_type") or ""), str(record.get("event_type") or ""))
         parts = [f"Event {ident}"] + [p for p in (when, party, ev_type) if p]
         return " · ".join(parts)
     if section == "parties":
@@ -207,7 +207,7 @@ def schema_choices() -> dict[str, Any]:
         "cohort_link_event_types": sorted(spec.COHORT_LINK_EVENT_TYPES),
         "outside_cohorts_event_types": sorted(spec.OUTSIDE_COHORTS_EVENT_TYPES),
         "aggregate_cohort_link_event_types": sorted(spec.AGGREGATE_COHORT_LINK_EVENT_TYPES),
-        "event_type_labels": dict(spec.EVENT_TYPE_TO_EXCEL),
+        "event_type_labels": dict(EVENT_LABELS),
         "finality_labels": dict(spec.FINALITY_TO_EXCEL),
         "bidder_type_labels": dict(spec.BIDDER_TYPE_TO_EXCEL),
         "exit_reason_labels": dict(spec.EXIT_REASON_TO_EXCEL),
@@ -230,89 +230,64 @@ def _next_id(used: set[str], section: str, values: dict[str, Any]) -> str:
     return f"{prefix}{top + 1}"
 
 
-def _find_references(doc: dict[str, Any], section: str, target_id: str) -> list[str]:
-    """Return sorted referencing IDs blocking deletion of target_id across all schema FK fields."""
-    refs: set[str] = set()
-    events = [ev for ev in (doc.get("events") or []) if isinstance(ev, dict)]
-    if section == "parties":
-        for ev in events:
-            eid = str(ev.get("id") or "event")
-            if ev.get("party_id") == target_id:
-                refs.add(eid)
+def _check_removed(doc, previous_events, deleted):
+    """Check final references, including round identifiers and implicit standing offers."""
+    events = doc.get("events") or []
+    former_rounds = {ev["round_id"] for ev in previous_events
+                     if ev.get("event_type") == "round_opened" and isinstance(ev.get("round_id"), str)}
+    for ev in events:
+        if ev.get("event_type") == "round_opened" and isinstance(ev.get("round_id"), str):
+            former_rounds.discard(ev["round_id"])
+    deleted.update(former_rounds)
+    if not deleted:
+        return
+    prior = spec.resolve_bid_terms(previous_events) if any(ev.get("reaffirms_prior") for ev in events) else {}
+
+    def check(record, *targets):
+        for target in targets:
+            if isinstance(target, str) and target in deleted:
+                raise WorkspaceError(f"cannot remove {target}: still referenced by {record.get('id')}")
+
+    def check_lists(record, fields, *keys):
+        if isinstance(fields, dict):
+            for key in keys:
+                if isinstance(fields.get(key), list):
+                    check(record, *fields[key])
+
+    for ev in events:
+        check(ev, ev.get("round_id"), ev.get("party_id"), ev.get("process_id"), ev.get("same_offer_as"),
+              ev.get("alternative_to"), ev.get("request_id"))
+        if ev.get("reaffirms_prior") and not ev.get("same_offer_as"):
+            check(ev, prior.get(ev.get("id"), {}).get("effective_same_offer_as"))
+        check_lists(ev, ev, "from_cohorts", "invited_ids", "excluded_ids", "recipient_party_ids", "excluded_party_ids")
+        check_lists(ev, ev.get("count"), "named_ids")
+        check_lists(ev, ev.get("group_change"), "from_party_ids", "to_party_ids")
+    for question in doc.get("questions") or []:
+        check_lists(question, question, "event_ids")
+
+
+def _fingerprint(values, eid):
+    if values is None:
+        return None
+    raw = json.dumps(values.get(eid), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _display_marks(state, derived):
+    marks = state.get("row_review", {})
+    if not marks:
+        return {}
+    rows = data.review_rows(derived) if not derived["error"] else None
+    evidence = state.get("review_evidence", {})
+    visible = {}
+    for eid, mark in marks.items():
+        if mark["status"] == "reviewed":
+            if rows is None:
+                mark = {**mark, "status": "needs_decision", "pending": True}
+            elif eid in evidence and evidence[eid] != _fingerprint(rows, eid):
                 continue
-            hit = False
-            for list_field in (
-                "from_cohorts",
-                "invited_ids",
-                "excluded_ids",
-                "recipient_party_ids",
-                "excluded_party_ids",
-            ):
-                val = ev.get(list_field)
-                if isinstance(val, list) and target_id in val:
-                    hit = True
-                    break
-            if not hit:
-                count_obj = ev.get("count")
-                if isinstance(count_obj, dict):
-                    val = count_obj.get("named_ids")
-                    if isinstance(val, list) and target_id in val:
-                        hit = True
-            if not hit:
-                gc = ev.get("group_change")
-                if isinstance(gc, dict):
-                    for list_field in ("from_party_ids", "to_party_ids"):
-                        val = gc.get(list_field)
-                        if isinstance(val, list) and target_id in val:
-                            hit = True
-                            break
-            if hit:
-                refs.add(eid)
-    elif section == "processes":
-        for ev in events:
-            if ev.get("process_id") == target_id:
-                refs.add(str(ev.get("id") or "event"))
-    elif section == "events":
-        target_ev = next((ev for ev in events if ev.get("id") == target_id), None)
-        opened_round_id = (
-            target_ev.get("round_id")
-            if isinstance(target_ev, dict)
-            and target_ev.get("event_type") == "round_opened"
-            and isinstance(target_ev.get("round_id"), str)
-            and target_ev.get("round_id")
-            else None
-        )
-        other_opener = (
-            any(
-                ev.get("id") != target_id
-                and ev.get("event_type") == "round_opened"
-                and ev.get("round_id") == opened_round_id
-                for ev in events
-            )
-            if opened_round_id
-            else False
-        )
-        resolved = spec.resolve_bid_terms(events)
-        for ev in events:
-            if ev.get("id") == target_id:
-                continue
-            eid = str(ev.get("id") or "event")
-            if (
-                ev.get("same_offer_as") == target_id
-                or ev.get("alternative_to") == target_id
-                or ev.get("request_id") == target_id
-                or resolved.get(str(ev.get("id") or ""), {}).get("effective_same_offer_as") == target_id
-            ):
-                refs.add(eid)
-            if opened_round_id and not other_opener and ev.get("round_id") == opened_round_id:
-                refs.add(eid)
-        for q in doc.get("questions") or []:
-            if not isinstance(q, dict):
-                continue
-            ev_ids = q.get("event_ids")
-            if isinstance(ev_ids, list) and target_id in ev_ids:
-                refs.add(str(q.get("id") or "question"))
-    return sorted(refs)
+        visible[eid] = mark
+    return visible
 
 
 class Workspace:
@@ -321,7 +296,6 @@ class Workspace:
         self.root = cockpit.repo_root.resolve()
         self.catalog_path = self.root / "_dev/cockpit/catalog.json"
         self.db_path = self.root / "_dev/cockpit/state/workspace.sqlite3"
-        self._checks: dict[str, tuple[tuple, dict[str, Any]]] = {}  # slug -> (key, check summary)
         self._receipts: dict[tuple[str, int], Any] = {}
 
     @property
@@ -535,28 +509,17 @@ class Workspace:
     ) -> dict[str, Any]:
         _, filing_path, entry = self.cockpit.resolve(slug)
         filing = self.cockpit.filing(filing_path)
-        payload = data.build_deal_payload(slug, entry, state["doc"], filing)
+        payload = data.build_deal_payload(
+            slug, entry, state["doc"], filing, filing_path, self.root, base.get("filing_sha256"),
+        )
         payload["name"] = item.get("name", slug)
         payload["compatible"] = self.compatible(state["doc"], base)
-        if not payload["compatible"]:
-            payload["blocked"] = True
-
-        if selected == "working":
-            check_key = (
-                row["revision"] if row else 0,
-                row["at"] if row else None,
-                base["sha256"],
-                data._stat_key(filing_path),
-                entry.get("date_filed"),
-                spec.SCHEMA_VERSION,
-                derive.DERIVE_VERSION,
-            )
-            self._checks[slug] = (check_key, payload["check"])
 
         from cockpit import trace
 
         working_base = base if selected == "working" else self._revision_base(item, working_row)
         latest = row if selected == "working" else working_row
+        payload["deal_review"] = trace._deal_review(conn, slug, self)
         payload["versions"] = [
             {
                 "id": "working",
@@ -564,7 +527,7 @@ class Workspace:
                 "instruction_version": working_base.get("instruction_version"),
                 "kind": "working",
                 "sha256": working_base["sha256"],
-                "review_status": trace._deal_review(conn, slug, self)["status"],
+                "review_status": payload["deal_review"]["status"],
             }
         ] + [
             {
@@ -592,7 +555,11 @@ class Workspace:
                 "This extraction used an earlier guide or schema. Draft edits are available. "
                 "Sign-off and release require the current contract."
             )
+        elif payload["workspace"]["editable"] and not payload["blocked"]:
+            payload["workspace"]["review_sha256"] = trace._review_hash(slug, state["doc"], base, entry, payload["derived"])
         payload["row_review"] = state.get("row_review", {})
+        if state.get("review_evidence") or payload["derived"]["error"]:
+            payload["row_review"] = _display_marks(state, payload["derived"])
         payload["choices"] = schema_choices()
         return payload
 
@@ -740,17 +707,33 @@ class Workspace:
                 conn.close()
 
     def history(self, slug: str) -> dict[str, Any]:
-        self.item(slug)
+        item = self.item(slug)
+        original = self.base(item)
+        compatible_bases = {}
+
+        def can_project(row):
+            try:
+                base = self._revision_base(item, row)
+                key = (base["id"], row["schema_version"])
+                if key not in compatible_bases:
+                    compatible_bases[key] = self.compatible({"schema_version": key[1]}, base)
+                return compatible_bases[key]
+            except WorkspaceError:
+                return False
+
         conn = self.readonly_connection()
         try:
             rows = _query_rows(
                 conn,
-                "SELECT revision,at,actor,reason,summary,changes FROM revisions WHERE slug=? ORDER BY revision DESC",
+                """SELECT revision, at, actor, reason, summary, changes, base_id, base_sha256,
+                          json_extract(snapshot, '$.doc.schema_version') AS schema_version
+                   FROM revisions WHERE slug=? ORDER BY revision DESC""",
                 (slug,),
             )
             history = [
                 {
                     "revision": r["revision"],
+                    "compatible": can_project(r),
                     "at": r["at"],
                     "actor": r["actor"],
                     "reason": r["reason"],
@@ -762,6 +745,7 @@ class Workspace:
             history.append(
                 {
                     "revision": 0,
+                    "compatible": self.compatible(self._base_state(slug, item, original)["doc"], original),
                     "at": None,
                     "actor": None,
                     "reason": "Original working base",
@@ -905,8 +889,7 @@ class Workspace:
             return False
         try:
             guide = self.cockpit.instructions.text(base["instruction_sha256"])
-            if (spec.header_version(guide) != base.get("instruction_version", spec.INSTRUCTION_VERSION)
-                    or f"`{spec.SCHEMA_VERSION}`" not in guide[:600]):
+            if not spec.instruction_compatible(guide, base.get("instruction_version", spec.INSTRUCTION_VERSION)):
                 return False
             if digest == spec.schema_sha256():
                 return True
@@ -1062,30 +1045,6 @@ class Workspace:
                         updated.pop("date", None)
                 updated["id"] = eid
                 cleaned = _clean_edit(updated, is_event=(section == "events"))
-                if section == "events" and before_item.get("event_type") == "round_opened":
-                    old_rid = before_item.get("round_id")
-                    if (
-                        isinstance(old_rid, str)
-                        and old_rid
-                        and (cleaned.get("event_type") != "round_opened" or cleaned.get("round_id") != old_rid)
-                    ):
-                        other_opener = any(
-                            isinstance(ev, dict)
-                            and ev.get("id") != eid
-                            and ev.get("event_type") == "round_opened"
-                            and ev.get("round_id") == old_rid
-                            for ev in items
-                        )
-                        if not other_opener:
-                            refs = sorted({
-                                str(ev.get("id") or "event")
-                                for ev in items
-                                if isinstance(ev, dict) and ev.get("id") != eid and ev.get("round_id") == old_rid
-                            })
-                            if refs:
-                                raise WorkspaceError(
-                                    f"cannot rename or change round {old_rid!r}: still referenced by {', '.join(refs)}"
-                                )
                 items[idx] = cleaned
                 self._clear_reviewed_if_changed(state, eid, before_item, cleaned)
                 return None
@@ -1123,11 +1082,11 @@ class Workspace:
             if typ == "move":
                 eid = op.get("id")
                 after_id = op.get("after_id")
-                if eid == after_id:
-                    return None
                 idx = next((i for i, item in enumerate(items) if isinstance(item, dict) and item.get("id") == eid), None)
                 if idx is None:
                     raise WorkspaceError(f"unknown {section} id {eid!r}")
+                if eid == after_id:
+                    return None
                 if after_id is not None and not any(
                     isinstance(item, dict) and item.get("id") == after_id for item in items
                 ):
@@ -1178,23 +1137,22 @@ class Workspace:
         """Apply record edits in memory for either a preview or a revision."""
         if not self.compatible(current["doc"], base):
             raise Conflict("The current ledger uses an older schema. Select a compatible base before you edit.")
-        reviewed = {eid for eid, mark in current["row_review"].items() if mark.get("status") == "reviewed"}
-        watch = reviewed and any(op.get("type") != "review" for op in ops)
-        prior = data.review_values(current["doc"], slug) if watch else {}
+        previous_events = list(current["doc"].get("events") or [])
+        deleted = set()
+        evidence = current.setdefault("review_evidence", {})
+        legacy = [eid for eid, mark in current["row_review"].items() if mark["status"] == "reviewed" and eid not in evidence]
+        if legacy:
+            prior = data.review_values(current["doc"], slug)
+            evidence.update({eid: _fingerprint(prior, eid) for eid in legacy})
+        fresh = set()
         client_ids: dict[str, str] = {}
 
         # Every id ever held on this base: its document plus each record a revision on it inserted.
         used = all_entity_ids(self._base_state(slug, item, base)["doc"])
         for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
             used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
-        # A researcher can fix a reference after staging its deletion. Check the
-        # full revision while the deleted offers and round openers still exist.
-        deletions = []
         for source_op in ops:
             op = dict(source_op)
-            if op.get("type") == "delete":
-                deletions.append(op)
-                continue
             for field in ("id", "uid", "after_id"):
                 if isinstance(op.get(field), str) and op[field] in client_ids:
                     op[field] = client_ids[op[field]]
@@ -1208,27 +1166,31 @@ class Workspace:
                     or client_id in client_ids
                 ):
                     raise WorkspaceError("invalid or duplicate client_id")
+            if fresh and op.get("type") != "review":
+                # Mark only the calculation visible at the time of the review.
+                at_review = data.review_values(normalize(current["doc"]), slug)
+                evidence.update({eid: _fingerprint(at_review, eid) for eid in fresh})
+                fresh.clear()
             created = self._apply(current, op, actor, used)
+            if op["type"] == "review":
+                fresh.add(op.get("id") or op.get("uid"))
+            if op["type"] == "delete":
+                deleted.add(op["id"])
             if created is not None and client_id is not None:
                 client_ids[client_id] = created
-        for op in deletions:
-            if not isinstance(op.get("id"), str):
-                raise WorkspaceError("record id required for deletion")
-            op["id"] = self.remap_ids(op["id"], client_ids)
-        removed = {op["id"] for op in deletions}
-        for op in deletions:
-            refs = [ref for ref in _find_references(current["doc"], op.get("section"), op["id"]) if ref not in removed]
-            if refs:
-                raise WorkspaceError(f"cannot delete {op['id']}: still referenced by {', '.join(refs)}")
-        for op in deletions:
-            self._apply(current, op, actor, used)
         current["doc"] = normalize(current["doc"])
-        if watch:
+        _check_removed(current["doc"], previous_events, deleted - all_entity_ids(current["doc"]))
+        marks = current["row_review"]
+        reviewed = {eid for eid, mark in marks.items() if mark["status"] == "reviewed"}
+        if reviewed:
             updated = data.review_values(current["doc"], slug)
             for eid in reviewed:
-                if prior.get(eid) != updated.get(eid):
-                    if current["row_review"].get(eid, {}).get("status") == "reviewed":
-                        current["row_review"].pop(eid)
+                digest = _fingerprint(updated, eid)
+                if eid in fresh:
+                    evidence[eid] = digest
+                elif updated is not None and evidence.get(eid) != digest:
+                    marks.pop(eid)
+        current["review_evidence"] = {eid: evidence[eid] for eid in reviewed if eid in marks}
         return client_ids
 
     def edit(self, slug: str, request: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -1255,6 +1217,10 @@ class Workspace:
                 raise Conflict("The calculations changed. Reload this deal before you save.")
             if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
                 raise Conflict("stale revision or base hash")
+            if request.get("proposal_id") is not None:
+                from cockpit import ask
+
+                ask.record_acceptance(conn, slug, actor, request)
             before = copy.deepcopy(current)
             previous_base = base["id"]
             whole = next((op.get("type") for op in ops if op.get("type") in ("restore", "rebase")), None)

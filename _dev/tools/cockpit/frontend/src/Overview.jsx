@@ -48,9 +48,11 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
       if (!hay.includes(needle)) return false;
     }
     if (statusFilter === 'pending') return Boolean(item.pending);
+    if (statusFilter === 'historical') return item.compatible === false;
     if (statusFilter === 'blocked') return Boolean(item.blocked) || (item.check?.block_flags ?? 0) > 0;
     if (statusFilter === 'errors') return (item.check?.errors ?? 0) > 0 || item.check?.status === 'unreadable';
     if (statusFilter !== 'all') {
+      if (item.compatible === false || item.pending) return false;
       const st = item.deal_review?.status || item.review_status || 'unreviewed';
       if (st !== statusFilter) return false;
     }
@@ -86,6 +88,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
         <option value="all">All statuses</option>
         {REVIEW_STATUSES.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
         <option value="blocked">Blocked</option>
+        <option value="historical">Historical · read only</option>
         <option value="errors">Has mechanical errors</option>
         <option value="pending">No extraction yet</option>
       </Select>

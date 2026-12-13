@@ -125,10 +125,10 @@ def header_version(text: str) -> str | None:
     return f"v{found.group(1)}" if found else None
 
 
-def instruction_compatible(text: str) -> bool:
+def instruction_compatible(text: str, version: str = INSTRUCTION_VERSION) -> bool:
     """Check the explicit contract in the blind guide, independent of its revision hash."""
-    declaration = f"**Instruction {INSTRUCTION_VERSION}** (`{SCHEMA_VERSION}`"
-    return header_version(text) == INSTRUCTION_VERSION and declaration in text[:600]
+    declaration = f"**Instruction {version}** (`{SCHEMA_VERSION}`"
+    return header_version(text) == version and declaration in text[:600]
 
 
 TARGET_PARTY_ID = "target"

@@ -1049,7 +1049,7 @@ class AllowlistProxy:
 
 
 def provider_command(run_dir: Path, provider: str, metadata: dict,
-                     prompt: str | None = None, resume: str | None = None) -> list[str]:
+                     prompt: str | None = None, resume: str | None = None, *, output_schema: str | None = None) -> list[str]:
     """The provider's argv, built from the verified prepared model and effort.
 
     A continuation resumes the Claude or Antigravity session with a new prompt; the session lives
@@ -1067,7 +1067,7 @@ def provider_command(run_dir: Path, provider: str, metadata: dict,
             "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox",
             "--json", "--color", "never", "--model", model,
             "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="disabled"', *fast, *disabled,
-            "-C", str(WORK), prompt,
+            *(["--output-schema", output_schema] if output_schema else []), "-C", str(WORK), prompt,
         ]
     if provider == "agy":
         model_slug = f"{model}-{effort}"

@@ -31,7 +31,9 @@ export function saveDeal(slug, session, payload) { return post(dealPath(slug, 'e
 export function askConversation(slug) { return json(dealPath(slug, 'ask')); }
 export function askAstra(slug, session, payload) { return post(dealPath(slug, 'ask'), session, payload); }
 export function commentAction(slug, session, action) { return post(dealPath(slug, 'comments'), session, action); }
-export function setDealReview(slug, session, status, revision) { return post(dealPath(slug, 'review'), session, { status, revision }); }
+export function setDealReview(slug, session, status, { revision, review_sha256 }) {
+  return post(dealPath(slug, 'review'), session, { status, revision, review_sha256 });
+}
 export function markSeen(slug, session, activityId) { return post(dealPath(slug, 'seen'), session, { activity_id: activityId }); }
 export function markSeenOnLeave(slug, session, activityId) {
   try { return fetch(dealPath(slug, 'seen'), { method: 'POST', keepalive: true, headers: writeHeaders(session), body: JSON.stringify({ activity_id: activityId }) }).catch(() => {}); }
@@ -52,7 +54,6 @@ export function activityQuery({ actor = '', slug = '', kind = '', before = '', l
   return `/api/activity?${params}`;
 }
 
-export const SECTIONS = ['processes', 'parties', 'events', 'questions'];
 export const text = value => value == null ? '' : String(value);
 export const count = (n, singular) => `${n} ${singular}${n === 1 ? '' : 's'}`;
 export const sectionItems = (deal, section) => (Array.isArray(deal?.doc?.[section]) ? deal.doc[section] : []);

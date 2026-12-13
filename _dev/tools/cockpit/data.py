@@ -200,6 +200,7 @@ class Filing:
     """Display blocks, printed pages and the two validator renderings of one filing."""
 
     def __init__(self, raw: bytes) -> None:
+        self.sha256 = hashlib.sha256(raw).hexdigest()
         soup = BeautifulSoup(raw, "html.parser")
         for element in soup(["script", "style", "noscript"]):
             element.decompose()
@@ -534,11 +535,6 @@ def page_hint(quote: dict[str, Any] | None, filing: Filing) -> str | None:
 # Repository access with caches
 
 
-def _stat_key(path: Path) -> tuple[int, int]:
-    stat = path.stat()
-    return stat.st_mtime_ns, stat.st_size
-
-
 def _reason(exc: BaseException) -> str:
     """A short, path-free description of why a file could not be read."""
     if isinstance(exc, OSError):
@@ -570,12 +566,9 @@ def _lru_put(cache: OrderedDict, key: Any, value: Any, limit: int) -> None:
         cache.popitem(last=False)
 
 
-def _check_status(errors: int, warnings: int) -> str:
-    if errors > 0:
-        return "fail"
-    if warnings > 0:
-        return "pass_with_warnings"
-    return "pass"
+def is_blocked(check: dict[str, Any]) -> bool:
+    return bool(check.get("errors") or check.get("block_flags") or check.get("derive_error")
+                or check.get("quotes_verified") is not True)
 
 
 def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -587,54 +580,22 @@ def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ())
         return []
 
 
-def _stats_from_doc(doc: dict[str, Any], slug: str, entry: dict[str, str]) -> dict[str, Any]:
-    """Fast zero-HTML stats + quick validation/derivation summary from one ledger JSON dict."""
+def _stats_from_doc(doc, slug, entry, filing_path, digest, base_digest, repo_root):
+    """Compute quote and economic checks once per revision and filing, without building display blocks."""
+    report, derived, check, _ = _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root)
     deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
-    parties = doc.get("parties") if isinstance(doc.get("parties"), list) else []
-    questions = doc.get("questions") if isinstance(doc.get("questions"), list) else []
-    round_count = sum(
-        1 for ev in events if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
-    )
-    quotes_total = sum(
-        1 for ev in events if isinstance(ev, dict) and not spec.is_blank(ev.get("quote"))
-    )
-
-    val = validate.validate_ledger(doc, date_filed=entry.get("date_filed"))
-    derive_error: str | None = None
-    block_count = 0
-    high_count = 0
-    try:
-        derived = derive.derive_deal(doc, slug=slug)
-        round_count = len(derived.rounds)
-        for flag in derived.audit_flags:
-            code = str(flag.get("code") or "")
-            if code.startswith("block."):
-                block_count += 1
-            elif flag.get("priority") == "high":
-                high_count += 1
-    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
-        derive_error = str(exc)
-
-    quick_check = {
-        "status": val.status,
-        "errors": val.error_count,
-        "warnings": val.warning_count,
-        "block_flags": block_count,
-        "high_flags": high_count,
-        "derive_error": derive_error,
-        "schema_version": doc.get("schema_version"),
-        "derive_version": derive.DERIVE_VERSION,
-        "source": "quick",
-    }
     return {
         "target": str(deal.get("target_name") or ""),
         "rows": len(events),
-        "parties": len(parties),
-        "rounds": round_count,
-        "questions": len(questions),
-        "quotes_total": quotes_total,
-        "quick_check": quick_check,
+        "parties": len(doc.get("parties") or []),
+        "rounds": len(derived["rounds"]) if not derived["error"] else sum(
+            1 for ev in events if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
+        ),
+        "questions": len(doc.get("questions") or []),
+        "quotes_total": report.quote_stats.total_events,
+        "quotes_located": report.quote_stats.matched,
+        "check": check,
     }
 
 
@@ -646,7 +607,7 @@ def _read_json_doc(path: Path) -> dict[str, Any]:
 
 
 class Cockpit:
-    """Deals under one repository root, with bounded LRU caches keyed on file mtime and size."""
+    """Deals under one repository root. Source checks are keyed on the actual bytes."""
 
     def __init__(self, repo_root: Path = REPO_ROOT) -> None:
         self.repo_root = Path(repo_root)
@@ -654,11 +615,9 @@ class Cockpit:
         self.filing_dir = self.repo_root / "raw_filing"
         self._lock = threading.Lock()
         self._path_locks: dict[str, threading.Lock] = {}
-        self._filings: OrderedDict[Path, tuple[tuple[int, int], Filing]] = OrderedDict()
+        self._filings: OrderedDict[Path, Filing] = OrderedDict()
         self._payloads: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
         self._overview_stats: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
-        self._quote_counts: OrderedDict[tuple[Any, ...], tuple[int, int]] = OrderedDict()
-        self._file_hashes: OrderedDict[Path, tuple[tuple[int, int], str]] = OrderedDict()
         from cockpit.workspace import Workspace
 
         self.workspace = Workspace(self)
@@ -766,51 +725,24 @@ class Cockpit:
 
     def filing(self, path: Path) -> Filing:
         with self._path_lock(str(path)):
-            key = _stat_key(path)
+            raw = path.read_bytes()
             with self._lock:
                 cached = _lru_get(self._filings, path)
-            if cached and cached[0] == key:
-                return cached[1]
-            filing = Filing(path.read_bytes())
+            if cached and cached.sha256 == hashlib.sha256(raw).hexdigest():
+                return cached
+            filing = Filing(raw)
             with self._lock:
-                _lru_put(self._filings, path, (key, filing), MAX_CACHED_FILINGS)
+                _lru_put(self._filings, path, filing, MAX_CACHED_FILINGS)
             return filing
 
-    # -- payloads ---------------------------------------------------------
-
-    def _file_sha256(self, path: Path) -> str:
-        key = _stat_key(path)
-        with self._lock:
-            cached = _lru_get(self._file_hashes, path)
-        if cached and cached[0] == key:
-            return cached[1]
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        with self._lock:
-            _lru_put(self._file_hashes, path, (key, digest), MAX_CACHED_OVERVIEW)
-        return digest
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
 
     def deal(self, slug: str, manifest: dict[str, dict[str, str]] | None = None, version: str = "working") -> dict[str, Any]:
         """The /api/deal payload (without the reader). DealUnavailable if an input cannot be read."""
         if self.workspace.available:
-            payload = self.workspace.deal(slug, version)
-            if version == "working" and not payload.get("pending"):
-                quotes = [q for q in (payload.get("event_quotes") or {}).values() if q is not None]
-                ws = payload.get("workspace") or {}
-                try:
-                    _, filing_path, _ = self.resolve(slug)
-                    filing_stat = _stat_key(filing_path)
-                except (DealNotFound, OSError):
-                    filing_stat = None
-                if filing_stat is not None:
-                    qkey = (slug, ws.get("revision", 0), ws.get("base_sha256"), filing_stat)
-                    with self._lock:
-                        _lru_put(
-                            self._quote_counts,
-                            qkey,
-                            (sum(1 for q in quotes if q.get("located")), len(quotes)),
-                            MAX_CACHED_OVERVIEW,
-                        )
-            return payload
+            return self.workspace.deal(slug, version)
 
         ledger_path, filing_path, entry = self.resolve(slug, manifest)
         try:
@@ -821,7 +753,7 @@ class Cockpit:
             raise DealUnavailable(f"{slug}: ledger JSON path is unavailable")
         try:
             doc = _read_json_doc(ledger_path)
-            key = (_stat_key(ledger_path), _stat_key(filing_path), entry.get("date_filed"), id(filing),
+            key = (self._file_sha256(ledger_path), filing.sha256, entry.get("sha256"), entry.get("date_filed"),
                    spec.SCHEMA_VERSION, derive.DERIVE_VERSION)
         except READ_ERRORS as exc:
             raise DealUnavailable(f"{slug}: the ledger JSON could not be read ({_reason(exc)})") from exc
@@ -829,7 +761,10 @@ class Cockpit:
             cached = _lru_get(self._payloads, slug)
         if cached and cached[0] == key:
             return cached[1]
-        payload = build_deal_payload(slug, entry, doc, filing)
+        from cockpit.workspace import schema_choices
+
+        payload = build_deal_payload(slug, entry, doc, filing, filing_path, self.repo_root)
+        payload["choices"] = schema_choices()
         with self._lock:
             _lru_put(self._payloads, slug, (key, payload), MAX_CACHED_PAYLOADS)
         return payload
@@ -843,53 +778,8 @@ class Cockpit:
             raise DealUnavailable(f"{slug}: the filing could not be read ({_reason(exc)})") from exc
         return {"blocks": filing.blocks_payload(), "pages": filing.pages}
 
-    def _overview_check(
-        self,
-        slug: str,
-        base: dict[str, Any],
-        row: sqlite3.Row | None,
-        is_edited: bool,
-        filing_path: Path,
-        date_filed: str | None,
-        quick_check: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Fast overview check summary without parsing HTML filings."""
-        cached = self.workspace._checks.get(slug)
-        try:
-            expected_key = (
-                row["revision"] if row is not None else 0,
-                row["at"] if row is not None else None,
-                base["sha256"],
-                _stat_key(filing_path),
-                date_filed,
-                spec.SCHEMA_VERSION,
-                derive.DERIVE_VERSION,
-            )
-        except OSError:
-            expected_key = None
-        if cached and expected_key is not None and cached[0] == expected_key:
-            return dict(cached[1])
-        if not is_edited and not quick_check["errors"]:
-            recorded = self.workspace.import_check(slug, base)
-            if (recorded and recorded.get("schema_version") == spec.SCHEMA_VERSION
-                    and recorded.get("derive_version") == derive.DERIVE_VERSION):
-                errors = recorded.get("errors", 0)
-                warnings = recorded.get("warnings", 0)
-                return {
-                    "status": _check_status(errors, warnings),
-                    "errors": errors,
-                    "warnings": warnings,
-                    "block_flags": recorded.get("block_flags", quick_check["block_flags"]),
-                    "high_flags": recorded.get("high_flags", quick_check["high_flags"]),
-                    "derive_error": quick_check.get("derive_error"),
-                    "schema_version": recorded.get("schema_version"),
-                    "derive_version": recorded.get("derive_version") or derive.DERIVE_VERSION,
-                    "source": "import",
-                }
-        return dict(quick_check)
-
     def _list_workspace_deals(self) -> list[dict[str, Any]]:
-        """Fast batched /api/deals summary for workspace mode: one SQLite connection, zero HTML parses."""
+        """Batch workspace revisions and reuse checks only for identical inputs."""
         from cockpit import runs
 
         catalog = self.catalog_deals()
@@ -974,7 +864,7 @@ class Cockpit:
                 if base.get("sha256") and self._file_sha256(base_path) != base["sha256"]:
                     raise DealUnavailable(f"{slug}: original ledger hash mismatch")
                 filing_path = Path(entry["path"]) if entry.get("path") else self.filing_dir / entry["file"]
-                filing_stat = _stat_key(filing_path)
+                filing_digest = self._file_sha256(filing_path)
                 revision_num = rev_row["revision"] if rev_row is not None else 0
                 is_edited = revision_num > last_rebase_rev.get(slug, 0)
                 stat_key = (
@@ -982,7 +872,7 @@ class Cockpit:
                     revision_num,
                     rev_row["at"] if rev_row is not None else None,
                     base["sha256"],
-                    _stat_key(base_path),
+                    filing_digest, entry.get("sha256"), base.get("filing_sha256"),
                     entry.get("date_filed"),
                     spec.SCHEMA_VERSION,
                     derive.DERIVE_VERSION,
@@ -997,20 +887,13 @@ class Cockpit:
                             raise DealUnavailable(f"{slug}: revision snapshot is not a JSON ledger")
                     else:
                         doc = _read_json_doc(base_path)
-                    stats = _stats_from_doc(doc, slug, entry)
+                    stats = _stats_from_doc(doc, slug, entry, filing_path, filing_digest, base.get("filing_sha256"), self.repo_root)
                     with self._lock:
                         _lru_put(self._overview_stats, stat_key, stats, MAX_CACHED_OVERVIEW)
-                with self._lock:
-                    qcounts = _lru_get(self._quote_counts, (slug, revision_num, base["sha256"], filing_stat))
-                quotes_located = qcounts[0] if qcounts is not None else None
-                quotes_total = qcounts[1] if qcounts is not None else stats["quotes_total"]
-                check_summary = self._overview_check(slug, base, rev_row, is_edited, filing_path,
-                                                     entry.get("date_filed"), stats["quick_check"])
-                compatible = self.workspace.compatible(stats["quick_check"], base)
-                blocked = bool(
-                    not compatible or check_summary.get("errors") or check_summary.get("block_flags")
-                    or check_summary.get("derive_error") or check_summary.get("quotes_verified") is False
-                )
+                quotes_located, quotes_total = stats["quotes_located"], stats["quotes_total"]
+                check_summary = stats["check"]
+                compatible = self.workspace.compatible(check_summary, base)
+                blocked = is_blocked(check_summary)
                 deals.append({
                     "slug": slug,
                     "target": stats["target"] or slug,
@@ -1055,7 +938,7 @@ class Cockpit:
                         "derive_version": None,
                         "source": None,
                     },
-                    "blocked": False,
+                    "blocked": True,
                     "quotes_located": 0,
                     "quotes_total": 0,
                     "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
@@ -1089,7 +972,7 @@ class Cockpit:
                     "rounds": 0,
                     "questions": 0,
                     "check": {"status": "unreadable", "errors": 0, "warnings": 0, "block_flags": 0, "high_flags": 0},
-                    "blocked": False,
+                    "blocked": True,
                     "quotes_located": 0,
                     "quotes_total": 0,
                     "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
@@ -1150,22 +1033,69 @@ def economic_rows(derived):
             }
 
 
-def review_values(doc: dict[str, Any], slug: str) -> dict[str, dict[str, Any]]:
+def review_values(doc: dict[str, Any], slug: str) -> dict[str, dict[str, Any]] | None:
     """The same economic effects drive the edit preview and the review marks."""
     try:
         result = derive.derive_deal(doc, slug=slug)
     except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError):
-        return {}
+        return None
+    return review_rows(vars(result))
+
+
+def review_rows(derived):
     values: dict[str, dict[str, Any]] = {}
-    for (section, eid), fields in economic_rows(vars(result)):
-        values.setdefault(eid, {})[section] = fields
-    for deadline in result.deadlines:
+    for (section, eid), fields in economic_rows(derived):
+        values.setdefault(eid, {}).setdefault(section, []).append(fields)
+    for deadline in derived.get("deadlines") or []:
         if deadline.get("setting_event_id"):
-            values.setdefault(deadline["setting_event_id"], {})["Request"] = values[deadline["event_id"]]["Deadlines"]
-    for ev in doc.get("events", []):
+            key = deadline["event_id"] or deadline.get("round_id") or deadline.get("process_id")
+            values.setdefault(deadline["setting_event_id"], {}).setdefault("Request", {})[key] = values[key]["Deadlines"]
+    for ev in derived.get("events") or []:
         if ev.get("event_type") == "round_opened":
-            values.setdefault(ev["id"], {})["Round"] = values.get(ev.get("round_id"), {}).get("Rounds")
+            values.setdefault(ev["event_id"], {})["Round"] = values.get(ev.get("round_id"), {}).get("Rounds")
     return values
+
+
+def _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root, filing_texts=None):
+    """Use the same source, validation, and blocking rules for summaries and open records."""
+    val_report = validate.validate_ledger(doc, filing_texts=filing_texts, filing_path=filing_path.resolve(),
+                                          date_filed=entry.get("date_filed"), repo_root=repo_root)
+    verified = digest == (entry.get("sha256") or "").strip().lower() and (not base_digest or digest == base_digest)
+    if not verified and not any(i.code == "input.filing_metadata" for i in val_report.mechanical_errors):
+        val_report.mechanical_errors.append(validate.ValidationIssue(
+            "error", "mechanical", "input.filing_metadata", "deal.filing_date",
+            "The filing differs from the assigned source. Verify the original document.",
+        ))
+        val_report.ok = False
+        val_report.status = "fail"
+
+    try:
+        derived = derive.derive_deal(doc, slug=slug)
+        derived_dict = {name: value for name, value in vars(derived).items() if name == "deal" or isinstance(value, list)}
+        block_flags = derived.blockers
+        derive_error = None
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
+        derive_error = str(exc)
+        derived_dict = {name: [] for name in derive.TABLE_SCHEMAS if name not in ("deals", "deal_processes")}
+        derived_dict.update(deal=None, processes=[])
+        block_flags = []
+    derived_dict.update(derive_version=derive.DERIVE_VERSION, error=derive_error)
+    high_count = sum(flag["priority"] == "high" and not flag["code"].startswith("block.")
+                     for flag in derived_dict["audit_flags"])
+
+    check_summary = {
+        "status": val_report.status,
+        "errors": val_report.error_count,
+        "warnings": val_report.warning_count,
+        "block_flags": len(block_flags),
+        "high_flags": high_count,
+        "derive_error": derive_error,
+        "schema_version": doc.get("schema_version"),
+        "quotes_verified": verified and val_report.quote_stats.match_rate == 1,
+        "derive_version": derive.DERIVE_VERSION,
+        "source": "live",
+    }
+    return val_report, derived_dict, check_summary, block_flags
 
 
 def build_deal_payload(
@@ -1173,59 +1103,15 @@ def build_deal_payload(
     entry: dict[str, str],
     doc: dict[str, Any],
     filing: Filing,
+    filing_path: Path,
+    repo_root: Path,
+    base_digest: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble the native ledger JSON /api/deal payload with live validation, derivation, and quote locations."""
-    filing_texts = (filing.renderings[" "][0], filing.renderings[""][0])
-    val_report = validate.validate_ledger(doc, filing_texts=filing_texts, filing_path=entry.get("file"),
-                                          date_filed=entry.get("date_filed"))
-
-    derive_error: str | None = None
-    derived_dict: dict[str, Any]
-    block_flags: list[dict[str, Any]] = []
-    high_flags: list[dict[str, Any]] = []
-    try:
-        derived = derive.derive_deal(doc, slug=slug)
-        for flag in derived.audit_flags:
-            code = str(flag.get("code") or "")
-            if code.startswith("block."):
-                block_flags.append(flag)
-            elif flag.get("priority") == "high":
-                high_flags.append(flag)
-        derived_dict = {
-            "derive_version": derive.DERIVE_VERSION,
-            "error": None,
-            "deal": derived.deal,
-            "processes": derived.processes,
-            "parties": derived.parties,
-            "rounds": derived.rounds,
-            "deadlines": derived.deadlines,
-            "bids": derived.bids,
-            "other_scope": derived.other_scope,
-            "participation": derived.participation,
-            "info_access": derived.info_access,
-            "events": derived.events,
-            "questions": derived.questions,
-            "audit_flags": derived.audit_flags,
-        }
-    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
-        derive_error = str(exc)
-        derived_dict = {
-            "derive_version": derive.DERIVE_VERSION,
-            "error": derive_error,
-            "deal": None,
-            "processes": [],
-            "parties": [],
-            "rounds": [],
-            "deadlines": [],
-            "bids": [],
-            "other_scope": [],
-            "participation": [],
-            "info_access": [],
-            "events": [],
-            "questions": [],
-            "audit_flags": [],
-        }
-
+    """Assemble the native ledger and locate the checked passages in the same filing."""
+    texts = (filing.renderings[" "][0], filing.renderings[""][0])
+    val_report, derived_dict, check_summary, block_flags = _analyze(
+        slug, entry, doc, filing_path, filing.sha256, base_digest, repo_root, texts,
+    )
     event_quotes: dict[str, dict[str, Any] | None] = {}
     for ev in doc.get("events") or []:
         if not isinstance(ev, dict):
@@ -1247,19 +1133,7 @@ def build_deal_payload(
         else:
             event_quotes[eid] = None
 
-    blocked = bool(block_flags) or derive_error is not None or not val_report.ok or val_report.quote_stats.match_rate != 1
-    check_summary = {
-        "status": val_report.status,
-        "errors": val_report.error_count,
-        "warnings": val_report.warning_count,
-        "block_flags": len(block_flags),
-        "high_flags": len(high_flags),
-        "derive_error": derive_error,
-        "schema_version": doc.get("schema_version"),
-        "quotes_verified": val_report.quote_stats.match_rate == 1,
-        "derive_version": derive.DERIVE_VERSION,
-        "source": "live",
-    }
+    blocked = is_blocked(check_summary)
     return {
         "slug": slug,
         "schema_version": doc.get("schema_version"),
@@ -1271,12 +1145,12 @@ def build_deal_payload(
         },
         "doc": doc,
         "derived": derived_dict,
-        "workbook": compare_alex.review_rows(slug, derived_dict) if not derive_error else {
+        "workbook": compare_alex.review_rows(slug, derived_dict, repo_root=repo_root) if not derived_dict["error"] else {
             "rows": [], "notice": "Resolve the ledger errors before comparison.",
         },
         "blocked": blocked,
         "block_flags": block_flags,
-        "validation": val_report.to_dict(),
+        "validation": {**val_report.to_dict(), "filing_path": entry.get("file")},
         "check": check_summary,
         "event_quotes": event_quotes,
         "background_block": filing.background_block,

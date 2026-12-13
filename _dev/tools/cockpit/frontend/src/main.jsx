@@ -47,6 +47,8 @@ function routeFromLocation() {
   const page = Object.keys(PAGES).find(key => new RegExp(`^${PAGES[key]}/?$`).test(location.pathname));
   return { slug: null, page: page || 'overview' };
 }
+const dealPath = (slug, version, hash = '') =>
+  `/deal/${slug}${version && version !== 'working' ? `?version=${encodeURIComponent(version)}` : ''}${hash}`;
 const instructionsPath = id => `/instructions${id ? `?id=${encodeURIComponent(id)}` : ''}`;
 function clone(value) { return structuredClone(value); }
 function confirmLoss() { return window.confirm('You have unsaved edits. Discard them and leave this view?'); }
@@ -130,7 +132,6 @@ function App() {
   const modalRef = useRef(null);
   const modalReturnFocus = useRef(null);
   const routeSerial = useRef(0);
-  const filingCache = useRef(new Map());
   const loadedSlug = useRef(null);
   const reviewTouched = useRef(new Map());
 
@@ -153,12 +154,12 @@ function App() {
   }, [unsaved]);
   useEffect(() => {
     const listener = () => {
-      if (saveState === 'saving' || (unsaved && !confirmLoss())) { history.pushState(null, '', slug ? `/deal/${slug}${location.hash}` : PAGES[route.page] || '/'); return; }
+      if (saveState === 'saving' || (unsaved && !confirmLoss())) { history.pushState(null, '', slug ? dealPath(slug, version, selectedEventId ? `#row-${encodeURIComponent(selectedEventId)}` : '') : PAGES[route.page] || '/'); return; }
       setRoute(routeFromLocation());
     };
     window.addEventListener('popstate', listener);
     return () => window.removeEventListener('popstate', listener);
-  }, [unsaved, slug, saveState, route.page]);
+  }, [unsaved, slug, saveState, route.page, version, selectedEventId]);
   useEffect(() => {
     if (!hasDeal || modalOpen) return;
     const listener = event => {
@@ -244,15 +245,11 @@ function App() {
           questions: data.doc?.questions?.[0]?.id || null,
         });
         document.title = `${data.name || currentSlug} · Ledger cockpit`;
-        const cached = filingCache.current.get(currentSlug);
-        if (cached) { setFiling(cached); setFilingLoading(false); }
-        else {
-          setFiling(null); setFilingLoading(true); setFilingError('');
-          json(`/api/filing/${currentSlug}`)
-            .then(source => { filingCache.current.set(currentSlug, source); if (token === routeSerial.current) setFiling(source); })
-            .catch(err => { if (token === routeSerial.current) setFilingError(err.message); })
-            .finally(() => { if (token === routeSerial.current) setFilingLoading(false); });
-        }
+        setFiling(null); setFilingLoading(true); setFilingError('');
+        json(`/api/filing/${currentSlug}`)
+          .then(source => { if (token === routeSerial.current) setFiling(source); })
+          .catch(err => { if (token === routeSerial.current) setFilingError(err.message); })
+          .finally(() => { if (token === routeSerial.current) setFilingLoading(false); });
       }
     } catch (err) {
       if (token === routeSerial.current) setError(failure(currentSlug ? 'This deal could not be loaded.' : 'The deal list could not be loaded.', err));
@@ -359,7 +356,7 @@ function App() {
     setSelectedEventId(id);
     setSelectedBySection(current => ({ ...current, events: id }));
     setTab('events');
-    history.replaceState(null, '', `/deal/${slug}#row-${encodeURIComponent(id)}`);
+    history.replaceState(null, '', dealPath(slug, version, id ? `#row-${encodeURIComponent(id)}` : ''));
     if (fromFiling) setMobilePane('workspace');
   }
   function selectSection(section, id) { setSelectedBySection(current => ({ ...current, [section]: id })); }
@@ -371,7 +368,7 @@ function App() {
     selectEvent(events[nextIdx].id);
   }
   stepEventRef.current = stepEvent;
-  function switchVersion(id) { if (dirty && !confirmLoss()) return; load(slug, id); }
+  function switchVersion(id) { navigate(dealPath(slug, id, location.hash)); }
 
   async function setSeen(status) {
     if (!news) return;
@@ -486,7 +483,7 @@ function App() {
   async function changeReview(status) {
     setReviewBusy(true); setError(null);
     try {
-      const result = await setDealReview(slug, session, status, deal.workspace?.revision ?? 0);
+      const result = await setDealReview(slug, session, status, deal.workspace);
       setDeal(current => current && { ...current, deal_review: result.deal_review });
     } catch (err) {
       setError(failure('The review status could not be saved.', err));
@@ -516,7 +513,7 @@ function App() {
     try {
       await saveDeal(slug, session, { revision: deal.workspace.revision, base_sha256: deal.workspace.base_sha256, reason: reasonText, operations: [{ type: 'rebase', target_version: rebasePrompt.version.id }] });
       setRebasePrompt(null);
-      await load(slug, 'working');
+      switchVersion('working');
       refreshThreads();
     } catch (err) {
       const detail = err.status === 409 ? `Another editor saved a newer revision, or this version cannot be the base (${err.message}).` : err.message;
@@ -704,7 +701,7 @@ function App() {
       const first = operations.find(op => op.type !== 'delete') || operations[0];
       const id = first.client_id || first.id;
       const section = first.section;
-      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id);
+      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id || null);
       else if (section === 'parties' || section === 'questions') {
         selectSection(section, draft.doc[section]?.find(item => item.id === id)?.id || draft.doc[section]?.[0]?.id);
         setTab(section);
@@ -725,6 +722,7 @@ function App() {
         revision: snapshot.revision,
         base_sha256: snapshot.base_sha256,
         derive_version: deal.derived.derive_version,
+        proposal_id: proposal?.proposal_id,
         reason: proposal?.reason || reason.trim() || 'Cockpit edit',
         operations: proposal?.operations || ops,
       });
@@ -798,13 +796,13 @@ function App() {
         {error && !settings && !instructions && <Message type="error" title={error.title} detail={error.detail}/>}
         {settings ? <SettingsPage session={session}/>
           : instructions ? <InstructionsPage session={session} onDirtyChange={setPageDirty}/>
-          : activity ? <ActivityPage deals={deals} onOpenDeal={(s, v) => navigate(`/deal/${s}${v ? `?version=${encodeURIComponent(v)}` : ''}`)} onOpenInstructions={id => navigate(instructionsPath(id))}/>
-          : deals && <Overview deals={deals} onOpen={s => navigate(`/deal/${s}`)} onAdd={session.can_edit && knownUser(session.user) ? () => setAddDeal(true) : null}
+          : activity ? <ActivityPage deals={deals} onOpenDeal={(s, v) => navigate(dealPath(s, v))} onOpenInstructions={id => navigate(instructionsPath(id))}/>
+          : deals && <Overview deals={deals} onOpen={s => navigate(dealPath(s))} onAdd={session.can_edit && knownUser(session.user) ? () => setAddDeal(true) : null}
             onUnhide={session.can_edit && knownUser(session.user) ? unhideListed : null}/>}
       </main>
       {addDeal && <AddDealDialog session={session} dialogRef={modalRef} onClose={() => setAddDeal(false)}
-        onOpen={s => { setAddDeal(false); navigate(`/deal/${s}`); }}
-        onAdded={(s, extractNow) => { setAddDeal(false); extractAfterAdd.current = extractNow ? s : null; navigate(`/deal/${s}`); }}/>}
+        onOpen={s => { setAddDeal(false); navigate(dealPath(s)); }}
+        onAdded={(s, extractNow) => { setAddDeal(false); extractAfterAdd.current = extractNow ? s : null; navigate(dealPath(s)); }}/>}
     </>;
   }
 
@@ -897,7 +895,7 @@ function App() {
                 <span>Review</span>
                 <Select aria-label="Review status" value={deal.deal_review.status} onChange={(_, data) => changeReview(data.value)}
                   disabled={!canRun || !deal.workspace?.editable || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
-                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value} disabled={value === 'reviewed' && deal.blocked}>{label}</option>)}
+                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value} disabled={value === 'reviewed' && !deal.workspace.review_sha256}>{label}</option>)}
                 </Select>
                 {deal.deal_review.edited_since && <span className="tone-warning">Changed since review</span>}
               </label>}
@@ -919,19 +917,26 @@ function App() {
           </div>
         </header>
 
+        {!deal.pending && deal.compatible === false && <Message type="info"
+          title="Read-only version"
+          detail="This version’s original guide or schema could not be matched to the current format. Download the original JSON or select a compatible version."/>}
         {deal.blocked && !deal.pending && <div className="block-banner" role="alert">
           <XCircleIcon size={18} aria-hidden="true"/>
           <span className="block-banner-text">
             <strong>Excluded from the research store.</strong>{' '}
-            {deal.compatible === false
-              ? <span>Historical schema. Download the original JSON or select a current version.</span>
-              : deal.derived?.error
+            {deal.derived?.error
               ? <span className="mono">{deal.derived.error}</span>
               : <span className="mono">{[deal.check?.errors && count(deal.check.errors, 'validation error'), ...blockCodes].filter(Boolean).join(' · ') || 'Check the source quotes.'}</span>}
           </span>
           <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
         </div>}
 
+        {deal.workspace?.provenance_warning && <Message type="warning"
+          title="This version uses an earlier guide or schema."
+          detail="You can draft edits in a working copy. Approval and release require the current guide and schema."/>}
+        {!immutable && deal.deal_review?.outdated && <Message type="warning"
+          title="This deal needs another review."
+          detail="The earlier approval could not be verified against the current evidence and calculations."/>}
         {deal.hidden && <Message type="info" className="hidden-banner" title={<>{hiddenLine(deal)}{canRun && <><span aria-hidden="true">·</span>
           <Button appearance="subtle" className="link-button" icon={<EyeIcon size={16}/>} disabled={dealBusy} onClick={unhideDeal}>Unhide</Button></>}</>}/>}
 
