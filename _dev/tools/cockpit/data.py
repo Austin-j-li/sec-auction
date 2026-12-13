@@ -761,7 +761,10 @@ class Cockpit:
             cached = _lru_get(self._payloads, slug)
         if cached and cached[0] == key:
             return cached[1]
+        from cockpit.workspace import schema_choices
+
         payload = build_deal_payload(slug, entry, doc, filing, filing_path, self.repo_root)
+        payload["choices"] = schema_choices()
         with self._lock:
             _lru_put(self._payloads, slug, (key, payload), MAX_CACHED_PAYLOADS)
         return payload

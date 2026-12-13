@@ -23,7 +23,9 @@ function Passage({ cite, onQuote, reliable }) {
 function Preview({ proposal }) {
   return <>
     {proposal.changes.map((change, i) => <Change key={i} change={change}/>)}
-    {proposal.effects.length ? <details className="mechanical-panel" open={proposal.effects.length <= 4 || undefined}>
+    {proposal.calculation_error ? <Message type="warning" title="Calculations unavailable" detail={proposal.calculation_error}/>
+      : proposal.comparable === false ? <p className="fine-print">The saved ledger has no calculations to compare.</p>
+      : proposal.effects.length ? <details className="mechanical-panel" open={proposal.effects.length <= 4 || undefined}>
       <summary><CaretRightIcon className="caret" size={16}/><strong>Calculated effects</strong>
         <span className="head-count">{count(proposal.effects.length, 'record')} affected</span></summary>
       {proposal.effects.map((change, i) => <Change key={i} change={change}/>)}
@@ -31,6 +33,9 @@ function Preview({ proposal }) {
     {!!(proposal.remaining_errors || proposal.remaining_blocks) && <p className="tone-warning">
       After this edit, {count(proposal.remaining_errors, 'validation error')} and {count(proposal.remaining_blocks, 'hard block')} remain.
     </p>}
+    {!!proposal.issues?.length && <ul className="tone-warning">
+      {proposal.issues.map((issue, i) => <li key={i}>{issue.event_id || issue.path} · {issue.message}</li>)}
+    </ul>}
     {!!proposal.warnings?.length && <details className="mechanical-panel" open>
       <summary><CaretRightIcon className="caret" size={16}/><strong>Warnings after this edit</strong>
         <span className="head-count">{proposal.warnings.length}</span></summary>
@@ -48,7 +53,7 @@ function DraftPreview({ deal, session, operations }) {
     if (!records.length) return;
     let active = true;
     askAstra(deal.slug, session, {
-      action: 'preview', revision, base_sha256, derive_version: deal.derived.derive_version, operations: records,
+      action: 'preview', human: true, revision, base_sha256, derive_version: deal.derived.derive_version, operations: records,
     }).then(proposal => { if (active) setDraft({ operations, proposal }); })
       .catch(err => { if (active) setDraft({ operations, error: err.message }); });
     return () => { active = false; };
@@ -66,9 +71,10 @@ function DraftPreview({ deal, session, operations }) {
 function Proposal({ turn, current, disabled, onSave, onEdit }) {
   const proposal = turn.result.proposal;
   const [reason, setReason] = useState(proposal.reason);
-  const [saved, setSaved] = useState(null);
+  const [savedRevision, setSaved] = useState(null);
+  const saved = savedRevision ?? turn.result.accepted_revision;
   const { revision, base_sha256, derive_version } = turn.params;
-  const revisionRequest = { revision, base_sha256, derive_version, operations: proposal.operations,
+  const revisionRequest = { proposal_id: turn.id, revision, base_sha256, derive_version, operations: proposal.operations,
     reason: `Ask Astra ${turn.id.slice(0, 8)} · ${reason.trim()}` };
   async function accept() {
     const result = await onSave(revisionRequest);
@@ -150,7 +156,9 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
   const [question, setQuestion] = useState('');
   const [eventScope, setEventScope] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
+  const [sendError, setSendError] = useState(null);
+  const [pollError, setPollError] = useState(null);
+  const error = sendError || pollError;
   const [retry, setRetry] = useState(0);
   const latest = useRef(null);
   const turns = chat?.turns || [];
@@ -165,9 +173,9 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
       try {
         const data = await askConversation(slug);
         if (!alive) return;
-        setChat(data);
+        setChat(data); setPollError(null);
         if (data.turns.some(pending)) timer = setTimeout(refresh, 2500);
-      } catch (err) { if (alive) setError(err); }
+      } catch (err) { if (alive) setPollError(err); }
     }
     refresh();
     return () => { alive = false; clearTimeout(timer); };
@@ -202,7 +210,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
   const canSend = chat?.connected && !disabled && question.trim();
   async function send(cancel = false) {
     if (busy || (!cancel && !canSend)) return;
-    setBusy(true); setError(null);
+    setBusy(true); setSendError(null); setPollError(null);
     try {
       const data = await askAstra(slug, session, cancel ? { action: 'cancel', job_id: waiting.id } : {
         action: 'ask', revision: workspace.revision, base_sha256: workspace.base_sha256, derive_version: deal.derived.derive_version,
@@ -210,7 +218,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
       });
       setChat(data);
       if (!cancel) setQuestion('');
-    } catch (err) { setError(err); }
+    } catch (err) { setSendError(err); }
     finally { setBusy(false); }
   }
   const progress = waiting && <div className="ask-actions">
@@ -243,7 +251,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
         </div>
       </>}
       {error && <Message type="error" title={error.message}>
-        <Button appearance="subtle" className="link-button" onClick={() => { setError(null); setRetry(v => v + 1); }}>Refresh conversation</Button>
+        <Button appearance="subtle" className="link-button" onClick={() => { setSendError(null); setPollError(null); setRetry(v => v + 1); }}>Refresh conversation</Button>
         {error.status === 409 && <Button appearance="subtle" className="link-button" onClick={onReload}>Reload deal</Button>}
       </Message>}
     </div>

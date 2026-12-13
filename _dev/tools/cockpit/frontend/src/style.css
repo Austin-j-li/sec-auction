@@ -1551,9 +1551,9 @@ details[open] > summary .caret { transform: rotate(90deg); }
 }
 .modal .extract-explain { margin-top: var(--sp-4); }
 
-.review-priorities { padding: 14px 16px; border: 1px solid var(--line, #d4d9dc); border-radius: 6px; }
+.review-priorities { padding: 14px 16px; border: 1px solid var(--rule-strong); border-radius: 6px; }
 .review-priorities h3 { margin: 0; }
-.review-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 7px 0; border-top: 1px solid var(--line, #e2e6e9); }
+.review-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 7px 0; border-top: 1px solid var(--rule); }
 .review-links strong { flex: 1 1 158px; font-size: 13px; font-weight: 600; }
 .review-links span { flex: 2 1 210px; display: flex; flex-wrap: wrap; gap: 4px; }
 .review-links button { cursor: pointer; border: 1px solid #cddce9; color: #164e78; background: #f6fafc; padding: 3px 7px; border-radius: 4px; font-size: 12px; }

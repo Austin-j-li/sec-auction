@@ -31,7 +31,9 @@ export function saveDeal(slug, session, payload) { return post(dealPath(slug, 'e
 export function askConversation(slug) { return json(dealPath(slug, 'ask')); }
 export function askAstra(slug, session, payload) { return post(dealPath(slug, 'ask'), session, payload); }
 export function commentAction(slug, session, action) { return post(dealPath(slug, 'comments'), session, action); }
-export function setDealReview(slug, session, status, revision) { return post(dealPath(slug, 'review'), session, { status, revision }); }
+export function setDealReview(slug, session, status, { revision, base_sha256 }, derive_version) {
+  return post(dealPath(slug, 'review'), session, { status, revision, base_sha256, derive_version });
+}
 export function markSeen(slug, session, activityId) { return post(dealPath(slug, 'seen'), session, { activity_id: activityId }); }
 export function markSeenOnLeave(slug, session, activityId) {
   try { return fetch(dealPath(slug, 'seen'), { method: 'POST', keepalive: true, headers: writeHeaders(session), body: JSON.stringify({ activity_id: activityId }) }).catch(() => {}); }

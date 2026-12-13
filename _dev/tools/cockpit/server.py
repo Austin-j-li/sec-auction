@@ -22,7 +22,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 from cockpit import access, ask, data  # noqa: E402
 from cockpit import provenance  # noqa: E402
-from cockpit.workspace import WorkspaceError  # noqa: E402
+from cockpit.workspace import Conflict, WorkspaceError  # noqa: E402
 
 DEFAULT_PORT = 8778
 READER_EMAILS = {"junyu.li.24@ucl.ac.uk": "austin", "a.gorbenko@ucl.ac.uk": "alex"}
@@ -255,7 +255,12 @@ class Handler(BaseHTTPRequestHandler):
             if action == "versions": return self._json(self.cockpit.runs.version_action(slug, actor, body))
             if action == "comments": return self._json(self.cockpit.trace.comment(slug, body, actor))
             if action == "seen": return self._json(self.cockpit.trace.mark_seen(slug, body, actor))
-            if action == "review": return self._json(self.cockpit.trace.set_deal_review(slug, body, actor))
+            if action == "review":
+                if isinstance(body, dict) and body.get("status") == "reviewed" and (
+                    not body.get("base_sha256") or not body.get("derive_version")
+                ):
+                    raise Conflict("Reload the deal to confirm the latest calculations before sign-off.")
+                return self._json(self.cockpit.trace.set_deal_review(slug, body, actor))
             payload = self.cockpit.workspace.edit(slug, body, actor)
             payload.update(self._deal_extras(slug, actor))
             return self._json({**payload, "reader": actor})

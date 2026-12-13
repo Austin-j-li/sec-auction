@@ -48,6 +48,7 @@ const REVIEW_LABELS = Object.fromEntries(REVIEW_STATUSES);
 export function reviewText(review) {
   if (!review) return '';
   const label = REVIEW_LABELS[review.status] || review.status;
+  if (review.outdated) return label + ' · verify earlier approval';
   return review.edited_since ? label + ' · changed since review' : label;
 }
 
@@ -55,5 +56,7 @@ export function reviewText(review) {
 export function reviewByline(review) {
   if (!review?.actor) return '';
   const when = new Date(review.at || NaN);
-  return `Set by ${displayName(review.actor)}${Number.isNaN(when.getTime()) ? '' : ` on ${dayLabel(when)}`}`;
+  const past = review.outdated || (review.revision != null && review.revision !== review.current_revision);
+  const action = past ? `${REVIEW_LABELS[review.recorded_status] || 'Status set'} at revision ${review.revision} by` : 'Set by';
+  return `${action} ${displayName(review.actor)}${Number.isNaN(when.getTime()) ? '' : ` on ${dayLabel(when)}`}`;
 }

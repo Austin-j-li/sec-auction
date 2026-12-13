@@ -283,3 +283,28 @@ def test_save_links_only_the_exact_proposal_to_the_accepting_revision(tmp_path):
     after = data.Cockpit(tmp_path)
     assert after.runs.ask_turns("example", "local")[0]["result"]["accepted_revision"] == 1
     assert not after.runs.ask_turns("example", "alex")
+
+
+def test_signoff_checks_what_the_open_tab_actually_displayed(tmp_path):
+    app = workspace(tmp_path)
+    viewed = app.deal("example")
+    request = dict(status="reviewed", revision=0, base_sha256=viewed["workspace"]["base_sha256"],
+                   derive_version=viewed["derived"]["derive_version"])
+    for stale in ("derive_version", "base_sha256"):
+        with pytest.raises(WorkspaceError, match="Reload before sign-off"):
+            app.trace.set_deal_review("example", {**request, stale: "earlier"}, "local")
+    assert app.trace.set_deal_review("example", request, "local")["deal_review"]["status"] == "reviewed"
+
+
+def test_history_reports_compatibility_for_each_revisions_own_base(tmp_path):
+    app = workspace(tmp_path)
+    edit(app, update("e2", note="A revised note."))
+    versions = app.workspace.catalog()
+    item = versions["deals"]["example"]
+    current = item["versions"][0]
+    item["versions"].append(dict(current, id="old", schema_version="previous"))
+    item["default_base"] = "old"
+    save(app.workspace.catalog_path, render_json(versions))
+    latest, original = app.workspace.history("example")["history"]
+    assert latest["revision"] == 1 and latest["compatible"]
+    assert original["revision"] == 0 and not original["compatible"]

@@ -359,7 +359,7 @@ function App() {
     setSelectedEventId(id);
     setSelectedBySection(current => ({ ...current, events: id }));
     setTab('events');
-    history.replaceState(null, '', `/deal/${slug}#row-${encodeURIComponent(id)}`);
+    history.replaceState(null, '', id ? `/deal/${slug}#row-${encodeURIComponent(id)}` : `/deal/${slug}`);
     if (fromFiling) setMobilePane('workspace');
   }
   function selectSection(section, id) { setSelectedBySection(current => ({ ...current, [section]: id })); }
@@ -486,7 +486,7 @@ function App() {
   async function changeReview(status) {
     setReviewBusy(true); setError(null);
     try {
-      const result = await setDealReview(slug, session, status, deal.workspace?.revision ?? 0);
+      const result = await setDealReview(slug, session, status, deal.workspace, deal.derived.derive_version);
       setDeal(current => current && { ...current, deal_review: result.deal_review });
     } catch (err) {
       setError(failure('The review status could not be saved.', err));
@@ -704,7 +704,7 @@ function App() {
       const first = operations.find(op => op.type !== 'delete') || operations[0];
       const id = first.client_id || first.id;
       const section = first.section;
-      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id);
+      if (section === 'events') selectEvent(draft.doc.events.find(e => e.id === id)?.id || draft.doc.events[0]?.id || null);
       else if (section === 'parties' || section === 'questions') {
         selectSection(section, draft.doc[section]?.find(item => item.id === id)?.id || draft.doc[section]?.[0]?.id);
         setTab(section);
@@ -725,6 +725,7 @@ function App() {
         revision: snapshot.revision,
         base_sha256: snapshot.base_sha256,
         derive_version: deal.derived.derive_version,
+        proposal_id: proposal?.proposal_id,
         reason: proposal?.reason || reason.trim() || 'Cockpit edit',
         operations: proposal?.operations || ops,
       });
@@ -897,7 +898,7 @@ function App() {
                 <span>Review</span>
                 <Select aria-label="Review status" value={deal.deal_review.status} onChange={(_, data) => changeReview(data.value)}
                   disabled={!canRun || !deal.workspace?.editable || dirty || reviewBusy || versionLoading || saveState === 'saving'}>
-                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value} disabled={value === 'reviewed' && deal.blocked}>{label}</option>)}
+                  {REVIEW_STATUSES.map(([value, label]) => <option value={value} key={value} disabled={value === 'reviewed' && (deal.blocked || Boolean(deal.workspace?.provenance_warning))}>{label}</option>)}
                 </Select>
                 {deal.deal_review.edited_since && <span className="tone-warning">Changed since review</span>}
               </label>}
@@ -932,6 +933,10 @@ function App() {
           <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
         </div>}
 
+        {deal.workspace?.provenance_warning && <Message type="warning" title={deal.workspace.provenance_warning}/>}
+        {!immutable && deal.deal_review?.outdated && <Message type="warning"
+          title="This deal needs another review."
+          detail="The earlier approval could not be verified against the current evidence and calculations."/>}
         {deal.hidden && <Message type="info" className="hidden-banner" title={<>{hiddenLine(deal)}{canRun && <><span aria-hidden="true">·</span>
           <Button appearance="subtle" className="link-button" icon={<EyeIcon size={16}/>} disabled={dealBusy} onClick={unhideDeal}>Unhide</Button></>}</>}/>}
 

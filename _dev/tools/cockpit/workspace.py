@@ -542,7 +542,9 @@ class Workspace:
             "base_instruction_version": working_base.get("instruction_version"),
             "base_instruction_sha256": self.instruction_hash(working_base),
         }
-        payload["row_review"] = _display_marks(state, payload["derived"])
+        payload["row_review"] = state.get("row_review", {})
+        if state.get("review_evidence") or payload["derived"]["error"]:
+            payload["row_review"] = _display_marks(state, payload["derived"])
         payload["choices"] = schema_choices()
         return payload
 
@@ -690,17 +692,33 @@ class Workspace:
                 conn.close()
 
     def history(self, slug: str) -> dict[str, Any]:
-        self.item(slug)
+        item = self.item(slug)
+        original = self.base(item)
+        compatible_bases = {}
+
+        def can_project(row):
+            try:
+                base = self._revision_base(item, row)
+                key = (base["id"], row["schema_version"])
+                if key not in compatible_bases:
+                    compatible_bases[key] = self.compatible({"schema_version": key[1]}, base)
+                return compatible_bases[key]
+            except WorkspaceError:
+                return False
+
         conn = self.readonly_connection()
         try:
             rows = _query_rows(
                 conn,
-                "SELECT revision,at,actor,reason,summary,changes FROM revisions WHERE slug=? ORDER BY revision DESC",
+                """SELECT revision, at, actor, reason, summary, changes, base_id, base_sha256,
+                          json_extract(snapshot, '$.doc.schema_version') AS schema_version
+                   FROM revisions WHERE slug=? ORDER BY revision DESC""",
                 (slug,),
             )
             history = [
                 {
                     "revision": r["revision"],
+                    "compatible": can_project(r),
                     "at": r["at"],
                     "actor": r["actor"],
                     "reason": r["reason"],
@@ -712,6 +730,7 @@ class Workspace:
             history.append(
                 {
                     "revision": 0,
+                    "compatible": self.compatible(self._base_state(slug, item, original)["doc"], original),
                     "at": None,
                     "actor": None,
                     "reason": "Original working base",
