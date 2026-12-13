@@ -16,7 +16,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
+from contextlib import ExitStack
 import sqlite3
 import sys
 import uuid
@@ -28,7 +28,7 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
 
 import fetch_filing
 import make_seed
-from cockpit import data
+from cockpit import data, query_rows
 from cockpit.workspace import Conflict, Missing, Workspace, WorkspaceError, _now
 
 SCHEMA = (
@@ -41,11 +41,6 @@ LOOKUP_TTL = dt.timedelta(hours=24)
 FORMS = ("DEFM14A", "PREM14A", "SC TO-T")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 LOOKUP_ACTIVE = ("queued", "running")
-
-
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    for statement in SCHEMA:
-        conn.execute(statement)
 
 
 def display_name(name: str) -> str:
@@ -77,8 +72,6 @@ class Deals:
         self.state = self.root / "_dev/cockpit/state"
         self._seed: tuple[tuple[int, int], list[dict[str, str]]] | None = None
 
-    # ---- paths and reads -------------------------------------------------------
-
     def external_filings_dir(self) -> Path | None:
         override = os.environ.get("SEC_FILINGS_DIR")
         if not override:
@@ -98,30 +91,15 @@ class Deals:
 
     def added(self, slug: str | None = None) -> list[dict[str, Any]]:
         """Added deals, oldest first (or the one named). Reads never create the database."""
-        conn = self.workspace._connect()
-        if conn is None:
-            return []
-        try:
-            query, params = ("SELECT * FROM added_deals WHERE slug=?", (slug,)) if slug else ("SELECT * FROM added_deals ORDER BY added_at, slug", ())
-            try:
-                return [dict(row) for row in conn.execute(query, params)]
-            except sqlite3.OperationalError:
-                return []
-        finally:
-            conn.close()
+        query, params = (("SELECT * FROM added_deals WHERE slug=?", (slug,)) if slug
+                         else ("SELECT * FROM added_deals ORDER BY added_at, slug", ()))
+        with self.workspace.read() as conn:
+            return [dict(row) for row in query_rows(conn, query, params)]
 
     def hidden(self) -> dict[str, dict[str, Any]]:
-        """Hidden deals by slug: {hidden_by, hidden_at}. Reads never create the database."""
-        conn = self.workspace._connect()
-        if conn is None:
-            return {}
-        try:
-            try:
-                return {row["slug"]: {"hidden_by": row["hidden_by"], "hidden_at": row["hidden_at"]} for row in conn.execute("SELECT * FROM hidden_deals")}
-            except sqlite3.OperationalError:
-                return {}
-        finally:
-            conn.close()
+        with self.workspace.read() as conn:
+            return {r["slug"]: {"hidden_by": r["hidden_by"], "hidden_at": r["hidden_at"]}
+                    for r in query_rows(conn, "SELECT * FROM hidden_deals")}
 
     def visibility_of(self, slug: str, hidden: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
         """The deal's `hidden`, `hidden_by` and `hidden_at`, as the deal list and the deal payload carry them."""
@@ -135,9 +113,7 @@ class Deals:
         if action not in ("hide", "unhide"):
             raise WorkspaceError("unknown visibility action")
         from cockpit import runs, trace
-        conn = self.workspace._connect(write=True)
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.workspace.write() as conn:
             row = conn.execute("SELECT 1 FROM hidden_deals WHERE slug=?", (slug,)).fetchone()
             if (row is not None) == (action == "hide"):
                 raise Conflict(f"deal already {'hidden' if row else 'shown'}")
@@ -149,12 +125,6 @@ class Deals:
             else:
                 conn.execute("DELETE FROM hidden_deals WHERE slug=?", (slug,))
             trace._activity(conn, slug, user, f"{action}_deal", summary="Hid the deal" if action == "hide" else "Unhid the deal", at=now)
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
         return {"slug": slug, **self.visibility_of(slug)}
 
     def in_use(self, slug: str) -> bool:
@@ -181,14 +151,9 @@ class Deals:
         rows = [row for row in self.seed() if needle in row["deal"] or needle in row["target_name"].lower()][:25]
         return {"rows": [{**row, "in_cockpit": self.in_use(row["deal"])} for row in rows]}
 
-    # ---- lookups ---------------------------------------------------------------
-
     def lookup(self, job_id: str) -> dict[str, Any]:
-        conn = self.workspace._connect()
-        try:
+        with self.workspace.read() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id=? AND kind='lookup'", (job_id,)).fetchone() if conn else None
-        finally:
-            if conn: conn.close()
         if row is None:
             raise Missing("unknown lookup")
         return lookup_json(row)
@@ -213,13 +178,9 @@ class Deals:
             raise WorkspaceError("unknown seed row")
         ident = uuid.uuid4().hex
         params = {"url": url.strip(), "submission_url": submission, "document": document, "seed_deal": seed_deal}
-        conn = self.workspace._connect(write=True)
-        try:
+        with self.workspace.write() as conn:
             conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'lookup', NULL, ?, ?, 'queued', ?)",
                          (ident, user, _now(), json.dumps(params)))
-            conn.commit()
-        finally:
-            conn.close()
         return self.lookup(ident)
 
     def run_lookup(self, job: sqlite3.Row) -> dict[str, Any]:
@@ -271,8 +232,6 @@ class Deals:
                 if _old(dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).isoformat()):
                     path.unlink(missing_ok=True)
 
-    # ---- adding ----------------------------------------------------------------
-
     def add(self, user: str, body: dict[str, Any]) -> dict[str, Any]:
         found = self.lookup(body.get("lookup_id") if isinstance(body.get("lookup_id"), str) else "")
         result = found["result"]
@@ -305,46 +264,45 @@ class Deals:
                "seed_deal": seed["deal"] if seed else None, "index_url": result["index_url"], "source_url": result["source_url"],
                "document": document, "fetched_utc": (found["ended_at"] or _now()), "bytes": len(content),
                "sha256": hashlib.sha256(content).hexdigest(), "added_by": user, "added_at": _now()}
-        link_path = self.filing_path(row)
         external = self.external_filings_dir()
-        target_path = (external / slug / row["file"]) if external else link_path
-        conn = self.workspace._connect(write=True)
-        created_target = False
-        created_link = False
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            if slug in self.workspace.catalog()["deals"] or conn.execute("SELECT 1 FROM added_deals WHERE slug=?", (slug,)).fetchone():
-                raise Conflict(f"a deal named {slug} is already in the cockpit")
-            if link_path.parent.exists() or (external and target_path.parent.exists()):
-                raise Conflict(f"a filing folder for {slug} already exists")
-            target_path.parent.mkdir(parents=True)
-            created_target = True
-            fetch_filing.atomic_write(target_path, content)
-            if external:
-                link_path.parent.mkdir(parents=True)
-                created_link = True
-                link_path.symlink_to(target_path)
-            conn.execute(f"INSERT INTO added_deals ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
-            from cockpit import trace
-            source = f"the seed ({seed['deal']})" if seed else "a pasted link"
-            trace._activity(conn, slug, user, "deal_added", summary=f"Added {row['name']} ({form}, filed {date}) from {source}", at=row["added_at"])
-            conn.commit()
-            if external:
-                fetch_filing.upsert_manifest(external / "MANIFEST.csv", {
-                    "file": row["file"], "deal": slug, "form_type": form, "date_filed": date,
-                    "source_url": row["source_url"], "document": document, "fetched_utc": row["fetched_utc"],
-                    "bytes": row["bytes"], "sha256": row["sha256"],
-                })
-        except Exception:
-            conn.rollback()
-            if created_link:
-                shutil.rmtree(link_path.parent, ignore_errors=True)
-            if created_target:
-                shutil.rmtree(target_path.parent, ignore_errors=True)
-            raise
-        finally:
-            conn.close()
+        target = external / slug / row["file"] if external else self.filing_path(row)
+        if slug in self.workspace.catalog()["deals"] or not self._register(row, target, content):
+            raise Conflict(f"a deal named {slug} is already in the cockpit")
         return {"slug": slug}
+
+    def _register(self, row, target: Path, content: bytes | None = None) -> bool:
+        """Import an existing seed or save a lookup. Undo only files created by this attempt."""
+        from cockpit import trace
+
+        slug, link = row["slug"], self.filing_path(row)
+        with ExitStack() as undo:
+            with self.workspace.write() as conn:
+                if conn.execute("SELECT 1 FROM added_deals WHERE slug=?", (slug,)).fetchone():
+                    return False
+                if content is not None:
+                    if link.parent.exists() or target.parent.exists():
+                        raise Conflict(f"a filing folder for {slug} already exists")
+                    target.parent.mkdir(parents=True)
+                    undo.callback(target.parent.rmdir)
+                    fetch_filing.atomic_write(target, content)
+                    undo.callback(target.unlink, missing_ok=True)
+                if link != target:
+                    if not link.parent.exists():
+                        link.parent.mkdir(parents=True)
+                        undo.callback(link.parent.rmdir)
+                    if not link.is_symlink() and not link.exists():
+                        link.symlink_to(target)
+                        undo.callback(link.unlink, missing_ok=True)
+                    elif not link.is_symlink() or link.resolve() != target.resolve():
+                        raise Conflict(f"a different filing already exists at {link}")
+                conn.execute(f"INSERT INTO added_deals ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+                source = f"the seed ({row['seed_deal']})" if row["source_kind"] == "seed" else "a pasted link"
+                summary = f"Added {row['name']} ({row['form_type']}, filed {row['date_filed']}) from {source}"
+                trace._activity(conn, slug, row["added_by"], "deal_added", summary=summary, at=row["added_at"])
+                if content is not None and link != target:
+                    fetch_filing.upsert_manifest(target.parent.parent / "MANIFEST.csv", dict(row, deal=slug))
+            undo.pop_all()
+        return True
 
     def register_seed_filings(
         self,
@@ -370,7 +328,6 @@ class Deals:
         registered: list[str] = []
         skipped_existing: list[str] = []
         skipped_missing: list[str] = []
-        from cockpit import trace
 
         for seed in self.seed():
             slug = seed["deal"]
@@ -407,35 +364,11 @@ class Deals:
                 "bytes": int(entry["bytes"]), "sha256": entry["sha256"],
                 "added_by": user, "added_at": now,
             }
-            link_path = self.filing_path(row)
-            created_link = False
-            conn = self.workspace._connect(write=True)
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                if conn.execute("SELECT 1 FROM added_deals WHERE slug=?", (slug,)).fetchone():
-                    skipped_existing.append(slug)
-                    conn.rollback()
-                    continue
-                if link_path.exists() or link_path.is_symlink():
-                    if not (link_path.is_symlink() and link_path.resolve() == target_path.resolve()):
-                        raise Conflict(f"a different filing already exists at {link_path}")
-                else:
-                    link_path.parent.mkdir(parents=True, exist_ok=True)
-                    link_path.symlink_to(target_path)
-                    created_link = True
-                conn.execute(f"INSERT INTO added_deals ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
-                trace._activity(conn, slug, user, "deal_added",
-                                summary=f"Added {row['name']} ({row['form_type']}, filed {row['date_filed']}) from the seed ({slug})", at=now)
-                conn.commit()
-                existing_added.add(slug)
+            if self._register(row, target_path):
                 registered.append(slug)
-            except Exception:
-                conn.rollback()
-                if created_link:
-                    shutil.rmtree(link_path.parent, ignore_errors=True)
-                raise
-            finally:
-                conn.close()
+                existing_added.add(slug)
+            else:
+                skipped_existing.append(slug)
         return {"registered": registered, "skipped_existing": skipped_existing, "skipped_missing": skipped_missing, "dry_run": dry_run}
 
 

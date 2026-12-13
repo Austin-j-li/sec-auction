@@ -270,10 +270,11 @@ def test_save_links_only_the_exact_proposal_to_the_accepting_revision(tmp_path):
     params = dict(revision=0, base_sha256=deal["workspace"]["base_sha256"], derive_version=deal["derived"]["derive_version"])
     op = update("e3", note="The filing describes this bid.")
     job = dict(proposal=dict(operations=[op], reason="Check the bid."))
-    app.runs._transaction(lambda db: db.execute(
-        """INSERT INTO jobs(id, kind, slug, actor, created_at, state, params, result)
-           VALUES ('job1', 'ask', 'example', 'local', '2026-10-15', 'completed', ?, ?)""",
-        (json.dumps(params), json.dumps(job))))
+    with app.workspace.write() as db:
+        db.execute(
+            """INSERT INTO jobs(id, kind, slug, actor, created_at, state, params, result)
+               VALUES ('job1', 'ask', 'example', 'local', '2026-10-15', 'completed', ?, ?)""",
+            (json.dumps(params), json.dumps(job)))
     request = dict(params, proposal_id="job1", operations=[op], reason="Agreed.")
     with pytest.raises(WorkspaceError):
         app.workspace.edit("example", request, "alex")

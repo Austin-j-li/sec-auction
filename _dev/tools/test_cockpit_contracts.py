@@ -8,9 +8,9 @@ import sqlite3
 import openpyxl
 import pytest
 
-from cockpit import data, export_repo, provenance, trace
+from cockpit import backup, data, export_repo, provenance, trace
 from cockpit.instructions import REPOSITORY_INSTRUCTION
-from cockpit.workspace import Conflict, render_json
+from cockpit.workspace import Conflict, _now, render_json
 from ledger import spec
 from test_ledger_engine import bid, ledger, nda, opening, sign
 
@@ -48,6 +48,33 @@ def approve(app):
     return app.trace.set_deal_review("example", request, "reviewer")["deal_review"]
 
 
+def test_external_filing_error_rolls_back_the_deal_and_allows_retry(tmp_path, monkeypatch):
+    external = tmp_path / "filings"
+    monkeypatch.setenv("SEC_FILINGS_DIR", str(external))
+    app = setup_cockpit(tmp_path)
+    raw = b"<DOCUMENT>\n<TYPE>DEFM14A\n<FILENAME>offer.htm\n<TEXT>Sale</TEXT>\n</DOCUMENT>\n"
+    digest = write(app.deals.lookup_path("found"), raw)
+    result = dict(sha256=digest, documents=[dict(filename="offer.htm", html=True)], form_type="DEFM14A",
+                  date_filed="2020-12-01", index_url="index", source_url="source")
+    with app.workspace.write() as db:
+        db.execute(
+            "INSERT INTO jobs(id,kind,actor,created_at,ended_at,state,params,result) "
+            "VALUES ('found','lookup','local',?,?,'completed','{}',?)", (_now(), _now(), json.dumps(result)))
+    request = dict(lookup_id="found", document="offer.htm", slug="sample", name="Sample")
+    manifest = external / "MANIFEST.csv"
+    manifest.mkdir()
+    with pytest.raises(OSError):
+        app.deals.add("local", request)
+    assert not app.deals.added("sample") and not (external / "sample").exists()
+    manifest.rmdir()
+    assert app.deals.add("local", request) == {"slug": "sample"}
+    row, = app.deals.added("sample")
+    assert app.deals.filing_path(row).read_bytes() == raw
+    assert row["sha256"] in manifest.read_text()
+    assert app.workspace.history("sample") == {"history": []}
+    assert not backup.rehearse(tmp_path, tmp_path / "backups", None)["differences"]
+
+
 def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
     app = setup_cockpit(tmp_path)
     assert approve(app)["status"] == "reviewed"
@@ -72,9 +99,7 @@ def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
 def test_pre_migration_review_is_readable_but_needs_confirmation(tmp_path):
     app = setup_cockpit(tmp_path)
     db_path = app.workspace.db_path
-    conn = app.workspace._connect(write=True)
-    conn.close()
-    with sqlite3.connect(db_path) as db:
+    with app.workspace.write() as db:
         db.execute("ALTER TABLE deal_review DROP COLUMN review_sha256")
         db.execute("INSERT INTO deal_review VALUES('example','reviewed',0,'alex','then')")
     status = app.trace.deal_review("example")

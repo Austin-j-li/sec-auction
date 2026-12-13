@@ -51,6 +51,7 @@ sys.path.insert(0, str(HERE.parent))
 
 import fetch_filing  # noqa: E402
 import models  # noqa: E402
+from cockpit import query_rows
 from cockpit import ask, data, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
 from ledger import derive, normalize, spec, store, validate  # noqa: E402
@@ -199,34 +200,18 @@ class Worker:
         self.cooldowns[(actor, account)] = max(self.cooldowns.get((actor, account), 0.0), until)
         return self.cooldowns[(actor, account)]
 
-    # ---- database helpers -------------------------------------------------------
-
-    def connect(self) -> sqlite3.Connection:
-        conn = self.workspace._connect(write=True)
-        assert conn is not None
-        return conn
-
     def update(self, job_id: str, **fields: Any) -> None:
         if not fields:
             return
-        conn = self.connect()
-        try:
+        with self.workspace.write() as conn:
             conn.execute(f"UPDATE jobs SET {', '.join(f'{key}=?' for key in fields)} WHERE id=?", (*fields.values(), job_id))
-            conn.commit()
-        finally:
-            conn.close()
 
     def jobs(self, where: str, params: tuple = ()) -> list[sqlite3.Row]:
-        conn = self.connect()
-        try:
-            return conn.execute(f"SELECT * FROM jobs WHERE {where} ORDER BY created_at, rowid", params).fetchall()
-        finally:
-            conn.close()
+        with self.workspace.read() as conn:
+            return query_rows(conn, f"SELECT * FROM jobs WHERE {where} ORDER BY created_at, rowid", params)
 
     def job(self, job_id: str) -> sqlite3.Row:
         return self.jobs("id=?", (job_id,))[0]
-
-    # ---- main loop ----------------------------------------------------------------
 
     def recover(self) -> None:
         """After a restart: jobs cut off between steps are finished or failed."""
@@ -342,8 +327,6 @@ class Worker:
             self.pruned = time.monotonic()
             self.cockpit.deals.prune_lookups()
 
-    # ---- add-deal lookups -----------------------------------------------------------
-
     def lookup(self, job_id: str) -> None:
         """Fetch one filing's submission from EDGAR and describe it. Lookups run one at a time."""
         with self.lookup_lock:
@@ -360,8 +343,6 @@ class Worker:
             else:
                 self.update(job_id, state="completed", result=json.dumps(result), ended_at=_now())
                 log(f"lookup {job_id} by {job['actor']}: {len(result['documents'])} documents from {result['source_url']}")
-
-    # ---- extraction ---------------------------------------------------------------
 
     @staticmethod
     def _credentials_for(actor: str, engine: dict[str, Any]) -> tuple[dict[str, str], bool]:
@@ -456,16 +437,12 @@ class Worker:
             self.fail(job, "instruction_missing", "The job names no instruction version.")
             return False
         run_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}"
-        conn = self.connect()
-        try:
+        with self.workspace.write() as conn:
             claimed = conn.execute(
                 "UPDATE jobs SET state='preparing', started_at=?, run_dir=?, failure_reason=NULL, error=NULL "
                 "WHERE id=? AND state='queued' AND cancel_requested=0",
                 (_now(), str(run_dir), job["id"]),
             ).rowcount
-            conn.commit()
-        finally:
-            conn.close()
         if not claimed:
             return False
         prepare = self._prepare_json_run(
@@ -740,9 +717,7 @@ class Worker:
         speed = " · Fast" if metadata.get("service_tier") == "priority" else ""
         day = started.day
         label = f"{engine['label']}{speed} · {metadata['effort']} · {shown} — {name}, {day} {started:%b %H:%M}"
-        conn = self.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.workspace.write() as conn:
             if conn.execute("SELECT 1 FROM versions WHERE slug=? AND id=?", (job["slug"], version_id)).fetchone():
                 raise RuntimeError(f"version {version_id} is already recorded for {job['slug']}")
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -791,9 +766,6 @@ class Worker:
             )
             conn.execute("INSERT OR IGNORE INTO deal_bases (slug, version_id) VALUES (?,?)", (job["slug"], version_id))
             conn.execute("UPDATE jobs SET state='completed', version_id=?, ended_at=? WHERE id=?", (version_id, _now(), job["id"]))
-            conn.commit()
-        finally:
-            conn.close()
         return version_id
 
     @staticmethod
@@ -863,22 +835,12 @@ class Worker:
         log(f"extraction {job['id']} failed: {reason}")
 
     def activity(self, job: sqlite3.Row, kind: str, summary: str, version_id: str | None = None) -> None:
-        conn = self.connect()
-        try:
+        with self.workspace.write() as conn:
             trace._activity(conn, job["slug"], job["actor"], kind, summary=summary, version_id=version_id)
-            conn.commit()
-        finally:
-            conn.close()
 
     def plan_usage(self, user: str, info: dict[str, Any]) -> None:
-        conn = self.connect()
-        try:
+        with self.workspace.write() as conn:
             conn.execute("INSERT INTO plan_usage VALUES (?, 'claude', ?, ?) ON CONFLICT(user, provider) DO UPDATE SET at=excluded.at, info=excluded.info", (user, _now(), json.dumps(info)))
-            conn.commit()
-        finally:
-            conn.close()
-
-    # ---- Claude sign-in -------------------------------------------------------------
 
     def sign_in(self, job_id: str, user: str) -> None:
         """Drive `claude setup-token`: publish its link, feed the pasted code, save the token."""
@@ -953,13 +915,9 @@ class Worker:
                 log(f"sign-in {job_id} for {user}: no token; Claude printed: {tail!r}")
                 raise RuntimeError(f"Claude refused the code ({refused or 'no token returned'}). Codes expire within minutes and must be copied whole; connect again and paste the new code.")
             runs.save_token(user, token)
-            conn = self.connect()
-            try:
+            with self.workspace.write() as conn:
                 runs.connected(conn, user)
                 conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-                conn.commit()
-            finally:
-                conn.close()
             log(f"Claude account connected for {user}")
         except TimeoutError as exc:
             cancelled = str(exc) == "cancelled"
@@ -981,8 +939,6 @@ class Worker:
             shutil.rmtree(home, ignore_errors=True)
             self.connects.pop(job_id, None)
 
-
-    # ---- ChatGPT sign-in and refresh --------------------------------------------------
 
     def chatgpt_sign_in(self, job_id: str, user: str) -> None:
         """Drive `codex login --device-auth` in a fresh folder; on approval it becomes the user's Codex login."""
@@ -1028,14 +984,10 @@ class Worker:
             os.replace(staging, home)
             shutil.rmtree(old, ignore_errors=True)
             login = runs.codex_login(home / "auth.json")
-            conn = self.connect()
-            try:
+            with self.workspace.write() as conn:
                 conn.execute("INSERT INTO accounts VALUES (?, 'chatgpt', ?, ?) ON CONFLICT(user, provider) DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at",
                              (user, _now(), login["expires_at"]))
                 conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-                conn.commit()
-            finally:
-                conn.close()
             self.refreshed.pop(user, None)
             log(f"ChatGPT account connected for {user}")
         except TimeoutError as exc:
@@ -1050,8 +1002,6 @@ class Worker:
                 except ProcessLookupError:
                     pass
             shutil.rmtree(staging, ignore_errors=True)
-
-    # ---- Antigravity sign-in -------------------------------------------------------
 
     def antigravity_sign_in(self, job_id: str, user: str) -> None:
         """Drive `agy acp --login`: publish the Google OAuth URL, feed the pasted code/URL, save the token."""
@@ -1142,17 +1092,13 @@ class Worker:
                 handle.write(token_file.read_bytes())
             os.chmod(tmp, 0o600)
             os.replace(tmp, dest)
-            conn = self.connect()
-            try:
+            with self.workspace.write() as conn:
                 conn.execute(
                     "INSERT INTO accounts VALUES (?, 'antigravity', ?, ?) ON CONFLICT(user, provider) "
                     "DO UPDATE SET connected_at=excluded.connected_at, expires_at=excluded.expires_at",
                     (user, _now(), login["expires_at"]),
                 )
                 conn.execute("UPDATE jobs SET state='completed', ended_at=?, error=NULL WHERE id=?", (_now(), job_id))
-                conn.commit()
-            finally:
-                conn.close()
             log(f"Antigravity account connected for {user}")
         except TimeoutError as exc:
             cancelled = str(exc) == "cancelled"
@@ -1189,12 +1135,8 @@ class Worker:
             renewed = bool(after) and (after.get("last_refresh") != before.get("last_refresh") or after.get("expires_at") != before.get("expires_at"))
             log(f"ChatGPT login refresh for {user}: exit {done.returncode}, {'renewed until ' + after['expires_at'] if renewed else 'not renewed'}")
             if renewed:
-                conn = self.connect()
-                try:
+                with self.workspace.write() as conn:
                     conn.execute("UPDATE accounts SET expires_at=? WHERE user=? AND provider='chatgpt'", (after["expires_at"], user))
-                    conn.commit()
-                finally:
-                    conn.close()
         except Exception as exc:  # noqa: BLE001 - a failed refresh is retried later
             log(f"ChatGPT login refresh for {user} failed: {type(exc).__name__}: {exc}")
         finally:

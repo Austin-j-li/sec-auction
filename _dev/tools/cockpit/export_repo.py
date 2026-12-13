@@ -100,16 +100,13 @@ def _guide_pair(root: Path, content: bytes) -> list[tuple[str, bytes]]:
 
 
 def instruction_plan(cockpit: data.Cockpit, ident: str, out_root: Path | None = None) -> list[tuple[str, bytes]]:
-    conn = cockpit.workspace.readonly_connection()
-    if conn is None:
-        raise Refused("the cockpit has no workspace database")
-    try:
+    with cockpit.workspace.read() as conn:
+        if conn is None:
+            raise Refused("the cockpit has no workspace database")
         try:
             rows = conn.execute("SELECT * FROM instructions").fetchall()
         except Exception as exc:
             raise Refused("the cockpit has no instructions") from exc
-    finally:
-        conn.close()
     row = next((r for r in rows if ID_RE.fullmatch(ident) and r["id"] == ident), None)
     row = row or next((r for r in rows if r["name"] and r["name"].lower() == ident.lower()), None)
     if row is None:
@@ -170,8 +167,7 @@ def deal_plan(
         raise Refused(f"invalid deal {slug!r}")
     try:
         item = ws.item(slug)
-        conn = ws.readonly_connection()
-        try:
+        with ws.read() as conn:
             if conn:
                 conn.execute("BEGIN")
             state, row, base = ws._state(slug, item, conn)
@@ -182,9 +178,6 @@ def deal_plan(
             if review.get("status") != "reviewed" or review.get("revision") != revision or not review.get("actor"):
                 raise Refused(f"working revision {revision} needs human review in the cockpit")
             content = render_json(state["doc"]) if row else ws._path(base["path"]).read_bytes()
-        finally:
-            if conn:
-                conn.close()
         if not ws.current_contract(base) or not ws.compatible(state["doc"], base):
             raise Refused("the original run lacks a verified instruction or the current schema")
         if base.get("receipts"):

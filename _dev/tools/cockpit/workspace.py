@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import closing, contextmanager
 import datetime as dt
 import hashlib
 import json
@@ -11,6 +12,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from cockpit import query_rows
 from cockpit import data
 from ledger import derive, normalize, spec, validate
 
@@ -88,15 +90,6 @@ def _schema_structure(raw: bytes) -> str:
 
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
-    if conn is None:
-        return []
-    try:
-        return conn.execute(query, params).fetchall()
-    except sqlite3.OperationalError:
-        return []
 
 
 def all_entity_ids(doc: dict[str, Any] | None) -> set[str]:
@@ -341,15 +334,9 @@ class Workspace:
         }
 
     def _first_import(self, slug: str) -> str | None:
-        conn = self.readonly_connection()
-        try:
-            row = conn.execute("SELECT version_id FROM deal_bases WHERE slug=?", (slug,)).fetchone() if conn else None
-        except sqlite3.OperationalError:
-            row = None
-        finally:
-            if conn:
-                conn.close()
-        return row["version_id"] if row else None
+        with self.read() as conn:
+            rows = query_rows(conn, "SELECT version_id FROM deal_bases WHERE slug=?", (slug,))
+            return rows[0]["version_id"] if rows else None
 
     def _path(self, relative: str) -> Path:
         if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
@@ -384,50 +371,44 @@ class Workspace:
         return base
 
     def working_base(self, slug: str, item: dict[str, Any]) -> dict[str, Any]:
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             return self._revision_base(item, self._latest(conn, slug))
-        finally:
-            if conn:
-                conn.close()
 
-    def readonly_connection(self) -> sqlite3.Connection | None:
-        """Return a read-only SQLite connection iff workspace.sqlite3 exists, never creating it."""
+    @contextmanager
+    def read(self):
         if not self.db_path.is_file():
-            return None
-        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        return conn
+            yield None
+            return
+        with closing(sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=30)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
 
-    def _connect(self, write: bool = False) -> sqlite3.Connection | None:
-        if not write and not self.db_path.is_file():
-            return None
-        if write:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        if write:
+    @contextmanager
+    def write(self):
+        """A schema migration and its operation either both commit or both roll back."""
+        from cockpit import deals, instructions, runs, trace
+
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.db_path, timeout=30)) as conn, conn:
+            conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS revisions ("
-                "slug TEXT NOT NULL, revision INTEGER NOT NULL, base_id TEXT NOT NULL, "
-                "base_sha256 TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL, "
-                "reason TEXT NOT NULL, summary TEXT NOT NULL, changes TEXT NOT NULL, "
-                "snapshot TEXT NOT NULL, PRIMARY KEY (slug, revision))"
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("""CREATE TABLE IF NOT EXISTS revisions (
+                slug TEXT NOT NULL, revision INTEGER NOT NULL, base_id TEXT NOT NULL,
+                base_sha256 TEXT NOT NULL, at TEXT NOT NULL, actor TEXT NOT NULL,
+                reason TEXT NOT NULL, summary TEXT NOT NULL, changes TEXT NOT NULL,
+                snapshot TEXT NOT NULL, PRIMARY KEY (slug, revision))""")
             conn.execute("CREATE TABLE IF NOT EXISTS deal_bases (slug TEXT PRIMARY KEY, version_id TEXT NOT NULL)")
-            from cockpit import deals, instructions, runs, trace
-
-            try:
-                trace.ensure_schema(conn)
-                runs.ensure_schema(conn)
-                deals.ensure_schema(conn)
-                instructions.ensure_schema(conn)
-            except Exception:
-                conn.close()
-                raise
-        return conn
+            for schema in (trace.SCHEMA, runs.SCHEMA, deals.SCHEMA, instructions.SCHEMA):
+                for statement in schema:
+                    conn.execute(statement)
+            add_column(conn, "deal_review", "review_sha256", "TEXT")
+            add_column(conn, "activity", "version_id", "TEXT")
+            add_column(conn, "threads", "base_id", "TEXT")
+            add_column(conn, "jobs", "cancelled_by", "TEXT")
+            add_column(conn, "versions", "instruction_id", "TEXT")
+            yield conn
 
     def _latest(self, conn: sqlite3.Connection | None, slug: str, revision: int | None = None) -> sqlite3.Row | None:
         if conn is None:
@@ -666,8 +647,7 @@ class Workspace:
             if version != "working":
                 raise Missing("unknown version")
             return self.pending_payload(slug, item)
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             working_row = None
             if version == "working":
                 state, row, base = self._state(slug, item, conn)
@@ -679,35 +659,26 @@ class Workspace:
             else:
                 raise Missing("unknown version")
             return self._payload(slug, item, state, row, base, version, conn, working_row)
-        finally:
-            if conn:
-                conn.close()
 
     def export(self, slug: str, version: str = "working") -> bytes:
         """Pure JSON UTF-8 bytes for working, rev:N, or a stored version."""
         item = self.item(slug)
         if REV_ID.fullmatch(version or ""):
-            conn = self.readonly_connection()
-            try:
+            with self.read() as conn:
                 state, base, _ = self._past(slug, item, conn, version)
-            finally:
-                if conn:
-                    conn.close()
             return self._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
         if version != "working":
             if not SAFE_ID.fullmatch(version or ""):
                 raise Missing("unknown version")
             return self._path(self.version(item, version)["path"]).read_bytes()
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             state, row, base = self._state(slug, item, conn)
             return render_json(state["doc"]) if row else self._path(base["path"]).read_bytes()
-        finally:
-            if conn:
-                conn.close()
 
     def history(self, slug: str) -> dict[str, Any]:
         item = self.item(slug)
+        if item.get("pending"):
+            return {"history": []}
         original = self.base(item)
         compatible_bases = {}
 
@@ -721,9 +692,8 @@ class Workspace:
             except WorkspaceError:
                 return False
 
-        conn = self.readonly_connection()
-        try:
-            rows = _query_rows(
+        with self.read() as conn:
+            rows = query_rows(
                 conn,
                 """SELECT revision, at, actor, reason, summary, changes, base_id, base_sha256,
                           json_extract(snapshot, '$.doc.schema_version') AS schema_version
@@ -754,26 +724,18 @@ class Workspace:
                 }
             )
             return {"history": history}
-        finally:
-            if conn:
-                conn.close()
 
     def changes(self, slug: str) -> dict[str, Any]:
         item = self.item(slug)
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             state, _, base = self._state(slug, item, conn)
             original = self._base_state(slug, item, base)
             return {"base_label": base.get("label", base["id"]), "changes": self._diff(original, state)}
-        finally:
-            if conn:
-                conn.close()
 
     def compare(self, slug: str, left: str, right: str) -> dict[str, Any]:
         """JSON object diff between two versions (or working/past revisions) matched by stable entity ID."""
         item = self.item(slug)
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             def load(ident: str) -> tuple[dict[str, Any], dict[str, Any], str]:
                 if ident == "working":
                     state, _, base = self._state(slug, item, conn)
@@ -787,9 +749,6 @@ class Workspace:
 
             before, before_base, before_label = load(left)
             after, after_base, after_label = load(right)
-        finally:
-            if conn:
-                conn.close()
         before_clean = {"doc": before["doc"], "row_review": {}}
         after_clean = {"doc": after["doc"], "row_review": {}}
         hashes = (self.instruction_hash(before_base), self.instruction_hash(after_base))
@@ -809,17 +768,16 @@ class Workspace:
         target = self.version(item, ident)
         from cockpit import trace
 
-        conn = self.readonly_connection()
-        try:
+        with self.read() as conn:
             state, row, base = self._state(slug, item, conn)
             revisions = 0
-            for past in _query_rows(conn, "SELECT base_id FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)):
+            for past in query_rows(conn, "SELECT base_id FROM revisions WHERE slug=? ORDER BY revision DESC", (slug,)):
                 if past["base_id"] != base["id"]:
                     break
                 revisions += 1
             live = all_entity_ids(state["doc"])
             threads = {"total": 0, "open": 0, "resolved": 0}
-            for thread in _query_rows(
+            for thread in query_rows(
                 conn,
                 "SELECT target_uid, resolved_at FROM threads WHERE slug=? AND target_kind='row' AND base_id=?",
                 (slug, base["id"]),
@@ -828,9 +786,6 @@ class Workspace:
                     threads["total"] += 1
                     threads["resolved" if thread["resolved_at"] else "open"] += 1
             review = trace._deal_review(conn, slug, self)
-        finally:
-            if conn:
-                conn.close()
         if not self.compatible(self._base_state(slug, item, target)["doc"], target):
             raise Conflict("The selected ledger uses an older schema. It is read-only.")
         if target.get("hidden"):
@@ -1149,7 +1104,7 @@ class Workspace:
 
         # Every id ever held on this base: its document plus each record a revision on it inserted.
         used = all_entity_ids(self._base_state(slug, item, base)["doc"])
-        for past in _query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
+        for past in query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
             used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
         for source_op in ops:
             op = dict(source_op)
@@ -1207,10 +1162,7 @@ class Workspace:
             raise WorkspaceError("operations required")
         if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
             raise WorkspaceError("save reason required")
-        conn = self._connect(write=True)
-        assert conn is not None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
+        with self.write() as conn:
             current, row, base = self._state(slug, item, conn)
             revision = row["revision"] if row else 0
             if request.get("derive_version", derive.DERIVE_VERSION) != derive.DERIVE_VERSION:
@@ -1271,11 +1223,4 @@ class Workspace:
 
             trace.record_revision(conn, slug, actor, revision + 1, reason.strip(), kind=whole or "revision", at=at)
             saved = self._latest(conn, slug)
-            payload = self._payload(slug, item, current, saved, base, "working", conn)
-            conn.commit()
-            return payload
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+            return self._payload(slug, item, current, saved, base, "working", conn)

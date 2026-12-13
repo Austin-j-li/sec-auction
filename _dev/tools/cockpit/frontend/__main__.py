@@ -25,8 +25,8 @@ print(json.dumps({
     "TIMEOUT_RANGE": models.TIMEOUT_MINUTES_BOUNDS,
     "active": runs.ACTIVE,
     "cancel": runs.CANCELLABLE,
-    "connect": runs.CONNECT_ACTIVE,
-    "chatgpt": runs.CHATGPT_CONNECT_ACTIVE,
-    "agy": runs.AGY_CONNECT_ACTIVE,
+    "connect": runs.CONNECT_ACTIVE["claude"],
+    "chatgpt": runs.CONNECT_ACTIVE["chatgpt"],
+    "agy": runs.CONNECT_ACTIVE["antigravity"],
     "states": {k: k.replace("_", " ").capitalize() for k in (*runs.ACTIVE, *runs.TERMINAL)},
 }))

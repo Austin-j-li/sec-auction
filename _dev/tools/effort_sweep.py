@@ -62,8 +62,6 @@ RECEIPT_FILES = (
     "launcher.log",
     "network.jsonl",
 )
-# Single source of truth imported directly from sandbox.run_model.
-FINISHED = TERMINAL_STATES
 # Failures of the provider, quota, or worker rather than of the extraction; they can be retried,
 # and a run of them stops the batch.
 RETRYABLE = ("provider_exit", "provider_error", "worker_error", "usage_limit")

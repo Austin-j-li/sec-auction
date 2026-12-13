@@ -24,7 +24,8 @@ if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import models
-from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now, add_column
+from cockpit import query_rows
+from cockpit.workspace import SAFE_ID, Conflict, Missing, Workspace, WorkspaceError, _now
 from ledger import spec, validate
 
 SCHEMA = (
@@ -44,9 +45,8 @@ DEFAULT_EFFORT = models.DEFAULT_EFFORT
 CANCELLABLE = ("queued", "preparing", "running")
 ACTIVE = (*CANCELLABLE, "checking", "importing")
 TERMINAL = models.TERMINAL_STATES
-CONNECT_ACTIVE = ("queued", "waiting_for_code", "completing")
-CHATGPT_CONNECT_ACTIVE = ("queued", "waiting_for_approval")
-AGY_CONNECT_ACTIVE = CONNECT_ACTIVE
+CODE_STATES = ("queued", "waiting_for_code", "completing")
+CONNECT_ACTIVE = {"claude": CODE_STATES, "antigravity": CODE_STATES, "chatgpt": ("queued", "waiting_for_approval")}
 TOKEN_RE = re.compile(r"sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}")
 
 
@@ -61,14 +61,6 @@ CAPS = {"total": parallel_limit("COCKPIT_PARALLEL_TOTAL", 4),
         "per_user": parallel_limit("COCKPIT_PARALLEL_PER_USER", 2)}
 if CAPS["per_user"] > CAPS["total"]:
     raise ValueError("COCKPIT_PARALLEL_PER_USER must not exceed COCKPIT_PARALLEL_TOTAL")
-
-
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    for statement in SCHEMA:
-        conn.execute(statement)
-    add_column(conn, "jobs", "cancelled_by", "TEXT")
-    add_column(conn, "versions", "instruction_id", "TEXT")
-    conn.commit()
 
 
 def token_root() -> Path:
@@ -164,15 +156,6 @@ def _json(value: str | None) -> Any:
     return json.loads(value) if value else None
 
 
-def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
-    if conn is None:
-        return []
-    try:
-        return conn.execute(query, params).fetchall()
-    except sqlite3.OperationalError:
-        return []
-
-
 def version_json(row: sqlite3.Row) -> dict[str, Any]:
     checker = _json(row["checker"]) or {}
     return {"id": row["id"], "label": row["label"], "path": row["path"], "sha256": row["sha256"], "kind": row["kind"],
@@ -186,11 +169,8 @@ def version_json(row: sqlite3.Row) -> dict[str, Any]:
 
 def imported_versions(workspace: Workspace, slug: str) -> list[dict[str, Any]]:
     """Versions imported from cockpit runs, oldest first. Reads never create the database."""
-    conn = workspace.readonly_connection()
-    try:
-        return [version_json(row) for row in _rows(conn, "SELECT * FROM versions WHERE slug=? ORDER BY started_at, id", (slug,))]
-    finally:
-        if conn: conn.close()
+    with workspace.read() as conn:
+        return [version_json(row) for row in query_rows(conn, "SELECT * FROM versions WHERE slug=? ORDER BY started_at, id", (slug,))]
 
 
 def job_json(row: sqlite3.Row) -> dict[str, Any]:
@@ -209,183 +189,104 @@ class Runs:
     def __init__(self, workspace: Workspace):
         self.workspace = workspace
 
-    def _write(self) -> sqlite3.Connection:
-        conn = self.workspace._connect(write=True)
-        assert conn is not None
-        conn.execute("BEGIN IMMEDIATE")
-        return conn
-
-    def _transaction(self, action):
-        conn = self._write()
-        try:
-            value = action(conn)
-            conn.commit()
-            return value
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
-
-    # ---- accounts --------------------------------------------------------------
-
     def account(self, user: str) -> dict[str, Any]:
-        conn = self.workspace.readonly_connection()
-        try:
-            found = _rows(conn, "SELECT * FROM accounts WHERE user=? AND provider='claude'", (user,))
-            connected = bool(found) and token_path(user).is_file() if user in USERS else False
-            usage = _rows(conn, "SELECT at, info FROM plan_usage WHERE user=? AND provider='claude'", (user,))
+        with self.workspace.read() as conn:
+            rows = {row["provider"]: row for row in query_rows(conn, "SELECT * FROM accounts WHERE user=?", (user,))}
+
+            def connect(provider):
+                jobs = query_rows(conn, "SELECT * FROM jobs WHERE kind=? AND actor=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                                  (f"connect_{provider}", user))
+                if not jobs:
+                    return None
+                job = jobs[0]
+                if job["state"] == "completed" and (job["ended_at"] or "") < _minutes_ago(10):
+                    return None
+                result = _json(job["result"]) or {}
+                info = {"job_id": job["id"], "state": job["state"], "link": result.get("link"), "error": job["error"]}
+                if provider == "chatgpt":
+                    info["code"] = result.get("code")
+                return info
+
+            connected = user in USERS and "claude" in rows and token_path(user).is_file()
+            usage = query_rows(conn, "SELECT at, info FROM plan_usage WHERE user=? AND provider='claude'", (user,))
             plan = None
             if usage:
                 windows = (json.loads(usage[0]["info"]).get("unifiedWindows") or {})
                 plan = {"at": usage[0]["at"], **{name: {"utilization": (windows.get(name) or {}).get("utilization"), "resets_at": (windows.get(name) or {}).get("resetsAt")} for name in ("five_hour", "seven_day")}}
-            job = _rows(conn, "SELECT * FROM jobs WHERE kind='connect_claude' AND actor=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (user,))
-            connect = None
-            if job and (job[0]["state"] != "completed" or (job[0]["ended_at"] or "") >= _minutes_ago(10)):
-                connect = {"job_id": job[0]["id"], "state": job[0]["state"], "link": (_json(job[0]["result"]) or {}).get("link"), "error": job[0]["error"]}
-            chatgpt = _rows(conn, "SELECT * FROM accounts WHERE user=? AND provider='chatgpt'", (user,))
-            login = codex_login(codex_home(user) / "auth.json") if user in USERS and chatgpt else None
-            gpt = {"connected": bool(login), "connected_at": chatgpt[0]["connected_at"] if login else None,
+            login = codex_login(codex_home(user) / "auth.json") if user in USERS and "chatgpt" in rows else None
+            gpt = {"connected": bool(login), "connected_at": rows["chatgpt"]["connected_at"] if login else None,
                    "expires_at": login["expires_at"] if login else None, "last_refresh": login["last_refresh"] if login else None}
-            job = _rows(conn, "SELECT * FROM jobs WHERE kind='connect_chatgpt' AND actor=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (user,))
-            gpt_connect = None
-            if job and (job[0]["state"] != "completed" or (job[0]["ended_at"] or "") >= _minutes_ago(10)):
-                shown = _json(job[0]["result"]) or {}
-                gpt_connect = {"job_id": job[0]["id"], "state": job[0]["state"], "link": shown.get("link"), "code": shown.get("code"), "error": job[0]["error"]}
-            agy_rows = _rows(conn, "SELECT * FROM accounts WHERE user=? AND provider='antigravity'", (user,))
-            agy_login = antigravity_login(antigravity_token_path(user)) if user in USERS and agy_rows else None
-            agy = {"connected": bool(agy_login), "connected_at": agy_rows[0]["connected_at"] if agy_login else None,
+            agy_login = antigravity_login(antigravity_token_path(user)) if user in USERS and "antigravity" in rows else None
+            agy = {"connected": bool(agy_login), "connected_at": rows["antigravity"]["connected_at"] if agy_login else None,
                    "expires_at": agy_login["expires_at"] if agy_login else None, "email": agy_login["email"] if agy_login else None}
-            job = _rows(conn, "SELECT * FROM jobs WHERE kind='connect_antigravity' AND actor=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (user,))
-            agy_connect = None
-            if job and (job[0]["state"] != "completed" or (job[0]["ended_at"] or "") >= _minutes_ago(10)):
-                agy_connect = {"job_id": job[0]["id"], "state": job[0]["state"], "link": (_json(job[0]["result"]) or {}).get("link"), "error": job[0]["error"]}
             accounts = {"claude": connected, "chatgpt": gpt["connected"], "antigravity": agy["connected"]}
             engines = [{"id": ident, "label": engine["label"], "name": engine["name"], "account": engine["account"],
                         "group": engine["group"], "legacy": engine["legacy"], "fast_mode": engine["fast_mode"],
                         "efforts": list(engine["efforts"]), "default_effort": engine["default_effort"],
                         "experimental": engine["experimental"], "note": engine["note"], "connected": accounts[engine["account"]]}
                        for ident, engine in ENGINES.items()]
-            return {"user": user, "claude": {"connected": connected, "connected_at": found[0]["connected_at"] if connected else None,
-                                              "expires_at": found[0]["expires_at"] if connected else None, "plan_usage": plan}, "connect": connect,
-                    "chatgpt": gpt, "chatgpt_connect": gpt_connect, "antigravity": agy, "antigravity_connect": agy_connect,
+            return {"user": user, "claude": {"connected": connected, "connected_at": rows["claude"]["connected_at"] if connected else None,
+                                              "expires_at": rows["claude"]["expires_at"] if connected else None, "plan_usage": plan}, "connect": connect("claude"),
+                    "chatgpt": gpt, "chatgpt_connect": connect("chatgpt"), "antigravity": agy, "antigravity_connect": connect("antigravity"),
                     "engines": engines, "default_engine": DEFAULT_ENGINE, "parallel_limits": dict(CAPS)}
-        finally:
-            if conn: conn.close()
 
-    def account_action(self, user: str, request: dict[str, Any]) -> dict[str, Any]:
+    def account_action(self, user: str, request: dict[str, Any], provider: str) -> dict[str, Any]:
         if user not in USERS:
             raise WorkspaceError("unknown user")
         action = request.get("action") if isinstance(request, dict) else None
-
-        def run(conn: sqlite3.Connection) -> None:
-            now = _now()
+        kind, active = f"connect_{provider}", CONNECT_ACTIVE[provider]
+        with self.workspace.write() as conn:
             if action == "connect":
-                conn.execute("UPDATE jobs SET cancel_requested=1 WHERE kind='connect_claude' AND actor=? AND state IN ('queued','waiting_for_code','completing')", (user,))
-                conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'connect_claude', NULL, ?, ?, 'queued', '{}')", (uuid.uuid4().hex, user, now))
-            elif action in ("code", "cancel"):
-                job = conn.execute("SELECT * FROM jobs WHERE id=? AND kind='connect_claude' AND actor=?", (request.get("job_id"), user)).fetchone()
-                if job is None: raise Missing("unknown connect job")
+                states = ",".join("?" * len(active))
+                conn.execute(f"UPDATE jobs SET cancel_requested=1 WHERE kind=? AND actor=? AND state IN ({states})", (kind, user, *active))
+                conn.execute("INSERT INTO jobs (id, kind, actor, created_at, state, params) VALUES (?, ?, ?, ?, 'queued', '{}')",
+                             (uuid.uuid4().hex, kind, user, _now()))
+            elif action == "cancel" or (action == "code" and "waiting_for_code" in active):
+                job = conn.execute("SELECT * FROM jobs WHERE id=? AND kind=? AND actor=?", (request.get("job_id"), kind, user)).fetchone()
+                if job is None:
+                    raise Missing("unknown connect job")
                 if action == "cancel":
-                    if job["state"] not in CONNECT_ACTIVE: raise Conflict("connect is not in progress")
+                    if job["state"] not in active:
+                        raise Conflict("connect is not in progress")
                     conn.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job["id"],))
                 else:
                     code = request.get("code")
-                    if job["state"] != "waiting_for_code": raise Conflict("not waiting for a code")
-                    if not isinstance(code, str) or not code.strip() or len(code) > 500 or any(c in code for c in "\r\n\x00"):
-                        raise WorkspaceError("invalid code")
+                    if job["state"] != "waiting_for_code":
+                        raise Conflict("not waiting for a code")
+                    limit = 500 if provider == "claude" else 2000
+                    if not isinstance(code, str) or not code.strip() or len(code) > limit or any(c in code for c in "\r\n\x00"):
+                        raise WorkspaceError("invalid authorization code")
                     conn.execute("UPDATE jobs SET input=? WHERE id=?", (code.strip(), job["id"]))
-            elif action == "token":
+            elif action == "token" and provider == "claude":
                 token = request.get("token")
                 if not isinstance(token, str) or not TOKEN_RE.fullmatch(token.strip()):
                     raise WorkspaceError("that does not look like a token from `claude setup-token`")
                 save_token(user, token)
                 connected(conn, user)
             elif action == "disconnect":
-                if active_jobs_on(conn, user, "claude"):
+                if active_jobs_on(conn, user, provider):
                     raise Conflict("your runs are still using this account; wait for them or cancel them first")
-                token_path(user).unlink(missing_ok=True)
-                conn.execute("DELETE FROM accounts WHERE user=? AND provider='claude'", (user,))
-            else:
-                raise WorkspaceError("unknown account action")
-        self._transaction(run)
-        return self.account(user)
-
-    def chatgpt_action(self, user: str, request: dict[str, Any]) -> dict[str, Any]:
-        if user not in USERS:
-            raise WorkspaceError("unknown user")
-        action = request.get("action") if isinstance(request, dict) else None
-
-        def run(conn: sqlite3.Connection) -> None:
-            if action == "connect":
-                conn.execute("UPDATE jobs SET cancel_requested=1 WHERE kind='connect_chatgpt' AND actor=? AND state IN ('queued','waiting_for_approval')", (user,))
-                conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'connect_chatgpt', NULL, ?, ?, 'queued', '{}')", (uuid.uuid4().hex, user, _now()))
-            elif action == "cancel":
-                job = conn.execute("SELECT * FROM jobs WHERE id=? AND kind='connect_chatgpt' AND actor=?", (request.get("job_id"), user)).fetchone()
-                if job is None: raise Missing("unknown connect job")
-                if job["state"] not in CHATGPT_CONNECT_ACTIVE: raise Conflict("connect is not in progress")
-                conn.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job["id"],))
-            elif action == "disconnect":
-                if active_jobs_on(conn, user, "chatgpt"):
-                    raise Conflict("your GPT runs are still using this account; wait for them or cancel them first")
-                shutil.rmtree(codex_home(user), ignore_errors=True)
-                conn.execute("DELETE FROM accounts WHERE user=? AND provider='chatgpt'", (user,))
-            else:
-                raise WorkspaceError("unknown account action")
-        self._transaction(run)
-        return self.account(user)
-
-    def antigravity_action(self, user: str, request: dict[str, Any]) -> dict[str, Any]:
-        if user not in USERS:
-            raise WorkspaceError("unknown user")
-        action = request.get("action") if isinstance(request, dict) else None
-
-        def run(conn: sqlite3.Connection) -> None:
-            if action == "connect":
-                conn.execute("UPDATE jobs SET cancel_requested=1 WHERE kind='connect_antigravity' AND actor=? AND state IN ('queued','waiting_for_code','completing')", (user,))
-                conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'connect_antigravity', NULL, ?, ?, 'queued', '{}')", (uuid.uuid4().hex, user, _now()))
-            elif action in ("code", "cancel"):
-                job = conn.execute("SELECT * FROM jobs WHERE id=? AND kind='connect_antigravity' AND actor=?", (request.get("job_id"), user)).fetchone()
-                if job is None: raise Missing("unknown connect job")
-                if action == "cancel":
-                    if job["state"] not in AGY_CONNECT_ACTIVE: raise Conflict("connect is not in progress")
-                    conn.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job["id"],))
+                if provider == "claude":
+                    token_path(user).unlink(missing_ok=True)
                 else:
-                    code = request.get("code")
-                    if job["state"] != "waiting_for_code": raise Conflict("not waiting for a code")
-                    if not isinstance(code, str) or not code.strip() or len(code) > 2000 or any(c in code for c in "\r\n\x00"):
-                        raise WorkspaceError("invalid authorization code or redirect URL")
-                    conn.execute("UPDATE jobs SET input=? WHERE id=?", (code.strip(), job["id"]))
-            elif action == "disconnect":
-                if active_jobs_on(conn, user, "antigravity"):
-                    raise Conflict("your Antigravity runs are still using this account; wait for them or cancel them first")
-                shutil.rmtree(antigravity_home(user), ignore_errors=True)
-                conn.execute("DELETE FROM accounts WHERE user=? AND provider='antigravity'", (user,))
+                    home = codex_home(user) if provider == "chatgpt" else antigravity_home(user)
+                    shutil.rmtree(home, ignore_errors=True)
+                conn.execute("DELETE FROM accounts WHERE user=? AND provider=?", (user, provider))
             else:
                 raise WorkspaceError("unknown account action")
-        self._transaction(run)
         return self.account(user)
-
-    # ---- jobs ------------------------------------------------------------------
 
     def ask_turns(self, slug: str, actor: str) -> list[dict[str, Any]]:
         self.workspace.item(slug)
-        conn = self.workspace.readonly_connection()
-        try:
-            rows = _rows(conn, """SELECT * FROM jobs WHERE kind='ask' AND slug=? AND actor=?
+        with self.workspace.read() as conn:
+            rows = query_rows(conn, """SELECT * FROM jobs WHERE kind='ask' AND slug=? AND actor=?
                                   ORDER BY rowid DESC LIMIT 12""", (slug, actor))
             return [job_json(row) for row in reversed(rows)]
-        finally:
-            if conn:
-                conn.close()
 
     def jobs(self, slug: str) -> dict[str, Any]:
         self.workspace.item(slug)
-        conn = self.workspace.readonly_connection()
-        try:
-            jobs = [job_json(row) for row in _rows(conn, "SELECT * FROM jobs WHERE slug=? AND kind='extract' ORDER BY created_at DESC, rowid DESC LIMIT 30", (slug,))]
-        finally:
-            if conn: conn.close()
+        with self.workspace.read() as conn:
+            jobs = [job_json(row) for row in query_rows(conn, "SELECT * FROM jobs WHERE slug=? AND kind='extract' ORDER BY created_at DESC, rowid DESC LIMIT 30", (slug,))]
         versions = None
         for job in jobs:
             checker = (job["result"] or {}).get("checker")
@@ -398,21 +299,15 @@ class Runs:
         return {"jobs": jobs}
 
     def active_jobs(self, slug: str) -> int:
-        conn = self.workspace.readonly_connection()
-        try:
-            found = _rows(conn, f"SELECT COUNT(*) AS n FROM jobs WHERE slug=? AND kind='extract' AND state IN ({','.join('?' * len(ACTIVE))})", (slug, *ACTIVE))
+        with self.workspace.read() as conn:
+            found = query_rows(conn, f"SELECT COUNT(*) AS n FROM jobs WHERE slug=? AND kind='extract' AND state IN ({','.join('?' * len(ACTIVE))})", (slug, *ACTIVE))
             return found[0]["n"] if found else 0
-        finally:
-            if conn: conn.close()
 
     def active_jobs_all(self) -> dict[str, int]:
         """Active extraction count per deal slug in one query, for GET /api/deals."""
-        conn = self.workspace.readonly_connection()
-        try:
-            rows = _rows(conn, f"SELECT slug, COUNT(*) AS n FROM jobs WHERE kind='extract' AND slug IS NOT NULL AND state IN ({','.join('?' * len(ACTIVE))}) GROUP BY slug", ACTIVE)
+        with self.workspace.read() as conn:
+            rows = query_rows(conn, f"SELECT slug, COUNT(*) AS n FROM jobs WHERE kind='extract' AND slug IS NOT NULL AND state IN ({','.join('?' * len(ACTIVE))}) GROUP BY slug", ACTIVE)
             return {row["slug"]: row["n"] for row in rows}
-        finally:
-            if conn: conn.close()
 
     def job_action(self, slug: str, user: str, request: dict[str, Any]) -> dict[str, Any]:
         self.workspace.item(slug)
@@ -434,7 +329,7 @@ class Runs:
             except ValueError as exc:
                 raise Conflict(str(exc)) from exc
 
-        def run(conn: sqlite3.Connection) -> None:
+        with self.workspace.write() as conn:
             if action == "extract":
                 if conn.execute("SELECT 1 FROM hidden_deals WHERE slug=?", (slug,)).fetchone(): raise Conflict("unhide the deal first")
                 engine_id = request.get("engine", DEFAULT_ENGINE)
@@ -471,10 +366,7 @@ class Runs:
                 conn.execute("UPDATE jobs SET cancel_requested=1, cancelled_by=COALESCE(cancelled_by, ?) WHERE id=?", (user, job["id"]))
             else:
                 raise WorkspaceError("unknown job action")
-        self._transaction(run)
         return self.jobs(slug)
-
-    # ---- versions --------------------------------------------------------------
 
     def version_action(self, slug: str, user: str, request: dict[str, Any]) -> dict[str, Any]:
         item = self.workspace.item(slug)
@@ -485,7 +377,7 @@ class Runs:
         if action == "hide" and self.workspace.working_base(slug, item)["id"] == ident:
             raise Conflict("the working copy's base cannot be hidden")
 
-        def run(conn: sqlite3.Connection) -> None:
+        with self.workspace.write() as conn:
             row = conn.execute("SELECT * FROM versions WHERE slug=? AND id=?", (slug, ident)).fetchone()
             if row is None: raise Missing("only versions made in the cockpit can be hidden")
             if bool(row["hidden"]) == (action == "hide"): raise Conflict(f"version already {'hidden' if row['hidden'] else 'shown'}")
@@ -493,7 +385,6 @@ class Runs:
             conn.execute("UPDATE versions SET hidden=?, hidden_by=?, hidden_at=? WHERE slug=? AND id=?", (1 if action == "hide" else 0, user, now, slug, ident))
             from cockpit import trace
             trace._activity(conn, slug, user, action, summary=f"{'Hid' if action == 'hide' else 'Unhid'} {row['label']}", at=now)
-        self._transaction(run)
         return {"versions": imported_versions(self.workspace, slug)}
 
 

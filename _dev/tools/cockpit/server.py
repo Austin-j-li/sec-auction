@@ -21,7 +21,7 @@ TOOLS_DIR = HERE.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 from cockpit import access, ask, data  # noqa: E402
-from cockpit import provenance  # noqa: E402
+from cockpit import provenance, runs  # noqa: E402
 from cockpit.workspace import WorkspaceError  # noqa: E402
 
 DEFAULT_PORT = 8778
@@ -31,6 +31,7 @@ DEAL_ACTION_RE = re.compile(r"/api/deal/([^/]*)/(history|changes|export|edit|com
 LOOKUP_RE = re.compile(r"/api/lookup/([0-9a-f]{32})")
 DEAL_VISIBILITY_RE = re.compile(r"/api/deals/([^/]*)/visibility")
 INSTRUCTION_RE = re.compile(r"/api/instructions/([0-9a-f]{12})")
+ACCOUNT_PATHS = {f"/api/account/{provider}": provider for provider in runs.CONNECT_ACTIVE}
 PAGE_PATH_RE = re.compile(r"/deal/[^/]*/?|/activity/?|/settings/?|/instructions/?")
 MAX_JSON = 1024 * 1024
 
@@ -232,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         match = DEAL_ACTION_RE.fullmatch(path)
         visibility = DEAL_VISIBILITY_RE.fullmatch(path)
-        if path not in ("/api/account/claude", "/api/account/chatgpt", "/api/account/antigravity", "/api/deals", "/api/instructions") and not visibility and (not match or match.group(2) not in ("edit", "comments", "seen", "jobs", "versions", "review", "ask")): return self._not_allowed()
+        if path not in ACCOUNT_PATHS and path not in ("/api/deals", "/api/instructions") and not visibility and (not match or match.group(2) not in ("edit", "comments", "seen", "jobs", "versions", "review", "ask")): return self._not_allowed()
         if not self.cockpit.workspace.available: return self._json({"error": "workspace unavailable"}, 404)
         actor, can_edit = self._identity()
         if not can_edit or not self._origin_ok() or not secrets.compare_digest(self.headers.get("X-Cockpit-CSRF") or "", self.csrf_token):
@@ -245,10 +246,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length))
             if path == "/api/deals": return self._json(self.cockpit.deals.request(actor, body))
             if path == "/api/instructions": return self._json(self.cockpit.instructions.request(actor, body))
-            if path == "/api/account/chatgpt": return self._json(self.cockpit.runs.chatgpt_action(actor, body))
-            if path == "/api/account/antigravity": return self._json(self.cockpit.runs.antigravity_action(actor, body))
+            if path in ACCOUNT_PATHS: return self._json(self.cockpit.runs.account_action(actor, body, ACCOUNT_PATHS[path]))
             if visibility: return self._json(self.cockpit.deals.visibility(unquote(visibility.group(1)), actor, body))
-            if match is None: return self._json(self.cockpit.runs.account_action(actor, body))
             slug, action = unquote(match.group(1)), match.group(2)
             if action == "ask": return self._json(ask.request(self.cockpit, slug, actor, body))
             if action == "jobs": return self._json(self.cockpit.runs.job_action(slug, actor, body))

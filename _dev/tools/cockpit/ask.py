@@ -62,11 +62,10 @@ def request(cockpit, slug, actor, body):
         if not isinstance(body.get("job_id"), str):
             raise WorkspaceError("Select a question to cancel.")
 
-        def cancel(conn):
+        with cockpit.workspace.write() as conn:
             conn.execute("""UPDATE jobs SET cancel_requested=1, cancelled_by=?
                             WHERE kind='ask' AND id=? AND slug=? AND actor=? AND state IN ('queued','running')""",
                          (actor, body.get("job_id"), slug, actor))
-        cockpit.runs._transaction(cancel)
     else:
         question = body.get("question")
         if body.get("action") != "ask" or not isinstance(question, str) or not 1 <= len(question.strip()) <= 4000:
@@ -77,7 +76,7 @@ def request(cockpit, slug, actor, body):
                   "effort": runs.DEFAULT_EFFORT[ENGINE], "question": question.strip(),
                   "event_id": body.get("event_id"), "revision": body["revision"], "base_sha256": body["base_sha256"]}
 
-        def enqueue(conn):
+        with cockpit.workspace.write() as conn:
             if not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='chatgpt'", (actor,)).fetchone() or not runs.codex_login(runs.codex_home(actor) / "auth.json"):
                 raise Conflict("Connect your ChatGPT account in Settings first.")
             if conn.execute("SELECT 1 FROM jobs WHERE actor=? AND kind='ask' AND state IN ('queued','running')", (actor,)).fetchone():
@@ -85,7 +84,6 @@ def request(cockpit, slug, actor, body):
             conn.execute("""INSERT INTO jobs (id, kind, slug, actor, created_at, state, params)
                             VALUES (?, 'ask', ?, ?, ?, 'queued', ?)""",
                          (uuid.uuid4().hex, slug, actor, _now(), json.dumps(params)))
-        cockpit.runs._transaction(enqueue)
     return conversation(cockpit, slug, actor)
 
 
@@ -466,16 +464,12 @@ def preview(cockpit, deal, actor, operations, *, draft=False, human=False):
             raise WorkspaceError("Only the cockpit can assign IDs.")
     slug, workspace = deal["slug"], cockpit.workspace
     item = workspace.item(slug)
-    conn = workspace.readonly_connection()
-    try:
+    with workspace.read() as conn:
         current, row, base = workspace._state(slug, item, conn)
         if (row["revision"] if row else 0) != deal["workspace"]["revision"] or base["sha256"] != deal["workspace"]["base_sha256"]:
             raise Conflict("The working copy changed. Ask again on the latest revision.")
         proposed = copy.deepcopy(current)
         ids = workspace.apply_operations(slug, item, conn, base, proposed, operations, actor)
-    finally:
-        if conn:
-            conn.close()
     changes = workspace._diff(current, proposed)
     if not changes:
         raise WorkspaceError("The proposal does not change any records.")

@@ -17,7 +17,6 @@ from __future__ import annotations
 import bisect
 from collections import OrderedDict
 import csv
-import datetime as dt
 import hashlib
 import json
 import re
@@ -32,6 +31,7 @@ TOOLS_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from cockpit import query_rows
 from bs4 import BeautifulSoup, CData, NavigableString, Tag  # noqa: E402
 import compare_alex  # noqa: E402
 from ledger import derive, spec, validate  # noqa: E402
@@ -96,24 +96,6 @@ def page_label(text: str) -> str | None:
     return None
 
 
-def display_value(value: Any) -> str:
-    """Show a scalar value cleanly as text."""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, dt.datetime):
-        return value.date().isoformat()
-    if isinstance(value, dt.date):
-        return value.isoformat()
-    if isinstance(value, float):
-        if value.is_integer():
-            return str(int(value))
-        return repr(value)
-    return str(value)
-
-
-# ---------------------------------------------------------------------------
 # Filing parsing
 
 
@@ -571,15 +553,6 @@ def is_blocked(check: dict[str, Any]) -> bool:
                 or check.get("quotes_verified") is not True)
 
 
-def _query_rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> list[sqlite3.Row]:
-    if conn is None:
-        return []
-    try:
-        return conn.execute(query, params).fetchall()
-    except sqlite3.OperationalError:
-        return []
-
-
 def _stats_from_doc(doc, slug, entry, filing_path, digest, base_digest, repo_root):
     """Compute quote and economic checks once per revision and filing, without building display blocks."""
     report, derived, check, _ = _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root)
@@ -793,26 +766,22 @@ class Cockpit:
         latest_revs: dict[str, sqlite3.Row] = {}
         last_rebase_rev: dict[str, int] = {}
 
-        conn = self.workspace.readonly_connection()
-        try:
+        with self.workspace.read() as conn:
             if conn is not None:
-                for row in _query_rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
+                for row in query_rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
                     versions_by_slug.setdefault(row["slug"], []).append(runs.version_json(row))
-                for row in _query_rows(conn, "SELECT slug, version_id FROM deal_bases"):
+                for row in query_rows(conn, "SELECT slug, version_id FROM deal_bases"):
                     first_imports[row["slug"]] = row["version_id"]
-                for row in _query_rows(
+                for row in query_rows(
                     conn,
                     "SELECT r.slug, r.revision, r.base_id, r.base_sha256, r.at, r.snapshot FROM revisions r "
                     "JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) m "
                     "ON r.slug=m.slug AND r.revision=m.revision",
                 ):
                     latest_revs[row["slug"]] = row
-                for row in _query_rows(conn, "SELECT slug, MAX(revision) AS r FROM activity WHERE kind='rebase' GROUP BY slug"):
+                for row in query_rows(conn, "SELECT slug, MAX(revision) AS r FROM activity WHERE kind='rebase' GROUP BY slug"):
                     if row["r"] is not None:
                         last_rebase_rev[row["slug"]] = row["r"]
-        finally:
-            if conn:
-                conn.close()
 
         slugs = sorted(slug for slug in catalog if slug in manifest)
         slugs += [row["slug"] for row in added_rows if row["slug"] not in catalog and row["slug"] in manifest]
