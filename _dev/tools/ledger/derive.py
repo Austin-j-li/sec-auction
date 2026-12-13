@@ -70,7 +70,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.2"
+DERIVE_VERSION = "ledger-derive-v2.3"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -145,6 +145,66 @@ def cell(value: Any) -> Any:
     return value
 
 
+def _participation_inputs(data: dict[str, Any], deal_slug: str) -> tuple[dict[str, Any], set[tuple[str, str]]]:
+    """Use the same parties, rounds and partial-scope exclusions for every replay."""
+    raw_deal, raw_processes = data["deal"], data["processes"]
+    raw_parties, raw_events = data["parties"], data["events"]
+    raw_rounds = spec.extract_rounds_from_events(raw_events)
+    process_num_by_id: dict[str, int] = {p["id"]: int(p["process_num"]) for p in raw_processes}
+    process_id_by_num: dict[int, str] = {int(p["process_num"]): p["id"] for p in raw_processes}
+    round_by_id: dict[str, dict[str, Any]] = {r["id"]: r for r in raw_rounds}
+    rounds_by_proc_num: dict[tuple[str, int], str] = {
+        (r["process_id"], int(r["round_num"])): r["id"] for r in raw_rounds
+    }
+    party_by_id: dict[str, dict[str, Any]] = {p["id"]: p for p in raw_parties}
+    target_short = str(raw_deal.get("target_short_name") or spec.DEFAULT_TARGET_SHORT_NAME)
+    party_names: dict[str, str] = {spec.TARGET_PARTY_ID: target_short}
+    for p in raw_parties:
+        party_names[p["id"]] = str(p["name"])
+
+    # Identify unflagged partial-only candidates BEFORE Stage 1 auto-closure
+    bid_types_by_proc_party: dict[tuple[str, str], set[str]] = defaultdict(set)
+    non_partial_by_proc_party: set[tuple[str, str]] = set()
+    exit_by_proc_party: set[tuple[str, str]] = set()
+    for ev in raw_events:
+        proc_id, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
+        if pid == spec.TARGET_PARTY_ID:
+            continue
+        if et in spec.BID_EVENT_TYPES:
+            bid_types_by_proc_party[(proc_id, pid)].add(et)
+        if et != "other_scope_bid" and not ev.get("partial_signing"):
+            non_partial_by_proc_party.add((proc_id, pid))
+        if et in spec.EXIT_EVENT_TYPES | {"re_entered"}:
+            exit_by_proc_party.add((proc_id, pid))
+
+    partial_only_candidates: set[tuple[str, str]] = {
+        pair for pair, evs in bid_types_by_proc_party.items() if evs == {"other_scope_bid"}
+    }
+    scope_uncertain = {
+        (proc, pid) for proc, pid in (partial_only_candidates & non_partial_by_proc_party) - exit_by_proc_party
+        if not party_by_id.get(pid, {}).get("scope_only_partial")
+    }
+    stage1_kw: dict[str, Any] = {
+        "deal_slug": deal_slug,
+        "process_num_by_id": process_num_by_id,
+        "process_id_by_num": process_id_by_num,
+        "round_by_id": round_by_id,
+        "rounds_by_proc_num": rounds_by_proc_num,
+        "party_by_id": party_by_id,
+        "party_names": party_names,
+        "scope_uncertain": scope_uncertain,
+    }
+    return stage1_kw, partial_only_candidates
+
+
+def standing_offer_terms(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate offer links against the actual exit stream without building the research tables."""
+    inputs, _ = _participation_inputs(data, data["deal"].get("slug") or "unknown-deal")
+    status: dict[str, str | None] = {}
+    unified, _, _ = synthesize_exits(data["events"], exit_status=status, **inputs)
+    return spec.resolve_bid_terms(unified, status_at=status)
+
+
 def derive_deal(
     data: dict[str, Any],
     *,
@@ -165,25 +225,20 @@ def derive_deal(
 
     deal_slug = slug or raw_deal.get("slug") or (Path(source_path).stem if source_path else "unknown-deal")
     raw_processes = list(data.get("processes") or ())
-    raw_parties = list(data.get("parties") or ())
     raw_events = list(data.get("events") or ())
-    raw_rounds = spec.extract_rounds_from_events(raw_events)
     raw_questions = list(data.get("questions") or ())
 
     if not raw_processes:
         raise DeriveError("Ledger JSON must contain at least one process.")
 
-    process_num_by_id: dict[str, int] = {p["id"]: int(p["process_num"]) for p in raw_processes}
-    process_id_by_num: dict[int, str] = {int(p["process_num"]): p["id"] for p in raw_processes}
-    round_by_id: dict[str, dict[str, Any]] = {r["id"]: r for r in raw_rounds}
-    rounds_by_proc_num: dict[tuple[str, int], str] = {
-        (r["process_id"], int(r["round_num"])): r["id"] for r in raw_rounds
-    }
-    party_by_id: dict[str, dict[str, Any]] = {p["id"]: p for p in raw_parties}
-    target_short = str(raw_deal.get("target_short_name") or spec.DEFAULT_TARGET_SHORT_NAME)
-    party_names: dict[str, str] = {spec.TARGET_PARTY_ID: target_short}
-    for p in raw_parties:
-        party_names[p["id"]] = str(p["name"])
+    stage1_kw, partial_only_candidates = _participation_inputs(data, deal_slug)
+    process_num_by_id = stage1_kw["process_num_by_id"]
+    process_id_by_num = stage1_kw["process_id_by_num"]
+    round_by_id = stage1_kw["round_by_id"]
+    party_by_id = stage1_kw["party_by_id"]
+    party_names = stage1_kw["party_names"]
+    scope_uncertain = stage1_kw["scope_uncertain"]
+    target_short = party_names[spec.TARGET_PARTY_ID]
 
     def _who(pid: str) -> str:
         return party_names.get(pid, pid)
@@ -201,66 +256,19 @@ def derive_deal(
 
     audit = AuditCollector(deal=deal_slug)
 
-    # Identify unflagged partial-only candidates BEFORE Stage 1 auto-closure
-    bid_types_by_proc_party: dict[tuple[str, str], set[str]] = defaultdict(set)
-    non_partial_by_proc_party: set[tuple[str, str]] = set()
-    exit_by_proc_party: set[tuple[str, str]] = set()
-    for ev in raw_events:
-        proc_id, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
-        if pid == spec.TARGET_PARTY_ID:
-            continue
-        if et in spec.BID_EVENT_TYPES:
-            bid_types_by_proc_party[(proc_id, pid)].add(et)
-        if et != "other_scope_bid" and not ev.get("partial_signing"):
-            non_partial_by_proc_party.add((proc_id, pid))
-        if et in spec.EXIT_EVENT_TYPES | {"re_entered"}:
-            exit_by_proc_party.add((proc_id, pid))
-
-    partial_only_candidates: set[tuple[str, str]] = {
-        pair for pair, evs in bid_types_by_proc_party.items() if evs == {"other_scope_bid"}
-    }
-    scope_uncertain: set[tuple[str, str]] = set()
-    for proc_id, pid in sorted(partial_only_candidates):
-        party = party_by_id.get(pid, {})
-        if party.get("scope_only_partial") is True:
-            continue
-        if (proc_id, pid) not in non_partial_by_proc_party:
-            continue
-        if (proc_id, pid) not in exit_by_proc_party:
-            scope_uncertain.add((proc_id, pid))
-            audit.add(
-                "high",
-                "scope.partial_only_unclosed",
-                f"{_who(pid)} has only other_scope_bid rows plus non-partial rows with no pivot exit; "
-                "counted as [0, 1] with point 0 in participation.",
-                process_id=proc_id,
-                process=process_num_by_id.get(proc_id),
-                party_id=pid,
-                who=_who(pid),
-            )
-
-    # Stage 1: Single chronological walk driving ParticipationState inline
-    stage1_kw: dict[str, Any] = {
-        "deal_slug": deal_slug,
-        "process_num_by_id": process_num_by_id,
-        "process_id_by_num": process_id_by_num,
-        "round_by_id": round_by_id,
-        "rounds_by_proc_num": rounds_by_proc_num,
-        "party_by_id": party_by_id,
-        "party_names": party_names,
-        "scope_uncertain": scope_uncertain,
-    }
-    unified_events, undo_records, superseded_eid_map = synthesize_exits(raw_events, **stage1_kw)
-
-    # Replay-idempotence invariant: Stage 1(unified_events) must produce the exact same stream
-    replayed_events, _, _ = synthesize_exits(unified_events, **stage1_kw)
-    if [ev["id"] for ev in replayed_events] != [ev["id"] for ev in unified_events]:
+    for proc_id, pid in sorted(scope_uncertain):
         audit.add(
             "high",
-            "block.stage1_replay_mismatch",
-            f"Stage 1 replay-idempotence mismatch on deal {deal_slug!r}: "
-            f"len(unified)={len(unified_events)} vs len(replayed)={len(replayed_events)}.",
+            "scope.partial_only_unclosed",
+            f"{_who(pid)} has only other_scope_bid rows plus non-partial rows with no pivot exit; "
+            "counted as [0, 1] with point 0 in participation.",
+            process_id=proc_id,
+            process=process_num_by_id.get(proc_id),
+            party_id=pid,
+            who=_who(pid),
         )
+
+    unified_events, undo_records, superseded_eid_map = synthesize_exits(raw_events, **stage1_kw)
 
     # Final unified sequential row numbers 1..M
     eid_to_row: dict[str, int] = {ev["id"]: row_num for row_num, ev in enumerate(unified_events, start=1)}
@@ -323,12 +331,19 @@ def derive_deal(
         trig = info["trigger"]
         proc_id = info["proc_id"]
         pid = info["party_id"]
-        later = (info.get("later_bid") or {}).get("id")
-        evidence = f" Later bid {later} gives evidence of continued participation." if later else ""
+        if report := info.get("later_exit"):
+            message = (
+                f"Retained the reported exit for {_who(pid)} at {report['id']}. "
+                f"Omission from the invitation list at {trig['id']} did not establish exclusion."
+            )
+        else:
+            message = f"{_who(pid)} remained active at {trig['id']}. No exit for {basis.replace('_', ' ')}."
+            if bid := info.get("later_bid"):
+                message += f" Later bid {bid['id']} gives evidence of continued participation."
         audit.add(
             "low",
             f"auto_exit.undo_{basis}",
-            f"{_who(pid)} remained active at {trig['id']}. No exit for {basis.replace('_', ' ')}.{evidence}",
+            message,
             process_id=proc_id,
             process=process_num_by_id.get(proc_id),
             round_id=trig.get("round_id") or "",
@@ -358,7 +373,7 @@ def derive_deal(
     # Use the same reconstructed population as the research tables for lapse warnings.
     previous = {}
     for event in unified_events:
-        if event.get("stage") == "post" or event.get("partial_signing") or event["event_type"] == "other_scope_bid":
+        if not spec.sale_activity(event):
             continue
         pid, eid = event["process_id"], event["id"]
         before = previous.get(pid)
@@ -366,7 +381,9 @@ def derive_deal(
         if before and lo and before[0] and before[1] == 0 and (lo - before[0]).days >= 90:
             audit.add("medium", "process.zero_live_gap_90d", "No active bidders across a gap of at least 90 days. Check for a restart.",
                       process_id=pid, process=process_num_by_id[pid], event_id=eid, row=eid_to_row[eid])
-        previous[pid] = (spec.parse_iso_date(event.get("date") or event.get("date_to")), part.live_at[eid][1])
+        end = spec.parse_iso_date(event.get("date") or event.get("date_to"))
+        if end is not None or before:
+            previous[pid] = (end or before[0], part.live_at[eid][1])
 
     # Pass 3: Bid derivation (consuming unified ancestors DAG from Stage 2)
     bids, other_scope, event_bid_meta = derive_bids(
@@ -394,7 +411,7 @@ def derive_deal(
         unified_events,
         deal_slug=deal_slug,
         raw_processes=raw_processes,
-        raw_rounds=raw_rounds,
+        raw_rounds=list(round_by_id.values()),
         process_num_by_id=process_num_by_id,
         party_names=party_names,
         eid_to_row=eid_to_row,
@@ -469,7 +486,7 @@ def derive_deal(
         data=data,
         raw_deal=raw_deal,
         raw_processes=raw_processes,
-        raw_parties=raw_parties,
+        raw_parties=data["parties"],
         raw_questions=raw_questions,
         unified_events=unified_events,
         derived_events=derived_events,

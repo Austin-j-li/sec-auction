@@ -6,11 +6,14 @@ transaction with their activity row.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
 from typing import Any
 
+from cockpit import data
+from ledger import derive, spec, validate
 from cockpit.workspace import (
     SECTIONS,
     SHEETS,
@@ -56,6 +59,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     """Create the trace tables if absent. Called on every write connection."""
     for statement in SCHEMA:
         conn.execute(statement)
+    add_column(conn, "deal_review", "review_sha256", "TEXT")
     add_column(conn, "activity", "version_id", "TEXT")
     add_column(conn, "threads", "base_id", "TEXT")
     conn.commit()
@@ -143,43 +147,75 @@ def _rows(conn: sqlite3.Connection | None, query: str, params: tuple = ()) -> li
         raise
 
 
-def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None) -> dict[str, Any]:
-    if row is None or row["status"] is None or current != row["revision"]:
-        return {
-            "status": "in_review" if current > last_rebase else "unreviewed",
-            "revision": None,
-            "actor": None,
-            "at": None,
-            "current_revision": current,
-            "edited_since": bool(row and row["status"] and current != row["revision"]),
-        }
+def _review_hash(ws: Workspace, slug: str, doc, base, derived=None) -> str:
+    """Bind an approval to the actual assignment, ledger and calculated observations."""
+    _, path, entry = ws.cockpit.resolve(slug)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    if digest != (entry.get("sha256") or "").strip().lower() or digest != (base.get("filing_sha256") or digest):
+        raise Conflict("The filing differs from the source for this revision.")
+    if not ws.current_contract(base) or not ws.compatible(doc, base):
+        raise Conflict("Verify the original schema and instruction before review.")
+    if not spec.instruction_compatible(ws.cockpit.instructions.text(base["instruction_sha256"])):
+        raise Conflict("The extraction guide is incompatible with the current schema.")
+    if derived is None:
+        derived = vars(derive.derive_deal(doc, slug=slug))
+    evidence = [
+        slug, base["id"], base["sha256"], ws.schema_hash(base), base["instruction_sha256"],
+        digest, entry.get("date_filed"), spec.schema_sha256(), validate.CHECKER_VERSION, derive.DERIVE_VERSION,
+        doc, list(data.economic_rows(derived)),
+    ]
+    return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _review_status(current: int, last_rebase: int, row: sqlite3.Row | None, *, outdated: bool = False) -> dict[str, Any]:
+    recorded = row and row["status"]
+    changed = bool(recorded and current != row["revision"])
+    status = recorded
+    if not recorded or changed:
+        status = "in_review" if current > last_rebase else "unreviewed"
+    elif outdated:
+        status = "in_review"
     return {
-        "status": row["status"],
-        "revision": row["revision"],
-        "actor": row["actor"],
-        "at": row["at"],
+        "status": status,
+        "recorded_status": recorded,
+        "revision": row["revision"] if recorded else None,
+        "actor": row["actor"] if recorded else None,
+        "at": row["at"] if recorded else None,
         "current_revision": current,
-        "edited_since": current != row["revision"],
+        "edited_since": changed and recorded == "reviewed" and row["revision"] >= last_rebase,
+        "outdated": outdated,
     }
 
 
-def _deal_reviews(conn: sqlite3.Connection | None, slug: str | None = None) -> dict[str, dict[str, Any]]:
+def _deal_reviews(conn: sqlite3.Connection | None, workspace: Workspace, slug: str | None = None) -> dict[str, dict[str, Any]]:
+    digest = "d.review_sha256" if has_column(conn, "deal_review", "review_sha256") else "NULL"
     slugs = "SELECT slug FROM revisions UNION SELECT slug FROM deal_review" if slug is None else "SELECT ? AS slug"
     rows = _rows(
         conn,
         f"""
-        SELECT s.slug, d.status, d.revision, d.actor, d.at,
+        SELECT s.slug, d.status, d.revision, d.actor, d.at, {digest} AS review_sha256,
                (SELECT MAX(r.revision) FROM revisions r WHERE r.slug=s.slug) AS current_revision,
                (SELECT MAX(a.revision) FROM activity a WHERE a.slug=s.slug AND a.kind='rebase') AS last_rebase
         FROM ({slugs}) s LEFT JOIN deal_review d ON d.slug=s.slug
         """,
         () if slug is None else (slug,),
     )
-    return {row["slug"]: _review_status(row["current_revision"] or 0, row["last_rebase"] or 0, row) for row in rows}
+    results = {}
+    for row in rows:
+        name, revision = row["slug"], row["current_revision"] or 0
+        outdated = False
+        if row["status"] == "reviewed" and row["revision"] == revision:
+            try:
+                state, _, base = workspace._state(name, workspace.item(name), conn)
+                outdated = not row["review_sha256"] or row["review_sha256"] != _review_hash(workspace, name, state["doc"], base)
+            except (OSError, LookupError, ValueError, TypeError, AttributeError, derive.DeriveError):
+                outdated = True
+        results[name] = _review_status(revision, row["last_rebase"] or 0, row, outdated=outdated)
+    return results
 
 
-def _deal_review(conn: sqlite3.Connection | None, slug: str) -> dict[str, Any]:
-    return _deal_reviews(conn, slug).get(slug, _review_status(0, 0, None))
+def _deal_review(conn: sqlite3.Connection | None, slug: str, workspace: Workspace) -> dict[str, Any]:
+    return _deal_reviews(conn, workspace, slug).get(slug, _review_status(0, 0, None))
 
 
 class Trace:
@@ -243,7 +279,7 @@ class Trace:
                 "field_authors": authors,
                 "thread_counts": counts,
                 "seen": self._seen(conn, user, slug),
-                "deal_review": _deal_review(conn, slug),
+                "deal_review": _deal_review(conn, slug, self.workspace),
             }
         finally:
             if conn:
@@ -300,7 +336,7 @@ class Trace:
     def deal_reviews_all(self) -> dict[str, dict[str, Any]]:
         conn = self.workspace.readonly_connection()
         try:
-            return _deal_reviews(conn)
+            return _deal_reviews(conn, self.workspace)
         finally:
             if conn:
                 conn.close()
@@ -308,7 +344,7 @@ class Trace:
     def deal_review(self, slug: str) -> dict[str, Any]:
         conn = self.workspace.readonly_connection()
         try:
-            return _deal_review(conn, slug)
+            return _deal_review(conn, slug, self.workspace)
         finally:
             if conn:
                 conn.close()
@@ -572,27 +608,30 @@ class Trace:
             raise WorkspaceError("revision required")
         conn = self._write()
         try:
-            before = _deal_review(conn, slug)
+            before = _deal_review(conn, slug, self.workspace)
             if revision != before["current_revision"]:
                 raise Conflict("the working copy has changed; reload before setting its review status")
+            review_sha = None
             if status == "reviewed":
                 state, row, base = self.workspace._state(slug, item, conn)
                 payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
                 if payload["blocked"]:
                     raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
-                _, path, entry = self.workspace.cockpit.resolve(slug)
-                digest = self.workspace.cockpit._file_sha256(path)
-                if digest != entry.get("sha256") or digest != base.get("filing_sha256", digest):
-                    raise Conflict("The filing differs from the source for this revision.")
+                try:
+                    review_sha = _review_hash(self.workspace, slug, state["doc"], base, payload["derived"])
+                except (OSError, ValueError) as exc:
+                    raise Conflict(f"Cannot verify the evidence for this review. {exc}") from exc
             if before["actor"] and before["status"] == status and before["revision"] == revision:
                 raise WorkspaceError("no change to save")
             now = _now()
             conn.execute(
-                "INSERT INTO deal_review VALUES (?,?,?,?,?) ON CONFLICT(slug) DO UPDATE SET status=excluded.status, revision=excluded.revision, actor=excluded.actor, at=excluded.at",
-                (slug, status, revision, actor, now),
+                "INSERT INTO deal_review (slug, status, revision, actor, at, review_sha256) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(slug) DO UPDATE SET status=excluded.status, revision=excluded.revision, "
+                "actor=excluded.actor, at=excluded.at, review_sha256=excluded.review_sha256",
+                (slug, status, revision, actor, now, review_sha),
             )
             _activity(conn, slug, actor, "deal_review", summary=f"Marked {DEAL_STATUSES[status].lower()} at revision {revision}", at=now)
-            result = _deal_review(conn, slug)
+            result = _deal_review(conn, slug, self.workspace)
             conn.commit()
             return {"deal_review": result}
         except Exception:

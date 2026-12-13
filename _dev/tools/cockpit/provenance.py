@@ -62,7 +62,7 @@ def download(
                 doc = state["doc"]
                 revision = row["revision"] if row else 0
                 raw_bytes = render_json(doc) if row else workspace._path(base["path"]).read_bytes()
-            review = _deal_review(conn, slug)
+            review = _deal_review(conn, slug, workspace)
         finally:
             if conn:
                 conn.close()
@@ -74,7 +74,7 @@ def download(
         raise Conflict("This version uses an earlier schema. Download its original JSON for review.")
     try:
         derived = derive.derive_deal(doc, slug=slug)
-    except (derive.DeriveError, KeyError, ValueError, TypeError) as exc:
+    except (derive.DeriveError, KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
         raise Conflict(f"cannot generate Excel audit workbook: {exc}") from exc
 
     source_rows = rows(cockpit, slug, item, base, doc, revision, review, past=bool(past))
@@ -100,10 +100,13 @@ def review_text(review: dict[str, Any] | None, revision: int, past: bool = False
     """The deal's review status as it relates to the working revision shown."""
     if review is None or review.get("revision") is None:
         return "not set"
-    label = DEAL_STATUSES.get(review["status"], review["status"])
+    recorded = review.get("recorded_status") or review["status"]
+    label = DEAL_STATUSES.get(recorded, recorded)
     if revision < review["revision"]:
         return f"{label} at revision {review['revision']} (set after this revision; the status at revision {revision} is not recorded here)"
     status = f"{label} at revision {review['revision']}"
+    if review.get("outdated"):
+        status += " (the evidence or calculations need fresh review)"
     if revision > review["revision"]:
         status += f"; edited since ({'this file is revision' if past else 'working revision'} {revision})"
     return status
@@ -151,7 +154,7 @@ def rows(
         ("Guide revision", checker.get("instruction_version") or NOT_RECORDED, False),
         ("Instruction SHA-256", cockpit.workspace.instruction_hash(base) or NOT_RECORDED, False),
         ("Schema version", str(doc.get("schema_version") or NOT_RECORDED), False),
-        ("Schema SHA-256 at extraction", base.get("schema_sha256") or NOT_RECORDED, False),
+        ("Schema SHA-256 at extraction", cockpit.workspace.schema_hash(base) or NOT_RECORDED, False),
         ("Requested model", base.get("model") or NOT_RECORDED, False),
         ("Model reported by provider", ", ".join(checker.get("served_models") or []) or NOT_RECORDED, False),
         ("Effort", base.get("effort") or NOT_RECORDED, False),
@@ -165,5 +168,6 @@ def rows(
         ("Working revision", revision_text, False),
         ("Review status", status, False),
         ("Review set by", (review or {}).get("actor") or NOT_RECORDED, False),
+        ("Review set at", (review or {}).get("at") or NOT_RECORDED, False),
         ("Exported at", _now(), False),
     ]

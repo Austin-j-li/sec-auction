@@ -171,15 +171,15 @@ def _condition_assessment(
         and dd in {"complete", "not_stated"}
         and fin in {"committed", "not_needed", "not_stated"}
     )
-    if h1 or h2 or h3:
+    if is_cohort and cond.get("cohort_conditions_vary"):
+        level, basis = "Unclear", "Condition levels differ within the group"
+    elif h1 or h2 or h3:
         level = "Heavy"
         basis = " / ".join(label for flag, label in (
             (h1, "Financing contingency"),
             (h2, "At least two weeks of substantive diligence"),
             (h3, "Material right to reprice or withdraw"),
         ) if flag)
-    elif is_cohort and cond.get("cohort_conditions_vary"):
-        level, basis = "Unclear", "Condition levels differ within the group"
     elif excl != "required" and reg in {"no_concern", "not_stated"} and (clean or formal_silence):
         level = "None"
         basis = (
@@ -191,9 +191,9 @@ def _condition_assessment(
             label for applies, label in (
                 (dd == "confirmatory", "Confirmatory diligence"),
                 (dd == "complete", "Diligence complete"),
-                (excl == "required", "Exclusivity required"),
+                (excl == "required" and (clean or formal_silence), "Exclusivity required"),
                 (cond.get("docs_only_remaining"), "Only documents remain"),
-                (reg == "concern" and formal_silence, "Regulatory concern"),
+                (reg == "concern" and (clean or formal_silence), "Regulatory concern"),
             ) if applies
         ]
         if reasons:
@@ -351,14 +351,24 @@ def derive_bids(
     after_offer: dict[str, _Evidence] = {}
     price_history: dict[str, tuple[tuple[Any, ...], set[str]]] = {}
     seen_prices: dict[tuple[str, str], set[tuple[Any, ...]]] = defaultdict(set)
-    negotiating: set[tuple[str, str]] = set()
-    reset_units: set[tuple[str, str]] = set()
+    # Sources end independently. Closing a spell invalidates only evidence
+    # that predates the return, including facts inherited through a cohort.
+    negotiating: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
+    reset_at: dict[tuple[str, str], int] = {}
+
+    def negotiation_bases(unit: tuple[str, str], parents: frozenset[str]) -> set[str]:
+        bases = set(negotiating.get(unit, ()))
+        for parent in parents:
+            for source, since in negotiating.get((unit[0], parent), {}).items():
+                if since > reset_at.get(unit, -1):
+                    bases.add(source)
+        return bases
 
     def clear_unit(key: tuple[str, str]) -> None:
         evidence.pop(key, None)
         seen_prices.pop(key, None)
-        negotiating.discard(key)
-        reset_units.add(key)
+        negotiating.pop(key, None)
+        reset_at[key] = ev_idx
 
     bids: list[dict[str, Any]] = []
     other_scope: list[dict[str, Any]] = []
@@ -377,7 +387,7 @@ def derive_bids(
         # Carry evidence only within a process and an uninterrupted spell.
         if et in spec.PROCESS_MARKER_EVENT_TYPES:
             closed_proc = proc_id if et == "process_terminated" else process_id_by_num.get(pnum - 1)
-            for unit in set(evidence) | negotiating:
+            for unit in set(evidence) | set(negotiating):
                 if unit[0] == closed_proc:
                     clear_unit(unit)
             continue
@@ -393,7 +403,8 @@ def derive_bids(
             sources = [(proc_id, p) for p in gc["from_party_ids"]]
             targets = [(proc_id, p) for p in gc["to_party_ids"]]
             prior = [evidence[src] for src in sources if src in evidence]
-            was_negotiating = any(src in negotiating for src in sources)
+            parents = ancestors_at.get(eid, frozenset())
+            carry_bases = set().union(*(negotiation_bases(src, parents) for src in sources))
             past = set().union(*(seen_prices.get(src, set()) for src in sources))
             for unit in set(sources + targets):
                 clear_unit(unit)
@@ -406,26 +417,37 @@ def derive_bids(
                 )
                 for unit in targets:
                     evidence[unit] = carry
-                    if was_negotiating:
-                        negotiating.add(unit)
+                    if carry_bases:
+                        negotiating[unit] = dict.fromkeys(carry_bases, ev_idx)
                     if gc["action"] == "rename":
                         seen_prices[unit] = past.copy()
             continue
 
         if et == "round_opened":
-            if rnd.get("opening_trigger") == "definitive_negotiation":
-                negotiating.update((proc_id, p) for p in ev.get("invited_ids", ()))
+            if rnd.get("opening_trigger") in spec.REOPEN_TRIGGERS:
+                for (proc, _), sources in negotiating.items():
+                    if proc == proc_id:
+                        sources.pop("round", None)
+                        sources.pop("grant", None)
+            elif rnd.get("opening_trigger") == "definitive_negotiation":
+                for invited in ev.get("invited_ids", ()):
+                    negotiating[proc_id, invited]["round"] = ev_idx
             continue
         if et == "stage_admission":
             if rnd.get("opening_trigger") == "definitive_negotiation":
-                negotiating.add(key)
+                negotiating[key]["round"] = ev_idx
+            continue
+        if et == "exclusivity_changed" and ev.get("exclusivity_action") == "ended":
+            for unit, sources in negotiating.items():
+                if unit == key or (pid == spec.TARGET_PARTY_ID and unit[0] == proc_id):
+                    sources.pop("grant", None)
             continue
         if pid != spec.TARGET_PARTY_ID and (
             (et == "exclusivity_changed" and ev.get("exclusivity_action") in {"granted", "extended"})
             or (et == "merger_agreement_signed" and not ev.get("partial_signing"))
             or (et == "other_material_event" and ev.get("material_kind") == "preferred_bidder")
         ):
-            negotiating.add(key)
+            negotiating[key]["grant" if et == "exclusivity_changed" else "selection"] = ev_idx
             continue
 
         candidate = key in partial_only_candidates and not party.get("scope_only_partial")
@@ -523,12 +545,9 @@ def derive_bids(
         same_as = terms["effective_same_offer_as"]
         previous = terms["previous_offer_ids"]
         sibling = terms["parallel_to"]
-        before = evidence.get(key, _Evidence())
-        if sibling:
-            before = before_offer[sibling]
-        if same_as and len(previous) > 1:
-            before = after_offer[same_as]
-        before_offer[eid] = before
+        shared = before_offer[sibling] if sibling else evidence.get(key, _Evidence())
+        before_offer[eid] = shared
+        before = after_offer[same_as] if same_as else shared
 
         cond = ev.get("conditions") or {}
         fin = cond.get("financing", "not_stated")
@@ -539,9 +558,7 @@ def derive_bids(
                 after_offer[ref] = after_offer[ref].updated(ev, fin, stock_kind, ac)
         unit_anc = ancestors_at.get(eid, frozenset())
         finality = rnd.get("finality", "")
-        negotiation = key in negotiating or (
-            key not in reset_units and any((proc_id, a) in negotiating for a in unit_anc)
-        )
+        negotiation = bool(negotiation_bases(key, unit_anc))
         assessment = _commitment(
             ev, is_cohort=is_cohort, documents=after.documents,
             final_round=finality == "announced_final" and eligible_at.get(eid, False),
