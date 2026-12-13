@@ -232,7 +232,10 @@ class Worker:
     def recover(self) -> None:
         """After a restart: jobs cut off between steps are finished or failed."""
         for job in self.jobs("kind='ask' AND state='running'"):
-            self.update(job["id"], state="failed", error="The worker restarted. Send the question again.", ended_at=_now())
+            # Ask uses bwrap --die-with-parent. Never attach to (or signal) a potentially reused pid.
+            self.update(job["id"], state="cancelled" if job["cancel_requested"] else "failed", pid=None,
+                        error=None if job["cancel_requested"] else "The worker restarted. Send the question again.",
+                        ended_at=_now())
         for job in self.jobs("kind='extract' AND state IN ('preparing')"):
             self.fail(job, "worker_restart", "The worker restarted while preparing this run.")
         for job in self.jobs("kind='extract' AND state IN ('checking','importing')"):

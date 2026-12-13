@@ -150,3 +150,136 @@ def test_interrupted_calculations_preserve_evidence_until_they_can_be_compared(t
     fixed = edit(app, dict(type="update_deal", values={"slug": "example"}))
     assert fixed["row_review"]["e2"]["status"] == "reviewed"
     assert ("e3" in fixed["row_review"]) == (not change)
+
+
+def material_event():
+    values = dict(example()["events"][1], event_type="other_material_event", party_id="target", material_kind="other")
+    values.pop("id")
+    return dict(type="insert", section="events", after_id="e1", client_id="new-other", values=values)
+
+
+def test_previews_compare_issues_by_record_and_keep_human_drafts_separate(tmp_path):
+    doc = example()
+    doc["events"][2]["quote"] = "Missing from the filing."
+    app = workspace(tmp_path, doc)
+    deal = app.deal("example")
+    insert = material_event()
+    assert ask.preview(app, deal, "local", [insert])["remaining_errors"] == 1
+    insert["values"]["quote"] = doc["events"][2]["quote"]
+    with pytest.raises(WorkspaceError, match="quote.not_found"):
+        ask.preview(app, deal, "local", [insert])
+    result = ask.request(app, "example", "local", dict(action="preview", human=True, operations=[insert],
+                                                       **deal["workspace"]))
+    assert result["remaining_errors"] == len(result["issues"]) == 2
+    unable = ask.preview(app, deal, "local", [dict(type="update_deal", values={"slug": "other"})], human=True)
+    assert unable["calculation_error"] and not unable["effects"]
+    assert app.deal("example")["workspace"]["revision"] == 0
+
+
+def test_proposals_need_verified_evidence_and_only_change_explicit_fields(tmp_path):
+    app = workspace(tmp_path)
+    deal = app.deal("example")
+    _, path, _ = app.resolve("example")
+    filing = app.filing(path)
+    sources = {"filing.txt": [QUOTE]}
+    citation = dict(source="filing.txt", line=1, quote=QUOTE)
+    value = dict(kind="point", val=12, hi=None, lo=None)
+    fields = [dict(field="upfront", value=value)]
+    op = dict(type="update", section="events", id="e3", values=fields)
+    reply = dict(answer="Review the amount.", reason="Check the amount", evidence=[citation], operations=[op])
+    assert "operations" in ask.REPLY_SCHEMA["properties"]
+    result = ask.assess_reply(app, deal, "local", reply, sources, filing)
+    assert result["proposal"]["operations"] == [update("e3", upfront=dict(kind="point", val=12))]
+    for invalid in (dict(reply, evidence=[]), dict(reply, evidence=[dict(citation, line=2)]),
+                    dict(reply, reason=""), dict(reply, operations=[dict(op, values=fields * 2)])):
+        rejected = ask.assess_reply(app, deal, "local", invalid, sources, filing)
+        assert rejected["warning"] and "proposal" not in rejected
+    assert app.deal("example")["workspace"]["revision"] == 0
+
+
+def test_ask_packet_is_bound_to_selected_repo_even_without_optional_sources(tmp_path):
+    app = workspace(tmp_path)
+    deal = app.deal("example")
+    _, path, _ = app.resolve("example")
+    folder = tmp_path / "packet"
+    folder.mkdir()
+    sources = ask.review_files(app, folder, deal, app.filing(path), dict(
+        event_id="e3", revision=0, question="What is recorded?", base_sha256=deal["workspace"]["base_sha256"]), [])
+    assert not any(sources[k] for k in ("voice.txt", "decisions.md", "collection.txt", "workbook.txt"))
+    assert str(tmp_path) not in (folder / "calculations.json").read_text(encoding="utf-8")
+    assert "decisions.md" in json.loads((folder / "question.json").read_text())["unavailable"]
+
+
+def test_voice_notes_follow_exact_case_headings_and_general_summary():
+    notes = spec.REPO_ROOT / "ref/alex_voice_notes_2026-08.docx"
+    if not notes.is_file():
+        pytest.skip("Optional source document is absent")
+    specific = ask._voice_notes(notes, "providence-worcester")
+    general = ask._voice_notes(notes, "datalink")
+    assert any("I. Providence" in line for line in specific)
+    assert any("Alex's summary" in line for line in general)
+    assert general == ask._voice_notes(notes, "providence-worcester-2024")
+    assert not any("II. Mac Gray" in line for line in specific + general)
+
+
+def test_review_command_mounts_only_the_packet_as_read_only_and_uses_json(tmp_path):
+    from sandbox import run_model
+
+    auth = tmp_path / "actor" / "auth.json"
+    folder = tmp_path / "review"
+    folder.mkdir()
+    save(auth.parent / "models_cache.json", b"{}")
+    cmd = ask._review_command(tmp_path, folder, auth)
+    assert cmd[0] == "bwrap" and "--die-with-parent" in cmd and "--unshare-all" in cmd
+    index = cmd.index(str(folder))
+    assert cmd[index - 1:index + 2] == ["--ro-bind", str(folder), str(run_model.WORK)]
+    assert cmd[cmd.index(str(auth)) - 1] == "--ro-bind"
+    assert (tmp_path / "codex/models_cache.json").read_bytes() == b"{}"
+    assert cmd[cmd.index("--output-schema") + 1] == "reply.json"
+    assert "--json" in cmd and "--ignore-rules" in cmd and "--ignore-user-config" in cmd
+    assert all(not part.endswith("/extraction") for part in cmd)
+
+
+def test_review_uses_only_the_completed_answer_and_rejects_unverified_activity(tmp_path):
+    from cockpit.worker import Worker
+
+    worker = Worker(tmp_path)
+
+    def answer(*events, code=0, stderr=b""):
+        save(tmp_path / "events.jsonl", b"".join(json.dumps(e).encode() + b"\n" for e in events))
+        save(tmp_path / "stderr.log", stderr)
+        return ask._read_answer(tmp_path, code, worker, "local")
+
+    finished = {"type": "turn.completed", "model": ask.MODEL}
+    reply = {"type": "item.completed", "item": {"type": "agent_message", "text": '{"answer":"OK"}'}}
+    assert answer(reply, finished) == {"answer": "OK"}
+    for events in [(reply,), (reply, dict(finished, model="unexpected")),
+                   (reply, finished, {"type": "turn.failed"}),
+                   ({"type": "item.completed", "item": {"type": "web_search"}}, reply, finished)]:
+        with pytest.raises(WorkspaceError):
+            answer(*events)
+    assert not worker.in_cooldown("local", "chatgpt")
+    with pytest.raises(WorkspaceError, match="usage limit"):
+        answer(reply, {"type": "turn.failed"}, code=1, stderr=b"You hit your usage limit.")
+    assert worker.in_cooldown("local", "chatgpt")
+
+
+def test_save_links_only_the_exact_proposal_to_the_accepting_revision(tmp_path):
+    app = workspace(tmp_path)
+    deal = app.deal("example")
+    params = dict(revision=0, base_sha256=deal["workspace"]["base_sha256"], derive_version=deal["derived"]["derive_version"])
+    op = update("e3", note="The filing describes this bid.")
+    job = dict(proposal=dict(operations=[op], reason="Check the bid."))
+    app.runs._transaction(lambda db: db.execute(
+        """INSERT INTO jobs(id, kind, slug, actor, created_at, state, params, result)
+           VALUES ('job1', 'ask', 'example', 'local', '2026-10-15', 'completed', ?, ?)""",
+        (json.dumps(params), json.dumps(job))))
+    request = dict(params, proposal_id="job1", operations=[op], reason="Agreed.")
+    with pytest.raises(WorkspaceError):
+        app.workspace.edit("example", request, "alex")
+    with pytest.raises(WorkspaceError):
+        app.workspace.edit("example", dict(request, operations=[update("e3", note="Different.")]), "local")
+    app.workspace.edit("example", request, "local")
+    after = data.Cockpit(tmp_path)
+    assert after.runs.ask_turns("example", "local")[0]["result"]["accepted_revision"] == 1
+    assert not after.runs.ask_turns("example", "alex")

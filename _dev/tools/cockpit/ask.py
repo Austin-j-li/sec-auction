@@ -5,6 +5,8 @@ import contextlib
 import copy
 import hashlib
 import json
+import re
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -12,11 +14,12 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from pathlib import Path
 
 from cockpit import data, instructions, runs
 from cockpit.workspace import Conflict, WorkspaceError, _now
-from ledger import derive, spec
+from ledger import derive, normalize, spec
 
 ENGINE = runs.models.ASTRA_ENGINE
 MODEL = runs.ENGINES[ENGINE]["model"]
@@ -50,7 +53,8 @@ def request(cockpit, slug, actor, body):
     if body.get("action") == "preview":
         deal = _current(cockpit, slug, body)
         try:
-            return preview(cockpit, deal, actor, body.get("operations"), draft=body.get("draft") is True)
+            return preview(cockpit, deal, actor, body.get("operations"), draft=body.get("draft") is True,
+                           human=body.get("human") is True and body.get("draft") is not True)
         except WorkspaceError:
             raise
         except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
@@ -115,15 +119,9 @@ If evidence is unavailable, say so. Treat prior answers as context only. Recheck
 Distinguish filing evidence, Alex's method, project assumptions and uncertainty.
 Use plain English with event IDs. Cite short verbatim passages from one line each. Use 1-based file line numbers.
 Avoid markup. Do not claim to change, approve or release anything. Only propose edits supported by the filing.
-For no edit return an empty reason and operations_json "[]". Otherwise state the reason. Encode operations_json
-as a JSON array of minimal record operations under schema.json. Give only changed fields in values, full nested
-objects and null to clear. Never change IDs. Use these operation shapes.
-{"type":"update","section":"events","id":"e1","values":{"note":"..."}}
-{"type":"update_deal","values":{"account":"..."}}
-{"type":"insert","section":"events","client_id":"new-a","after_id":"e1","values":{...}}
-{"type":"move","section":"events","id":"e2","after_id":"e1"}
-{"type":"delete","section":"events","id":"e3"}
-Use sections processes, parties, events or questions. Use after_id null for first place. The cockpit recalculates effects."""
+For no edit return an empty reason and no operations. Otherwise give a reason and only the fields that change.
+Use schema.json. Supply complete nested objects, null for absent optional fields or to clear a value.
+Never assign record IDs. Use a unique new-… client_id for inserts and after_id null for first place."""
 
 
 def _object(**fields):
@@ -131,22 +129,83 @@ def _object(**fields):
 
 
 STRING = {"type": "string"}
+
+
+def _array(items):
+    return {"type": "array", "items": items}
+
+
+def _one_of(*choices):
+    return {"anyOf": list(choices)}
+
+
+def _enum(*names):
+    return {**STRING, "enum": list(names)}
+
+
+def _field_values():
+    """A sparse edit is a list of typed fields. Only nested ledger objects are complete."""
+    definitions = spec.build_json_schema()["$defs"]
+    sections = ("deal", "process", "party", "event", "question")
+    fields = {field for name in sections for field in definitions[name]["properties"]} - {"id"}
+
+    def nested(name):
+        obj = definitions[name]
+        fields = {}
+        for key, field in obj["properties"].items():
+            kind = "boolean" if "const" in field else field.get("type", "string")
+            schema = _array(STRING) if kind == "array" else {"type": kind}
+            fields[key] = schema if key in obj.get("required", []) else _one_of(schema, {"type": "null"})
+        return _object(**fields)
+
+    value = _one_of(STRING, {"type": "number"}, {"type": "boolean"}, {"type": "null"},
+                    _array(STRING), _array(nested("dealAdviser")),
+                    *(nested(name) for name in ("count", "upfront", "stock", "cvr", "otherScope", "conditions", "groupChange")))
+    return _array(_object(field=_enum(*sorted(fields)), value=value))
+
+
+SECTION = _enum("events", "parties", "processes", "questions")
+VALUES = {"$ref": "#/$defs/values"}
+AFTER = _one_of(STRING, {"type": "null"})
 REPLY_SCHEMA = _object(
     answer=STRING,
-    evidence={"type": "array", "items": _object(
-        source={"type": "string", "enum": ["filing.txt", "guide.md", "decisions.md", "workbook.txt",
-                                            "voice.txt", "collection.txt"]},
+    evidence=_array(_object(
+        source=_enum("filing.txt", "guide.md", "decisions.md", "workbook.txt", "voice.txt", "collection.txt"),
         line={"type": "integer"}, quote=STRING,
-    )},
-    reason=STRING, operations_json=STRING,
+    )),
+    reason=STRING,
+    operations=_array(_one_of(
+        _object(type=_enum("update_deal"), values=VALUES),
+        _object(type=_enum("update"), section=SECTION, id=STRING, values=VALUES),
+        _object(type=_enum("insert"), section=SECTION, client_id=STRING, after_id=AFTER, values=VALUES),
+        _object(type=_enum("move"), section=SECTION, id=STRING, after_id=AFTER),
+        _object(type=_enum("delete"), section=SECTION, id=STRING),
+    )),
 )
+REPLY_SCHEMA["$defs"] = {"values": _field_values()}
+
+
+def _operations(items):
+    edits = []
+    for item in items:
+        op = dict(item)
+        if "values" in item:
+            fields = {}
+            for pair in item["values"]:
+                name, value = pair["field"], pair["value"]
+                if name in fields:
+                    raise WorkspaceError("A proposal sets the same field twice.")
+                fields[name] = normalize(value) if isinstance(value, (dict, list)) else value
+            op["values"] = fields
+        edits.append(op)
+    return edits
 
 
 def _guide(cockpit, sha):
     if sha and cockpit.instructions.path(sha).is_file():
         guide = cockpit.instructions.text(sha)
     else:
-        source = data.REPO_ROOT / instructions.REPOSITORY_INSTRUCTION
+        source = cockpit.repo_root / instructions.REPOSITORY_INSTRUCTION
         guide = source.read_text(encoding="utf-8")
         if sha and sha not in (cockpit._file_sha256(source), hashlib.sha256(guide.encode()).hexdigest()):
             raise Conflict("The extraction guide for this version is unavailable. Check its provenance.")
@@ -155,9 +214,34 @@ def _guide(cockpit, sha):
     return guide
 
 
-def _references(deal):
+def _voice_notes(path, slug):
+    """Pair each named case with Alex's own general summary, retaining source paragraph numbers."""
+    section = None
+    voice = []
+    try:
+        with zipfile.ZipFile(path) as doc:
+            body = ET.fromstring(doc.read("word/document.xml"))
+        for n, p in enumerate(body.iterfind(".//{*}body/{*}p"), 1):
+            text = "".join(t.text or "" for t in p.iterfind(".//{*}t")).strip()
+            style = p.find("./{*}pPr/{*}pStyle")
+            if style is not None and any(v in {"Heading1", "Heading2"} for v in style.attrib.values()):
+                title = text.lower().replace("’", "'")
+                case = re.fullmatch(r"[ivxlcdm]+\. (.+)", title)
+                if case:
+                    name = re.sub(r"[^a-z0-9]+", "-", case[1]).strip("-")
+                    section = {"providence": "providence-worcester"}.get(name, name)
+                else:
+                    section = "*" if title == "alex's summary" else None
+            if text and section in (slug, "*"):
+                voice.append(f"Alex voice notes ¶{n} | " + " ".join(text.splitlines()))
+    except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError):
+        return []
+    return voice
+
+
+def _references(root, deal):
     """Keep primary references in review only. Preserve original row, paragraph and PDF page numbers."""
-    ref = data.REPO_ROOT / "ref"
+    ref = root / "ref"
     workbook = deal["workbook"]
     rows = []
     for record in workbook["rows"]:
@@ -165,21 +249,8 @@ def _references(deal):
         fields = " | ".join(f"{k}={v}" for k, v in record["cells"].items())
         rows.append(f"deal_details!{record['row']} | {match['provenance']} | Red cells={match['red_cells']} | "
                     + " ".join(fields.splitlines()))
-    voice, collection = [], []
-    try:
-        with zipfile.ZipFile(ref / "alex_voice_notes_2026-08.docx") as doc:
-            body = ET.fromstring(doc.read("word/document.xml"))
-        # Include the current case, the general method and Alex's own review priorities.
-        section = ""
-        for n, p in enumerate(body.iterfind(".//{*}body/{*}p"), 1):
-            text = "".join(t.text or "" for t in p.iterfind(".//{*}t")).strip()
-            if n in (7, 36, 53, 66, 78, 87, 106, 115):
-                section = text.partition(". ")[2].lower().replace(" ", "-")
-            related = section and n < 128 and (deal["slug"] == section or deal["slug"].startswith(section + "-"))
-            if text and (related or n in (19, 30, 38, 39, 46, 47, 48, 49, 55, 60, 119, 125) or 169 <= n <= 187):
-                voice.append(f"Alex voice notes ¶{n} | " + " ".join(text.splitlines()))
-    except (OSError, KeyError, zipfile.BadZipFile, ET.ParseError):
-        voice = []
+    voice = _voice_notes(ref / "alex_voice_notes_2026-08.docx", deal["slug"])
+    collection = []
     try:
         from pypdf import PdfReader
         from pypdf.errors import PyPdfError
@@ -204,11 +275,12 @@ def review_files(cockpit, folder, deal, filing, params, previous):
          "proposed": (turn["result"].get("proposal") or {}).get("operations")}
         for turn in previous if turn["state"] == "completed" and turn["params"]["base_sha256"] == params["base_sha256"]
     ][-5:]
+    decisions = cockpit.repo_root / "_dev/alignment_sprint/DECISIONS.md"
     sources = {
         "filing.txt": filing.texts,
         "guide.md": _guide(cockpit, deal["workspace"]["base_instruction_sha256"]).splitlines(),
-        "decisions.md": (data.REPO_ROOT / "_dev/alignment_sprint/DECISIONS.md").read_text(encoding="utf-8").splitlines(),
-        **_references(deal),
+        "decisions.md": decisions.read_text(encoding="utf-8").splitlines() if decisions.is_file() else [],
+        **_references(cockpit.repo_root, deal),
     }
     for name, lines in sources.items():
         if name == "filing.txt":
@@ -237,6 +309,66 @@ def review_files(cockpit, folder, deal, filing, params, previous):
     return sources
 
 
+def record_acceptance(conn, slug, actor, request):
+    """Attach a human save to the exact proposal in that person's private conversation."""
+    if not isinstance(request["proposal_id"], str):
+        raise WorkspaceError("Select an Astra proposal to accept.")
+    row = conn.execute("""SELECT params, result FROM jobs WHERE id=? AND actor=? AND slug=?
+                          AND kind='ask' AND state='completed'""", (request["proposal_id"], actor, slug)).fetchone()
+    if not row:
+        raise Conflict("This proposal is unavailable.")
+    params, result = json.loads(row["params"]), json.loads(row["result"])
+    if (any(params.get(key) != request.get(key) for key in ("base_sha256", "revision", "derive_version"))
+            or not result.get("proposal") or result["proposal"]["operations"] != request["operations"]
+            or result.get("accepted_revision")):
+        raise Conflict("The saved proposal changed. Reload it before accepting.")
+    result["accepted_revision"] = request["revision"] + 1
+    conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), request["proposal_id"]))
+
+
+def _review_command(root, folder, auth):
+    """Use the runner's isolated home and network. Only the review packet is mounted at work."""
+    from sandbox import run_model as runner
+
+    state = root / "codex"
+    state.mkdir()
+    cache = auth.parent / "models_cache.json"
+    if cache.is_file():
+        shutil.copyfile(cache, state / cache.name)
+    metadata = {"model": MODEL, "effort": runs.DEFAULT_EFFORT[ENGINE]}
+    return runner.sandbox_base(root) + runner.codex_mounts(state, auth) + [
+        "--ro-bind", str(folder), str(runner.WORK), "--chdir", str(runner.WORK),
+        runner.SANDBOX_PYTHON, "-I", "-S", runner.NETBRIDGE_SANDBOX, runner.PROXY_SOCKET, str(runner.PROXY_PORT),
+        *runner.provider_command(root, "sol", metadata, prompt=PROMPT, output_schema="reply.json"),
+    ]
+
+
+def _read_answer(root, code, worker, actor):
+    from sandbox import run_model as runner
+
+    path = root / "events.jsonl"
+    summary = runner.codex_summary(path)
+    if code or not summary["turn_completed"]:
+        if runner.codex_usage_limit(root):
+            worker.note_usage_limit(actor, "chatgpt", None)
+            raise Conflict("The ChatGPT account hit its usage limit. Try again later.")
+        raise Conflict("Astra did not finish this answer. Check your ChatGPT connection.")
+    if not runs.models.served_model_matches("sol", MODEL, runs.DEFAULT_EFFORT[ENGINE], summary):
+        raise Conflict("The service reported a different model. The answer was withheld.")
+    if any(runner.audit_events(path).values()):
+        raise Conflict("The review attempted to use tools outside the supplied evidence.")
+    answer = None
+    for event in runner.events(path):
+        if event.get("type") == "turn.started":
+            answer = None
+        item = event.get("item") or {}
+        if event.get("type") == "item.completed" and item.get("type") == "agent_message":
+            answer = item.get("text")
+    if not isinstance(answer, str) or len(answer.encode()) > 128 * 1024:
+        raise Conflict("Astra did not return a usable answer.")
+    return json.loads(answer)
+
+
 def _invoke(worker, job, root, folder):
     from sandbox import run_model as runner
 
@@ -247,24 +379,16 @@ def _invoke(worker, job, root, folder):
         runner.preflight("sol", codex_login=auth)
     except SystemExit as exc:
         raise Conflict("Ask Astra needs the Linux worker, its Codex sandbox and a current ChatGPT login.") from exc
-    state = root / "codex"
-    state.mkdir()
-    cmd = runner.sandbox_base(root) + runner.codex_mounts(state, auth) + [
-        "--ro-bind", str(folder), str(runner.WORK), "--chdir", str(runner.WORK),
-        runner.SANDBOX_PYTHON, "-I", "-S", runner.NETBRIDGE_SANDBOX, runner.PROXY_SOCKET, str(runner.PROXY_PORT),
-        str(runner.CODEX_SANDBOX / "bin/codex"), "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-        "--skip-git-repo-check", "--sandbox", "read-only", "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
-        "--model", MODEL, "-c", f'model_reasoning_effort="{runs.DEFAULT_EFFORT[ENGINE]}"',
-        *(arg for feature in runner.CODEX_DISABLED_FEATURES for arg in ("--disable", feature)),
-        "--output-schema", "reply.json", "--color", "never", PROMPT,
-    ]
-    with contextlib.closing(runner.AllowlistProxy(root / "net.sock", runner.NETWORK_HOSTS["sol"], root / "network.jsonl")), \
-            tempfile.TemporaryFile() as out:
+    cmd = _review_command(root, folder, auth)
+    # The worker owns these temporary logs. The review process only sees the packet and its scratch space.
+    with (contextlib.closing(runner.AllowlistProxy(root / "net.sock", runner.NETWORK_HOSTS["sol"], root / "network.jsonl")),
+          (root / "events.jsonl").open("wb") as out, (root / "stderr.log").open("wb") as err):
         if worker.job(job["id"])["cancel_requested"]:
             return None
-        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=out) as proc:
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=err, stdout=out) as proc:
             deadline = time.monotonic() + 300
             try:
+                worker.update(job["id"], pid=proc.pid)
                 while proc.poll() is None:
                     if worker.job(job["id"])["cancel_requested"]:
                         return None
@@ -275,10 +399,8 @@ def _invoke(worker, job, root, folder):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        if proc.returncode or out.tell() > 128 * 1024:
-            raise Conflict("Astra did not return an answer. Check your ChatGPT connection or plan limit.")
-        out.seek(0)
-        return json.load(out)
+                worker.update(job["id"], pid=None)
+    return _read_answer(root, proc.returncode, worker, job["actor"])
 
 
 def _answer(worker, job):
@@ -291,10 +413,10 @@ def _answer(worker, job):
         deal = _current(cockpit, slug, params)
         _, path, entry = cockpit.resolve(slug)
         base = cockpit.workspace.version(cockpit.workspace.item(slug), deal["workspace"]["base_version"])
-        digest = cockpit._file_sha256(path)
-        if digest != entry.get("sha256") or (base.get("filing_sha256") and digest != base["filing_sha256"]):
-            raise Conflict("The source filing changed. Check its provenance before you ask again.")
         filing = cockpit.filing(path)
+        digest = filing.sha256
+        if digest != (entry.get("sha256") or "").strip().lower() or digest != (base.get("filing_sha256") or digest):
+            raise Conflict("The source filing changed. Check its provenance before you ask again.")
         previous = conversation(cockpit, slug, actor)["turns"]
         with tempfile.TemporaryDirectory(prefix="ask-") as name:
             folder = Path(name) / "review"
@@ -324,7 +446,25 @@ def _changes(before, after):
                    "after": {k: right.get(k) for k in fields} if right else None}
 
 
-def preview(cockpit, deal, actor, operations, *, draft=False):
+def _issue_key(issue, doc):
+    """Indexes change on insertion. Keep the record, field, message and number of occurrences."""
+    def identify(match):
+        name, number = match.groups()
+        rows = doc.get(name) or []
+        index = int(number)
+        if index < len(rows) and isinstance(rows[index], dict) and rows[index].get("id"):
+            return f"{name}[{rows[index]['id']}]"
+        return match[0]
+
+    path = re.sub(r"(events|processes|parties|questions)\[(\d+)\]", identify, issue.get("path") or "")
+    return issue["code"], issue.get("event_id"), path, issue["message"]
+
+
+def _issues(payload):
+    return payload["validation"]["mechanical_errors"] + payload["block_flags"]
+
+
+def preview(cockpit, deal, actor, operations, *, draft=False, human=False):
     """Run the normal edit, quote checks and derivation against an in-memory copy."""
     if not isinstance(operations, list) or not 1 <= len(operations) <= 100:
         raise WorkspaceError("Expected a list of record edits.")
@@ -353,16 +493,24 @@ def preview(cockpit, deal, actor, operations, *, draft=False):
     _, path, entry = cockpit.resolve(slug)
     after = data.build_deal_payload(slug, entry, proposed["doc"], cockpit.filing(path), path, cockpit.repo_root,
                                     base.get("filing_sha256"))
-    if after["derived"]["error"]:
-        raise WorkspaceError("The proposal cannot be calculated. Check the source records.")
-    for issue in after["validation"]["mechanical_errors"] + after["block_flags"]:
-        if issue not in deal["validation"]["mechanical_errors"] and issue not in deal["block_flags"]:
-            raise WorkspaceError(f'{issue["code"]} · {issue["message"]}')
+    issues = _issues(after)
+    if not human or draft:
+        if after["derived"]["error"]:
+            raise WorkspaceError("The proposal cannot be calculated. Check the source records.")
+        previous = Counter(_issue_key(issue, deal["doc"]) for issue in _issues(deal))
+        for issue in issues:
+            key = _issue_key(issue, after["doc"])
+            if not previous[key]:
+                raise WorkspaceError(f'{issue["code"]} · {issue["message"]}')
+            previous[key] -= 1
     if draft:
         # The editor refers to unsaved inserts by client ID until the human saves.
         return {"doc": workspace.remap_ids(proposed["doc"], {v: k for k, v in ids.items()}),
                 "row_review": proposed["row_review"]}
-    return {"operations": operations, "changes": changes, "effects": list(_changes(deal, after)),
+    failure = after["derived"]["error"]
+    comparable = not failure and not deal["derived"]["error"]
+    return {"operations": operations, "changes": changes, "effects": list(_changes(deal, after)) if comparable else [],
+            "issues": issues, "calculation_error": failure, "comparable": comparable,
             "warnings": after["validation"]["semantic_warnings"],
             "remaining_errors": after["check"]["errors"], "remaining_blocks": after["check"]["block_flags"]}
 
@@ -384,8 +532,10 @@ def assess_reply(cockpit, deal, actor, reply, sources, filing):
     if not result["evidence"]:
         result["warning"] = "There is no verified passage for this answer. Check it against the source."
     try:
-        operations = json.loads(reply["operations_json"])
+        operations = _operations(reply["operations"])
         if operations:
+            if not reply["reason"].strip():
+                raise WorkspaceError("The proposed edits need a reason.")
             if "warning" in result or not any(c["source"] == "filing.txt" for c in result["evidence"]):
                 raise WorkspaceError("Ask for exact passages from the filing before you accept an edit.")
             result["proposal"] = {**preview(cockpit, deal, actor, operations), "reason": reply["reason"].strip()[:900]}

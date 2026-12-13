@@ -1154,6 +1154,10 @@ class Workspace:
                 raise Conflict("The calculations changed. Reload this deal before you save.")
             if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
                 raise Conflict("stale revision or base hash")
+            if request.get("proposal_id") is not None:
+                from cockpit import ask
+
+                ask.record_acceptance(conn, slug, actor, request)
             before = copy.deepcopy(current)
             previous_base = base["id"]
             whole = next((op.get("type") for op in ops if op.get("type") in ("restore", "rebase")), None)
