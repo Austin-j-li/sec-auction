@@ -631,10 +631,11 @@ def _compare_rows(deal, rows, bids, all_rows, finality):
     return bid_out, event_out
 
 
-def review_rows(deal: str, derived: dict[str, Any]) -> dict[str, Any]:
+def review_rows(deal: str, derived: dict[str, Any], *, repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     """Expose original cells and candidate matches separately. Never treat an alignment as evidence."""
     try:
-        rows = alex_rows(ALEX, seed_number(SEED, deal))
+        ref = repo_root / "ref"
+        rows = alex_rows(ref / ALEX.name, seed_number(ref / SEED.name, deal))
     except DeriveError:
         rows = []
     except (OSError, KeyError, ValueError, zipfile.BadZipFile, openpyxl.utils.exceptions.InvalidFileException) as exc:

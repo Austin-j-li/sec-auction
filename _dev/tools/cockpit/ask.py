@@ -351,7 +351,8 @@ def preview(cockpit, deal, actor, operations, *, draft=False):
     if not changes:
         raise WorkspaceError("The proposal does not change any records.")
     _, path, entry = cockpit.resolve(slug)
-    after = data.build_deal_payload(slug, entry, proposed["doc"], cockpit.filing(path))
+    after = data.build_deal_payload(slug, entry, proposed["doc"], cockpit.filing(path), path, cockpit.repo_root,
+                                    base.get("filing_sha256"))
     if after["derived"]["error"]:
         raise WorkspaceError("The proposal cannot be calculated. Check the source records.")
     for issue in after["validation"]["mechanical_errors"] + after["block_flags"]:
