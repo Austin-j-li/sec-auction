@@ -18,7 +18,7 @@ from collections import Counter
 from pathlib import Path
 
 from cockpit import data, instructions, runs
-from cockpit.workspace import Conflict, WorkspaceError, _now
+from cockpit.workspace import SECTIONS, Conflict, WorkspaceError, _now
 from ledger import derive, normalize, spec
 
 ENGINE = runs.models.ASTRA_ENGINE
@@ -164,7 +164,7 @@ def _field_values():
     return _array(_object(field=_enum(*sorted(fields)), value=value))
 
 
-SECTION = _enum("events", "parties", "processes", "questions")
+SECTION = _enum(*SECTIONS)
 VALUES = {"$ref": "#/$defs/values"}
 AFTER = _one_of(STRING, {"type": "null"})
 REPLY_SCHEMA = _object(

@@ -94,6 +94,30 @@ if ! git -C "$LIVE_DIR" cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
   exit 1
 fi
 
+# Check the target revision with the interpreter and user site used by both services.
+# A release never changes the live Python environment behind an active worker.
+REQUIREMENTS="$(git -C "$LIVE_DIR" show "$TARGET_SHA:_dev/tools/requirements.txt")"
+PYTHONUSERBASE="$HOME/work/.local" PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 - "$REQUIREMENTS" <<'PY'
+import importlib
+import importlib.metadata
+import sys
+
+for line in sys.argv[1].splitlines():
+    pin = line.partition("#")[0].strip()
+    if not pin:
+        continue
+    package, sep, required = pin.partition("==")
+    if not sep or not required:
+        raise SystemExit(f"Expected an exact dependency pin, found {pin!r}")
+    try:
+        installed = importlib.metadata.version(package)
+        if installed != required:
+            raise SystemExit(f"Release needs {pin}, found {installed}. Update the service environment first.")
+        importlib.import_module({"beautifulsoup4": "bs4"}.get(package, package))
+    except (ImportError, importlib.metadata.PackageNotFoundError) as exc:
+        raise SystemExit(f"Release needs {pin}. Check the service environment before deployment. {exc}")
+PY
+
 # Check free space on backup partition (require >= 2 GiB).
 AVAIL_KB="$(df -Pk "$BACKUP_ROOT" | awk 'NR==2 {print $4}')"
 if (( AVAIL_KB < 2097152 )); then

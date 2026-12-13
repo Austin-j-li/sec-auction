@@ -22,6 +22,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEFAULT_ROOT = TOOLS_DIR.parents[1]
@@ -38,13 +39,6 @@ def _extract_js_string_set(src: str, name: str) -> set[str]:
     if not match:
         return set()
     return set(re.findall(r"['\"]([^'\"]+)['\"]", match.group(1)))
-
-
-def _extract_js_string_list(src: str, name: str) -> list[str]:
-    match = re.search(rf"\b{re.escape(name)}\s*=\s*\[(.*?)\]", src, re.S)
-    if not match:
-        return []
-    return re.findall(r"['\"]([^'\"]+)['\"]", match.group(1))
 
 
 def _check_syntax(root: Path, errors: list[str]) -> dict[str, Any]:
@@ -245,6 +239,24 @@ def _collect_schema_const_booleans(schema_obj: Any) -> tuple[set[str], set[str]]
     return true_flags, false_flags
 
 
+def guide_examples(root: Path, text: str) -> list[str]:
+    """Catch named examples from the reference sample. Single-word seed slugs can be ordinary words."""
+    def words(value):
+        return " ".join(re.findall(r"[a-z0-9]+", value.lower()))
+
+    names = set()
+    for relative, key in [("raw_filing/MANIFEST.csv", "deal"), ("ref/seed.csv", "target_name")]:
+        path = root / relative
+        if path.is_file():
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    name = words(row.get(key) or "")
+                    if name and (key == "deal" or " " in name):
+                        names.add(name)
+    haystack = f" {words(text)} "
+    return sorted(name for name in names if f" {name} " in haystack)
+
+
 def _check_instruction_doc(root: Path, errors: list[str]) -> None:
     from ledger import spec
 
@@ -270,6 +282,9 @@ def _check_instruction_doc(root: Path, errors: list[str]) -> None:
             f"ssot.instruction: guide must declare {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}"
         )
 
+    examples = guide_examples(root, text)
+    if examples:
+        errors.append(f"ssot.instruction: named deal examples in blind guide: {examples}")
     if hashlib.sha256(raw).hexdigest() != spec.REPOSITORY_GUIDE_SHA256:
         errors.append("ssot.instruction: the guide differs from the approved SHA-256 in ledger.spec")
 
@@ -313,8 +328,9 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.worker: REFRESH_COMMAND does not use models.default_model('sol')")
     if effort_sweep.TERMINAL_STATES is not run_model.TERMINAL_STATES:
         errors.append("ssot.sweep: effort_sweep.TERMINAL_STATES must be identical object to run_model.TERMINAL_STATES")
-    if effort_sweep.count_agy_subagents is not run_model.count_agy_subagents:
-        errors.append("ssot.sweep: effort_sweep.count_agy_subagents must be identical function to run_model.count_agy_subagents")
+    if effort_sweep.audit_events is not run_model.audit_events:
+        errors.append("ssot.sweep: use the runner's audit of recorded provider activity")
+
 
     # 2. Schema / ledger / workspace / compare_alex parity
     canonical_events = set(ledger_spec.EVENT_TYPE_TO_EXCEL.values())
@@ -335,14 +351,14 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.readings: 'T1_T2' missing from canonical formality readings")
 
     schema_true_flags, schema_false_flags = _collect_schema_const_booleans(ledger_spec.build_json_schema())
-    if set(workspace.TRUE_ONLY_FLAGS) != schema_true_flags:
+    if set(ledger_spec.TRUE_ONLY_FLAGS) != schema_true_flags:
         errors.append(
-            f"ssot.workspace: TRUE_ONLY_FLAGS {sorted(workspace.TRUE_ONLY_FLAGS)} "
+            f"ssot.spec: TRUE_ONLY_FLAGS {sorted(ledger_spec.TRUE_ONLY_FLAGS)} "
             f"!= schema const:true flags {sorted(schema_true_flags)}"
         )
-    if set(workspace.FALSE_ONLY_FLAGS) != schema_false_flags:
+    if set(ledger_spec.FALSE_ONLY_FLAGS) != schema_false_flags:
         errors.append(
-            f"ssot.workspace: FALSE_ONLY_FLAGS {sorted(workspace.FALSE_ONLY_FLAGS)} "
+            f"ssot.spec: FALSE_ONLY_FLAGS {sorted(ledger_spec.FALSE_ONLY_FLAGS)} "
             f"!= schema const:false flags {sorted(schema_false_flags)}"
         )
 
@@ -376,9 +392,9 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append("ssot.frontend: frontend/src directory missing")
         return
 
-    api_js = (fe_src / "api.js").read_text(encoding="utf-8")
-    if _extract_js_string_list(api_js, "SECTIONS") != list(workspace.SECTIONS):
-        errors.append("ssot.frontend: api.js SECTIONS != workspace.SECTIONS")
+    sections = {k for k, schema in ledger_spec.build_json_schema()["properties"].items() if schema.get("type") == "array"}
+    if sections != set(workspace.SECTIONS):
+        errors.append("ssot.workspace: editable sections differ from the ledger record arrays")
 
     records_jsx = (fe_src / "Records.jsx").read_text(encoding="utf-8")
     if _extract_js_string_set(records_jsx, "EXIT_TYPES") != set(ledger_spec.EXIT_EVENT_TYPES):
@@ -417,11 +433,10 @@ def _check_ssot(root: Path, errors: list[str]) -> None:
         errors.append(f"ssot.frontend: runs.js STATE_LABELS keys {sorted(js_states)} != {sorted(py_states)}")
 
     trace_js = (fe_src / "trace.js").read_text(encoding="utf-8")
-    js_kinds = set()
-    for name in ("EDIT_KINDS", "RUN_KINDS", "VERSION_KINDS", "DEAL_KINDS", "INSTRUCTION_KINDS", "THREAD_KINDS"):
-        js_kinds |= _extract_js_string_set(trace_js, name)
+    labels = re.search(r"\bKIND_LABELS\s*=\s*\{(.*?)\};", trace_js, re.S)
+    js_kinds = set(re.findall(r"\b([a-z_]+)\s*:", labels.group(1))) if labels else set()
     if js_kinds != set(trace.KINDS):
-        errors.append(f"ssot.frontend: trace.js kind sets {sorted(js_kinds)} != trace.KINDS {sorted(trace.KINDS)}")
+        errors.append(f"ssot.frontend: trace.js activity labels {sorted(js_kinds)} != trace.KINDS {sorted(trace.KINDS)}")
 
     inst_js = (fe_src / "instructions.js").read_text(encoding="utf-8")
     m_name = re.search(r"\bNAME_MAX\s*=\s*(\d+)", inst_js)
@@ -483,14 +498,15 @@ def _check_cockpit_encapsulation(root: Path, errors: list[str]) -> None:
 def _check_hygiene(root: Path, errors: list[str]) -> dict[str, Any]:
     # 1. Git tracked-file hygiene
     tracked_checked = 0
+    tracked = None
     if (root / ".git").exists():
         res = subprocess.run(
-            ["git", "-C", str(root), "ls-files"],
+            ["git", "-C", str(root), "ls-files", "-z"],
             capture_output=True,
             text=True,
             check=True,
         )
-        tracked = res.stdout.splitlines()
+        tracked = res.stdout.rstrip("\0").split("\0") if res.stdout else []
         tracked_checked = len(tracked)
         forbidden = [
             ("_dev/runs/", re.compile(r"^_dev/runs/")),
@@ -514,27 +530,29 @@ def _check_hygiene(root: Path, errors: list[str]) -> dict[str, Any]:
             if legacy_re.search(line):
                 errors.append(f"hygiene.legacy: {path.relative_to(root)}:{lineno}: {line.strip()[:100]}")
 
-    # 3. Relative markdown links in active (existing) docs outside historical alignment_sprint/
-    # Validates only links that exist so pruned doc sets pass cleanly.
-    md_files = sorted(
-        p for p in root.rglob("*.md")
-        if ".git" not in p.parts
-        and "node_modules" not in p.parts
-        and "_dev/alignment_sprint" not in p.relative_to(root).as_posix()
-    )
+    # Check tracked documents, including the current decisions. An unpacked release has no Git index.
+    if tracked is not None:
+        md_files = [root / name for name in tracked if name.lower().endswith(".md")]
+    else:
+        md_files = [*root.glob("*.md"), *(root / "_dev/alignment_sprint").glob("*.md")]
     links_checked = 0
     for md in md_files:
+        if not md.is_file():
+            errors.append(f"docs.links: missing document {md.relative_to(root)}")
+            continue
         text = md.read_text(encoding="utf-8")
         for match in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
             target = match.group(1).strip()
-            if not target or target.startswith(("http://", "https://", "#", "mailto:")):
+            if not target or target.startswith(("http://", "https://", "mailto:")):
                 continue
-            path_part = target.split("#", 1)[0]
-            if not path_part:
-                continue
+            path_part, _, anchor = target.partition("#")
             links_checked += 1
-            resolved = (md.parent / path_part).resolve()
-            if not resolved.exists():
+            resolved = (md.parent / unquote(path_part)).resolve() if path_part else md.resolve()
+            valid = resolved.is_relative_to(root.resolve()) and resolved.exists()
+            if valid and anchor and resolved.suffix.lower() == ".md":
+                headings = re.findall(r"^#{1,6}\s+(.+)$", resolved.read_text(encoding="utf-8"), re.M)
+                valid = unquote(anchor) in {re.sub(r"[^\w -]", "", h.strip().lower()).replace(" ", "-") for h in headings}
+            if not valid:
                 errors.append(f"docs.links: broken link in {md.relative_to(root)} -> {target}")
 
     return {"tracked_files": tracked_checked, "md_files": len(md_files), "md_links_checked": links_checked}

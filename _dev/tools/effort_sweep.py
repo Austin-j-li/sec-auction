@@ -38,7 +38,7 @@ from ledger import store as ledger_store  # noqa: E402
 from ledger import validate as ledger_validate  # noqa: E402
 import models  # noqa: E402
 from sandbox import run_model  # noqa: E402
-from sandbox.run_model import TERMINAL_STATES, audit_events, count_agy_subagents  # noqa: E402
+from sandbox.run_model import TERMINAL_STATES, audit_events  # noqa: E402
 
 PROJECT = TOOLS_DIR.parents[1]
 RUNNER = Path(run_model.__file__).resolve()

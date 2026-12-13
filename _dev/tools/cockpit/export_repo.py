@@ -11,7 +11,7 @@ For an approved export from the deployed cockpit, use the development clone as t
     export_repo.py --repo-root ~/work/Projects/ledger-live --out-root ~/work/Projects/sec-auction ...
 
 An instruction export writes a published version's stored text into
-SEC_Deal_Ledger_Extraction_Instruction.md, after checking the text against its hash.
+SEC_Deal_Ledger_Extraction_Instruction.md and updates its SHA-256 in ledger/spec.py.
 A deal export writes the reviewed working revision to extraction/<slug>.json. For a deal added in the
 cockpit it also writes the filing to raw_filing/ and its MANIFEST.csv row. Paths that
 either checkout's catalog.json references as immutable originals are never overwritten.
@@ -28,6 +28,7 @@ import datetime as dt
 import hashlib
 import io
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,7 @@ from cockpit.workspace import WorkspaceError, render_json  # noqa: E402
 from ledger import derive, spec, store, validate  # noqa: E402
 
 MANIFEST = "raw_filing/MANIFEST.csv"
+CONTRACT = "_dev/tools/ledger/spec.py"
 
 
 class Refused(Exception):
@@ -78,7 +80,26 @@ def _utc(stamp: str) -> str:
 # ---- plans ---------------------------------------------------------------------------
 
 
-def instruction_plan(cockpit: data.Cockpit, ident: str) -> list[tuple[str, bytes]]:
+def _guide_pair(root: Path, content: bytes) -> list[tuple[str, bytes]]:
+    """Change only the approved hash in the destination's own specification."""
+    guide = root / REPOSITORY_INSTRUCTION
+    contract = root / CONTRACT
+    if not guide.is_file() or not contract.is_file():
+        raise Refused("the destination needs both the current guide and ledger specification")
+    source = contract.read_bytes()
+    matches = list(re.finditer(rb'^REPOSITORY_GUIDE_SHA256 = "([0-9a-f]{64})"\r?$', source, re.M))
+    if len(matches) != 1 or matches[0][1].decode() != _sha(guide.read_bytes()):
+        raise Refused("the destination guide differs from its recorded hash. Check local edits first")
+    if matches[0][1].decode() not in {spec.REPOSITORY_GUIDE_SHA256, _sha(content)}:
+        raise Refused("the destination is based on a different guide. Verify its approved version first")
+    for key in ("SCHEMA_VERSION", "INSTRUCTION_VERSION"):
+        if f'{key} = "{getattr(spec, key)}"'.encode() not in source.splitlines():
+            raise Refused("the destination uses a different ledger or instruction version")
+    start, end = matches[0].span(1)
+    return [(REPOSITORY_INSTRUCTION, content), (CONTRACT, source[:start] + _sha(content).encode() + source[end:])]
+
+
+def instruction_plan(cockpit: data.Cockpit, ident: str, out_root: Path | None = None) -> list[tuple[str, bytes]]:
     conn = cockpit.workspace.readonly_connection()
     if conn is None:
         raise Refused("the cockpit has no workspace database")
@@ -104,7 +125,9 @@ def instruction_plan(cockpit: data.Cockpit, ident: str) -> list[tuple[str, bytes
         raise Refused(f"the stored text of {row['name']} does not match its content address {row['sha256']}; nothing exported")
     if not spec.instruction_compatible(content.decode("utf-8")):
         raise Refused(f"this instruction does not match {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}")
-    return [(REPOSITORY_INSTRUCTION, content)]
+    if b"\r" in content or "—" in content.decode("utf-8"):
+        raise Refused("the published text does not meet repository punctuation and line ending rules")
+    return _guide_pair(out_root or cockpit.workspace.root, content)
 
 
 def manifest_content(root: Path, added: dict[str, Any]) -> bytes:
@@ -209,7 +232,11 @@ def check_targets(cockpit: data.Cockpit, plan: list[tuple[str, bytes]], out_root
     target_catalog = (out_root or cockpit.workspace.root) / "_dev/cockpit/catalog.json"
     if target_catalog.is_file():
         protected |= catalog_paths(json.loads(target_catalog.read_text(encoding="utf-8")))
+    root = (out_root or cockpit.workspace.root).resolve()
     for relative, _ in plan:
+        target = root / relative
+        if Path(relative).is_absolute() or target.resolve() != target or not target.is_relative_to(root):
+            raise Refused(f"unsafe export path {relative!r}")
         if relative in protected:
             raise Refused(f"{relative} is an immutable original referenced by _dev/cockpit/catalog.json; "
                           "it is not overwritten. Changing it needs a separate, requested edit of the catalog.")
@@ -218,6 +245,10 @@ def check_targets(cockpit: data.Cockpit, plan: list[tuple[str, bytes]], out_root
 def run(cockpit: data.Cockpit, plan: list[tuple[str, bytes]], write: bool, out_root: Path | None = None) -> list[str]:
     check_targets(cockpit, plan, out_root)
     root = out_root or cockpit.workspace.root
+    guide = dict(plan).get(REPOSITORY_INSTRUCTION)
+    if guide is not None or CONTRACT in dict(plan):
+        if guide is None or plan != _guide_pair(root, guide):
+            raise Refused("the destination changed since planning. Check the guide and its hash together")
     lines = []
     for relative, content in plan:
         target = root / relative
@@ -225,12 +256,18 @@ def run(cockpit: data.Cockpit, plan: list[tuple[str, bytes]], write: bool, out_r
         new = _sha(content)
         lines.append(f"{relative}  {current} -> {new}" + ("  (unchanged)" if current == new else ""))
     if write:
-        for relative, content in plan:
-            target = root / relative
-            if target.is_file() and _sha(target.read_bytes()) == _sha(content):
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fetch_filing.atomic_write(target, content)
+        original = (root / REPOSITORY_INSTRUCTION).read_bytes() if guide is not None else None
+        try:
+            for relative, content in plan:
+                target = root / relative
+                if target.is_file() and target.read_bytes() == content:
+                    continue
+                fetch_filing.atomic_write(target, content)
+        except OSError:
+            # Each rename is atomic. Undo the first if the second replacement fails.
+            if original is not None and (root / REPOSITORY_INSTRUCTION).read_bytes() == guide:
+                fetch_filing.atomic_write(root / REPOSITORY_INSTRUCTION, original)
+            raise
     lines.append("written" if write else "dry run: nothing written; pass --write to write")
     return lines
 
@@ -257,7 +294,7 @@ def main(argv: list[str] | None = None) -> int:
         if not out_root.is_dir():
             raise Refused(f"output folder {out_root} does not exist")
         plan = (
-            instruction_plan(cockpit, args.name)
+            instruction_plan(cockpit, args.name, out_root)
             if args.command == "instruction"
             else deal_plan(cockpit, args.slug, args.version, out_root, manifest_only=args.manifest_only)
         )

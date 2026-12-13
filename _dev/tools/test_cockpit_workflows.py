@@ -308,3 +308,86 @@ def test_history_reports_compatibility_for_each_revisions_own_base(tmp_path):
     latest, original = app.workspace.history("example")["history"]
     assert latest["revision"] == 1 and latest["compatible"]
     assert original["revision"] == 0 and not original["compatible"]
+
+
+def test_instruction_plan_verifies_both_files_before_replacing_the_pair(tmp_path):
+    from pathlib import Path
+    from cockpit import export_repo
+
+    app = workspace(tmp_path / "source")
+    destination = tmp_path / "other"
+    guide = destination / REPOSITORY_INSTRUCTION
+    contract = destination / "_dev/tools/ledger/spec.py"
+    current = (spec.REPO_ROOT / REPOSITORY_INSTRUCTION).read_bytes()
+    save(guide, current)
+    save(contract, Path(spec.__file__).read_bytes())
+    versions = app.instructions
+    draft = versions.request("local", {"action": "draft", "from": versions.list()["default_id"]})
+    item = draft["item"]
+    updated_text = draft["text"] + "\nUse the assigned filing.\n"
+    saved = versions.request("local", dict(action="save", id=item["id"], base_sha256=item["sha256"], text=updated_text))
+    with pytest.raises(export_repo.Refused, match="draft"):
+        export_repo.instruction_plan(app, item["id"], destination)
+    digest = saved["item"]["sha256"]
+    versions.request("local", dict(action="publish", id=item["id"], base_sha256=digest, name="Revised", note="Clarify."))
+    plan = export_repo.instruction_plan(app, "Revised", destination)
+    assert len(plan) == 2 and digest.encode() in dict(plan)["_dev/tools/ledger/spec.py"]
+    assert "dry run" in export_repo.run(app, plan, False, destination)[-1]
+    assert guide.read_bytes() == current
+    # Do not overwrite other work between planning and writing.
+    previous = contract.read_bytes()
+    contract.write_bytes(previous + b"\n")
+    with pytest.raises(export_repo.Refused):
+        export_repo.run(app, plan, True, destination)
+    assert guide.read_bytes() == current
+    contract.write_bytes(previous)
+    export_repo.run(app, plan, True, destination)
+    assert guide.read_bytes() == updated_text.encode()
+    assert contract.read_bytes() == previous.replace(spec.REPOSITORY_GUIDE_SHA256.encode(), digest.encode(), 1)
+    assert (app.repo_root / REPOSITORY_INSTRUCTION).read_bytes() == current
+    guide.write_bytes(b"unsaved draft")
+    with pytest.raises(export_repo.Refused):
+        export_repo.instruction_plan(app, "Revised", destination)
+
+
+def test_release_checks_service_versions_before_stopping_services():
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    tools = Path(__file__).parent
+    script = (tools / "cockpit/deploy/release.sh").read_text()
+    start = script.index('/usr/bin/python3 - "$REQUIREMENTS"')
+    assert start < script.index("systemctl --user stop")
+    check = script[start:].split("\n", 1)[1].split("\nPY\n", 1)[0]
+    pins = (tools / "requirements.txt").read_text()
+    for requirements, ok in [(pins, True), (pins + "\npypdf==0.0.0", False)]:
+        result = subprocess.run([sys.executable, "-B", "-c", check, requirements], capture_output=True, text=True)
+        assert (result.returncode == 0) == ok, result.stderr
+        if not ok:
+            assert "pypdf" in result.stderr
+
+
+def test_document_checks_cover_decisions_anchors_and_ignore_run_artifacts(tmp_path):
+    import repo_check
+
+    decisions = "_dev/alignment_sprint/DECISIONS.md"
+    save(tmp_path / decisions, b"# Current decisions\n[Source](../../missing.md)\n")
+    save(tmp_path / "AGENTS.md", f"[Rules]({decisions}#changed-heading)\n".encode())
+    save(tmp_path / "_dev/runs/packet/draft.md", b"[Temporary](absent.md)")
+    errors = []
+    repo_check._check_hygiene(tmp_path, errors)
+    assert len(errors) == 2
+    assert any("changed-heading" in e for e in errors) and any("missing.md" in e for e in errors)
+    assert not any("packet" in e for e in errors)
+
+
+def test_blind_guide_rejects_named_examples_without_blocking_ordinary_words(tmp_path):
+    import repo_check
+
+    save(tmp_path / "raw_filing/MANIFEST.csv", b"deal\nprovidence-worcester\npetsmart\n")
+    save(tmp_path / "ref/seed.csv", b"deal,target_name\nanswers,ANSWERS CORP\n")
+    assert not repo_check.guide_examples(tmp_path, "Record answers to the questions.")
+    assert repo_check.guide_examples(tmp_path, "Providence & Worcester, PETSMART and Answers Corp.") == [
+        "answers corp", "petsmart", "providence worcester",
+    ]

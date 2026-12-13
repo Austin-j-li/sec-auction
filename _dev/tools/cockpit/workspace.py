@@ -34,11 +34,6 @@ VERSION_FIELDS = (
     "checker",
 )
 
-# Guardrail #1: sparse booleans sourced from ledger.spec (const:true / const:false SSOT).
-TRUE_ONLY_FLAGS = spec.TRUE_ONLY_FLAGS
-FALSE_ONLY_FLAGS = spec.FALSE_ONLY_FLAGS
-
-
 class WorkspaceError(ValueError):
     status = 400
 
