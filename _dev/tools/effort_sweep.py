@@ -239,43 +239,25 @@ def _ingest_manifest_file(manifest_path: Path, base_dir: Path, catalog: dict[str
 
 
 def _discover_filings_dir(root: Path, catalog: dict[str, dict[str, Any]]) -> None:
+    suffixes = (".htm", ".html", ".txt")
     for entry in sorted(root.iterdir()):
         if entry.is_dir():
-            candidates = [
-                p for p in sorted(entry.iterdir())
-                if p.is_file() and p.suffix.lower() in (".htm", ".html", ".txt")
-            ]
-            if len(candidates) > 1:
-                raise SystemExit(f"ambiguous filings in {entry}: {[c.name for c in candidates]}")
-            if len(candidates) == 1:
-                f = _check_not_in_ref(candidates[0], "filing")
-                _register_deal(
-                    catalog,
-                    entry.name,
-                    {
-                        "filing": f.name,
-                        "filing_dir": str(f.parent),
-                        "resolved_path": f,
-                        "manifest_sha256": None,
-                        "manifest_bytes": None,
-                    },
-                    str(entry),
-                )
-        elif entry.is_file() and entry.suffix.lower() in (".htm", ".html", ".txt"):
-            f = _check_not_in_ref(entry, "filing")
-            slug = f.stem.split("_", 1)[0] if "_" in f.stem else f.stem
-            _register_deal(
-                catalog,
-                slug,
-                {
-                    "filing": f.name,
-                    "filing_dir": str(f.parent),
-                    "resolved_path": f,
-                    "manifest_sha256": None,
-                    "manifest_bytes": None,
-                },
-                str(f),
-            )
+            files = [p for p in sorted(entry.iterdir()) if p.is_file() and p.suffix.lower() in suffixes]
+            if len(files) > 1:
+                raise SystemExit(f"ambiguous filings in {entry}: {[p.name for p in files]}")
+            if not files:
+                continue
+            filing = _check_not_in_ref(files[0], "filing")
+            slug, source = entry.name, entry
+        elif entry.is_file() and entry.suffix.lower() in suffixes:
+            filing = _check_not_in_ref(entry, "filing")
+            slug, source = filing.stem.partition("_")[0], filing
+        else:
+            continue
+        _register_deal(catalog, slug, {
+            "filing": filing.name, "filing_dir": str(filing.parent), "resolved_path": filing,
+            "manifest_sha256": None, "manifest_bytes": None,
+        }, str(source))
 
 
 def resolve_filings_catalog(
@@ -966,42 +948,6 @@ def validate_budget(
 
 
 # Event auditing, command building, recording, and 1-pass auto-repair
-def build_prepare_argv(
-    cell: dict[str, Any],
-    run_dir: Path,
-    sweep: dict[str, Any],
-    *,
-    repair_from: Path | None = None,
-    report_path: Path | None = None,
-) -> list[str]:
-    """Build exact ``run_model.py prepare`` arguments for a JSON cell (extract or 1-pass repair)."""
-    inst_name = cell["instruction_name"]
-    argv = [
-        "prepare",
-        "--provider", cell["provider"],
-        "--run-dir", str(run_dir),
-        "--deal", cell["deal"],
-        "--filing", cell["filing"],
-        "--output-format", "json",
-        "--model", cell["model"],
-        "--effort", cell["effort"],
-        "--timeout-minutes", str(cell["timeout_minutes"]),
-        "--instruction", str(Path(cell["instruction_path"]).resolve()),
-    ]
-    if inst_name != run_model.INSTRUCTION_NAME:
-        argv += ["--instruction-name", inst_name]
-    argv += ["--date-filed", cell["date_filed"], "--schema-file", str(Path(sweep["schema_path"]).resolve())]
-    if cell["provider"] == "sol":
-        argv += ["--service-tier", cell["service_tier"] or "standard"]
-    if cell.get("filing_dir") and Path(cell["filing_dir"]).resolve() != (PROJECT / "raw_filing").resolve():
-        argv += ["--filing-dir", str(Path(cell["filing_dir"]).resolve())]
-    if repair_from is not None:
-        if report_path is None:
-            raise SystemExit("repair_from requires report_path")
-        argv += ["--repair-from", str(repair_from.resolve()), "--report", str(report_path.resolve())]
-    return argv
-
-
 def build_launch_argv(
     cell: dict[str, Any],
     run_dir: Path,
@@ -1318,7 +1264,7 @@ def _dry_run_summary(
             "filing": str(filing_path(cell)),
             "instruction": str(Path(cell["instruction_path"]).resolve()),
             "estimated_cost_usd": budget["per_cell_estimates_usd"].get(cell["id"]),
-            "prepare_command": None if prepared or resume or retry_repair else [sys.executable, str(RUNNER), *build_prepare_argv(cell, rdir, sweep)],
+            "prepare_command": None if prepared or resume or retry_repair else [sys.executable, str(RUNNER), *run_model.prepare_argv(cell, rdir, sweep["schema_path"])],
             "launch_command": None if resume or retry_repair else [sys.executable, str(RUNNER), *build_launch_argv(cell, rdir, approve_paid=True)],
         })
 
@@ -1480,7 +1426,7 @@ def run(args: argparse.Namespace) -> None:
                 if changed:
                     raise SystemExit(f"{', '.join(changed)} changed during the sweep; stopping before {cell['id']}")
                 if not (run_dir / "metadata.json").exists():
-                    run_command(pin, *build_prepare_argv(cell, run_dir, sweep))
+                    run_command(pin, *run_model.prepare_argv(cell, run_dir, sweep["schema_path"]))
                 problems = cell_mismatches(cell, run_dir, pin, expected_mode="extract")
                 if problems:
                     raise SystemExit(
@@ -1594,7 +1540,7 @@ def run(args: argparse.Namespace) -> None:
                             repair_retries.remove(cell_id)
                         if not (repair_dir / "metadata.json").exists():
                             run_command(
-                                pin, *build_prepare_argv(cell, repair_dir, sweep, repair_from=pass1_json, report_path=mech_path)
+                                pin, *run_model.prepare_argv(cell, repair_dir, sweep["schema_path"], repair_from=pass1_json, report_path=mech_path)
                             )
                         problems = cell_mismatches(cell, repair_dir, pin, expected_mode="repair")
                         repair_meta = read_json(repair_dir / "metadata.json")

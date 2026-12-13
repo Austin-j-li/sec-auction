@@ -367,59 +367,12 @@ class Worker:
         credential = runs.codex_home(actor) / "auth.json"
         return {**os.environ, "SEC_CODEX_AUTH_FILE": str(credential)}, credential.is_file()
 
-    def _prepare_json_run(
-        self,
-        *,
-        engine: dict[str, Any],
-        params: dict[str, Any],
-        slug: str,
-        filing: Path,
-        instruction: Path,
-        run_dir: Path,
-        repair_from: Path | None = None,
-        report_path: Path | None = None,
-    ) -> subprocess.CompletedProcess[str]:
-        tier_args = ["--service-tier", params.get("service_tier") or "standard"] if engine["provider"] == "sol" else []
-        repair_args: list[str] = []
-        if repair_from is not None and report_path is not None:
-            repair_args = ["--repair-from", str(repair_from), "--report", str(report_path)]
-        with tempfile.TemporaryDirectory(prefix="cockpit-schema-") as tmp_dir:
-            schema_file = spec.write_schema_file(Path(tmp_dir) / "schema.json")
-            return subprocess.run(
-                [
-                    sys.executable,
-                    str(RUNNER),
-                    "prepare",
-                    "--provider",
-                    engine["provider"],
-                    "--run-dir",
-                    str(run_dir),
-                    "--deal",
-                    slug,
-                    "--filing",
-                    filing.name,
-                    "--filing-dir",
-                    str(filing.parent),
-                    *(["--date-filed", params["date_filed"]] if params.get("date_filed") else []),
-                    "--output-format",
-                    "json",
-                    "--schema-file",
-                    str(schema_file),
-                    "--model",
-                    engine["model"],
-                    "--effort",
-                    params["effort"],
-                    "--timeout-minutes",
-                    str(params["timeout_minutes"]),
-                    "--instruction",
-                    str(instruction),
-                    *tier_args,
-                    *repair_args,
-                ],
-                cwd=self.repo,
-                capture_output=True,
-                text=True,
-            )
+    def prepare_run(self, job: sqlite3.Row, params: dict[str, Any], filing: Path, instruction: Path,
+                    run_dir: Path, **repair: Path) -> subprocess.CompletedProcess[str]:
+        cell = {**params, "deal": job["slug"], "filing": filing.name, "filing_dir": filing.parent,
+                "instruction_path": instruction}
+        argv = run_model.prepare_argv(cell, run_dir, **repair)
+        return subprocess.run([sys.executable, str(RUNNER), *argv], cwd=self.repo, capture_output=True, text=True)
 
     def start(self, job: sqlite3.Row) -> bool:
         params = json.loads(job["params"])
@@ -457,14 +410,7 @@ class Worker:
             ).rowcount
         if not claimed:
             return False
-        prepare = self._prepare_json_run(
-            engine=engine,
-            params=params,
-            slug=job["slug"],
-            filing=filing,
-            instruction=instruction,
-            run_dir=run_dir,
-        )
+        prepare = self.prepare_run(job, params, filing, instruction, run_dir)
         if prepare.returncode != 0:
             self.fail(self.job(job["id"]), "prepare_failed", (prepare.stderr or prepare.stdout).strip()[-500:])
             return False
@@ -519,16 +465,8 @@ class Worker:
         repair_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}-repair"
         if repair_dir.exists():
             raise ValueError("A repair already exists for this job. Its files were kept for review.")
-        prepare = self._prepare_json_run(
-            engine=engine,
-            params=params,
-            slug=job["slug"],
-            filing=filing,
-            instruction=instruction,
-            run_dir=repair_dir,
-            repair_from=ledger_json,
-            report_path=mech_errors_path,
-        )
+        prepare = self.prepare_run(job, params, filing, instruction, repair_dir,
+                                   repair_from=ledger_json, report_path=mech_errors_path)
         if prepare.returncode != 0:
             log(f"extraction {job['id']}: repair prepare failed: {(prepare.stderr or prepare.stdout).strip()[-300:]}")
             shutil.rmtree(repair_dir, ignore_errors=True)

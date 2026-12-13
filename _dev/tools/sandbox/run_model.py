@@ -605,6 +605,45 @@ def _extract_mounts(bwrap_cmd: list[str]) -> dict[str, list[dict[str, str]]]:
     return {"ro_bind": ro_bind, "bind": bind}
 
 
+def prepare_argv(
+    cell: dict,
+    run_dir: Path,
+    schema_file: str | Path | None = None,
+    *,
+    repair_from: Path | None = None,
+    report_path: Path | None = None,
+) -> list[str]:
+    """Build exact ``run_model.py prepare`` arguments for a JSON cell (extract or 1-pass repair)."""
+    inst_name = cell.get("instruction_name", INSTRUCTION_NAME)
+    argv = [
+        "prepare",
+        "--provider", cell["provider"],
+        "--run-dir", str(run_dir),
+        "--deal", cell["deal"],
+        "--filing", cell["filing"],
+        "--output-format", "json",
+        "--model", cell["model"],
+        "--effort", cell["effort"],
+        "--timeout-minutes", str(cell["timeout_minutes"]),
+        "--instruction", str(Path(cell["instruction_path"]).resolve()),
+    ]
+    if inst_name != INSTRUCTION_NAME:
+        argv += ["--instruction-name", inst_name]
+    if cell.get("date_filed"):
+        argv += ["--date-filed", cell["date_filed"]]
+    if schema_file:
+        argv += ["--schema-file", str(Path(schema_file).resolve())]
+    if cell["provider"] == "sol":
+        argv += ["--service-tier", cell.get("service_tier") or "standard"]
+    if cell.get("filing_dir") and Path(cell["filing_dir"]).resolve() != (PROJECT / "raw_filing").resolve():
+        argv += ["--filing-dir", str(Path(cell["filing_dir"]).resolve())]
+    if repair_from is not None:
+        argv += ["--repair-from", str(repair_from.absolute())]
+    if report_path is not None:
+        argv += ["--report", str(report_path.resolve())]
+    return argv
+
+
 def prepare(args: argparse.Namespace) -> None:
     repair_from = getattr(args, "repair_from", None)
     report_arg = getattr(args, "report", None)

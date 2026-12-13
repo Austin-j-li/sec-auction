@@ -56,6 +56,25 @@ function ValidationPanel({ deal, onJumpEvent }) {
   const original = selected && selected !== 'working' ? deal.versions?.find(version => version.id === selected) : null;
   const eventsById = new Set((deal.doc?.events || []).map(ev => ev.id));
 
+  function issueList(issues, severity, label) {
+    if (!issues.length) return null;
+    return <>
+      <h4 className={severity === 'error' ? 'block-label tone-error' : 'block-label'}>{label} ({issues.length})</h4>
+      <ul className="issue-list">
+        {issues.map((issue, i) => <li key={i} className={`issue ${severity}`}>
+          <SeverityGlyph severity={severity} size={16}/>
+          <code className="issue-code">
+            {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
+              ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
+              : issue.path && <span className="issue-location">{issue.path} · </span>}
+            {issue.code}
+          </code>
+          <span className="issue-message">{issue.message}</span>
+        </li>)}
+      </ul>
+    </>;
+  }
+
   return <details className="mechanical-panel" open={errors.length > 0 || undefined}>
     <summary title={liveCheckText(check)}>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
@@ -71,36 +90,8 @@ function ValidationPanel({ deal, onJumpEvent }) {
     <div className="mechanical-content">
       <p className="checker-lines mono">{liveCheckText(check)}{original && <><br/>{importCheckText(original.checker)}</>}</p>
       {quoteStats.checked && <p className="fine-print mono">Verbatim quotes: {quoteStats.matched} matched, {quoteStats.unmatched} unmatched out of {quoteStats.total_events}.</p>}
-      {errors.length > 0 && <>
-        <h4 className="block-label tone-error">Mechanical errors ({errors.length})</h4>
-        <ul className="issue-list">
-          {errors.map((issue, i) => <li key={i} className="issue error">
-            <SeverityGlyph severity="error" size={16}/>
-            <code className="issue-code">
-              {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
-                ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
-                : issue.path && <span className="issue-location">{issue.path} · </span>}
-              {issue.code}
-            </code>
-            <span className="issue-message">{issue.message}</span>
-          </li>)}
-        </ul>
-      </>}
-      {warnings.length > 0 && <>
-        <h4 className="block-label">Semantic warnings ({warnings.length})</h4>
-        <ul className="issue-list">
-          {warnings.map((issue, i) => <li key={i} className="issue warning">
-            <SeverityGlyph severity="warning" size={16}/>
-            <code className="issue-code">
-              {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
-                ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
-                : issue.path && <span className="issue-location">{issue.path} · </span>}
-              {issue.code}
-            </code>
-            <span className="issue-message">{issue.message}</span>
-          </li>)}
-        </ul>
-      </>}
+      {issueList(errors, 'error', 'Mechanical errors')}
+      {issueList(warnings, 'warning', 'Semantic warnings')}
       {!errors.length && !warnings.length && <p>No validation errors or warnings.</p>}
     </div>
   </details>;
