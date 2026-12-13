@@ -28,6 +28,7 @@ from typing import Any
 import models
 from . import bids, derive, participation, spec, tables, validate
 from .derive import DerivedDeal
+from .normalize import normalize
 from .spec import REPO_ROOT, ensure_safe_output_path
 
 
@@ -498,8 +499,11 @@ def receipt_issues(
         issues.append("receipt.json_sha256")
     if receipt.get("ledger_schema") != spec.SCHEMA_VERSION:
         issues.append("receipt.ledger_schema")
+    archived = (cell.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256
+                and cell.get("instruction_sha256") == spec.ARCHIVED_GUIDE_SHA256)
+    schema_sha = spec.ARCHIVED_SCHEMA_SHA256 if archived else spec.schema_sha256()
     for key, expected in (
-        ("schema_version", spec.SCHEMA_VERSION), ("schema_sha256", spec.schema_sha256()),
+        ("schema_version", spec.SCHEMA_VERSION), ("schema_sha256", schema_sha),
         ("instruction_version", spec.INSTRUCTION_VERSION), ("instruction_sha256", cell.get("instruction_sha256")),
         ("filing_sha256", cell.get("filing_sha256")),
     ):
@@ -508,7 +512,8 @@ def receipt_issues(
     if not spec.parse_iso_date(cell.get("date_filed")) or receipt.get("date_filed") != cell.get("date_filed"):
         issues.append("receipt.date_filed")
     check = receipt.get("check_summary")
-    if (receipt.get("checker_version") != validate.CHECKER_VERSION or not isinstance(check, dict)
+    checker = "ledger.validate.v2.2" if archived else validate.CHECKER_VERSION
+    if (receipt.get("checker_version") != checker or not isinstance(check, dict)
             or check.get("ok") is not True or check.get("errors") != 0 or check.get("mechanical_errors") != 0):
         issues.append("receipt.validation")
     quotes = receipt.get("quote_stats")
@@ -569,12 +574,13 @@ def _read_object(path: Path) -> dict[str, Any]:
     return result
 
 
-def planned_cells(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Check the same assignments at dispatch and ingestion, even if a packet moved."""
+def planned_cells(plan: dict[str, Any], *, replay: bool = False) -> dict[str, dict[str, Any]]:
+    """Dispatch requires the current schema. Replay additionally accepts a verified prior release."""
     records = plan.get("cells")
+    archived = replay and plan.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256
     if (plan.get("plan_version") != PLAN_VERSION or not isinstance(records, list) or not records
             or plan.get("schema_version") != spec.SCHEMA_VERSION
-            or plan.get("schema_sha256") != spec.schema_sha256()
+            or (not archived and plan.get("schema_sha256") != spec.schema_sha256())
             or plan.get("instruction_version") != spec.INSTRUCTION_VERSION):
         raise StoreError("The plan does not match the current ledger and guide. Prepare a new plan.")
     try:
@@ -599,6 +605,7 @@ def planned_cells(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 or any(cell.get(k) != v for k, v in arms[cell["arm_id"]].items())
                 or cell.get("output_format") != "json" or not cell.get("needs_schema_file")
                 or not cell.get("instruction_sha256")
+                or (archived and cell["instruction_sha256"] != spec.ARCHIVED_GUIDE_SHA256)
                 or any(guide.get(k) != cell.get(f"instruction_{k}") for k in ("sha256", "path", "name"))
                 or any(plan.get(k) != cell.get(k) for k in (
                     "schema_path", "schema_sha256", "schema_version", "instruction_version",
@@ -608,6 +615,39 @@ def planned_cells(plan: dict[str, Any]) -> dict[str, dict[str, Any]]:
     if requests:
         raise StoreError(f"The plan omits {len(requests)} requested jobs.")
     return cells
+
+
+def replay_plan(path: Path) -> dict[str, dict[str, Any]]:
+    plan = _read_object(path)
+    if plan.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256:
+        schema = path.with_name("schema.json")
+        if not schema.is_file() or _sha256_file(schema) != spec.ARCHIVED_SCHEMA_SHA256:
+            raise StoreError("The original schema is missing or differs from the archived assignment.")
+    return planned_cells(plan, replay=True)
+
+
+def _filing_candidates(root: Path, slug: str) -> list[Path]:
+    """Prefer the assigned filename or SEC document over directory conventions."""
+    root = root.resolve()
+    manifest = root / "MANIFEST.csv"
+    if manifest.is_file():
+        with manifest.open(encoding="utf-8-sig", newline="") as handle:
+            records = [r for r in csv.DictReader(handle) if r.get("deal") == slug]
+        if len(records) > 1:
+            raise StoreError(f"Multiple manifest entries for {slug}.")
+        if records:
+            names = [records[0].get(key) for key in ("file", "document")]
+            found = [directory / name for directory in (root, root / slug)
+                     for name in names if name and (directory / name).is_file()]
+            if any(not path.resolve().is_relative_to(root) for path in found):
+                raise StoreError(f"Manifest path for {slug} is outside the filing directory.")
+            if found:
+                return found
+    return [
+        path for directory in (root, root / slug) if directory.is_dir()
+        for path in directory.iterdir() if path.suffix.lower() in {".htm", ".html", ".txt"}
+        and (directory != root or path.stem == slug or path.stem.startswith(slug + "_"))
+    ]
 
 
 def _assigned_filing(
@@ -622,15 +662,15 @@ def _assigned_filing(
     folder = jpath.parent.parent if jpath.parent.name == "extraction" else jpath.parent
     receipt_path = folder / "receipt.json"
     cell: dict[str, Any] = {}
-    is_job = folder.parent.name == "runs" or any(
+    nearby = folder.parent.parent / "plan.json"
+    is_job = (folder.parent.name == "runs" and (nearby.is_file() or jpath.parent.name == "extraction")) or any(
         (folder / name).exists() for name in ("metadata.json", "launch.json", "status.json", "receipt.json")
     )
     if is_job or plan is not None:
         receipt = _read_object(receipt_path)
         if plan is None:
-            nearby = folder.parent.parent / "plan.json"
             if nearby not in plan_cache:
-                plan_cache[nearby] = planned_cells(_read_object(nearby))
+                plan_cache[nearby] = replay_plan(nearby)
             plan = plan_cache[nearby]
         cell = plan.get(folder.name, {})
         if not cell or cell.get("deal") != slug:
@@ -645,12 +685,9 @@ def _assigned_filing(
         if cell:
             candidates.append(Path(cell.get("filing_dir") or REPO_ROOT / "raw_filing") / cell["filing"])
         for root in roots:
-            for directory in (root, root / slug):
-                for path in directory.glob(f"{slug}*.htm*"):
-                    if path.stem == slug or path.stem.startswith(slug + "_"):
-                        candidates.append(path)
+            candidates.extend(_filing_candidates(root, slug))
         matches = {fp.resolve() for fp in candidates if fp.is_file() and (
-            not cell or fp.name == cell["filing"] and _sha256_file(fp) == cell["filing_sha256"]
+            not cell or _sha256_file(fp) == cell["filing_sha256"]
         )}
         if len(matches) > 1 and len({_sha256_file(fp) for fp in matches}) == 1:
             matches = {min(matches)}
@@ -693,7 +730,7 @@ def build_store(
     )
 
     json_paths = resolve_deal_json_inputs(inputs)
-    plan = planned_cells(_read_object(Path(plan_path))) if plan_path else None
+    plan = replay_plan(Path(plan_path)) if plan_path else None
     plan_cache: dict[Path, dict[str, dict[str, Any]]] = {}
     roots = [Path(root) for root in filings_roots] or [REPO_ROOT / "raw_filing"]
     seen: dict[str, Path] = {}
@@ -711,7 +748,7 @@ def build_store(
         reason = "validation_error"
         flags: list[dict[str, Any]] = []
         try:
-            doc = json.loads(raw)
+            doc = normalize(json.loads(raw))
             if not isinstance(doc, dict) or doc.get("schema_version") != spec.SCHEMA_VERSION:
                 raise ValueError(f"Expected {spec.SCHEMA_VERSION}. Review historical ledgers separately.")
             if isinstance(doc.get("deal"), dict) and doc["deal"].get("slug", slug) != slug:
@@ -734,7 +771,8 @@ def build_store(
                     provenance[slug] = {
                         "filing_path": str(filing), "filing_sha256": filing_sha,
                         "cell_id": assignment.get("id", ""), "instruction_sha256": assignment.get("instruction_sha256", ""),
-                        "schema_version": result.schema_version, "schema_sha256": spec.schema_sha256(),
+                        "schema_version": result.schema_version,
+                        "schema_sha256": assignment.get("schema_sha256", spec.schema_sha256()),
                     }
                     continue
         except (OSError, StoreError) as exc:
@@ -831,7 +869,8 @@ def build_store(
         "questions.csv": stacked["questions"],
         "audit_flags.csv": stacked["audit_flags"],
     }
-    if db_path in json_paths or db_path in {out_root / name for name in [*csv_source_map, "manifest.json"]}:
+    outputs = [(out_root / name).resolve() for name in [*csv_source_map, "manifest.json"]]
+    if db_path.resolve() in {*json_paths, *outputs} or set(outputs).intersection(json_paths):
         raise StoreError("The SQLite path must be separate from the inputs and other outputs.")
     with (tempfile.TemporaryDirectory(dir=db_path.parent) as db_stage,
           tempfile.TemporaryDirectory(dir=out_root) as csv_stage):
@@ -866,6 +905,7 @@ def build_store(
             "schema_version": spec.SCHEMA_VERSION,
             "ledger_schema": spec.SCHEMA_VERSION,
             "derive_version": derive.DERIVE_VERSION,
+            "checker_version": validate.CHECKER_VERSION,
             "code": _code_identity(),
             "generated_at": generated_at,
             **({"deal": ordered_slugs[0]} if len(ordered_slugs) == 1 else {}),

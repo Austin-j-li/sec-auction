@@ -51,8 +51,11 @@ class RoundAccess:
             # Participation alone cannot place a bidder on a general request.
             absent = {event["party_id"], *event.get("count", {}).get("named_ids", ())} - self.invited
             return RoundAccess(self.invited, self.excluded | absent, self.outreach, self.restricted)
-        elif et in spec.EXIT_EVENT_TYPES and "count" not in event:
-            gone = {event["party_id"]}
+        elif et in spec.EXIT_EVENT_TYPES:
+            count = event.get("count")
+            gone = set((count or {}).get("named_ids", ()))
+            if not count or count["kind"] == "cohort_remainder":
+                gone.add(event["party_id"])
             return RoundAccess(self.invited - gone, self.excluded | gone, self.outreach, self.restricted)
         else:
             return self
@@ -68,6 +71,31 @@ class RoundAccess:
         )
 
 
+def observe_entry(starts: dict[tuple[str, str], int], event: dict[str, Any], index: int) -> None:
+    """Discovery of an existing member is different from entry after a request."""
+    proc, pid, kind = event["process_id"], event["party_id"], event["event_type"]
+    if kind == "bidding_group_changed":
+        group = event["group_change"]
+        # A newly formed unit can respond on behalf of a solicited constituent.
+        since = min((starts.get((proc, p), index) for p in group["from_party_ids"]), default=index)
+        for name in group["to_party_ids"]:
+            starts[proc, name] = since
+    elif kind in {"nda_signed", "bid", "stage_admission", "re_entered"}:
+        sources = event.get("from_cohorts", ())
+        since = max((starts.get((proc, p), index) for p in sources), default=index)
+        if kind == "re_entered":
+            starts[proc, pid] = index
+        elif event.get("outside_cohorts"):
+            starts.setdefault((proc, pid), index)
+        else:
+            starts.setdefault((proc, pid), since)
+        for name in event.get("count", {}).get("named_ids", ()):
+            if kind == "re_entered":
+                starts[proc, name] = index
+            else:
+                starts.setdefault((proc, name), starts[proc, pid])
+
+
 @dataclass
 class DeadlineScope:
     request_id: str
@@ -81,6 +109,27 @@ class DeadlineScope:
     response_ids: set[str] = field(default_factory=set)
     late_bid_ids: set[str] = field(default_factory=set)
     added_at: dict[str, int] = field(default_factory=dict)
+    # Already counted at a reached cutoff. Satisfy the extension without
+    # reclassifying the response as a second bid in the deadline table.
+    prior_responses: set[str] = field(default_factory=set)
+
+    def includes(
+        self, pid: str, names: Collection[frozenset[str]], start: int, events: list[dict[str, Any]],
+        *, linked: bool = False,
+    ) -> bool:
+        if self.extension_ids and covered(names, self.extension_ids):
+            return False
+        if any(start <= sent and covered(names, {party}) for party, sent in self.added_at.items()):
+            return True
+        if self.recipient_ids is None:
+            return start <= self.start_index and self.access.admits(pid, names)
+        # Direct delivery can precede the first NDA or bid. An old notice
+        # cannot follow a bidder into a fresh spell without another delivery.
+        if start > self.start_index and events[start]["event_type"] == "re_entered":
+            return False
+        if not self.recipient_ids:
+            return linked  # An explicit response can identify an otherwise unknown recipient.
+        return pid in self.recipient_ids or (start <= self.setting_index and covered(names, self.recipient_ids))
 
     @property
     def roster(self) -> frozenset[str] | None:
@@ -99,7 +148,7 @@ def request_schedule(
     active: list[DeadlineScope] = []
     response_names: dict[str, set[frozenset[str]]] = {}
     origins: dict[tuple[str, str], set[frozenset[str]]] = defaultdict(set)
-    stages: dict[str, RoundAccess] = defaultdict(RoundAccess)
+    stages: dict[tuple[str, str | None, str | None], RoundAccess] = defaultdict(RoundAccess)
     starts: dict[tuple[str, str], int] = {}
 
     def problem(index: int, code: str, message: str) -> None:
@@ -118,12 +167,13 @@ def request_schedule(
     for i, ev in enumerate(events):
         et, eid = ev["event_type"], ev["id"]
         proc, pid = ev["process_id"], ev["party_id"]
-        rid = ev.get("round_id", "")
-        access = stages[rid] = stages[rid].observe(ev)
+        stage = proc, ev.get("round_id"), ev.get("stage")
+        access = stages[stage] = stages[stage].observe(ev)
+        observe_entry(starts, ev, i)
         request = ev.get("request_id")
         recipients = frozenset(ev["recipient_party_ids"]) if "recipient_party_ids" in ev else None
         if et == "deadline_set":
-            new = DeadlineScope(eid, recipients, i, i)
+            new = DeadlineScope(eid, recipients, i, i, access=access)
             schedule.append(new)
             active.append(new)
             continue
@@ -141,6 +191,16 @@ def request_schedule(
                 if prior and setting.get("due_date") and prior != setting["due_date"]:
                     continue
                 matches.append(scope)
+            if et == "deadline" and len(matches) > 1:
+                # Only an unambiguous match can settle one selective extension.
+                lower, upper = ev.get("date_from"), ev.get("date_to")
+                matches = [s for s in matches if not (due := events[s.setting_index].get("due_date"))
+                           or ((not lower or lower <= due) and (not upper or due <= upper))]
+                if label := ev.get("when"):
+                    same_label = [s for s in matches if events[s.setting_index].get("due_date_text", "").casefold()
+                                  == label.casefold()]
+                    if same_label:
+                        matches = same_label
             if len(matches) != 1:
                 problem(i, "deadline.request", "Link this event to one earlier deadline_set in the same stage with the correct due date.")
                 continue
@@ -149,7 +209,7 @@ def request_schedule(
             if et == "deadline_revised":
                 inherit = recipients is None
                 if inherit:
-                    recipients = scope.roster
+                    recipients = scope.recipient_ids
                 # A selective extension leaves the old cutoff in force for the others.
                 before_due = scope.reached_index is None
                 old_due = setting.get("due_date") or prior
@@ -157,25 +217,35 @@ def request_schedule(
                     problem(i, "deadline.missing_outcome", "Record the earlier deadline before a later extension.")
                 if not before_due and events[scope.reached_index]["deadline_outcome"] not in {"extended", "extended_late_bid"}:
                     problem(i, "deadline.extension", "A later date for the same reached request needs an extension or an accepted late response.")
-                subset = bool(recipients) and (scope.roster is None or not scope.roster <= recipients)
-                scope.superseded = before_due and not subset
-                scope.extension_ids = (scope.extension_ids or frozenset()) | recipients if recipients else None
-                new = DeadlineScope(scope.request_id, recipients, scope.start_index if before_due else i, i)
-                if inherit and scope.recipient_ids == frozenset():
-                    new.recipient_ids = frozenset()
-                    new.added_at = dict.fromkeys(scope.added_at, i)
-                if before_due:
-                    for ref in list(scope.response_ids):
-                        if recipients is None or covered(response_names[ref], recipients):
-                            new.response_ids.add(ref)
+                # Keep disjoint effective windows for the same original request.
+                # An unknown extension cannot prove a miss on either date.
+                unknown = not inherit and not recipients
+                previous = scope.extension_ids or frozenset()
+                if inherit or unknown:
+                    scope.extension_ids = None
+                else:
+                    scope.extension_ids = previous | recipients
+                remaining = not inherit and (
+                    unknown or scope.roster is None or not scope.roster <= scope.extension_ids
+                )
+                scope.superseded = before_due and (not remaining or unknown)
+                new = DeadlineScope(scope.request_id, recipients, scope.start_index, i,
+                                    access=scope.access, added_at=dict(scope.added_at) if inherit else {})
+                if inherit:
+                    new.extension_ids = previous
+                for ref in scope.response_ids | scope.late_bid_ids | scope.prior_responses:
+                    if inherit or (recipients and covered(response_names[ref], recipients)):
+                        if before_due and ref in scope.response_ids:
                             scope.response_ids.remove(ref)
-                if not (before_due and subset):
+                            new.response_ids.add(ref)
+                        else:
+                            new.prior_responses.add(ref)
+                if not (before_due and remaining):
                     active.remove(scope)
                 active.append(new)
                 schedule.append(new)
             else:
                 scope.reached_index = i
-                scope.access = access
                 due = setting.get("due_date")
                 if due and (ev.get("date_from", due) > due or ev.get("date_to", due) < due):
                     problem(i, "deadline.date", "The reached deadline excludes its stated due date.")
@@ -189,23 +259,27 @@ def request_schedule(
 
         if et == "re_entered":
             for party in (pid, *ev.get("count", {}).get("named_ids", ())):
-                starts[(proc, party)] = i
                 origins.pop((proc, party), None)
         if et == "bidding_group_changed":
             group = ev["group_change"]
-            for party in set(group["to_party_ids"]) - set(group["from_party_ids"]):
-                starts[(proc, party)] = i
-                origins.pop((proc, party), None)
-                link_parents(origins, proc, party, group["from_party_ids"])
+            for party in group["to_party_ids"]:
+                if party not in group["from_party_ids"]:
+                    origins.pop((proc, party), None)
+                for source in group["from_party_ids"]:
+                    link_parents(origins, proc, party, (source,))
         if et in {"nda_signed", "stage_admission", "bid", "re_entered"}:
             if et == "re_entered" or ev.get("outside_cohorts"):
                 origins.pop((proc, pid), None)
             link_parents(origins, proc, pid, ev.get("from_cohorts", ()))
             for member in ev.get("count", {}).get("named_ids", ()):
                 link_parents(origins, proc, member, (pid,))
+        names = {frozenset([name]) for name in (pid, *ev.get("count", {}).get("named_ids", ()))}
+        names.update(origins.get((proc, pid), ()))
         if et == "stage_admission" and request:
             # A later delivery changes this request only, from this event on.
             matches = [s for s in active if s.request_id == request and open_for(s, ev)]
+            if len(matches) > 1:
+                matches = [s for s in matches if s.includes(pid, names, starts[proc, pid], events)]
             if len(matches) != 1:
                 problem(i, "deadline.admission", "Link the new recipient to one open request in this stage before its deadline.")
             else:
@@ -216,8 +290,6 @@ def request_schedule(
         if not request and (ev.get("uninvited") or ev.get("unpriced_basis") == "condition_only"):
             continue
 
-        names = {frozenset([name]) for name in (pid, *ev.get("count", {}).get("named_ids", ()))}
-        names.update(origins.get((proc, pid), ()))
         response_names[eid] = names
         matches = []
         unlinked = None
@@ -230,15 +302,7 @@ def request_schedule(
             if ev.get("uninvited") and setting.get("round_id") == ev.get("round_id"):
                 continue
             sent = scope.added_at.get(pid, scope.setting_index)
-            if starts.get((proc, pid), 0) > sent:
-                continue
-            if scope.extension_ids and covered(names, scope.extension_ids):
-                continue
-            if scope.recipient_ids is None:
-                roster = scope.access if scope.reached_index is not None else access
-                if not roster.admits(pid, names):
-                    continue
-            elif (scope.recipient_ids or not request) and not covered(names, scope.roster):
+            if not scope.includes(pid, names, starts[proc, pid], events, linked=bool(request)):
                 if warn and not unlinked and open_for(scope, ev):
                     unlinked = next((
                         row for row in events[sent + 1:i]
@@ -275,6 +339,9 @@ def request_schedule(
                 continue
             if request or (last and upper and upper <= last):
                 matches.append(scope)
+        if len(matches) > 1 and request:
+            known = [s for s in matches if s.recipient_ids != frozenset() or pid in s.added_at]
+            matches = known or matches
         if len(matches) > 1:
             problem(i, "deadline.ambiguous_response", "More than one request applies. Give the deadline_set event ID in request_id.")
         elif matches:
