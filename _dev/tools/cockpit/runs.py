@@ -220,11 +220,11 @@ class Runs:
             agy = {"connected": bool(agy_login), "connected_at": rows["antigravity"]["connected_at"] if agy_login else None,
                    "expires_at": agy_login["expires_at"] if agy_login else None, "email": agy_login["email"] if agy_login else None}
             accounts = {"claude": connected, "chatgpt": gpt["connected"], "antigravity": agy["connected"]}
-            engines = [{"id": ident, "label": engine["label"], "name": engine["name"], "account": engine["account"],
-                        "group": engine["group"], "legacy": engine["legacy"], "fast_mode": engine["fast_mode"],
-                        "efforts": list(engine["efforts"]), "default_effort": engine["default_effort"],
-                        "experimental": engine["experimental"], "note": engine["note"], "connected": accounts[engine["account"]]}
-                       for ident, engine in ENGINES.items()]
+            engines = [
+                {**{k: v for k, v in engine.items() if k not in ("provider", "model")},
+                 "id": ident, "efforts": list(engine["efforts"]), "connected": accounts[engine["account"]]}
+                for ident, engine in ENGINES.items()
+            ]
             return {"user": user, "claude": {"connected": connected, "connected_at": rows["claude"]["connected_at"] if connected else None,
                                               "expires_at": rows["claude"]["expires_at"] if connected else None, "plan_usage": plan}, "connect": connect("claude"),
                     "chatgpt": gpt, "chatgpt_connect": connect("chatgpt"), "antigravity": agy, "antigravity_connect": connect("antigravity"),
