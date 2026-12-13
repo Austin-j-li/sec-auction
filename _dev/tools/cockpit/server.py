@@ -113,20 +113,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "sign in to read the cockpit"}, 401)
             if path == "/api/deals":
                 actor, _ = self._identity()
-                deals = self.cockpit.list_deals()
-                if self.cockpit.workspace.available:
-                    unseen_map = self.cockpit.trace.unseen_all(actor) if actor != "unknown" else {}
-                    active_map = self.cockpit.runs.active_jobs_all()
-                    review_map = self.cockpit.trace.deal_reviews_all()
-                    default_review = {"status": "unreviewed", "revision": None, "actor": None, "at": None, "current_revision": 0, "edited_since": False}
-                    for deal in deals:
-                        slug = deal["slug"]
-                        if actor != "unknown":
-                            deal["unseen"] = unseen_map.get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
-                        deal["active_jobs"] = active_map.get(slug, 0)
-                        if not deal.get("pending"):
-                            deal["deal_review"] = review_map.get(slug, default_review)
-                return self._json(deals)
+                return self._json(self.cockpit.list_deals(actor))
             if path == "/api/account":
                 actor, _ = self._identity()
                 if actor == "unknown":

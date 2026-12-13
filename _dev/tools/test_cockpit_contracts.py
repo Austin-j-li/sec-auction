@@ -78,7 +78,7 @@ def test_external_filing_error_rolls_back_the_deal_and_allows_retry(tmp_path, mo
 def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
     app = setup_cockpit(tmp_path)
     assert approve(app)["status"] == "reviewed"
-    assert app.trace.deal_reviews_all()["example"]["status"] == "reviewed"
+    assert app.list_deals("local")[0]["deal_review"]["status"] == "reviewed"
     # Assemble the release plan only. Nothing is exported.
     assert export_repo.deal_plan(app, "example", "working")[0][0] == "extraction/example.json"
     with sqlite3.connect(app.workspace.db_path) as db:
@@ -92,6 +92,7 @@ def test_approval_is_bound_to_the_evidence_and_computed_results(tmp_path):
     _, path, _ = app.resolve("example")
     path.write_bytes(path.read_bytes() + b" ")
     assert app.trace.deal_review("example")["status"] != "reviewed"
+    assert app.list_deals("local")[0]["deal_review"]["outdated"]
     with pytest.raises(Conflict):
         approve(app)
 
@@ -132,6 +133,17 @@ def test_excel_and_working_copy_preserve_the_last_review_after_an_edit(tmp_path)
     assert rows["Review set by"] == "reviewer"
     assert rows["Review set at"] == old["at"]
     assert "Reviewed at revision 0" in rows["Review status"] and "edited since" in rows["Review status"]
+
+
+def test_restored_revision_with_different_content_needs_review(tmp_path):
+    app = setup_cockpit(tmp_path)
+    edit(app, [dict(type="update", section="events", id="e4", values={"note": "First."})])
+    approve(app)
+    assert app.list_deals("local")[0]["deal_review"]["status"] == "reviewed"
+    with app.workspace.write() as db:
+        db.execute("UPDATE revisions SET snapshot=replace(snapshot,'First.','Other.')")
+    assert app.list_deals("local")[0]["deal_review"]["outdated"]
+    assert app.deal("example")["deal_review"]["outdated"]
 
 
 def test_identical_ledger_with_a_changed_calculation_needs_new_approval(tmp_path):

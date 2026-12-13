@@ -310,33 +310,23 @@ class Workspace:
         item = self.catalog()["deals"].get(slug)
         from cockpit import runs  # imported here: runs builds on this module
 
-        imported = runs.imported_versions(self, slug)
-        first_import = self._first_import(slug)
-        if item is None:
-            added = self.cockpit.deals.added(slug)
-            if not added:
-                raise data.DealNotFound("unknown deal")
-            return {
-                "name": added[0]["name"],
-                "added": added[0],
-                "versions": imported,
-                "pending": not imported,
-                "default_base": first_import or (imported[0]["id"] if imported else None),
-            }
+        added = self.cockpit.deals.added(slug) if item is None else []
+        with self.read() as conn:
+            rows = query_rows(conn, "SELECT version_id FROM deal_bases WHERE slug=?", (slug,))
+        return self.combine(item, added[0] if added else None, runs.imported_versions(self, slug),
+                            rows[0]["version_id"] if rows else None)
+
+    @staticmethod
+    def combine(item, added, imported, first_import):
+        if item is None and added:
+            item = {"name": added["name"], "added": added}
         if not isinstance(item, dict):
             raise data.DealNotFound("unknown deal")
         versions = [*item.get("versions", []), *imported]
         return {
-            **item,
-            "versions": versions,
+            **item, "versions": versions, "pending": not versions,
             "default_base": item.get("default_base") or first_import or (versions[0]["id"] if versions else None),
-            "pending": not versions,
         }
-
-    def _first_import(self, slug: str) -> str | None:
-        with self.read() as conn:
-            rows = query_rows(conn, "SELECT version_id FROM deal_bases WHERE slug=?", (slug,))
-            return rows[0]["version_id"] if rows else None
 
     def _path(self, relative: str) -> Path:
         if not isinstance(relative, str) or not relative or Path(relative).is_absolute():
@@ -411,20 +401,14 @@ class Workspace:
             yield conn
 
     def _latest(self, conn: sqlite3.Connection | None, slug: str, revision: int | None = None) -> sqlite3.Row | None:
-        if conn is None:
-            return None
-        try:
-            if revision is None:
-                return conn.execute(
-                    "SELECT * FROM revisions WHERE slug=? ORDER BY revision DESC LIMIT 1", (slug,)
-                ).fetchone()
-            return conn.execute(
-                "SELECT * FROM revisions WHERE slug=? AND revision=?", (slug, revision)
-            ).fetchone()
-        except sqlite3.OperationalError:
-            return None
+        query = "SELECT * FROM revisions WHERE slug=?"
+        if revision is None:
+            rows = query_rows(conn, query + " ORDER BY revision DESC LIMIT 1", (slug,))
+        else:
+            rows = query_rows(conn, query + " AND revision=?", (slug, revision))
+        return rows[0] if rows else None
 
-    def _base_state(self, slug: str, item: dict[str, Any], ver: dict[str, Any]) -> dict[str, Any]:
+    def _base_state(self, ver: dict[str, Any]) -> dict[str, Any]:
         raw = self._path(ver["path"]).read_bytes()
         try:
             doc = json.loads(raw.decode("utf-8"))
@@ -453,7 +437,7 @@ class Workspace:
         base = self.base(item)
         if revision == 0 and self._latest(conn, slug):
             raise Missing("unknown revision")
-        return self._base_state(slug, item, base), None, base
+        return self._base_state(base), None, base
 
     def _past(
         self,
@@ -469,7 +453,7 @@ class Workspace:
         number = int(match.group(1))
         if number == 0:
             base = self.base(item)
-            return self._base_state(slug, item, base), base, "Revision 0 (starting base)"
+            return self._base_state(base), base, "Revision 0 (starting base)"
         row = self._latest(conn, slug, number)
         if row is None:
             raise Missing("unknown revision")
@@ -500,7 +484,28 @@ class Workspace:
 
         working_base = base if selected == "working" else self._revision_base(item, working_row)
         latest = row if selected == "working" else working_row
-        payload["deal_review"] = trace._deal_review(conn, slug, self)
+        payload["workspace"] = {
+            "revision": latest["revision"] if latest else 0,
+            "base_version": working_base["id"],
+            "base_sha256": working_base["sha256"],
+            "updated_at": latest["at"] if latest else None,
+            "updated_by": latest["actor"] if latest else None,
+            "editable": selected == "working" and payload["compatible"],
+            "selected_version": selected,
+            "base_schema_version": working_base.get("schema_version") or self._base_state(working_base)["doc"].get("schema_version"),
+            "base_derive_version": (self.import_check(slug, working_base) or {}).get("derive_version"),
+            "base_instruction_version": working_base.get("instruction_version"),
+            "base_instruction_sha256": self.instruction_hash(working_base),
+        }
+        if payload["compatible"] and not self.current_contract(base):
+            payload["workspace"]["provenance_warning"] = (
+                "This extraction used an earlier guide or schema. Draft edits are available. "
+                "Sign-off and release require the current contract."
+            )
+        elif payload["workspace"]["editable"] and not payload["blocked"]:
+            payload["workspace"]["review_sha256"] = trace._review_hash(slug, state["doc"], base, entry, payload["derived"])
+        working = payload["workspace"] if selected == "working" else None
+        payload["deal_review"] = trace._deal_review(conn, slug, self, working)
         payload["versions"] = [
             {
                 "id": "working",
@@ -518,26 +523,6 @@ class Workspace:
             }
             for version in item.get("versions", [])
         ]
-        payload["workspace"] = {
-            "revision": latest["revision"] if latest else 0,
-            "base_version": working_base["id"],
-            "base_sha256": working_base["sha256"],
-            "updated_at": latest["at"] if latest else None,
-            "updated_by": latest["actor"] if latest else None,
-            "editable": selected == "working" and payload["compatible"],
-            "selected_version": selected,
-            "base_schema_version": working_base.get("schema_version") or self._base_state(slug, item, working_base)["doc"].get("schema_version"),
-            "base_derive_version": (self.import_check(slug, working_base) or {}).get("derive_version"),
-            "base_instruction_version": working_base.get("instruction_version"),
-            "base_instruction_sha256": self.instruction_hash(working_base),
-        }
-        if payload["compatible"] and not self.current_contract(base):
-            payload["workspace"]["provenance_warning"] = (
-                "This extraction used an earlier guide or schema. Draft edits are available. "
-                "Sign-off and release require the current contract."
-            )
-        elif payload["workspace"]["editable"] and not payload["blocked"]:
-            payload["workspace"]["review_sha256"] = trace._review_hash(slug, state["doc"], base, entry, payload["derived"])
         payload["row_review"] = state.get("row_review", {})
         if state.get("review_evidence") or payload["derived"]["error"]:
             payload["row_review"] = _display_marks(state, payload["derived"])
@@ -653,7 +638,7 @@ class Workspace:
                 state, row, base = self._state(slug, item, conn)
             elif SAFE_ID.fullmatch(version or ""):
                 base = self.version(item, version)
-                state = self._base_state(slug, item, base)
+                state = self._base_state(base)
                 working_row = self._latest(conn, slug)
                 row = None
             else:
@@ -715,7 +700,7 @@ class Workspace:
             history.append(
                 {
                     "revision": 0,
-                    "compatible": self.compatible(self._base_state(slug, item, original)["doc"], original),
+                    "compatible": self.compatible(self._base_state(original)["doc"], original),
                     "at": None,
                     "actor": None,
                     "reason": "Original working base",
@@ -729,7 +714,7 @@ class Workspace:
         item = self.item(slug)
         with self.read() as conn:
             state, _, base = self._state(slug, item, conn)
-            original = self._base_state(slug, item, base)
+            original = self._base_state(base)
             return {"base_label": base.get("label", base["id"]), "changes": self._diff(original, state)}
 
     def compare(self, slug: str, left: str, right: str) -> dict[str, Any]:
@@ -745,7 +730,7 @@ class Workspace:
                 if not SAFE_ID.fullmatch(ident or ""):
                     raise Missing("unknown version")
                 ver = self.version(item, ident)
-                return self._base_state(slug, item, ver), ver, ver.get("label", ident)
+                return self._base_state(ver), ver, ver.get("label", ident)
 
             before, before_base, before_label = load(left)
             after, after_base, after_label = load(right)
@@ -786,7 +771,7 @@ class Workspace:
                     threads["total"] += 1
                     threads["resolved" if thread["resolved_at"] else "open"] += 1
             review = trace._deal_review(conn, slug, self)
-        if not self.compatible(self._base_state(slug, item, target)["doc"], target):
+        if not self.compatible(self._base_state(target)["doc"], target):
             raise Conflict("The selected ledger uses an older schema. It is read-only.")
         if target.get("hidden"):
             raise WorkspaceError("a hidden version cannot become the base")
@@ -794,7 +779,7 @@ class Workspace:
             raise WorkspaceError("that version is already the base")
         edits = [
             change
-            for change in self._diff(self._base_state(slug, item, base), state)
+            for change in self._diff(self._base_state(base), state)
             if change["type"] != "decision"
         ]
         marks = {"total": 0, "reviewed": 0, "needs_decision": 0, "unreviewed": 0}
@@ -809,7 +794,7 @@ class Workspace:
                 "id": version["id"],
                 "label": version.get("label", version["id"]),
                 "instruction_version": version.get("instruction_version"),
-                "schema_version": self._base_state(slug, item, version)["doc"].get("schema_version"),
+                "schema_version": self._base_state(version)["doc"].get("schema_version"),
             }
 
         return {
@@ -859,8 +844,6 @@ class Workspace:
     @staticmethod
     def instruction_hash(version: dict[str, Any]) -> str | None:
         return version.get("instruction_sha256")
-
-    _instruction_hash = instruction_hash
 
     def _diff(self, before: dict[str, Any], after: dict[str, Any]) -> list[dict[str, Any]]:
         changes: list[dict[str, Any]] = []
@@ -1103,7 +1086,7 @@ class Workspace:
         client_ids: dict[str, str] = {}
 
         # Every id ever held on this base: its document plus each record a revision on it inserted.
-        used = all_entity_ids(self._base_state(slug, item, base)["doc"])
+        used = all_entity_ids(self._base_state(base)["doc"])
         for past in query_rows(conn, "SELECT changes FROM revisions WHERE slug=? AND base_id=?", (slug, base["id"])):
             used.update(change["id"] for change in json.loads(past["changes"]) if change.get("type") == "insert")
         for source_op in ops:
@@ -1184,7 +1167,7 @@ class Workspace:
                     raise WorkspaceError("invalid target_revision")
                 if target == 0:
                     base = self.base(item)
-                    current = self._base_state(slug, item, base)
+                    current = self._base_state(base)
                 else:
                     target_row = self._latest(conn, slug, target)
                     if target_row is None:
@@ -1202,7 +1185,7 @@ class Workspace:
                 if target_version["id"] == base["id"]:
                     raise WorkspaceError("that version is already the base")
                 base = target_version
-                current = self._base_state(slug, item, base)
+                current = self._base_state(base)
             else:
                 self.apply_operations(slug, item, conn, base, current, ops, actor)
             if not self.compatible(current["doc"], base):

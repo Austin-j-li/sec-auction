@@ -553,22 +553,33 @@ def is_blocked(check: dict[str, Any]) -> bool:
                 or check.get("quotes_verified") is not True)
 
 
-def _stats_from_doc(doc, slug, entry, filing_path, digest, base_digest, repo_root):
-    """Compute quote and economic checks once per revision and filing, without building display blocks."""
-    report, derived, check, _ = _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root)
-    deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
+def _counts(doc, derived):
     events = doc.get("events") if isinstance(doc.get("events"), list) else []
+    deal = doc.get("deal") if isinstance(doc.get("deal"), dict) else {}
     return {
-        "target": str(deal.get("target_name") or ""),
-        "rows": len(events),
-        "parties": len(doc.get("parties") or []),
+        "target": deal.get("target_name"),
+        "rows": len(events), "parties": len(doc.get("parties") or []), "questions": len(doc.get("questions") or []),
         "rounds": len(derived["rounds"]) if not derived["error"] else sum(
             1 for ev in events if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
         ),
-        "questions": len(doc.get("questions") or []),
-        "quotes_total": report.quote_stats.total_events,
-        "quotes_located": report.quote_stats.matched,
-        "check": check,
+    }
+
+
+def _listing(slug, name, entry):
+    return {
+        "slug": slug, "target": slug, "name": name, "filing": entry.get("file", ""),
+        "form_type": entry.get("form_type", ""), "date_filed": entry.get("date_filed", ""),
+    }
+
+
+def _unreadable(slug, exc, *, workspace=False):
+    check = {"status": "unreadable", "errors": 0, "warnings": 0, "block_flags": 0, "high_flags": 0}
+    if workspace:
+        check.update(schema_version=None, derive_version=None, source=None)
+    return {
+        "rows": 0, "parties": 0, "rounds": 0, "questions": 0, "quotes_located": 0, "quotes_total": 0,
+        "check": check, "blocked": True,
+        "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
     }
 
 
@@ -590,7 +601,7 @@ class Cockpit:
         self._path_locks: dict[str, threading.Lock] = {}
         self._filings: OrderedDict[Path, Filing] = OrderedDict()
         self._payloads: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = OrderedDict()
-        self._overview_stats: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+        self._overview_stats: OrderedDict[tuple, tuple[dict, str | None]] = OrderedDict()
         from cockpit.workspace import Workspace
 
         self.workspace = Workspace(self)
@@ -613,21 +624,20 @@ class Cockpit:
 
     # -- inputs -----------------------------------------------------------
 
-    def manifest(self) -> dict[str, dict[str, str]]:
+    def manifest(self, added=None) -> dict[str, dict[str, str]]:
         path = self.filing_dir / "MANIFEST.csv"
-        if not path.is_file():
-            return {}
         entries: dict[str, dict[str, str]] = {}
-        with path.open(newline="", encoding="utf-8") as handle:
-            for row in csv.DictReader(handle):
-                deal = (row.get("deal") or "").strip()
-                name = (row.get("file") or "").strip()
-                if not SLUG_RE.fullmatch(deal) or not name or "/" in name or "\\" in name or name.startswith("."):
-                    continue
-                if (self.filing_dir / name).is_file():
-                    entries[deal] = row
+        if path.is_file():
+            with path.open(newline="", encoding="utf-8") as handle:
+                for row in csv.DictReader(handle):
+                    deal = (row.get("deal") or "").strip()
+                    name = (row.get("file") or "").strip()
+                    if not SLUG_RE.fullmatch(deal) or not name or "/" in name or "\\" in name or name.startswith("."):
+                        continue
+                    if (self.filing_dir / name).is_file():
+                        entries[deal] = row
         if self.workspace.available:
-            for row in self.deals.added():
+            for row in (self.deals.added() if added is None else added):
                 fpath = self.deals.filing_path(row)
                 if row["slug"] not in entries and fpath.is_file():
                     entries[row["slug"]] = {
@@ -664,18 +674,6 @@ class Cockpit:
             return self.workspace._path(base.get("path")) if base else None
         except WorkspaceError:
             return None
-
-    def slugs(self) -> list[str]:
-        """Catalog deals and any deal with a ledger JSON in extraction/."""
-        manifest = self.manifest()
-        found = {slug for slug in self.catalog_deals() if slug in manifest}
-        if self.extraction_dir.is_dir():
-            found |= {
-                path.stem
-                for path in self.extraction_dir.glob("*.json")
-                if path.is_file() and SLUG_RE.fullmatch(path.stem) and path.stem in manifest
-            }
-        return sorted(found)
 
     def resolve(
         self, slug: str, manifest: dict[str, dict[str, str]] | None = None
@@ -751,235 +749,125 @@ class Cockpit:
             raise DealUnavailable(f"{slug}: the filing could not be read ({_reason(exc)})") from exc
         return {"blocks": filing.blocks_payload(), "pages": filing.pages}
 
-    def _list_workspace_deals(self) -> list[dict[str, Any]]:
-        """Batch workspace revisions and reuse checks only for identical inputs."""
-        from cockpit import runs
+    def _overview(self, slug, item, entry, row, last_rebase):
+        """Cache the counts and review evidence from the same analysis, never the approval."""
+        from cockpit import trace
 
+        base = self.workspace._revision_base(item, row)
+        filing_path = Path(entry["path"]) if entry.get("path") else self.filing_dir / entry["file"]
+        digest = self._file_sha256(filing_path)
+        revision = row["revision"] if row else 0
+        key = (
+            slug, hashlib.sha256(row["snapshot"].encode()).digest() if row else None,
+            base["id"], base["sha256"], base.get("filing_sha256"),
+            base.get("instruction_sha256"), self.workspace.schema_hash(base), entry.get("sha256"), digest,
+            entry.get("date_filed"), spec.SCHEMA_VERSION, derive.DERIVE_VERSION, validate.CHECKER_VERSION,
+        )
+        with self._lock:
+            cached = _lru_get(self._overview_stats, key)
+        if cached is None:
+            doc = json.loads(row["snapshot"])["doc"] if row else _read_json_doc(self.workspace._path(base["path"]))
+            report, derived, check, _ = _analyze(
+                slug, entry, doc, filing_path, digest, base.get("filing_sha256"), self.repo_root,
+            )
+            stats = {
+                **_counts(doc, derived), "check": check, "blocked": is_blocked(check),
+                "quotes_total": report.quote_stats.total_events, "quotes_located": report.quote_stats.matched,
+            }
+            evidence = None
+            if not stats["blocked"] and base.get("instruction_sha256"):
+                evidence = trace._review_hash(slug, doc, base, entry, derived)
+            cached = stats, evidence
+            with self._lock:
+                _lru_put(self._overview_stats, key, cached, MAX_CACHED_OVERVIEW)
+        stats, evidence = cached
+        compatible = self.workspace.compatible(stats["check"], base)
+        if not compatible or not self.workspace.current_contract(base):
+            evidence = None
+        return {
+            **stats, "target": stats["target"] or slug, "compatible": compatible,
+            "instruction_version": base.get("instruction_version"), "working_revision": revision,
+            "review_status": "in_review" if revision > last_rebase else base.get("review_status", "unreviewed"),
+            "base_label": base.get("label"),
+        }, evidence
+
+    def list_deals(self, actor=None) -> list[dict[str, Any]]:
+        """Batch the overview reads. One unreadable deal must not hide the others."""
+        from cockpit import runs, trace
+
+        if not self.workspace.available:
+            return self._read_only_deals()
         catalog = self.catalog_deals()
-        manifest = self.manifest()
-        added_rows = self.deals.added()
-        added_by_slug = {row["slug"]: row for row in added_rows}
+        added = {row["slug"]: row for row in self.deals.added()}
+        manifest = self.manifest(added.values())
         hidden = self.deals.hidden()
-
-        versions_by_slug: dict[str, list[dict[str, Any]]] = {}
-        first_imports: dict[str, str] = {}
-        latest_revs: dict[str, sqlite3.Row] = {}
-        last_rebase_rev: dict[str, int] = {}
-
+        versions = {}
         with self.workspace.read() as conn:
-            if conn is not None:
-                for row in query_rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
-                    versions_by_slug.setdefault(row["slug"], []).append(runs.version_json(row))
-                for row in query_rows(conn, "SELECT slug, version_id FROM deal_bases"):
-                    first_imports[row["slug"]] = row["version_id"]
-                for row in query_rows(
-                    conn,
-                    "SELECT r.slug, r.revision, r.base_id, r.base_sha256, r.at, r.snapshot FROM revisions r "
-                    "JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) m "
-                    "ON r.slug=m.slug AND r.revision=m.revision",
-                ):
-                    latest_revs[row["slug"]] = row
-                for row in query_rows(conn, "SELECT slug, MAX(revision) AS r FROM activity WHERE kind='rebase' GROUP BY slug"):
-                    if row["r"] is not None:
-                        last_rebase_rev[row["slug"]] = row["r"]
-
-        slugs = sorted(slug for slug in catalog if slug in manifest)
-        slugs += [row["slug"] for row in added_rows if row["slug"] not in catalog and row["slug"] in manifest]
-
-        deals: list[dict[str, Any]] = []
-        for slug in slugs:
-            cat_item = catalog.get(slug)
-            added = added_by_slug.get(slug)
-            entry = manifest[slug]
-            name = (cat_item.get("name") if cat_item else added["name"]) or slug
-            versions = [*(cat_item.get("versions", []) if cat_item else []), *versions_by_slug.get(slug, [])]
-            if not versions:
-                filing_entry = added or (cat_item.get("filing") if cat_item else None) or entry
-                deals.append({
-                    "slug": slug,
-                    "target": name,
-                    "name": name,
-                    "pending": True,
-                    "filing": filing_entry.get("file", ""),
-                    "form_type": filing_entry.get("form_type", ""),
-                    "date_filed": filing_entry.get("date_filed", ""),
-                    "rows": None,
-                    "parties": None,
-                    "rounds": None,
-                    "questions": None,
-                    "check": None,
-                    "blocked": False,
-                    "quotes_located": None,
-                    "quotes_total": None,
-                    "added_by": added.get("added_by") if added else None,
-                    "review_status": "no extraction yet",
-                    **self.deals.visibility_of(slug, hidden),
-                })
-                continue
-            try:
-                rev_row = latest_revs.get(slug)
-                if rev_row is not None:
-                    base_id = rev_row["base_id"]
-                else:
-                    base_id = (cat_item.get("default_base") if cat_item else None) or first_imports.get(slug) or versions[0]["id"]
-                base = next((v for v in versions if v.get("id") == base_id), None)
-                if base is None:
-                    raise DealUnavailable(f"{slug}: unknown base version {base_id}")
-                if rev_row is not None and base.get("sha256") != rev_row["base_sha256"]:
-                    raise DealUnavailable(f"{slug}: working base hash does not match its version")
-                base_path = self.workspace._path(base["path"])
-                if not base_path.is_file():
-                    raise DealUnavailable(f"{slug}: ledger JSON file is missing")
-                if base.get("sha256") and self._file_sha256(base_path) != base["sha256"]:
-                    raise DealUnavailable(f"{slug}: original ledger hash mismatch")
-                filing_path = Path(entry["path"]) if entry.get("path") else self.filing_dir / entry["file"]
-                filing_digest = self._file_sha256(filing_path)
-                revision_num = rev_row["revision"] if rev_row is not None else 0
-                is_edited = revision_num > last_rebase_rev.get(slug, 0)
-                stat_key = (
-                    slug,
-                    revision_num,
-                    rev_row["at"] if rev_row is not None else None,
-                    base["sha256"],
-                    filing_digest, entry.get("sha256"), base.get("filing_sha256"),
-                    entry.get("date_filed"),
-                    spec.SCHEMA_VERSION,
-                    derive.DERIVE_VERSION,
-                )
-                with self._lock:
-                    stats = _lru_get(self._overview_stats, stat_key)
-                if stats is None:
-                    if rev_row is not None:
-                        snap = json.loads(rev_row["snapshot"])
-                        doc = snap.get("doc")
-                        if not isinstance(doc, dict):
-                            raise DealUnavailable(f"{slug}: revision snapshot is not a JSON ledger")
-                    else:
-                        doc = _read_json_doc(base_path)
-                    stats = _stats_from_doc(doc, slug, entry, filing_path, filing_digest, base.get("filing_sha256"), self.repo_root)
-                    with self._lock:
-                        _lru_put(self._overview_stats, stat_key, stats, MAX_CACHED_OVERVIEW)
-                quotes_located, quotes_total = stats["quotes_located"], stats["quotes_total"]
-                check_summary = stats["check"]
-                compatible = self.workspace.compatible(check_summary, base)
-                blocked = is_blocked(check_summary)
-                deals.append({
-                    "slug": slug,
-                    "target": stats["target"] or slug,
-                    "name": name,
-                    "filing": entry.get("file", ""),
-                    "form_type": entry.get("form_type", ""),
-                    "date_filed": entry.get("date_filed", ""),
-                    "rows": stats["rows"],
-                    "parties": stats["parties"],
-                    "rounds": stats["rounds"],
-                    "questions": stats["questions"],
-                    "check": check_summary,
-                    "compatible": compatible,
-                    "blocked": blocked,
-                    "quotes_located": quotes_located,
-                    "quotes_total": quotes_total,
-                    "instruction_version": base.get("instruction_version"),
-                    "review_status": "in_review" if is_edited else base.get("review_status", "unreviewed"),
-                    "working_revision": revision_num,
-                    "base_label": base.get("label"),
-                    **self.deals.visibility_of(slug, hidden),
-                })
-            except Exception as exc:  # one bad ledger must not hide the others
-                deals.append({
-                    "slug": slug,
-                    "target": slug,
-                    "name": name,
-                    "filing": entry.get("file", ""),
-                    "form_type": entry.get("form_type", ""),
-                    "date_filed": entry.get("date_filed", ""),
-                    "rows": 0,
-                    "parties": 0,
-                    "rounds": 0,
-                    "questions": 0,
-                    "check": {
-                        "status": "unreadable",
-                        "errors": 0,
-                        "warnings": 0,
-                        "block_flags": 0,
-                        "high_flags": 0,
-                        "schema_version": None,
-                        "derive_version": None,
-                        "source": None,
-                    },
-                    "blocked": True,
-                    "quotes_located": 0,
-                    "quotes_total": 0,
-                    "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
-                    **self.deals.visibility_of(slug, hidden),
-                })
-        return deals
-
-    def list_deals(self) -> list[dict[str, Any]]:
-        """The /api/deals summary. A deal that cannot be read is listed as unreadable."""
-        if self.workspace.available:
-            return self._list_workspace_deals()
+            if conn:
+                conn.execute("BEGIN")
+            for row in query_rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
+                versions.setdefault(row["slug"], []).append(runs.version_json(row))
+            bases = {r["slug"]: r["version_id"] for r in query_rows(conn, "SELECT slug, version_id FROM deal_bases")}
+            revisions = {r["slug"]: r for r in query_rows(conn, """
+                SELECT r.* FROM revisions r JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) latest
+                USING (slug, revision)
+            """)}
+            rebases = {r["slug"]: r["rev"] or 0 for r in query_rows(conn,
+                       "SELECT slug, MAX(revision) AS rev FROM activity WHERE kind='rebase' GROUP BY slug")}
+            if actor is not None:
+                reviews = {r["slug"]: r for r in query_rows(conn, "SELECT * FROM deal_review")}
+        if actor is not None:
+            unseen, active = self.trace.unseen_all(actor), self.runs.active_jobs_all()
 
         deals = []
+        for slug in dict.fromkeys([*sorted(catalog), *added]):
+            if slug not in manifest:
+                continue
+            entry = manifest[slug]
+            item = self.workspace.combine(catalog.get(slug), added.get(slug), versions.get(slug, []), bases.get(slug))
+            name = item.get("name") or slug
+            deal = _listing(slug, name, entry)
+            if item["pending"]:
+                filing = added.get(slug) or item.get("filing") or entry
+                deal = {
+                    **_listing(slug, name, filing), "target": name, "pending": True, "review_status": "no extraction yet",
+                    "rows": None, "parties": None, "rounds": None, "questions": None, "check": None, "blocked": False,
+                    "quotes_located": None, "quotes_total": None, "added_by": added.get(slug, {}).get("added_by"),
+                }
+            else:
+                row, rebase = revisions.get(slug), rebases.get(slug, 0)
+                try:
+                    stats, evidence = self._overview(slug, item, entry, row, rebase)
+                    deal.update(stats)
+                except Exception as exc:
+                    evidence = None
+                    deal.update(_unreadable(slug, exc, workspace=True))
+                if actor is not None:
+                    deal["deal_review"] = trace._review_status(row["revision"] if row else 0, rebase, reviews.get(slug), evidence)
+            if actor is not None:
+                deal["unseen"] = unseen.get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
+                deal["active_jobs"] = active.get(slug, 0)
+            deal.update(self.deals.visibility_of(slug, hidden))
+            deals.append(deal)
+        return deals
+
+    def _read_only_deals(self):
         manifest = self.manifest()
-        for slug in self.slugs():
+        deals = []
+        for slug in sorted(path.stem for path in self.extraction_dir.glob("*.json") if path.is_file() and path.stem in manifest):
+            deal = _listing(slug, slug, manifest[slug])
             try:
                 payload = self.deal(slug, manifest)
+                counts = _counts(payload["doc"], payload["derived"])
+                quotes = [q for q in payload["event_quotes"].values() if q is not None]
+                deal.update(counts, target=counts["target"] or slug, check=payload["check"], blocked=payload["blocked"],
+                            quotes_located=sum(1 for q in quotes if q.get("located")), quotes_total=len(quotes),
+                            instruction_version=None, review_status=None, working_revision=0, base_label=None)
             except DealNotFound:
                 continue
             except Exception as exc:
-                entry = manifest.get(slug, {})
-                deals.append({
-                    "slug": slug,
-                    "target": slug,
-                    "name": slug,
-                    "filing": entry.get("file", ""),
-                    "form_type": entry.get("form_type", ""),
-                    "date_filed": entry.get("date_filed", ""),
-                    "rows": 0,
-                    "parties": 0,
-                    "rounds": 0,
-                    "questions": 0,
-                    "check": {"status": "unreadable", "errors": 0, "warnings": 0, "block_flags": 0, "high_flags": 0},
-                    "blocked": True,
-                    "quotes_located": 0,
-                    "quotes_total": 0,
-                    "error": str(exc) if isinstance(exc, DealUnavailable) else f"{slug}: {_reason(exc)}",
-                })
-                continue
-            doc = payload.get("doc") or {}
-            derived_obj = payload.get("derived") or {}
-            derived_rounds = derived_obj.get("rounds")
-            round_count = (
-                len(derived_rounds)
-                if isinstance(derived_rounds, list) and not derived_obj.get("error")
-                else sum(
-                    1
-                    for ev in (doc.get("events") or [])
-                    if isinstance(ev, dict) and ev.get("event_type") == "round_opened"
-                )
-            )
-            quotes = [q for q in (payload.get("event_quotes") or {}).values() if q is not None]
-            deals.append({
-                "slug": slug,
-                "target": (doc.get("deal") or {}).get("target_name") or slug,
-                "name": slug,
-                "filing": payload["filing"]["file"],
-                "form_type": payload["filing"]["form_type"],
-                "date_filed": payload["filing"]["date_filed"],
-                "rows": len(doc.get("events") or []),
-                "parties": len(doc.get("parties") or []),
-                "rounds": round_count,
-                "questions": len(doc.get("questions") or []),
-                "check": payload["check"],
-                "blocked": payload["blocked"],
-                "quotes_located": sum(1 for q in quotes if q.get("located")),
-                "quotes_total": len(quotes),
-                "instruction_version": None,
-                "review_status": None,
-                "working_revision": 0,
-                "base_label": None,
-            })
+                deal.update(_unreadable(slug, exc))
+            deals.append(deal)
         return deals
 
 
