@@ -816,15 +816,22 @@ def derive_proc_initiation(
 
 
 def derive_proc_auction_screen(part: ParticipationState, proc_id: str, pnum: int, audit: AuditCollector) -> dict[str, Any]:
-    """An auction has at least two bidders inside the process before its first signing."""
+    """An auction needs two entrants and a whole-company offer before the first signing."""
     rows = [r for r in part.participation if r["process_id"] == proc_id]
-    signing = next((r["row"] for r in rows if r["change"] == "win"), None)
+    signing = next((r["row"] for r in rows if r["event_type"] == "merger_agreement_signed"), None)
+    has_offer = any(
+        ev["process_id"] == proc_id and ev["event_type"] == "bid"
+        and ev.get("unpriced_basis") != "condition_only" and part.status_at.get(ev["id"]) != "exited"
+        for ev in part.events[:signing]
+    )
 
     def entered(after: bool) -> tuple[int, int | None]:
         found = [r for r in rows if r["change"].startswith("entry")
                  and (signing is not None and r["row"] > signing) == after]
         highs = [r["delta_hi"] for r in found]
-        return sum(r["delta_lo"] or 0 for r in found), None if None in highs else sum(highs)
+        extra = sum(n for row, n in part.confirmed_entries[proc_id].items()
+                    if (signing is not None and row > signing) == after)
+        return sum(r["delta_lo"] or 0 for r in found) + extra, None if None in highs else sum(highs)
 
     def count(lo: int, hi: int | None) -> str:
         if hi is None:
@@ -833,7 +840,9 @@ def derive_proc_auction_screen(part: ParticipationState, proc_id: str, pnum: int
 
     lo, hi = entered(False)
     late_lo, late_hi = entered(True)
-    status = "Met" if lo >= 2 else "Undetermined" if hi is None or hi >= 2 else "Not met"
+    status = "Not met"
+    if has_offer:
+        status = "Met" if lo >= 2 else "Undetermined" if hi is None or hi >= 2 else "Not met"
     if status == "Undetermined":
         audit.add("medium", "auction_screen.uncertain_bound",
                   f"Process {pnum}: {count(lo, hi)} bidders entered. Check the filing for a second.",
@@ -841,6 +850,8 @@ def derive_proc_auction_screen(part: ParticipationState, proc_id: str, pnum: int
     text = f"{status} (process {pnum}): {count(lo, hi)} entered"
     if signing is not None:
         text += " before signing" + (f", {count(late_lo, late_hi)} after" if late_lo or late_hi != 0 else "")
+    if not has_offer:
+        text += ", no whole-company offer"
     return {"status": status, "lo": lo, "hi": hi, "met": int(status == "Met"), "text": text}
 
 
@@ -904,7 +915,6 @@ def build_processes_questions_and_deal(
         signed = local["process_outcome"] == "signed"
         local_party = part.party_by_id.get(local["acquirer_id"], {})
         local_bids = [b for b in bids if b["process_id"] == proc_id]
-        est_sample = int(bool(scr_res["met"] and local_bids))
         processes_out.append({
             "deal": part.deal_slug,
             "process_id": proc_id,
@@ -937,7 +947,7 @@ def build_processes_questions_and_deal(
             "round_count": sum(r["process_id"] == proc_id for r in rounds_out),
             "event_count": sum(e["process_id"] == proc_id for e in derived_events),
             "auto_exit_count": sum(e["process_id"] == proc_id and e["is_synthetic"] for e in derived_events),
-            "estimation_sample": est_sample,
+            "estimation_sample": scr_res["met"],
             "initiation": init_res["code"],
             "initiation_excel": init_res["excel"],
             "initiation_recorded": init_res["excel"],
@@ -1034,7 +1044,7 @@ def build_processes_questions_and_deal(
         "any_process_auction_met": any_met,
         "whole_company_bids": whole_bids_disp,
         "whole_company": whole_flag,
-        "estimation_sample": int(any(pr["estimation_sample"] for pr in processes_out)),
+        "estimation_sample": screen_process["estimation_sample"] if final else any_met,
         "merger_of_equals_rows": moe_rows,
         "whole_bid_count": len(bids),
         "other_scope_bid_count": sum(1 for o in other_scope if o["event_type"] == "other_scope_bid"),

@@ -696,6 +696,8 @@ def resolve_bid_terms(
                     cohort_exact_rem[(proc_id, fcs[0])] = max(0, cohort_exact_rem[(proc_id, fcs[0])] - 1)
             seen_parties.add((proc_id, pid))
 
+        if et == "merger_agreement_signed" and isinstance(eid, str) and isinstance(pid, str):
+            resolved[eid] = {"previous_offer_ids": standing_bid.get((proc_id, pid), ())}
         if not isinstance(eid, str) or et not in BID_EVENT_TYPES or not isinstance(pid, str):
             continue
 

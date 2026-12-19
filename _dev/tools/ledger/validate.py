@@ -210,7 +210,7 @@ _PRICE_CONTEXT = 500
 _AMOUNT = re.compile(
     r"(?P<currency>[$£€¥]\s*|\b[A-Z]{3}\s+)?(?<![\d.,])"
     r"(?P<value>\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
-    r"(?!\d|[.,]\d|\s*(?:%|(?i:percent|thousand|million|billion)\b))"
+    r"(?!\d|[.,]\d|\s*(?:%|×|(?i:x|times|percent|thousand|million|billion)\b))"
     r"(?P<unit>\s+(?i:per|a)\s+(?i:share|unit)\b)?"
 )
 

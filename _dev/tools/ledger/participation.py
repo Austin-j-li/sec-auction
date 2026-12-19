@@ -222,6 +222,8 @@ def collect_contact_only_cohorts(
 class Population:
     """Joint bounds shared by the disjoint pieces of one population."""
     remaining: Bounds
+    # Entries already included in the lower bound and still available to identify.
+    unidentified: int
 
 
 @dataclass
@@ -294,6 +296,7 @@ class ParticipationState:
         self.ancestors_at: dict[str, frozenset[str]] = {}
         self.closed_procs: set[str] = set()
         self.proc_has_prior_nda_or_bid: set[str] = set()
+        self.confirmed_entries: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         # Participation evidence resets on re-entry.
         self.signers: dict[str, set[str]] = defaultdict(set)
         self.offers: dict[str, set[str]] = defaultdict(set)
@@ -441,7 +444,8 @@ class ParticipationState:
     ) -> CohortState:
         self.status[(proc_id, cid)] = "live"
         self.open_units[proc_id].add(cid)
-        cohort = CohortState(cid, btype or "unknown", pos, added, population or Population(added), named_ids, already_counted_ids, source_ids)
+        cohort = CohortState(cid, btype or "unknown", pos, added, population or Population(added, added[0]),
+                             named_ids, already_counted_ids, source_ids)
         self.open_cohorts[proc_id][cid] = cohort
         if not cohort.has_remaining():
             self._close_cohort(proc_id, cid)
@@ -480,7 +484,7 @@ class ParticipationState:
         self.party_names[cid] = name
         pending, counted = set(), set()
         populations = {c.population for c in sources}
-        combined = Population(_total([p.remaining for p in populations]))
+        combined = Population(_total([p.remaining for p in populations]), sum(p.unidentified for p in populations))
         for c in self.open_cohorts[proc_id].values():
             if c.population in populations:
                 c.population = combined
@@ -544,8 +548,15 @@ class ParticipationState:
                 f"{self.who(cohort.cohort_id)} has at most {capacity} units left, but {ev['id']} uses {count[0]}.",
                 ev=ev, row_num=row_num,
             )
+        # Identified members and reported departures can prove more entrants than
+        # the original minimum. A transfer to a subset cannot spend a slot twice.
+        population = cohort.population
         if not transfer:
-            cohort.population.remaining = _minus(cohort.population.remaining, count)
+            population.remaining = _minus(population.remaining, count)
+            population.unidentified -= count[0]
+        if population.unidentified < 0:
+            self.confirmed_entries[proc_id][row_num] += -population.unidentified
+            population.unidentified = 0
         cohort.remaining = keep if keep is not None else _minus(cohort.remaining, count)
         if not cohort.has_remaining():
             self._close_cohort(proc_id, cohort.cohort_id)
@@ -681,6 +692,13 @@ class ParticipationState:
     def _emerge_from_cohort(
         self, proc_id: str, pid: str, cohort: CohortState, ev: dict[str, Any], row_num: int | None,
     ) -> None:
+        # A name shared with another population, or returning after an exit,
+        # confirms membership here without establishing an additional entrant.
+        if self.status.get((proc_id, pid)) == "exited" or any(
+            pid in c.named_ids and c.population is not cohort.population
+            for c in self.open_cohorts[proc_id].values()
+        ):
+            cohort.population.unidentified += 1
         cohort.emerged.add(pid)
         self.member_of_cohort[(proc_id, pid)] = cohort.cohort_id
         self._link_ancestor(proc_id, pid, cohort.cohort_id)
@@ -1569,15 +1587,13 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         bid = events[j]
         if bid["id"] in accepted_late:
             return True
-        if bid.get("uninvited"):
-            return False
         for k in following:
             if k <= j:
                 continue
             row = events[k]
             et, p = row["event_type"], row["party_id"]
             if locks_out(row, pid):
-                return et == "round_opened"  # Explicit cut following an invited response.
+                return et == "round_opened" and not bid.get("uninvited")
             if et == "round_opened" and invited_at(row, pid):
                 return True
             if pid in row.get("recipient_party_ids", ()) and et in {"differential_info", "deadline_set", "deadline_revised"}:
@@ -1599,7 +1615,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 # A second invited communication is evidence of continued dealings.
                 return True
             if et in spec.EXIT_EVENT_TYPES:
-                return not row.get("_synthetic") and et != "not_selected_at_signing"
+                return _reported_exit(row) and et != "not_selected_at_signing"
         return False
 
     def answered(i: int, pid: str, j: int, scope: DeadlineScope) -> bool:
@@ -1623,6 +1639,10 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             row = events[j]
             et, other = row["event_type"], row["party_id"]
             if locks_out(row, pid):
+                if et == "round_opened":
+                    # An explicit later exclusion dates the cut. An earlier
+                    # omission from an invitation list cannot move it.
+                    return True, row
                 break
             if et == "round_opened":
                 if first_stage and scope and invited_at(row, pid):
