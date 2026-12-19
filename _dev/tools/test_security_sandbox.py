@@ -6,7 +6,7 @@ import pytest
 
 import effort_sweep as sweep
 import models
-from ledger import spec, store
+from ledger import spec, store, validate
 from sandbox import run_model
 
 
@@ -77,6 +77,19 @@ def test_first_pass_evidence_must_survive_repair(tmp_path):
     source.write_bytes(b"{}")
     with pytest.raises(SystemExit, match="changed"):
         run_model.check_repair_source(source, "demo")
+
+
+def test_repair_report_keeps_the_assignment_blind(tmp_path):
+    folder = tmp_path / "demo-B-r2"
+    source = first_pass(folder)
+    filing = folder / "demo_2026-01-01_DEFM14A.htm"
+    filing.write_text("<p>The parties discussed an offer.</p>", encoding="utf-8")
+    report = validate.validate_file(source, filing_path=filing)
+    public = report.to_mechanical_errors_dict()
+    audit = report.to_dict()
+    assert public["errors"] == audit["mechanical_errors"] and public["error_count"] > 0
+    assert folder.name not in json.dumps(public)
+    assert audit["input_path"] == str(source) and audit["filing_path"] == str(filing)
 
 
 def test_known_spend_does_not_require_a_price_estimate(tmp_path):

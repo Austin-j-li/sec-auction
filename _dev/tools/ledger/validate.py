@@ -109,10 +109,10 @@ class ValidationReport:
         }
 
     def to_mechanical_errors_dict(self) -> dict[str, Any]:
+        """Only this report reaches the reader. Host paths can reveal the assigned guide."""
         return {
             "schema_version": self.schema_version, "ok": self.ok, "fatal": self.fatal,
             "status": "error" if self.fatal else ("fail" if self.mechanical_errors else "pass"),
-            "input_path": self.input_path, "filing_path": self.filing_path,
             "error_count": self.error_count, "quote_stats": self.quote_stats.to_dict(),
             "errors": [i.to_dict() for i in self.mechanical_errors],
         }
