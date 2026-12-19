@@ -348,6 +348,19 @@ def test_silent_signer_at_signing_has_no_invented_deadline():
     assert [d["deadline_class"] for d in result.deadlines] == ["no_deadline"]
 
 
+@pytest.mark.parametrize("party,n", [("b2", None), ("c1", 3)])
+def test_inferred_withdrawal_after_a_shortlist_cannot_turn_silence_into_a_seller_cut(party, n):
+    start = [opening(), nda(), nda(party, n=n), bid(), opening(2, 4, ["b1"])]
+    inferred = event("withdrew", party, (2, 6), 2, n=n, inferred=True)
+    for result in (checked(*start, sign()), checked(*start, inferred, sign())):
+        silent, = exits(result, party)
+        assert (silent["event_type"], silent["exit_actor"], silent["date_from"], silent["count_lo"]) == (
+            "did_not_submit", "bidder", day(4), n or 1,
+        )
+        assert silent["exit__inferred_as_censoring"] == "censored"
+        assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
+
+
 @pytest.mark.parametrize("cutoff", [
     opening(2, 9, ["b1"]),
     event("exclusivity_changed", "b1", 9, exclusivity_action="granted"),

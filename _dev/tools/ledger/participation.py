@@ -1589,7 +1589,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             "open_at_signing": "Auto-closed (not selected at signing).",
         }
         synth_reason, synth_quote, synth_page, synth_note = "not_stated", trig_ev["quote"], trig_ev["page"], note_by_basis[basis]
-        if ai_exit_info is not None:
+        if ai_exit_info is not None and basis != "no_current_bid":
             ai_idx, ai_ev = ai_exit_info
             if str(ai_ev.get("exit_reason") or "not_stated") != "not_stated":
                 synth_reason = str(ai_ev["exit_reason"])
@@ -2079,7 +2079,10 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                     if bid or not scope or not answered_before(i, pid, scope):
                         record_undo(i, pid, why, bid)
                     continue
-            if not scope and not explicit and ai_info is None and (
+            # An inferred withdrawal supplies no evidence of a seller cut.
+            # Supersede that row without borrowing a reason from it.
+            guessed_withdrawal = ai_info and ai_info[1].get("inferred") and ai_info[1]["event_type"] == "withdrew"
+            if not scope and not explicit and (ai_info is None or guessed_withdrawal) and (
                 missed or (missed is None and not state.has_offer(proc, pid))
             ):
                 why = "no_current_bid"
