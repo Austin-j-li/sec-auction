@@ -172,12 +172,40 @@ def test_auction_needs_two_bidders_inside_the_process_before_signing():
 def test_exit_needs_entry_but_a_whole_company_offer_without_a_price_is_entry():
     start = [opening(), nda(), bid(), event("bidder_interest", "b2", 4)]
     departure = event("withdrew", "b2", 6)
-    invalid = derive.derive_deal(ledger(*start, departure, sign(r=1)))
+    doc = ledger(*start, departure, sign(r=1))
+    invalid = derive.derive_deal(doc)
     assert [f["code"] for f in invalid.blockers] == ["block.exit_no_entry"]
+    error, = validate.validate_ledger(doc).to_mechanical_errors_dict()["errors"]
+    assert (error["code"], error["event_id"], error["path"]) == ("block.exit_no_entry", "e5", "events[4]")
     result = checked(*start, bid("b2", 5, unpriced_basis="undisclosed"), departure, sign(r=1))
     assert result.processes[0]["auction_count_lo"] == result.rounds[0]["bidders_bid_lo"] == 2
     only, = exits(result, "b2")
     assert only["exit__inferred_as_censoring"] == "dropout"
+
+
+def test_repair_reports_an_unsupported_exit_alongside_an_independent_error():
+    doc = ledger(opening(), nda(), bid(), event("contact", "c1", 4, n=12),
+                 event("withdrew", "c1", 5, n=2),
+                 event("other_material_event", "b1", 7, material_kind="process_request", has_agreement_markup=True),
+                 sign(r=1))
+    errors = validate.validate_ledger(doc).mechanical_errors
+    assert {(e.code, e.event_id) for e in errors} == {
+        ("event.payload_forbidden_for_type", "e6"), ("block.exit_no_entry", "e5"),
+    }
+    # An unknown process prevents a meaningful count. Preserve the original error.
+    doc["events"][4]["process_id"] = "p9"
+    errors = validate.validate_ledger(doc).mechanical_errors
+    assert any(e.code == "fk.process_id" for e in errors)
+    assert not any(e.code.startswith("block.") for e in errors)
+
+
+def test_repair_keeps_supported_members_and_flags_only_the_repeated_departure():
+    start = [opening(), nda("c1", n=2, names=["b1", "b2"]), bid(), event("withdrew", "b2", 4)]
+    checked(*start, sign(r=1))
+    doc = ledger(*start, event("withdrew", "b2", 5), sign(r=1))
+    error, = validate.validate_ledger(doc).mechanical_errors
+    assert (error.code, error.event_id, error.path) == ("block.duplicate_exit", "e5", "events[4]")
+    checked(*start, event("re_entered", "b2", 5), event("withdrew", "b2", 7), sign(r=1))
 
 
 @pytest.mark.parametrize("kind", ["contact", "bidder_interest"])
@@ -444,8 +472,11 @@ def test_disregarding_an_exit_inference_cannot_hide_excess_departures(after_sign
         request(4, 6, 2), bid(t=5, r=2), reached(6, r=2),
         *([sign(), overcount] if after_signing else [overcount, sign()]),
     )
-    assert validate.validate_ledger(doc).ok
-    assert {"block.cohort_overcount", "block.duplicate_exit"} & {r["code"] for r in derive.derive_deal(doc).blockers}
+    # A submitted excess departure must be visible in the one repair pass as well as at export.
+    errors = validate.validate_ledger(doc).mechanical_errors
+    assert {e.event_id for e in errors} == {"e11" if after_signing else "e10"}
+    assert {"block.cohort_overcount", "block.duplicate_exit"} & {e.code for e in errors}
+    assert {e.code for e in errors} <= {r["code"] for r in derive.derive_deal(doc).blockers}
 
 
 def test_reported_departure_and_actual_response_outrank_an_inferred_signing_cut():

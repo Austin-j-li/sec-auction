@@ -90,12 +90,6 @@ def cell(value: Any) -> Any:
     return value
 
 
-def standing_offer_terms(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Offer links depend on actual exits, including partial departures and later returns."""
-    part = synthesize_exits(data, data["deal"].get("slug") or "unknown-deal")
-    return spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=data["deal"])
-
-
 def _participation_audit(part: ParticipationState) -> AuditCollector:
     audit = AuditCollector(part.deal_slug)
     for proc, pid in sorted(part.scope_uncertain):
