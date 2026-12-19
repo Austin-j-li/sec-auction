@@ -1368,15 +1368,18 @@ def _reported_exit(row: dict[str, Any]) -> bool:
     )
 
 
+def _excess_exit(row: dict[str, Any], capacity: int | None) -> bool:
+    if capacity is None or "count" not in row:
+        return False
+    lo, _, _, kind, _ = _exit_count_bounds(row["count"])
+    return kind != "cohort_remainder" and (lo or 0) > capacity
+
+
 def _inferred_omission(row: dict[str, Any], capacity: int | None = None) -> bool:
     """A guessed seller cut cannot prove an exit. Keep impossible counts for the existing checks."""
-    if (not row.get("inferred") or row.get("_synthetic")
-            or row.get("inferred_basis") not in {"not_invited", "open_at_signing"}):
-        return False
-    if capacity is not None and "count" in row:
-        lo, _, _, kind, _ = _exit_count_bounds(row["count"])
-        return kind == "cohort_remainder" or (lo or 0) <= capacity
-    return True
+    return bool(row.get("inferred") and not row.get("_synthetic")
+                and row.get("inferred_basis") in {"not_invited", "open_at_signing"}
+                and not _excess_exit(row, capacity))
 
 
 def _prev_round_for_opening(proc_id: str, round_num: int, rounds_by_proc_num: dict[tuple[str, int], str]) -> tuple[str | None, str | None]:
@@ -1497,15 +1500,16 @@ def _index_members(
             admitted = et == "stage_admission" and (
                 rid == stage or (scope and rid == next_stage and pid in selections.get(rid, {}))
             )
-            reported = et in spec.EXIT_EVENT_TYPES and (
+            exit_detail = et in spec.EXIT_EVENT_TYPES and (
                 _supports_trigger(ev, other) or (scope and rid == stage)
-                or (ev["event_type"] in {"round_opened", "exclusivity_changed"} and _reported_exit(other))
+                or (ev["event_type"] in {"round_opened", "exclusivity_changed"}
+                    and (_reported_exit(other) or "named_ids" in other.get("count", {})))
             )
-            if admitted or reported or (scope and other["id"] in scope.late_bid_ids):
+            if admitted or exit_detail or (scope and other["id"] in scope.late_bid_ids):
                 if len(parents) > 1 and state.status.get((proc, pid)) is None:
                     pools.add(parents)
                 links = parents or (pid,)
-                if reported and other.get("count", {}).get("kind") != "cohort_remainder":
+                if exit_detail and other.get("count", {}).get("kind") != "cohort_remainder":
                     gross_exits.update(c.cohort_id for c in state._sources(proc, links))
                 if state._sources(proc, links):
                     for name in other.get("count", {}).get("named_ids", ()):
@@ -1622,6 +1626,10 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             if df in trig_ev:
                 synth[df] = trig_ev[df]
         if is_cohort:
+            # Replacing the date or actor cannot turn an excessive count into
+            # a valid remainder. Debit the submitted count so the checks see it.
+            if pool and ai_exit_info and _excess_exit(ai_exit_info[1], pool.remaining[1]):
+                count_override = ai_exit_info[1]["count"]
             synth["count"] = count_override if count_override is not None else {"kind": "cohort_remainder"}
         return synth
 
@@ -2079,10 +2087,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                     if bid or not scope or not answered_before(i, pid, scope):
                         record_undo(i, pid, why, bid)
                     continue
-            # An inferred withdrawal supplies no evidence of a seller cut.
-            # Supersede that row without borrowing a reason from it.
-            guessed_withdrawal = ai_info and ai_info[1].get("inferred") and ai_info[1]["event_type"] == "withdrew"
-            if not scope and not explicit and (ai_info is None or guessed_withdrawal) and (
+            # A later inference can identify group members without proving
+            # that the seller cut them or supplying a reason for their silence.
+            if not scope and not explicit and (ai_info is None or ai_info[1].get("inferred")) and (
                 missed or (missed is None and not state.has_offer(proc, pid))
             ):
                 why = "no_current_bid"
@@ -2098,10 +2105,11 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 synth["_count_point"] = _minus(c.remaining, hold)[2]
             emit(synth)
 
-    def expand_names(i: int, ev: dict[str, Any]) -> None:
+    def expand_names(i: int, ev: dict[str, Any], *, unentered_only: bool = False) -> None:
         proc = ev["process_id"]
         for name in sorted(set(ev.get("count", {}).get("named_ids", ()))):
-            if state.status.get((proc, name)) in ("exited", "won") or (ev["id"], name) in existing:
+            status = state.status.get((proc, name))
+            if status in ("exited", "won") or (unentered_only and status is not None) or (ev["id"], name) in existing:
                 continue
             if any(
                 events[j]["party_id"] == name and events[j]["event_type"] in spec.EXIT_EVENT_TYPES
@@ -2128,6 +2136,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
 
     for i, ev in enumerate(events):
         if i in superseded or cancel_inference(i, ev):
+            # The earlier cutoff handled known members. A name with no
+            # supported entry must still be checked against its own group.
+            expand_names(i, ev, unentered_only=True)
             continue
         proc, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
         scope = scopes.get(ev["id"])

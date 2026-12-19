@@ -217,28 +217,53 @@ def test_missing_group_size_is_a_repair_error_before_counting_exits(lockout):
     assert (error.code, error.event_id) == ("count.required", doc["events"][-2]["id"])
 
 
-def test_repair_links_a_named_members_missing_entry_to_the_reported_group_exit():
-    doc = ledger(opening(), nda(), nda("c1", n=2), bid(),
-                 event("withdrew", "c1", 5, n=2, names=["b2"]), sign(t=6, r=1))
+@pytest.mark.parametrize("cut", [
+    None, opening(2, 4, ["b1"], excluded_ids=["c1"]),
+    event("exclusivity_changed", "b1", 4, exclusivity_action="granted"),
+])
+@pytest.mark.parametrize("size", [1, 2])
+def test_repair_links_a_named_members_missing_entry_to_the_reported_group_exit(cut, size):
+    r = 2 if cut and cut["round_id"] == "r2" else 1
+    doc = ledger(opening(), nda(), nda("c1", n=2), bid(), *([cut] if cut else []),
+                 event("withdrew", "c1", 5, r, n=size, names=["b2"]), sign(t=6, r=r))
     parties = {p["id"]: p for p in doc["parties"]}
     parties["c1"]["bidder_type"] = "financial"
     parties["b2"]["bidder_type"] = "strategic"
     error, = validate.validate_ledger(doc).mechanical_errors
-    assert (error.code, error.event_id, error.path) == ("block.exit_no_entry", "e5", "events[4]")
+    assert (error.code, error.event_id, error.path) == (
+        "block.exit_no_entry", doc["events"][-2]["id"], f"events[{len(doc['events']) - 2}]")
+    assert [f["code"] for f in derive.derive_deal(doc).blockers] == ["block.exit_no_entry"]
     parties["b2"]["bidder_type"] = "financial"
     assert validate.validate_ledger(doc).ok
+    result = derive.derive_deal(doc)
+    assert not result.blockers
+    assert sum(x["count_lo"] for p in ("c1", "b2") for x in exits(result, p)) == 2
 
 
-def test_repair_attributes_excess_departures_to_the_report_not_the_earlier_cutoff():
-    doc = ledger(opening(), nda(), nda("c1", n=2), bid(),
-                 event("exclusivity_changed", "b1", 4, exclusivity_action="granted"),
-                 event("withdrew", "c1", 5, n=5), sign(t=6, r=1))
+@pytest.mark.parametrize("cut,departure,fields", [
+    (event("exclusivity_changed", "b1", 4, exclusivity_action="granted"), "withdrew", {}),
+    (event("exclusivity_changed", "b1", 4, exclusivity_action="granted"), "withdrew", dict(inferred=True)),
+    (event("exclusivity_changed", "b1", 4, exclusivity_action="granted"), "dropped_by_target",
+     dict(inferred=True, inferred_basis="rival_exclusivity", exit_reason="terms_or_process")),
+    (opening(2, 4, ["b1"]), "withdrew", dict(inferred=True)),
+    (opening(2, 4, ["b1"], excluded_ids=["c1"]), "dropped_by_target",
+     dict(inferred=True, inferred_basis="not_invited", exit_reason="terms_or_process")),
+])
+def test_repair_attributes_excess_departures_to_the_report_not_the_earlier_cutoff(cut, departure, fields):
+    r = 2 if cut["round_id"] == "r2" else 1
+    doc = ledger(opening(), nda(), nda("c1", n=2), bid(), cut,
+                 event(departure, "c1", 5, r, n=5, **fields), sign(t=6, r=r))
     errors = validate.validate_ledger(doc).to_mechanical_errors_dict()["errors"]
     assert {e["code"] for e in errors} == {"block.cohort_overcount", "block.participation_underflow"}
+    assert {e["code"] for e in errors} == {f["code"] for f in derive.derive_deal(doc).blockers}
     assert {(e["event_id"], e["path"]) for e in errors} == {("e6", "events[5]")}
     assert "auto_" not in json.dumps(errors)
     doc["events"][5]["count"]["n"] = 2
     assert validate.validate_ledger(doc).ok
+    result = derive.derive_deal(doc)
+    assert not result.blockers
+    only, = exits(result, "c1")
+    assert (only["count_lo"], only["sort_date"]) == (2, day(4))
 
 
 @pytest.mark.parametrize("kind", ["contact", "bidder_interest"])
@@ -420,6 +445,20 @@ def test_inferred_withdrawal_after_a_shortlist_cannot_turn_silence_into_a_seller
         )
         assert silent["exit__inferred_as_censoring"] == "censored"
         assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
+
+
+@pytest.mark.parametrize("names", [[], ["b2"]])
+def test_an_inferred_group_cut_adds_no_evidence_against_a_silent_signer(names):
+    result = checked(
+        opening(), nda(), nda("c1", n=2), bid(), opening(2, 4, ["b1"]),
+        event("dropped_by_target", "c1", 5, 2, n=2, names=names, inferred=True,
+              inferred_basis="not_invited", exit_reason="terms_or_process"), sign(),
+    )
+    rows = [r for pid in ("c1", *names) for r in exits(result, pid)]
+    assert sum(r["count_lo"] for r in rows) == 2
+    assert {(r["event_type"], r["date_from"], r["exit_reason"]) for r in rows} == {
+        ("did_not_submit", day(4), "Not stated"),
+    }
 
 
 @pytest.mark.parametrize("cutoff", [
