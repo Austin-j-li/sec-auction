@@ -169,6 +169,49 @@ def test_auction_needs_two_bidders_inside_the_process_before_signing():
     assert (process["auction_screen"], process["estimation_sample"]) == ("Undetermined (process 1): 1-2 entered", 0)
 
 
+def test_exit_needs_entry_but_a_whole_company_offer_without_a_price_is_entry():
+    start = [opening(), nda(), bid(), event("bidder_interest", "b2", 4)]
+    departure = event("withdrew", "b2", 6)
+    invalid = derive.derive_deal(ledger(*start, departure, sign(r=1)))
+    assert [f["code"] for f in invalid.blockers] == ["block.exit_no_entry"]
+    result = checked(*start, bid("b2", 5, unpriced_basis="undisclosed"), departure, sign(r=1))
+    assert result.processes[0]["auction_count_lo"] == result.rounds[0]["bidders_bid_lo"] == 2
+    only, = exits(result, "b2")
+    assert only["exit__inferred_as_censoring"] == "dropout"
+
+
+@pytest.mark.parametrize("kind", ["contact", "bidder_interest"])
+def test_one_repair_report_identifies_all_bad_cohort_and_partial_only_links(kind):
+    doc = ledger(
+        opening(), event("contact", "c1", n=12), nda("c2", n=9, parent="c1", names=["b1", "b2"]),
+        bid(), event(kind, "c3", 4, n=3, parent="c1"), event("dropped_by_target", "b2", 5),
+        opening(2, 5, ["b1"], excluded_ids=["b2"]), sign(),
+    )
+    next(p for p in doc["parties"] if p["id"] == "b2")["scope_only_partial"] = True
+    report = validate.validate_ledger(doc).to_mechanical_errors_dict()
+    assert {(e["code"], e["path"]) for e in report["errors"]} == {
+        ("count.aggregate_cohort_link_role", "events[2].from_cohorts"),
+        ("count.aggregate_cohort_link_role", "events[4].from_cohorts"),
+        ("fk.party_id", "events[2].count.named_ids[1]"),
+        ("domain.scope_only_partial", "events[5].party_id"),
+        ("fk.party_id", "events[6].excluded_ids[0]"),
+    }
+
+
+def test_member_switching_to_a_division_leaves_the_whole_company_contest_once():
+    terms = dict.fromkeys(("due_diligence", "financing", "regulatory", "exclusivity"), "not_stated")
+    result = checked(
+        opening(), nda("c1", n=3, names=["b1", "b2"]), bid(parent="c1"),
+        event("other_scope_bid", "b2", 4, conditions=terms, stock=dict(kind="not_stated"),
+              other_scope=dict(scope="One division", consideration="Cash")),
+        event("withdrew", "b2", 4, parent="c1", scope_pivot_partial=True), sign(r=1),
+    )
+    assert result.processes[0]["auction_count_lo"] == 3
+    assert result.rounds[0]["bidders_bid_lo"] == 1
+    assert [(r["party_id"], r["count_lo"], r["exit__inferred_as_censoring"])
+            for r in result.participation if r["exit_actor"]] == [("b2", 1, "dropout"), ("c1", 1, "censored")]
+
+
 def test_synacor_possible_percentage_increase_adds_no_quoted_price():
     result = checked(
         opening(), nda(), bid(upfront=dict(kind="range", lo=1.35, hi=1.41)),
@@ -333,15 +376,79 @@ def test_inferred_exit_actor_depends_on_answering_the_latest_request_to_that_bid
     event("exclusivity_changed", "b1", 5, 2, exclusivity_action="granted"),
     sign("b1", 5, 2), opening(3, 5, ["b1"]),
 ])
-def test_ending_a_contest_before_offers_are_due_is_a_seller_cut(cutoff):
+@pytest.mark.parametrize("notice", [
+    request(4, 25, r=2), event("deadline_set", t=4, r=2, due_date_text="late February"),
+])
+def test_ending_a_contest_before_offers_are_due_is_a_seller_cut(cutoff, notice):
     result = checked(
         opening(), nda(), nda("b2"), bid(), bid("b2"),
         opening(2, 4, ["b1", "b2"], "first_final_request", "announced_final"),
-        request(4, 25, r=2), bid(t=5, r=2), cutoff,
+        notice, bid(t=5, r=2), cutoff,
     )
     cut, = exits(result, "b2")
     assert (cut["exit_actor"], cut["exit__inferred_as_dropout"], cut["date_from"]) == (
         "target", "target_exclusion", day(5),
+    )
+
+
+@pytest.mark.parametrize("rival,n,exit_count", [
+    ("b2", None, None), ("c1", 2, 2), ("c1", 3, 1), ("c1", 2, "cohort_remainder"),
+])
+@pytest.mark.parametrize("recorded_deadline", [False, True])
+@pytest.mark.parametrize("cutoff", ["signing", "next_round"])
+def test_inferred_seller_cut_cannot_erase_an_unanswered_final_request(rival, n, exit_count, recorded_deadline, cutoff):
+    guess = dict(inferred=True, exit_reason="terms_or_process", n=exit_count)
+    if cutoff == "signing":
+        close = [event("not_selected_at_signing", rival, 10, 2, inferred_basis="open_at_signing", **guess), sign()]
+    else:
+        close = [opening(3, 10, ["b1"]), event("dropped_by_target", rival, 10, 2, inferred_basis="not_invited", **guess),
+                 sign(t=11, r=3)]
+    result = checked(
+        opening(), nda(), nda(rival, n=n), bid(), bid(rival, n=n),
+        opening(2, 4, ["b1", rival], "first_final_request", "announced_final"),
+        *([event("deadline_set", t=4, r=2, due_date_text="early January")] if recorded_deadline else []),
+        bid(t=5, r=2), *([reached(6, r=2)] if recorded_deadline else []), *close,
+    )
+    silent, = exits(result, rival)
+    assert (silent["event_type"], silent["exit_actor"], silent["exit_reason"]) == (
+        "did_not_submit", "bidder", "Not stated",
+    )
+    assert (silent["count_lo"], silent["count_hi"]) == (n or 1, n or 1)
+    assert (silent["exit__inferred_as_dropout"], silent["exit__inferred_as_censoring"]) == ("dropout", "censored")
+    basis = "cohort_non_submitter" if n else "missed_deadline"
+    assert (silent["inferred_basis"], silent["date_from"]) == (
+        (basis, day(6)) if recorded_deadline else ("no_current_bid", day(10))
+    )
+
+
+@pytest.mark.parametrize("after_signing", [True, False])
+def test_disregarding_an_exit_inference_cannot_hide_excess_departures(after_signing):
+    overcount = event("not_selected_at_signing", "c1", 10, 2, n=5, inferred=True,
+                      inferred_basis="open_at_signing", exit_reason="terms_or_process")
+    doc = ledger(
+        opening(), nda(), nda("c1", n=3), bid(), bid("c1", n=3),
+        opening(2, 4, ["b1", "c1"], "first_final_request", "announced_final"),
+        request(4, 6, 2), bid(t=5, r=2), reached(6, r=2),
+        *([sign(), overcount] if after_signing else [overcount, sign()]),
+    )
+    assert validate.validate_ledger(doc).ok
+    assert {"block.cohort_overcount", "block.duplicate_exit"} & {r["code"] for r in derive.derive_deal(doc).blockers}
+
+
+def test_reported_departure_and_actual_response_outrank_an_inferred_signing_cut():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"), bid("b3"),
+        opening(2, 4, ["b1", "b2", "b3"], "first_final_request", "announced_final"),
+        request(4, 6, 2), bid(t=5, r=2), bid("b2", 5, 2), reached(6, r=2),
+        event("withdrew", "b3", 8, 2), sign(),
+        *(event("not_selected_at_signing", p, 10, 2, inferred=True, inferred_basis="open_at_signing",
+                exit_reason="terms_or_process") for p in ("b2", "b3")),
+    )
+    cut, = exits(result, "b2")
+    left, = exits(result, "b3")
+    assert (cut["exit_actor"], cut["date_from"]) == ("target", day(10))
+    assert (left["event_type"], left["date_from"], left["exit__inferred_as_censoring"]) == (
+        "withdrew", day(8), "dropout",
     )
 
 
@@ -389,6 +496,37 @@ def test_respondents_retain_their_answers_across_a_rename_or_merger():
     assert merged.rounds[0]["bids_received_count"] == 3
     cut, = exits(merged, "b4")
     assert (cut["date_from"], cut["exit_actor"]) == (day(10), "target")
+
+
+def test_reported_non_submission_and_silence_have_distinct_censoring():
+    # Knology C spoke. Esterline I did not. Both had earlier offers.
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"), bid("b3"),
+        opening(2, 4, ["b1", "b2", "b3"], "first_final_request", "announced_final"),
+        request(4, 6, 2), bid(t=6, r=2),
+        event("did_not_submit", "b2", 6, 2, quote="It could not submit for at least two weeks."),
+        reached(6, r=2), sign(),
+    )
+    spoke, = exits(result, "b2")
+    silent, = exits(result, "b3")
+    assert [r["exit__inferred_as_dropout"] for r in (spoke, silent)] == ["dropout", "dropout"]
+    assert [r["exit__inferred_as_censoring"] for r in (spoke, silent)] == ["dropout", "censored"]
+    assert result.rounds[1]["bidders_bid_lo"] == 1
+
+
+def test_hypothetical_valuation_before_non_submission_is_not_a_final_offer():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2", upfront=dict(kind="range", lo=9, hi=11)),
+        opening(2, 4, ["b1", "b2"], "first_final_request", "announced_final"),
+        request(4, 6, 2),
+        event("other_material_event", "b2", 5, 2, material_kind="valuation_remark",
+              quote="If it made an offer, it would likely fall within the original range."),
+        bid(t=6, r=2), event("did_not_submit", "b2", 6, 2), reached(6, r=2), sign(),
+    )
+    assert [r["T1"] for r in result.bids if r["party_id"] == "b2"] == ["Informal"]
+    assert result.rounds[1]["bidders_bid_lo"] == result.rounds[1]["bidders_bid_hi"] == 1
+    departure, = exits(result, "b2")
+    assert (departure["exit_actor"], departure["exit_source"]) == ("bidder", "ai_reported")
 
 
 def test_explicit_cut_and_reported_actor_prevail_over_a_missing_response():
@@ -1064,6 +1202,22 @@ def test_generated_schema_itself_rejects_impossible_combinations(bad):
     assert not validate._check_schema(dict(bad, id="e1"), schema["$defs"]["event"], schema["$defs"], "$", None)
 
 
+def test_repair_reports_misplaced_offer_terms_and_only_notes_over_the_hard_limit():
+    doc = ledger(
+        opening(), nda(), bid(),
+        event("other_material_event", "b1", 4, material_kind="process_request", has_agreement_markup=True,
+              note="word " * 50),
+        sign(r=1, conditions=bid()["conditions"], note="word " * 51),
+    )
+    report = validate.validate_ledger(doc)
+    assert [(w.code, w.event_id) for w in report.semantic_warnings] == [("note.word_count", "e4")]
+    assert {(e["code"], e["path"]) for e in report.to_mechanical_errors_dict()["errors"]} == {
+        ("event.payload_forbidden_for_type", "events[3].has_agreement_markup"),
+        ("event.payload_forbidden_for_type", "events[4].conditions"),
+        ("note.too_long", "events[4].note"),
+    }
+
+
 def test_decimal_precision_and_trailing_page_citation():
     checked(opening(), nda(), bid(stock=dict(kind="exact", pct=33.3)))
     doc = ledger(opening(), nda(), bid(quote="An offer was made (p. 24)"))
@@ -1206,6 +1360,30 @@ def test_a_directly_addressed_request_can_precede_the_first_bid():
     assert result.bids[0]["request_id"] == "e2"
     general = checked(opening(), request(2, 5), bid("b1", 4), reached())
     assert not general.bids[0].get("request_id")
+
+
+@pytest.mark.parametrize("roster,add_group,valid", [
+    (None, True, True), (["b1", "c1"], True, True), (["b1"], True, False), (None, False, False),
+])
+def test_pooled_respondents_need_delivery_to_each_possible_source(roster, add_group, valid):
+    # Knology. Early and later signers received the same request on different days.
+    events = [
+        opening(), nda(), nda("c1", n=3), request(3, 6, **({} if roster is None else {"recipient_party_ids": roster})),
+        nda("c2", 4, n=2), admission("c2", 4, 1, n=2, **({"request_id": "e4"} if add_group else {})),
+        bid(t=5), bid("b2", 5, request_id="e4", from_cohorts=["c1", "c2"]),
+        reached(6, "extended_late_bid"), opening(2, 7, ["b1", "b2"]),
+        bid("b3", 8, 2, request_id="e4", from_cohorts=["c1", "c2"], uninvited=True),
+        bid(t=9, r=2), sign(),
+    ]
+    if not valid:
+        report = validate.validate_ledger(ledger(*events))
+        assert {(e.event_id, e.code) for e in report.mechanical_errors} == {
+            ("e8", "deadline.response"), ("e11", "deadline.response"),
+        }
+        return
+    result = checked(*events)
+    assert [r["bidders_bid_lo"] for r in result.rounds] == [3, 1]
+    assert result.processes[0]["auction_count_lo"] == 6
 
 
 def test_explicit_delivery_to_a_late_admittee_uses_their_selective_extension():
@@ -1521,6 +1699,21 @@ def test_signing_without_known_original_price_cannot_borrow_a_later_amendment():
     assert not validate.validate_ledger(doc).ok
     signing.update(upfront=dict(kind="point", val=10), partial_signing=True)
     assert not validate.validate_ledger(doc).ok
+
+
+def test_esterline_requested_confirmation_upgrades_the_returning_price_once():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"),
+        opening(2, 4, ["b1", "b2"], "first_final_request", "announced_final"),
+        bid(t=5, r=2, price=120.50), bid("b2", 5, 2, price=118), event("dropped_by_target", "b2", 6, 2),
+        event("re_entered", "b2", 6, 2), bid("b2", 6, 2, price=120, uninvited=True),
+        admission("b2", 6, 2, quote="They asked whether the increased price was its best and final offer."),
+        bid("b2", 6, 2, reaffirms_prior=True), bid(t=6, r=2, price=122.50), sign(t=6),
+    )
+    assert [(r["T1"], r["price_obs_terms__T1"]) for r in result.bids if r["price_point"] == 120] == [
+        ("Informal", 1), ("Formal", 1),
+    ]
+    assert result.rounds[1]["bidders_bid_lo"] == 2
 
 
 def test_final_round_feedback_without_readmission_leaves_a_returning_offer_informal():
