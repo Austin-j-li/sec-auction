@@ -206,6 +206,37 @@ def quote_in_filing(quote: str, filing_texts: tuple[str, ...]) -> bool:
     return bool(norm) and any(norm in t for t in filing_texts)
 
 
+_PRICE_CONTEXT = 500
+_AMOUNT = re.compile(
+    r"(?P<currency>[$£€¥]\s*|\b[A-Z]{3}\s+)?(?<![\d.,])"
+    r"(?P<value>\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+    r"(?!\d|[.,]\d|\s*(?:%|×|(?i:x|times|percent|thousand|million|billion)\b))"
+    r"(?P<unit>\s+(?i:per|a)\s+(?i:share|unit)\b)?"
+)
+
+
+def _price_near_quote(upfront: dict[str, Any], quote: str, filing_texts: tuple[str, ...]) -> bool:
+    """Look for all stated endpoints around a single occurrence of the quote."""
+    prices = {Decimal(str(upfront[k])) for k in ("val", "lo", "hi") if k in upfront}
+    needle = spec.normalize_contiguous(quote)
+    for text in filing_texts:
+        start = text.find(needle)
+        while start >= 0:
+            # The next sentence may separate cash at closing from a contingent payment.
+            end = start + len(needle) + _PRICE_CONTEXT
+            amounts = set()
+            for match in _AMOUNT.finditer(text, max(0, start - _PRICE_CONTEXT)):
+                if match.end("value") > end:
+                    break
+                # A day of the month or a bidder count alone cannot support a price.
+                if match["currency"] or match["unit"] or "." in match["value"]:
+                    amounts.add(Decimal(match["value"].replace(",", "")))
+            if prices <= amounts:
+                return True
+            start = text.find(needle, start + 1)
+    return False
+
+
 # Pure-stdlib Draft 2020-12 JSON Schema evaluator (SSOT = spec.build_json_schema)
 def _compiled_re(pattern: str) -> re.Pattern[str]:
     rx = _RE_CACHE.get(pattern)
@@ -539,6 +570,11 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
+                        if (et in {"bid", "merger_agreement_signed"} and ev.get("upfront") and
+                                not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
+                            self.warn("bid.price_not_near_quote", f"{path}.upfront",
+                                      "Check the upfront price or its calculation. The quote and the surrounding "
+                                      f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.", event_id=eid)
                     else:
                         self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote_s!r}.", event_id=eid)
             note_s = _str(ev.get("note"))
@@ -607,7 +643,7 @@ class LedgerValidator:
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
 
-            if valid_et and et in spec.BID_EVENT_TYPES:
+            if valid_et and (et in spec.BID_EVENT_TYPES or et == "merger_agreement_signed"):
                 if et == "bid":
                     whole_bids += 1
                     if isinstance(ev.get("upfront"), dict) and _str(ev["upfront"].get("kind")) == "range":
@@ -628,7 +664,7 @@ class LedgerValidator:
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
                 if not is_cohort:
-                    for field_name, code in ev["conditions"].items():
+                    for field_name, code in ev.get("conditions", {}).items():
                         if code == "varies":
                             self.err("bid.cohort_only_value", f"{path}.conditions.{field_name}", "Only a cohort can report varying conditions.", event_id=eid)
                     if ev.get("stock", {}).get("kind") == "varies":

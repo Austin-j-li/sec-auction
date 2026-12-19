@@ -62,7 +62,7 @@ def bid(party="b1", t=3, r=1, *, price=10, conditions=None, **values):
     if not values.get("reaffirms_prior"):
         values.setdefault("stock", {"kind": "exact", "pct": 0})
         if "unpriced_basis" not in values:
-            values["upfront"] = dict(kind="point", val=price)
+            values.setdefault("upfront", dict(kind="point", val=price))
     return event("bid", party, t, r, conditions=terms, **values)
 
 
@@ -115,7 +115,244 @@ def exits(result, party):
 
 
 def live(result):
-    return [(row["live_lo"], row["live_hi"]) for row in result.bids]
+    return [(row["live_lo"], row["live_hi"]) for row in result.bids if row["event_type"] == "bid"]
+
+
+def test_providence_worcester_first_round_attrition():
+    # DECISIONS.md, Competition. The two groups share the nine offers.
+    result = checked(
+        opening(), nda("c1", n=11), nda("c2", n=14), request(),
+        reached(5, "extended_late_bid", request_id="e4"),
+        bid("c3", (5, 6), n=9, from_cohorts=["c1", "c2"], request_id="e4",
+            upfront=dict(kind="range", lo=17.93, hi=26.50)),
+        opening(2, 6, ["c4"]), event("dropped_by_target", "c3", 6, n=2),
+        admission("c4", 6, n=7, parent="c3"),
+    )
+    first, second = result.rounds
+    assert (first["admitted_lo"], first["bids_received_count"], second["admitted_lo"]) == (25, 9, 7)
+    assert [(r["count_lo"], r["exit__inferred_as_dropout"], r["exit__inferred_as_censoring"])
+            for r in result.participation if r["exit_actor"]] == [
+        (16, "dropout", "censored"), (2, "target_exclusion", "target_exclusion"),
+    ]
+
+
+def test_auction_needs_two_bidders_inside_the_process_before_signing():
+    # DECISIONS.md, Competition. A stated total stands, with its named members inside.
+    result = checked(
+        opening(), nda(), nda("b2"), nda("c1", n=14, names=["b1", "b2"]), request(),
+        bid(t=4), bid("b2", 4), reached(), opening(2, 6, ["b1"], "definitive_negotiation"), sign(),
+    )
+    assert result.processes[0]["auction_screen"] == "Met (process 1): 14 entered before signing"
+    assert [(r["count_lo"], r["exit__inferred_as_censoring"]) for r in exits(result, "c1")] == [(12, "censored")]
+
+    # Access or an offer puts a bidder inside without a reported NDA.
+    admitted = checked(opening(), nda(), admission("c1", 3, 1, n=6), bid(t=4), sign(t=6, r=1))
+    unsigned = checked(opening(), nda(), bid("b2", 3), bid(t=4), event("withdrew", "b2", 5), sign(t=6, r=1))
+    assert [r.processes[0]["auction_count_lo"] for r in (admitted, unsigned)] == [7, 2]
+
+    # A go-shop adds no rival to the contest that set the price.
+    go_shop = checked(
+        opening(trigger="single_bidder_launch"), nda(), bid(t=4), sign(t=6, r=1),
+        opening(2, 7, trigger="go_shop"), nda("c1", 8, 2, n=3), event("withdrew", "c1", 9, 2, n=3),
+    )
+    process, = go_shop.processes
+    assert (process["auction_screen"], process["estimation_sample"]) == (
+        "Not met (process 1): 1 entered before signing, 3 after", 0)
+
+    # A second party that offered only for a part, with no reported departure, leaves the answer open.
+    terms = dict.fromkeys(("due_diligence", "financing", "regulatory", "exclusivity"), "not_stated")
+    part = event("other_scope_bid", "b2", 4, conditions=terms, stock=dict(kind="not_stated"),
+                 other_scope=dict(scope="One division", consideration="Cash"))
+    process, = checked(opening(), nda(), nda("b2"), part, bid(t=4), event("process_terminated", t=6)).processes
+    assert (process["auction_screen"], process["estimation_sample"]) == ("Undetermined (process 1): 1-2 entered", 0)
+
+
+def test_synacor_possible_percentage_increase_adds_no_quoted_price():
+    result = checked(
+        opening(), nda(), bid(upfront=dict(kind="range", lo=1.35, hi=1.41)),
+        bid(t=8, unpriced_basis="imprecise_words", conditions=dict(due_diligence="incomplete"),
+            stock=dict(kind="not_stated"), quote="It would consider increasing its price by 10% to 25%."),
+    )
+    assert [(b["price_low"], b["price_high"], b["T1"], b["price_obs_terms__T1"]) for b in result.bids] == [
+        (1.35, 1.41, "Informal", 1), (None, None, "Informal", 0),
+    ]
+    assert result.rounds[0]["bids_received_count"] == 1
+
+
+def test_synacor_final_increase_is_formal_before_signing_and_counted_once():
+    offers = [
+        opening(), nda(), bid(price=2), opening(2, 4, ["b1"], "definitive_negotiation"),
+        bid(t=5, r=2, reaffirms_prior=True, has_agreement_markup=True),
+        bid(t=6, r=2, price=2.20,
+            note="Higher termination fee, signing today and announcement before markets open tomorrow."),
+    ]
+    for result in (checked(*offers), checked(*offers, sign(t=6))):
+        final, = [b for b in result.bids if b["price_point"] == 2.20]
+        assert (final["h3_walkaway"], final["T1"], final["price_obs_terms__T1"]) == (0, "Formal", 1)
+
+
+def test_open_signer_count_keeps_a_proven_unnamed_remainder():
+    result = checked(
+        opening(), nda(), nda("b2"),
+        nda("c1", count=dict(kind="at_least", n=3, named_ids=["b1", "b2"])),
+        bid(), bid("b2"), opening(2, 4, ["b1"], "definitive_negotiation"), sign(),
+    )
+    remaining, = exits(result, "c1")
+    assert (remaining["count_lo"], remaining["count_hi"]) == (1, None)
+
+
+def test_deal_signer_count_uses_the_signed_process_and_preserves_earlier_attempts():
+    result = checked(
+        nda("b1", 1, "pre"), event("withdrew", "b1", 2, "pre"),
+        event("process_terminated", t=3, r="pre"), event("process_restarted", t=120, r="pre", process=2),
+        opening(1, 121, process=2), nda("b2", 122, process=2), nda("b3", 122, process=2),
+        nda("c1", 122, count=dict(kind="at_least", n=2, named_ids=["b2", "b3"]), process=2),
+        bid("b2", 123, process=2), sign("b2", 124, 1, process=2),
+    )
+    assert [(p["auction_count_lo"], p["auction_count_hi"]) for p in result.processes] == [(1, 1), (2, None)]
+    for field in ("auction_count_lo", "auction_count_hi", "auction_met", "auction_status"):
+        assert result.deal[field] == result.processes[-1][field]
+
+
+def test_stec_return_needs_a_fresh_invitation_and_markup_confirms_the_price_once():
+    result = checked(
+        opening(), nda(), bid(price=9.15, has_agreement_markup=True),
+        opening(2, 4, ["b1"], "first_final_request", "announced_final"),
+        event("withdrew", "b1", 5, 2), event("re_entered", "b1", 6, 2),
+        bid(t=6, r=2, uninvited=True, upfront=dict(kind="range", lo=6.60, hi=7.10)),
+        admission("b1", 7, 2), bid(t=8, r=2, price=6.85, conditions=dict(due_diligence="incomplete")),
+        event("other_material_event", "b1", 9, 2, material_kind="preferred_bidder"),
+        bid(t=10, r=2, reaffirms_prior=True, has_agreement_markup=True), sign(t=11),
+    )
+    assert [(b["price_point"], b["T1"], b["price_obs_terms__T1"]) for b in result.bids] == [
+        (9.15, "Formal", 1), (None, "Informal", 1), (6.85, "Formal", 1), (6.85, "Formal", 0),
+    ]
+
+
+def test_penford_selection_preserves_reported_withdrawal_and_one_formal_upgrade():
+    # Only the chosen buyer negotiates. Party D withdraws after the revised draft.
+    result = checked(
+        opening(), nda(), nda("b2"), bid(price=19), opening(2, 4, ["b1"], "definitive_negotiation"),
+        bid(t=5, r=2, reaffirms_prior=True, has_agreement_markup=True), event("withdrew", "b2", 5),
+        bid(t=6, r=2, reaffirms_prior=True), sign(),
+    )
+    departure, = exits(result, "b2")
+    assert (departure["event_id"], departure["exit__inferred_as_dropout"],
+            departure["exit__inferred_as_censoring"]) == ("e7", "dropout", "dropout")
+    assert [(b["live_lo"], b["price_point"], b["T1"], b["price_obs_terms__T1"]) for b in result.bids] == [
+        (2, 19, "Informal", 1), (2, 19, "Formal", 1), (1, 19, "Formal", 0),
+    ]
+
+
+def test_penford_letter_for_board_review_keeps_party_a_active_outside_negotiations():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(price=19), opening(2, 4, ["b1"], "definitive_negotiation"),
+        bid("b2", 5, 2, uninvited=True, upfront=dict(kind="upper_bound", hi=18)),
+        event("other_material_event", "b2", 5, 2, material_kind="target_requirement"),
+        bid(t=6, r=2, reaffirms_prior=True, has_agreement_markup=True),
+        bid("b2", 7, 2, upfront=dict(kind="range", lo=16, hi=18)), bid("b2", 8, 2, price=16),
+        sign(t=8),
+    )
+    final = result.rounds[-1]
+    assert (final["admitted_lo"], final["admitted_hi"], final["bids_received_count"]) == (1, 1, 2)
+    assert [(b["T1"], b["price_obs_terms__T1"]) for b in result.bids if b["party_id"] == "b2"] == [
+        ("Informal", 1), ("Informal", 1), ("Informal", 1),
+    ]
+    departure, = exits(result, "b2")
+    assert (departure["event_type"], departure["date_from"]) == ("not_selected_at_signing", day(8))
+
+
+def test_penford_silence_is_distinct_from_a_cut_or_later_withdrawal():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), nda("b4"), nda("b5"), bid(), bid("b2"),
+        opening(2, 4, ["b1"], "definitive_negotiation", excluded_ids=["b3"]),
+        event("withdrew", "b5", 7), sign(),
+    )
+    silent, = exits(result, "b4")
+    assert (silent["event_type"], silent["inferred"], silent["exit_reason"], silent["date_from"]) == (
+        "did_not_submit", "Y", "Not stated", day(10),
+    )
+    assert (silent["exit__inferred_as_dropout"], silent["exit__inferred_as_censoring"]) == ("dropout", "censored")
+    assert {r["party_id"] for r in result.participation if r["exit_actor"] == "target"} == {"b2", "b3"}
+    reported, = exits(result, "b5")
+    assert (reported["event_type"], reported["date_from"], reported["exit__inferred_as_censoring"]) == (
+        "withdrew", day(7), "dropout",
+    )
+    assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
+
+
+def test_silent_signer_at_signing_has_no_invented_deadline():
+    result = checked(opening(), nda(), nda("b2"), bid(), sign(r=1))
+    silent, = exits(result, "b2")
+    assert (silent["event_type"], silent["inferred_basis"], silent["source_event_id"]) == (
+        "did_not_submit", "no_recorded_bid", "e5",
+    )
+    assert [d["deadline_class"] for d in result.deadlines] == ["no_deadline"]
+
+
+def test_datalink_earlier_offer_and_non_submitters_are_counted_once_with_or_without_a_residual_row():
+    start = [
+        bid("b1", 1, "pre", price=10.30), opening(t=2), nda("c1", n=10, names=["b1"]), nda("c2", n=13),
+        request(due=5, recipient_party_ids=[]), request(due=6, recipient_party_ids=[]),
+        bid("c3", 4, n=9, from_cohorts=["c1", "c2"]), reached(5, request_id="e5"), reached(6, request_id="e6"),
+    ]
+    next_round = [opening(2, 7, ["c4"]), admission("c4", 7, n=5, parent="c3")]
+    residual = event("withdrew", "c5", 6, n=13, from_cohorts=["c1", "c2"], inferred=True)
+    for result in (checked(*start, *next_round), checked(*start, residual, *next_round)):
+        assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
+        assert (result.rounds[0]["bids_received_count"], result.rounds[1]["admitted_lo"]) == (9, 5)
+        assert sum(r["count_lo"] for r in result.participation if r["exit_actor"] == "target") == 5
+        silent, = [r for r in result.participation if r["exit_actor"] == "bidder"]
+        assert (silent["count_lo"], silent["exit__inferred_as_dropout"],
+                silent["exit__inferred_as_censoring"]) == (13, "dropout", "censored")
+
+
+def test_bidder_right_to_withdraw_dropped_at_the_standing_price_is_one_upgrade():
+    result = checked(
+        opening(), nda(), opening(2, 3, ["b1"], "first_final_request", "announced_final"),
+        bid(t=4, r=2, price=11.75, has_agreement_markup=True,
+            conditions=dict(due_diligence="incomplete", financing="not_needed", reprice_or_walkaway=True)),
+        bid(t=(4, 5), r=2, reaffirms_prior=True, same_offer_as="e4",
+            conditions=dict(due_diligence="incomplete", financing="committed")),
+        bid(t=5, r=2, price=12),
+    )
+    assert [(b["price_point"], b["T0"], b["T1"], b["price_obs_terms__T0"], b["formal_upgrade__T1"])
+            for b in result.bids] == [
+        (11.75, "Formal", "Informal", 1, 0),
+        (11.75, "Formal", "Formal", 0, 1),
+        (12, "Formal", "Formal", 1, 0),
+    ]
+    assert [b["price_obs_terms__T1"] for b in result.bids] == [1, 1, 1]
+    assert result.rounds[-1]["bids_received_count"] == 1
+
+
+def test_signing_makes_the_executed_price_formal_once_dated_at_signing():
+    # DECISIONS.md, Commitment. The signer still had financing to arrange when it last offered.
+    offer = bid(t=4, price=9.5, has_agreement_markup=True, conditions=dict(financing="contingent"))
+    result = checked(opening(), nda(), offer, sign(t=6, r=1))
+    assert [(b["event_type"], b["sort_date"], b["price_point"], b["T1"], b["price_obs_terms__T1"], b["live_lo"])
+            for b in result.bids] == [
+        ("bid", day(4), 9.5, "Informal", 1, 1), ("merger_agreement_signed", day(6), 9.5, "Formal", 1, 1),
+    ]
+    assert (result.processes[0]["whole_bid_count"], result.rounds[0]["bids_received_count"]) == (1, 1)
+    # Two standing alternatives leave the executed one unknown.
+    choice = checked(opening(), nda(), offer, bid(t=4, price=9, alternative_to="e3"), sign(t=6, r=1))
+    assert [b["event_type"] for b in choice.bids] == ["bid", "bid"]
+    # The agreement's own price governs when the last recorded offer differs.
+    doc = ledger(opening(), nda(), offer, sign(t=6, r=1))
+    doc["deal"]["agreed_upfront_price"] = 10
+    assert [(b["event_type"], b["price_point"], b["T1"], b["price_obs_new__T1"], b["same_offer_as"])
+            for b in derive.derive_deal(doc).bids] == [
+        ("bid", 9.5, "Informal", 1, ""), ("merger_agreement_signed", 10, "Formal", 1, ""),
+    ]
+
+
+def test_previous_spell_does_not_explain_a_cut_at_signing():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"), event("withdrew", "b2", 4),
+        event("re_entered", "b2", 5), admission("b2", 6, 1), sign(r=1),
+    )
+    assert [f["party_id"] for f in result.audit_flags if f["code"] == "exit.target_without_bid"] == ["b2"]
 
 
 @pytest.mark.parametrize("subset,repeat", [("c1", False), ("c2", True), ("c2", False)])
@@ -446,6 +683,31 @@ def test_decimal_precision_and_trailing_page_citation():
     assert any(i.code == "quote.page_citation" and i.event_id == "e3" for i in report.semantic_warnings)
 
 
+def test_price_warning_checks_both_endpoints_in_one_passage_without_requesting_repair():
+    doc = ledger(opening(), nda(), bid(upfront=dict(kind="range", lo=10, hi=11.5)))
+    quote = doc["events"][-1]["quote"]
+    first = f"{quote} $10.00 to $111.50, an 11.5% premium."
+    separate = first + " unrelated" * 120 + f" {quote} On May 10 the buyer offered $11.50 per share with a $10 million fee."
+    report = validate.validate_ledger(doc, filing_texts=(separate,))
+    assert report.ok and report.quote_stats.matched == 3 and not report.to_mechanical_errors_dict()["errors"]
+    assert [(w.code, w.event_id) for w in report.semantic_warnings] == [("bid.price_not_near_quote", "e3")]
+    assert not validate.validate_ledger(doc, filing_texts=(separate + " Range starts at $10.",)).semantic_warnings
+    assert not validate.validate_ledger(doc).semantic_warnings
+
+
+def test_quoted_package_can_have_a_different_upfront_amount_in_the_following_sentence():
+    filing = spec.REPO_ROOT / "raw_filing/providence-worcester_2016-09-20_DEFM14A.htm"
+    quote = "G&W submitted an LOI on July 21, 2016 to acquire the Company for a price of $21.15 per share"
+    doc = ledger(bid(r="pre", quote=quote, price=20.02))
+    texts = validate.load_filing_texts(filing)
+    report = validate.validate_ledger(doc, filing_texts=texts)
+    assert report.ok and report.quote_stats.matched == 1 and not report.semantic_warnings
+    doc["events"][0]["upfront"]["val"] = 9.99
+    assert [w.code for w in validate.validate_ledger(doc, filing_texts=texts).semantic_warnings] == [
+        "bid.price_not_near_quote",
+    ]
+
+
 def test_unknown_dates_and_merger_of_equals_do_not_replace_last_known_contact():
     result = checked(opening(), nda(), event("withdrew", "b1", 4),
                      event("merger_of_equals", t=100), event("contact", "b2", None), bid("b2", 130))
@@ -534,13 +796,13 @@ def test_store_verifies_the_assigned_document_and_emits_the_same_observations(tm
         assert db.execute("SELECT filing_sha256 FROM ingest_manifest").fetchall() == [(digest,)]
         for view in store.ESTIMATION_VIEWS:
             ids = db.execute(f"SELECT event_id FROM {view} ORDER BY event_id").fetchall()
-            assert ids == ([("e4",), ("e5",)] if "bids" in view else [("e6",)])
+            assert ids == ([("e4",), ("e5",), ("e7",)] if "bids" in view else [("e6",)])
         rows = db.execute("SELECT event_id,live_lo,live_hi FROM bids ORDER BY event_id").fetchall()
     finally:
         db.close()
     with duckdb.connect() as csv_db:
         assert csv_db.execute("SELECT event_id,live_lo,live_hi FROM read_csv(?) ORDER BY event_id",
-                              [str(out / "bids.csv")]).fetchall() == rows == [("e4", 2, 2), ("e5", 2, 2)]
+                              [str(out / "bids.csv")]).fetchall() == rows == [("e4", 2, 2), ("e5", 2, 2), ("e7", 1, 1)]
 
     filing.write_bytes(filing.read_bytes() + b"<!-- changed while all quotes still match -->")
     blocked = store.build_store([src], tmp_path / "blocked", filings_roots=[root])
@@ -667,3 +929,246 @@ def test_lockout_preserves_only_the_reported_groups_reason(cut, day_of_report):
     departures = [row for row in result.events if row["party_id"] == "c1" and row["exit_actor"]]
     assert {(row["source_event_id"], row["exit_actor"], row["count_lo"], row["exit_reason_code"])
             for row in departures} == {("e4", "target", 2, "would_not_improve"), ("e4", "target", 3, "not_stated")}
+
+
+def test_named_entrants_tighten_a_cohort_before_signing_without_adding_to_its_ceiling():
+    for upper in (3, None):
+        count = dict(kind="range", lo=1, hi=upper) if upper else dict(kind="at_least", n=1)
+        result = checked(
+            opening(), nda("c1", count=count), bid(parent="c1"), event("withdrew", "b1", 4),
+            bid("b2", 5, parent="c1"), bid("b2", 6, price=12), sign("b2", 7, 1),
+        )
+        p, = result.processes
+        assert (p["auction_count_lo"], p["auction_count_hi"], p["auction_status"]) == (2, upper, "Met")
+        assert p["estimation_sample"] == 1
+
+
+@pytest.mark.parametrize("offers", [
+    [bid(parent="c1"), bid("b2", 4, parent="c1")],
+    [bid("c1", n=2, names=["b1", "b2"])],
+    [bid("c2", n=2, names=["b1", "b2"], parent="c1")],
+])
+def test_two_members_can_be_reported_together_or_separately_even_without_a_signing(offers):
+    result = checked(opening(), nda("c1", count=dict(kind="range", lo=1, hi=3)),
+                     *offers, event("process_terminated", t=6))
+    process, = result.processes
+    assert (process["auction_count_lo"], process["auction_count_hi"], process["auction_met"]) == (2, 3, 1)
+    assert live(result)[-1] == (2, 3)
+
+
+def test_no_auction_without_a_whole_company_offer():
+    doc = ledger(opening(), nda(), nda("b2"), event("process_terminated", t=6))
+    doc["deal"]["non_whole_scope_note"] = "The process ended without an offer."
+    assert validate.validate_ledger(doc).ok
+    p, = derive.derive_deal(doc).processes
+    assert (p["auction_count_lo"], p["auction_status"], p["estimation_sample"]) == (2, "Not met", 0)
+    p, = checked(opening(), nda(), nda("b2"), bid(), event("process_terminated", t=6)).processes
+    assert p["auction_met"] == 1
+
+
+def test_omission_preserves_a_later_explicit_cut_or_a_considered_uninvited_offer():
+    start = [opening(), nda(), nda("b2"), bid(), opening(2, 4, ["b1"])]
+    explicit = checked(*start, opening(3, 7, ["b1"], excluded_ids=["b2"]), sign(r=3))
+    cut, = exits(explicit, "b2")
+    assert (cut["date_from"], cut["exit_actor"]) == (day(7), "target")
+    approach = bid("b2", 5, 2, uninvited=True)
+    for evidence in ("price_feedback", "offer_review"):
+        considered = checked(*start, approach, event("other_material_event", "b2", 6, 2, material_kind=evidence), sign())
+        assert [(b["participation_status"], b["basis_final_round"], b["price_obs_terms__T1"])
+                for b in considered.bids if b["party_id"] == "b2"] == [("live", 0, 1)]
+        assert considered.rounds[-1]["admitted_lo"] == 1
+        assert [(r["date_from"], r["exit_actor"]) for r in exits(considered, "b2")] == [(day(10), "target")]
+    ignored = checked(*start, approach, sign())
+    assert [r["date_from"] for r in exits(ignored, "b2")] == [day(4)]
+
+
+def test_signed_terms_replace_estimates_and_do_not_inherit_old_package_components():
+    for prior in (bid(upfront=dict(kind="range", lo=9, hi=11)), bid(price=9, stock=dict(kind="exact", pct=100)),
+                  bid(unpriced_basis="imprecise_words")):
+        doc = ledger(opening(), nda(), prior, sign(r=1))
+        doc["deal"].update(agreed_upfront_price=10, agreed_stock_pct=0, agreed_cvr_max=2)
+        assert validate.validate_ledger(doc).ok
+        last = derive.derive_deal(doc).bids[-1]
+        assert (last["event_type"], last["upfront_price_kind"], last["price_point"], last["stock_pct"],
+                last["all_cash"], last["cvr_value"], last["package_high"], last["T1"]) == (
+            "merger_agreement_signed", "point", 10, 0, 1, 2, 12, "Formal",
+        )
+
+
+def test_later_amendment_does_not_reprice_the_original_signing():
+    doc = ledger(opening(), nda(), bid(price=10), sign(r=1), bid(t=12, r="post", price=12))
+    doc["deal"].update(agreed_upfront_price=12, agreed_stock_pct=0)
+    assert validate.validate_ledger(doc).ok
+    result = derive.derive_deal(doc)
+    assert [(b["price_point"], b["T1"]) for b in result.bids] == [(10, "Informal"), (10, "Formal"), (12, "Formal")]
+    assert result.deal["agreed_upfront_price"] == 12
+
+
+def test_decimal_valuation_multiple_is_not_a_price():
+    quote = "The parties discussed an offer."
+    for multiple in ("7.7x", "7.7 X", "7.7 times", "7.7×"):
+        report = validate.validate_ledger(ledger(opening(), nda(), bid(price=7.7)),
+                                          filing_texts=(f"{quote} {multiple} EBITDA implied $11.25 per share.",))
+        assert [w.code for w in report.semantic_warnings] == ["bid.price_not_near_quote"]
+
+
+def test_agreement_selects_one_of_two_alternatives_without_counting_an_upgrade_twice():
+    doc = ledger(opening(), nda(), bid(price=10, has_agreement_markup=True),
+                 bid(price=12, alternative_to="e3"), sign(r=1))
+    doc["deal"].update(agreed_upfront_price=10, agreed_stock_pct=0)
+    assert validate.validate_ledger(doc).ok
+    result = derive.derive_deal(doc)
+    assert [(row["event_type"], row["price_point"]) for row in result.bids
+            if row["T1"] == "Formal" and row["price_obs_terms__T1"]] == [("bid", 10)]
+    doc["deal"]["agreed_upfront_price"] = 12
+    assert [(row["event_type"], row["price_point"]) for row in derive.derive_deal(doc).bids
+            if row["T1"] == "Formal" and row["price_obs_terms__T1"]] == [("bid", 10), ("merger_agreement_signed", 12)]
+
+
+def test_valuation_table_supports_datalink_price_but_not_the_multiple():
+    texts = validate.load_filing_texts(spec.REPO_ROOT / "raw_filing/datalink_2016-11-29_DEFM14A.htm")
+    for price, expected in ((7.7, ["bid.price_not_near_quote"]), (11.25, [])):
+        report = validate.validate_ledger(
+            ledger(bid(r="pre", price=price, page="45", quote="Merger consideration 7.7x $ 11.25")), filing_texts=texts,
+        )
+        assert report.ok and report.quote_stats.matched == 1
+        assert [w.code for w in report.semantic_warnings] == expected
+
+
+def test_signing_sets_the_terms_of_later_confirmations_without_a_second_upgrade():
+    doc = ledger(opening(), nda(), bid(price=9), sign(r=1),
+                 bid(t=11, r="post", reaffirms_prior=True))
+    doc["deal"].update(agreed_upfront_price=10, agreed_stock_pct=0)
+    assert validate.validate_ledger(doc).ok
+    rows = derive.derive_deal(doc).bids
+    assert [(b["price_point"], b["price_obs_terms__T1"]) for b in rows] == [(9, 1), (10, 1), (10, 0)]
+    assert rows[2]["same_offer_as"] == "e4"
+    repeat = checked(opening(), nda(), bid(price=10), sign(r=1), bid(t=12, r="post", price=10))
+    assert [b["price_obs_terms__T1"] for b in repeat.bids] == [1, 1, 0]
+
+
+def test_original_signing_terms_are_separate_from_the_final_amendment():
+    original = sign(r=1, upfront=dict(kind="point", val=10), stock=dict(kind="exact", pct=50),
+                    cvr=dict(terms="On approval", max_value=1))
+    doc = ledger(opening(), nda(), bid(upfront=dict(kind="range", lo=9, hi=11)), original,
+                 bid(t=12, r="post", price=12))
+    doc["deal"].update(agreed_upfront_price=12, agreed_stock_pct=0)
+    assert validate.validate_ledger(doc).ok
+    result = derive.derive_deal(doc)
+    assert [(b["sort_date"], b["price_point"], b["stock_pct"], b["cvr_value"], b["package_high"])
+            for b in result.bids if b["T1"] == "Formal" and b["price_obs_terms__T1"]] == [
+        (day(10), 10, 50, 1, 11), (day(12), 12, 0, None, 12),
+    ]
+    assert result.processes[0]["whole_bid_count"] == 2
+
+
+def test_undisclosed_revision_cannot_supply_a_price_or_duplicate_a_formal_agreement_price():
+    doc = ledger(opening(), nda(), bid(price=10, has_agreement_markup=True),
+                 bid(t=4, unpriced_basis="undisclosed"), sign(r=1))
+    assert validate.validate_ledger(doc).ok
+    assert not any(b["event_type"] == "merger_agreement_signed" for b in derive.derive_deal(doc).bids)
+    doc["deal"].update(agreed_upfront_price=10, agreed_stock_pct=0)
+    assert [b["price_point"] for b in derive.derive_deal(doc).bids
+            if b["T1"] == "Formal" and b["price_obs_terms__T1"]] == [10]
+
+
+def test_later_admission_or_explicit_cohort_exclusion_survives_an_earlier_omission():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("c1", n=2), bid(), opening(2, 4, ["b1"]),
+        opening(3, 6, ["b1", "b2"], excluded_ids=["c1"]), admission("b2", 6, 3),
+        bid("b2", 7, 3), sign(r=3),
+    )
+    assert [(r["exit_actor"], r["date_from"], r["count_lo"]) for r in exits(result, "c1")] == [
+        ("target", day(6), 2),
+    ]
+    assert [(r["exit_actor"], r["date_from"]) for r in exits(result, "b2")] == [("target", day(10))]
+    assert result.rounds[-1]["admitted_lo"] == 2
+
+
+def test_selecting_a_negotiator_does_not_date_a_silent_signers_departure():
+    start = [opening(), nda(), nda("b2"), bid(), opening(2, 4, ["b1"], "definitive_negotiation")]
+    at_signing = checked(*start, sign())
+    locked = checked(*start, event("exclusivity_changed", "b1", 7, 2, exclusivity_action="granted"), sign())
+    assert [(r["date_from"], r["exit_actor"], r["inferred_basis"]) for s in (at_signing, locked)
+            for r in exits(s, "b2")] == [
+        (day(10), "bidder", "no_recorded_bid"), (day(7), "target", "rival_exclusivity"),
+    ]
+    assert at_signing.rounds[-1]["admitted_lo"] == 1
+
+
+def test_failed_auction_and_late_offer_do_not_qualify_the_signed_process():
+    result = checked(
+        nda("b1", 1, "pre"), bid("b2", 2, "pre"),
+        event("process_terminated", t=3, r="pre"), event("process_restarted", t=120, r="pre", process=2),
+        opening(1, 121, process=2), nda("b3", 122, process=2), nda("b4", 122, process=2),
+        sign("b3", 124, 1, process=2), bid("b3", 125, "post", price=12, process=2),
+    )
+    assert [(p["auction_count_lo"], p["auction_met"]) for p in result.processes] == [(2, 1), (2, 0)]
+    assert (result.deal["any_process_auction_met"], result.deal["estimation_sample"]) == (1, 0)
+
+
+def test_signing_keeps_the_executed_mix_without_repeating_a_formal_price():
+    doc = ledger(opening(), nda(), bid(stock=dict(kind="exact", pct=100), has_agreement_markup=True), sign(r=1))
+    doc["deal"].update(agreed_upfront_price=10, agreed_stock_pct=0)
+    result = derive.derive_deal(doc)
+    assert [(b["price_point"], b["stock_pct"]) for b in result.bids if b["price_obs_terms__T1"]] == [(10, 100)]
+    signed = result.events[-1]
+    assert (signed["price_point"], signed["stock_pct"], signed["same_offer_as"]) == (10, 0, "")
+
+
+def test_signing_without_known_original_price_cannot_borrow_a_later_amendment():
+    doc = ledger(opening(), nda(), bid(upfront=dict(kind="range", lo=9, hi=11)), sign(r=1),
+                 bid(t=12, r="post", price=12))
+    doc["deal"].update(agreed_upfront_price=12, agreed_stock_pct=0)
+    assert validate.validate_ledger(doc).ok
+    assert [(b["sort_date"], b["price_point"]) for b in derive.derive_deal(doc).bids] == [
+        (day(3), None), (day(12), 12),
+    ]
+    signing = doc["events"][3]
+    signing["upfront"] = dict(kind="range", lo=9, hi=11)
+    assert not validate.validate_ledger(doc).ok
+    signing.update(upfront=dict(kind="point", val=10), partial_signing=True)
+    assert not validate.validate_ledger(doc).ok
+
+
+def test_final_round_feedback_without_readmission_leaves_a_returning_offer_informal():
+    result = checked(
+        opening(), nda(), bid(), opening(2, 4, ["b1"], "first_final_request", "announced_final"),
+        event("withdrew", "b1", 5, 2), event("re_entered", "b1", 6, 2),
+        bid(t=6, r=2, uninvited=True, upfront=dict(kind="range", lo=8, hi=10)),
+        event("other_material_event", "b1", 7, 2, material_kind="price_feedback"),
+        bid(t=8, r=2, price=9, uninvited=True), sign(),
+    )
+    assert [(b["basis_final_round"], b["T1"]) for b in result.bids if b["event_type"] == "bid"][-2:] == [
+        (0, "Informal"), (0, "Informal"),
+    ]
+
+
+def test_only_the_considered_subset_survives_an_omitted_cohort_invitation():
+    start = [opening(), nda(), nda("c1", n=3), bid(),
+             opening(2, 4, ["b1"], "first_final_request", "announced_final"),
+             bid("c2", 5, 2, n=2, parent="c1", uninvited=True)]
+    considered = checked(*start, event("other_material_event", "c2", 6, 2, material_kind="offer_review"), sign())
+    assert [(r["party_id"], r["exit_actor"], r["count_lo"], r["date_from"])
+            for r in considered.participation if r["exit_actor"]] == [
+        ("c1", "bidder", 1, day(4)), ("c2", "target", 2, day(10)),
+    ]
+    assert considered.rounds[-1]["admitted_lo"] == 1
+    ignored = checked(*start, sign())
+    assert [(r["count_lo"], r["date_from"]) for r in exits(ignored, "c1")] == [(3, day(4))]
+    assert [(b["participation_status"], b["price_obs_terms__T1"], b["basis_final_round"])
+            for result in (considered, ignored) for b in result.bids if b["party_id"] == "c2"] == [
+        ("live", 1, 0), ("exited", 0, 0),
+    ]
+
+
+def test_stock_agreement_with_no_stated_base_cannot_borrow_an_earlier_cash_price():
+    for offer in (bid(price=10), bid(unpriced_basis="undisclosed")):
+        doc = ledger(opening(), nda(), offer, sign(r=1))
+        doc["deal"].update(agreed_consideration="Fixed exchange ratio plus a contingent payment.",
+                           agreed_stock_pct=100, agreed_cvr_max=2)
+        assert validate.validate_ledger(doc).ok
+        result = derive.derive_deal(doc)
+        signed = result.events[-1]
+        assert (signed["price_point"], signed["stock_pct"], signed["cvr_value"]) == (None, 100, 2)
+        assert [b["event_type"] for b in result.bids] == ["bid"]

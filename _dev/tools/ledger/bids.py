@@ -138,7 +138,7 @@ def _condition_assessment(
         basis = " / ".join(label for flag, label in (
             (h1, "Financing contingency"),
             (h2, "At least two weeks of substantive diligence"),
-            (h3, "Material right to reprice or withdraw"),
+            (h3, "Bidder's right to reprice or withdraw"),
         ) if flag)
     elif excl != "required" and reg in {"no_concern", "not_stated"} and (clean or formal_silence):
         level = "None"
@@ -277,8 +277,8 @@ def _price_observations(
     }
 
 
-def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict], list[dict]]:
-    resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at)
+def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict], list[dict], list[dict]]:
+    resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=part.data["deal"])
 
     # Price history follows the actual offer links, including simultaneous choices.
     # Documents and sensitivity assumptions may also change on unpriced amendments.
@@ -291,7 +291,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
     # that predates the return, including facts inherited through a cohort.
     negotiating: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
     reset_at: dict[tuple[str, str], int] = {}
-
     def negotiation_bases(unit: tuple[str, str], parents: frozenset[str]) -> set[str]:
         bases = set(negotiating.get(unit, ()))
         for parent in parents:
@@ -308,6 +307,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
 
     bids: list[dict[str, Any]] = []
     other_scope: list[dict[str, Any]] = []
+    signed: list[dict[str, Any]] = []
     for ev_idx, ev in enumerate(part.events):
         eid, proc_id, pid, et = ev["id"], ev["process_id"], ev["party_id"], ev["event_type"]
         key = (proc_id, pid)
@@ -377,16 +377,18 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
                 if unit == key or (pid == spec.TARGET_PARTY_ID and unit[0] == proc_id):
                     sources.pop("grant", None)
             continue
+        signing = et == "merger_agreement_signed" and not ev.get("partial_signing")
         if pid != spec.TARGET_PARTY_ID and (
             (et == "exclusivity_changed" and ev.get("exclusivity_action") in {"granted", "extended"})
-            or (et == "merger_agreement_signed" and not ev.get("partial_signing"))
+            or signing
             or (et == "other_material_event" and ev.get("material_kind") == "preferred_bidder")
         ):
             negotiating[key]["grant" if et == "exclusivity_changed" else "selection"] = ev_idx
-            continue
+            if not signing:
+                continue
 
         candidate = key in part.partial_only_candidates and not party.get("scope_only_partial")
-        if et not in spec.BID_EVENT_TYPES and not candidate:
+        if not signing and et not in spec.BID_EVENT_TYPES and not candidate:
             continue
 
         count, count_lo, count_hi, _, _ = part.event_count_meta.get(eid, (None, None, None, None, ""))
@@ -403,11 +405,11 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "quote": ev.get("quote") or "",
             "page": ev.get("page") or "",
         }
-        if et not in spec.BID_EVENT_TYPES:
+        if not signing and et not in spec.BID_EVENT_TYPES:
             other_scope.append({**common, "reason": "partial-only candidate (also in participation)"})
             continue
 
-        whole = et == "bid"
+        whole = et == "bid" or signing
         terms = resolved_terms[eid] if whole else ev
         if terms.get("error"):
             audit.add(
@@ -441,6 +443,40 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "package_high": pkg_hi,
             "package_basis": pkg_basis if whole else "missing: other-scope bid",
         }
+
+        price_key = (price_low, price_high, cvr_flag, cvr_value, cvr_partial)
+        if signing:
+            evidence[key] = after_offer[eid] = _Evidence(documents=True, cash=ac)
+            previous = terms["previous_offer_ids"]
+            # An undisclosed revision cannot establish a new price. Compare
+            # the executed amount to the last priced communication in this spell.
+            while previous and not any(ref in price_history for ref in previous):
+                previous = resolved_terms[previous[0]]["previous_offer_ids"]
+            # Signing supplies a formal observation only for readings in which
+            # this standing price (including contingent value) was not yet formal.
+            refs = [ref for ref in previous if ref in price_history and price_history[ref][0] == price_key]
+            prior = set().union(*(price_history[ref][1] for ref in refs)) if refs else None
+            formal = dict.fromkeys(FORMALITY_READINGS, "Formal")
+            first = _price_observations(formal, usable=price_point is not None, reaffirmed=bool(refs), prior_formal=prior)
+            live_lo, live_hi, live_pt = part.live_at.get(part.events[ev_idx - 1]["id"], (None, None, None))
+            same = ""
+            if len(refs) == 1 and refs[0] in terms["previous_offer_ids"]:
+                if resolved_terms[refs[0]]["stock"] == terms["stock"]:
+                    same = refs[0]
+            signed.append({
+                **common, **offer, **_commitment({}, is_cohort=False, documents=True), **formal, **first,
+                "conditions_basis": "Executed agreement", "conditions_fin_persist": "None",
+                "financing_persistent": "Not stated", "participation_status": part.status_at.get(eid),
+                "same_offer_as": same, "same_offer_of": part.eid_to_row.get(same),
+                "round_finality": spec.FINALITY_TO_EXCEL.get(rnd.get("finality"), ""),
+                "all_cash_persistent": ac, "returns_to_older_price": int(not refs and price_key in seen_prices[key]),
+                "inferred": "", "count_lo": count_lo, "count_hi": count_hi,
+                "live_lo": live_lo, "live_hi": live_hi, "live_point": live_pt,
+            })
+            if price_point is not None:
+                price_history[eid] = (price_key, set(FORMALITY_READINGS))
+                seen_prices[key].add(price_key)
+            continue
 
         has_documents = ev.get("has_agreement_markup") is True and not ev.get("markup_withdrawn")
         if not whole:
@@ -508,7 +544,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         # each path, even when an intervening amendment changes only conditions.
         # Keep ignored post-exit approaches in the evidence, outside the live price sample.
         usable = price_kind in USABLE_PRICE_KINDS and part.status_at.get(eid) != "exited"
-        price_key = (price_low, price_high, cvr_flag, cvr_value, cvr_partial)
         prior_formal = None
         returns_to_older = False
         if usable:
@@ -586,4 +621,4 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "live_point": live_pt,
         })
 
-    return bids, other_scope
+    return bids, other_scope, signed
