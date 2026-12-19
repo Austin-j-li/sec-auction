@@ -25,7 +25,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.5"
+DERIVE_VERSION = "ledger-derive-v2.6"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -88,12 +88,6 @@ def cell(value: Any) -> Any:
     if isinstance(value, float):
         return int(value) if value.is_integer() else round(value, 6)
     return value
-
-
-def standing_offer_terms(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Offer links depend on actual exits, including partial departures and later returns."""
-    part = synthesize_exits(data, data["deal"].get("slug") or "unknown-deal")
-    return spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=data["deal"])
 
 
 def _participation_audit(part: ParticipationState) -> AuditCollector:

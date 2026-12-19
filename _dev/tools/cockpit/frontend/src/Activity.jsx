@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Field, Select } from '@fluentui/react-components';
 import { activityQuery, json, text } from './api';
+import { exportLinks } from './downloads';
 import { displayName, INSTRUCTION_KINDS, KIND_LABELS, shortTime } from './trace';
 import { Empty, Loading, Message } from './ui';
 
@@ -84,7 +85,9 @@ export default function ActivityPage({ deals, onOpenDeal, onOpenInstructions }) 
             <td className="activity-detail">
               {text(item.summary)}
               {item.target && <small>{item.target.kind === 'deal' ? 'Deal discussion' : item.target.label || item.target.uid}</small>}
-              {item.kind === 'extraction' && item.version_id && <small><a className="deal-link" href={versionHref(item)} onClick={event => onLinkClick(event, item.slug, item.version_id)}>Open version</a></small>}
+              {item.kind === 'extraction' && item.version_id && <small>{item.workbook
+                ? <a className="deal-link" href={exportLinks(item.slug, item.version_id).xlsx.href} download>Download workbook</a>
+                : <a className="deal-link" href={versionHref(item)} onClick={event => onLinkClick(event, item.slug, item.version_id)}>Open version</a>}</small>}
             </td>
           </tr>)}
         </tbody>

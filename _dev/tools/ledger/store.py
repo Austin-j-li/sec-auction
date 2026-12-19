@@ -253,7 +253,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             cvr_earnout cvr_unquantified cvr_value cvr_terms cvr_cohort_partial package_low package_high package_basis
             stock_pct stock_kind stock_lo stock_hi all_cash all_cash_persistent formality_reading formal_upgrade_reading
             price_obs_terms__{reading} price_obs_new__{reading} T0 T1 T1u T2 T1_T2 T3
-            financing_persistent conditions_fin_persist T1_fin_persist conditions h1_financing h2_diligence_2wk
+            financing_alone conditions_alone T1_alone conditions h1_financing h2_diligence_2wk
             h3_walkaway due_diligence financing regulatory antitrust exclusivity round_finality returns_to_older_price
             same_offer_as same_offer_of live_lo live_hi live_point initiation auction_status auction_met estimation_sample
         """, {**process, "formality_reading": f"b.{reading}", "formal_upgrade_reading": f"b.formal_upgrade__{reading}"})

@@ -137,6 +137,15 @@ def _review_hash(slug, doc, base, entry, derived) -> str:
     return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _ledger_review(row, item):
+    """Revision zero exists in both formats. A workbook review belongs to its archive."""
+    if row and item["workbooks"]:
+        base = row["base_id"] if "base_id" in row.keys() else None
+        if not base or any(book["id"] == base for book in item["workbooks"]):
+            return None
+    return row
+
+
 def _review_status(current: int, last_rebase: int, row, evidence: str | None) -> dict[str, Any]:
     recorded = row and row["status"]
     changed = bool(recorded and current != row["revision"])
@@ -163,7 +172,7 @@ def _review_status(current: int, last_rebase: int, row, evidence: str | None) ->
 def _deal_review(conn, slug: str, workspace: Workspace, working=None):
     """Read the recorded decision against the working copy, including when viewing another version."""
     results = query_rows(conn, "SELECT * FROM deal_review WHERE slug=?", (slug,))
-    review = results[0] if results else None
+    review = _ledger_review(results[0], workspace.item(slug)) if results else None
     rebases = query_rows(conn, "SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'", (slug,))
     rebase = (rebases[0][0] or 0) if rebases else 0
     if working is not None:
@@ -303,8 +312,11 @@ class Trace:
         threads = query_rows(conn, "SELECT * FROM threads WHERE slug=? ORDER BY created_at, rowid", (slug,))
         if not threads:
             return {"threads": []}
-        state, _, base = self.workspace._state(slug, item, conn)
-        live = all_entity_ids(state["doc"])
+        if item["pending"]:
+            live, base_id = set(), ""
+        else:
+            state, _, base = self.workspace._state(slug, item, conn)
+            live, base_id = all_entity_ids(state["doc"]), base["id"]
         last_on_base = {
             row["base_id"]: row["revision"]
             for row in query_rows(conn, "SELECT base_id, MAX(revision) AS revision FROM revisions WHERE slug=? GROUP BY base_id", (slug,))
@@ -327,7 +339,7 @@ class Trace:
                 "deleted": deleted,
                 "edit_count": edits.get(c["id"], 0),
             })
-        return {"threads": [self._thread_json(t, comments.get(t["id"], []), live, base["id"], last_on_base) for t in threads]}
+        return {"threads": [self._thread_json(t, comments.get(t["id"], []), live, base_id, last_on_base) for t in threads]}
 
     @staticmethod
     def _target(t: sqlite3.Row) -> dict[str, Any]:
@@ -399,6 +411,12 @@ class Trace:
                 f"FROM activity a LEFT JOIN threads t ON a.thread_id=t.id {where} ORDER BY a.id DESC LIMIT ?",
                 (*params, max(1, min(limit, 500))),
             )
+            archived = set()
+            if account:
+                archived.update((r["slug"], r["id"]) for r in query_rows(
+                    conn, "SELECT slug, id FROM versions WHERE path LIKE '%.xlsx'"))
+                archived.update((s, v["id"]) for s, info in catalog.items() for v in info.get("versions", [])
+                                if str(v.get("path")).lower().endswith(".xlsx"))
             seen_cache: dict[str, dict[str, Any] | None] = {}
             items = []
             for row in rows:
@@ -414,7 +432,7 @@ class Trace:
                     "revision": row["revision"],
                     "thread_id": row["thread_id"],
                     "comment_id": row["comment_id"],
-                    "version_id": row["version_id"],
+                    "version_id": row["version_id"] if "version_id" in row.keys() else None,
                     "unseen": user != "unknown" and row["actor"] != user and row["id"] > (seen["activity_id"] if seen else 0),
                 }
                 if row["target_kind"]:
@@ -422,6 +440,8 @@ class Trace:
                 if account:
                     entry["slug"] = row["slug"]
                     entry["name"] = catalog.get(row["slug"], {}).get("name", row["slug"])
+                    if (row["slug"], entry["version_id"]) in archived:
+                        entry["workbook"] = True
                 items.append(entry)
             result: dict[str, Any] = {"items": items}
             if not account:
@@ -529,8 +549,8 @@ class Trace:
         if type(revision) is not int or revision < 0:
             raise WorkspaceError("revision required")
         with self.workspace.write() as conn:
+            state, row, base = self.workspace._state(slug, item, conn)
             if status == "reviewed":
-                state, row, base = self.workspace._state(slug, item, conn)
                 payload = self.workspace._payload(slug, item, state, row, base, "working", conn)
                 before = payload["deal_review"]
             else:
@@ -548,10 +568,10 @@ class Trace:
                 raise WorkspaceError("no change to save")
             now = _now()
             conn.execute(
-                "INSERT INTO deal_review (slug, status, revision, actor, at, review_sha256) VALUES (?,?,?,?,?,?) "
+                "INSERT INTO deal_review (slug, status, revision, actor, at, review_sha256, base_id) VALUES (?,?,?,?,?,?,?) "
                 "ON CONFLICT(slug) DO UPDATE SET status=excluded.status, revision=excluded.revision, "
-                "actor=excluded.actor, at=excluded.at, review_sha256=excluded.review_sha256",
-                (slug, status, revision, actor, now, review_sha),
+                "actor=excluded.actor, at=excluded.at, review_sha256=excluded.review_sha256, base_id=excluded.base_id",
+                (slug, status, revision, actor, now, review_sha, base["id"]),
             )
             _activity(conn, slug, actor, "deal_review", summary=f"Marked {DEAL_STATUSES[status].lower()} at revision {revision}", at=now)
             saved = {"revision": revision, "review_sha256": review_sha}

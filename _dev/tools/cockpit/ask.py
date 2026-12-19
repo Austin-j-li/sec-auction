@@ -296,7 +296,7 @@ def review_files(cockpit, folder, deal, filing, params, previous):
     return sources
 
 
-def record_acceptance(conn, slug, actor, request):
+def record_acceptance(conn, slug, actor, request, saved_revision):
     """Attach a human save to the exact proposal in that person's private conversation."""
     if not isinstance(request["proposal_id"], str):
         raise WorkspaceError("Select an Astra proposal to accept.")
@@ -309,7 +309,7 @@ def record_acceptance(conn, slug, actor, request):
             or not result.get("proposal") or result["proposal"]["operations"] != request["operations"]
             or result.get("accepted_revision")):
         raise Conflict("The saved proposal changed. Reload it before accepting.")
-    result["accepted_revision"] = request["revision"] + 1
+    result["accepted_revision"] = saved_revision
     conn.execute("UPDATE jobs SET result=? WHERE id=?", (json.dumps(result), request["proposal_id"]))
 
 

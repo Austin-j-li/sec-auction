@@ -90,7 +90,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
         <option value="blocked">Blocked</option>
         <option value="historical">Historical · read only</option>
         <option value="errors">Has mechanical errors</option>
-        <option value="pending">No extraction yet</option>
+        <option value="pending">No current ledger</option>
       </Select>
       {filtering && <Button appearance="subtle" className="link-button" onClick={() => { setQuery(''); setStatusFilter('all'); }}>Clear</Button>}
     </div>}
@@ -124,8 +124,8 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
               <small>{item.date_filed || ''}</small>
             </td>
             <td>
-              {item.pending ? 'No extraction yet' : item.base_label || item.instruction_version || 'Working'}
-              <small className="mono">{item.pending ? '' : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
+              {item.pending ? (item.workbook_count ? 'Excel archive' : 'No extraction yet') : item.base_label || item.instruction_version || 'Working'}
+              <small className="mono">{item.pending ? (item.workbook_count ? count(item.workbook_count, 'workbook') : '') : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
             </td>
             <td className="number mono">{item.rows ?? '—'}</td>
             <td className="number mono">{item.parties ?? '—'}</td>

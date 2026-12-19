@@ -714,7 +714,7 @@ class Worker:
                     frozen["id"],
                 ),
             )
-            conn.execute("INSERT OR IGNORE INTO deal_bases (slug, version_id) VALUES (?,?)", (job["slug"], version_id))
+            self.workspace.pin_first_ledger(conn, job["slug"], version_id)
             conn.execute("UPDATE jobs SET state='completed', version_id=?, ended_at=? WHERE id=?", (version_id, _now(), job["id"]))
         return version_id
 

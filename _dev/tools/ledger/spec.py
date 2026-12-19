@@ -99,7 +99,7 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "6cfffc91d1417eae07e9764cd7af43d0a0a7a4dae2405881fa36486519e110c0"
+REPOSITORY_GUIDE_SHA256 = "07c5e4822d3b37c1137e3ff5ba9277509a73dee444142e370d02c91117e883d5"
 
 # These already-issued ledgers can be checked under today's rules without
 # changing their extraction history. Never use these hashes for dispatch.
@@ -369,7 +369,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
     "rival_exclusivity": "dropped_by_target",
     "missed_deadline": "did_not_submit",
     "cohort_non_submitter": "did_not_submit",
-    "no_recorded_bid": "did_not_submit",
+    "no_current_bid": "did_not_submit",
     "open_at_signing": "not_selected_at_signing",
 }
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
@@ -397,7 +397,7 @@ MATERIAL_KINDS = (
 
 QUESTION_KINDS = ("substantive", "process")
 
-FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
+FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_alone")
 
 
 TOP_LEVEL_REQUIRED = ("schema_version", "deal", "processes", "parties", "events", "questions")
@@ -781,6 +781,10 @@ def resolve_bid_terms(
                 continue
             else:
                 source = previous[0]
+            if ev.get("unpriced_basis") == "condition_only":
+                # Link to the affected alternative without repeating its price.
+                terms["effective_same_offer_as"] = source
+                continue
             prior = resolved[source]
             mismatch = next((name for name in fields if name in ev and ev[name] != prior[name]), None)
             if mismatch:
@@ -1068,18 +1072,21 @@ def build_json_schema() -> dict[str, Any]:
                 {"required": ["unquantified"], "not": {"required": ["max_value"]}},
             ], description="Contingent CVR/earnout/milestone payment separate from upfront price."),
             "conditions": _object(list(CONDITION_ENUM_FIELDS), {
-                "due_diligence": _choice(DUE_DILIGENCE_VALUES),
-                "financing": _choice(FINANCING_VALUES, "Financing evidence for this offer. Use not_stated if the filing does not address it."),
+                "due_diligence": _choice(DUE_DILIGENCE_VALUES, "Use not_stated on a silent offer even after a stated need."),
+                "diligence_until": _iso_date_ref("Last day of a stated diligence period, only when fixed by the filing. Never assume a two-week end date."),
+                "financing": _choice(FINANCING_VALUES, "Use not_stated on a silent offer even after an earlier shortfall."),
                 "regulatory": _choice(REGULATORY_VALUES),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
+                "third_party_condition": _true_flag("Set true for a signing or closing condition the target or a third party must meet."),
                 "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
                 "reprice_or_walkaway": _true_flag("Set true only for the bidder's own express right to reprice or withdraw."),
                 "docs_only_remaining": _true_flag("Set true when only documentation remains."),
                 "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
             }, allOf=[
                 {"if": {"required": ["antitrust"]}, "then": {"properties": {"regulatory": {"const": "concern"}}}},
-                {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
+                {"if": {"anyOf": [{"required": [k]} for k in ("diligence_2wk_plus", "diligence_until")]},
+                 "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
                 {
                     "if": {"required": ["docs_only_remaining"]},
                     "then": {
@@ -1126,8 +1133,8 @@ def build_json_schema() -> dict[str, Any]:
                 "invited_ids": _id_array(PARTY_ID_PATTERN, "Complete opening roster or bidders selected for definitive negotiation. Omission alone establishes no explicit exclusion. Record first or renewed admission with stage_admission."),
                 "excluded_ids": _id_array(PARTY_ID_PATTERN, "Parties the target explicitly excluded at the opening."),
                 # Payload 3: Bid payload
-                "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Record the evidence on conditions."),
-                "same_offer_as": _pattern(EVENT_ID_PATTERN, "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."),
+                "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),
+                "same_offer_as": _pattern(EVENT_ID_PATTERN, "Identify the standing offer being reaffirmed or the one alternative affected by a condition_only amendment. Omit for changes to all alternatives."),
                 "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
                 "upfront": {"$ref": "#/$defs/upfront"},
                 "unpriced_basis": _choice(UNPRICED_BASES),
@@ -1210,7 +1217,10 @@ def build_json_schema() -> dict[str, Any]:
                     "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr", "unpriced_basis")]}},
                     "else": {"required": ["stock"], "oneOf": [{"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
                 }),
-                {"if": {"required": ["same_offer_as"]}, "then": {"required": ["reaffirms_prior"]}},
+                {"if": {"required": ["same_offer_as"]}, "then": {"anyOf": [
+                    {"required": ["reaffirms_prior"]},
+                    {"required": ["unpriced_basis"], "properties": {"unpriced_basis": {"const": "condition_only"}}},
+                ]}},
                 {"if": {"required": ["markup_withdrawn"]}, "then": {"not": {"required": ["has_agreement_markup"]}}},
                 _when("event_type", {"const": "other_scope_bid"}, {
                     "required": ["other_scope", "stock", "conditions"],

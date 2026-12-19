@@ -146,13 +146,25 @@ class DeadlineScope:
     prior_responses: set[str] = field(default_factory=set)
 
     def includes(
-        self, pid: str, names: Collection[frozenset[str]], start: int, events: list[dict[str, Any]],
-        *, linked: bool = False,
+        self, pid: str, names: Collection[frozenset[str]], starts: dict[tuple[str, str], int],
+        events: list[dict[str, Any]], *, linked: bool = False, before: int | None = None,
     ) -> bool:
+        proc = events[self.start_index]["process_id"]
+        start = starts.get((proc, pid), 0)
         if self.extension_ids and covered(names, self.extension_ids):
             return False
-        if any(start <= sent and covered(names, {party}) for party, sent in self.added_at.items()):
+        limit = len(events) if before is None else before
+        if any(start <= sent < limit and covered(names, {party}) for party, sent in self.added_at.items()):
             return True
+        # An unnamed member of pooled groups received the request if every
+        # possible group received it, even when their letters went out separately.
+        if self.added_at and not (start > self.start_index and events[start]["event_type"] == "re_entered"):
+            for group in names:
+                if len(group) > 1 and not group.isdisjoint(self.added_at) and all(
+                    (proc, member) in starts and self.includes(member, (frozenset([member]),), starts, events, before=before)
+                    for member in group
+                ):
+                    return True
         if self.recipient_ids is None:
             return start <= self.start_index and self.access.admits(pid, names)
         # Direct delivery can precede the first NDA or bid. An old notice
@@ -311,7 +323,7 @@ def request_schedule(
             # A later delivery changes this request only, from this event on.
             matches = [s for s in active if s.request_id == request and open_for(s, ev)]
             if len(matches) > 1:
-                matches = [s for s in matches if s.includes(pid, names, starts[proc, pid], events)]
+                matches = [s for s in matches if s.includes(pid, names, starts, events)]
             if len(matches) != 1:
                 problem(i, "deadline.admission", "Link the new recipient to one open request in this stage before its deadline.")
             else:
@@ -334,7 +346,7 @@ def request_schedule(
             if ev.get("uninvited") and setting.get("round_id") == ev.get("round_id"):
                 continue
             sent = scope.added_at.get(pid, scope.setting_index)
-            if not scope.includes(pid, names, starts[proc, pid], events, linked=bool(request)):
+            if not scope.includes(pid, names, starts, events, linked=bool(request)):
                 if warn and not unlinked and open_for(scope, ev):
                     unlinked = next((
                         row for row in events[sent + 1:i]
@@ -387,11 +399,3 @@ def request_schedule(
         elif warn and unlinked:
             warn(i, "deadline.unlinked_admission", f"Check whether the later admission at {unlinked['id']} included the bid request. If so, link that admission with request_id.")
     return schedule
-
-
-def deadline_scopes(events: list[dict[str, Any]]) -> dict[str, DeadlineScope]:
-    return {
-        events[s.reached_index]["id"]: s
-        for s in request_schedule(events)
-        if s.reached_index is not None
-    }
