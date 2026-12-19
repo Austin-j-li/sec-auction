@@ -294,13 +294,9 @@ class ParticipationState:
         self.ancestors_at: dict[str, frozenset[str]] = {}
         self.closed_procs: set[str] = set()
         self.proc_has_prior_nda_or_bid: set[str] = set()
-
-        # NDA screen state (computed inline to prevent double-subtraction under count.named_ids)
-        self.nda_singles: dict[str, set[str]] = defaultdict(set)
-        self.nda_cohorts: dict[str, dict[str, tuple[int, int | None, int | None]]] = defaultdict(dict)
-        self.uncertain_nda_singles: dict[str, set[str]] = defaultdict(set)
-        self.uncertain_nda_cohorts: dict[str, dict[str, int | None]] = defaultdict(dict)
-        self.nda_cohort_members: dict[str, set[str]] = defaultdict(set)
+        # Participation evidence resets on re-entry.
+        self.signers: dict[str, set[str]] = defaultdict(set)
+        self.offers: dict[str, set[str]] = defaultdict(set)
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
         self.opened_on: dict[str, tuple[tuple[str, str], int, str, str]] = {}
@@ -379,6 +375,9 @@ class ParticipationState:
 
     def covered_by(self, proc_id: str, pid: str, ids: Collection[str]) -> bool:
         return covered(self.origins.get((proc_id, pid), ()), ids)
+
+    def has_offer(self, proc_id: str, pid: str) -> bool:
+        return pid in self.offers[proc_id] or self.covered_by(proc_id, pid, self.offers[proc_id])
 
     def _cohort_ancestors(self, proc_id: str, pid: str) -> list[str]:
         return sorted(
@@ -734,51 +733,6 @@ class ParticipationState:
             out[key] = _total(counts)
         return out
 
-    def _track_nda(
-        self, proc_id: str, pid: str, is_cohort: bool, lo: int | None, hi: int | None, pt: int | None,
-        count_obj: dict[str, Any] | None, from_cohorts: list[str],
-    ) -> None:
-        if is_cohort:
-            if (proc_id, pid) in self.scope_uncertain:
-                prev_u = self.uncertain_nda_cohorts[proc_id].get(pid, 0)
-                self.uncertain_nda_cohorts[proc_id][pid] = (
-                    None if (pid in self.uncertain_nda_cohorts[proc_id] and prev_u is None) or hi is None else max(prev_u, hi)
-                )
-                return
-            raw_named = set((count_obj or {}).get("named_ids") or ())
-            confirmed_named = {x for x in raw_named if (proc_id, x) not in self.scope_uncertain}
-            already_nda = raw_named & self.nda_singles[proc_id]
-            n_an = len(already_nda)
-            gross_lo = max(lo or 0, len(confirmed_named))
-            if hi is not None:
-                gross_lo = min(hi, gross_lo)
-            n_lo = max(0, gross_lo - n_an)
-            n_hi = None if hi is None else max(0, hi - n_an)
-            n_pt = None if pt is None else max(0, pt - n_an)
-            self.nda_cohort_members[proc_id].update(raw_named)
-            self.uncertain_nda_singles[proc_id] -= raw_named
-            if pid in self.nda_cohorts[proc_id]:
-                p_lo, p_hi, p_pt = self.nda_cohorts[proc_id][pid]
-                self.nda_cohorts[proc_id][pid] = (
-                    max(p_lo, n_lo),
-                    None if (p_hi is None or n_hi is None) else max(p_hi, n_hi),
-                    None if (p_pt is None or n_pt is None) else max(p_pt, n_pt),
-                )
-            else:
-                self.nda_cohorts[proc_id][pid] = (n_lo, n_hi, n_pt)
-        else:
-            parent_cid = self.member_of_cohort.get((proc_id, pid))
-            in_nda_coh = (
-                pid in self.nda_cohort_members[proc_id]
-                or (parent_cid is not None and parent_cid in self.nda_cohorts[proc_id])
-                or any(fc in self.nda_cohorts[proc_id] for fc in set(from_cohorts) | self.ancestors_of(proc_id, pid))
-            )
-            if not in_nda_coh:
-                if (proc_id, pid) in self.scope_uncertain:
-                    self.uncertain_nda_singles[proc_id].add(pid)
-                else:
-                    self.nda_singles[proc_id].add(pid)
-
     @staticmethod
     def _at_opening(et: str, ev_round: Any, open_round_num: int) -> bool:
         return isinstance(ev_round, int) and (
@@ -989,6 +943,13 @@ class ParticipationState:
             if prior == "exited" and live_members and names <= live_members:
                 # The remainder can be empty while known members still participate.
                 prior = "live"
+        if et == "re_entered":
+            self.signers[proc_id].difference_update({pid, *names})
+            self.offers[proc_id].difference_update({pid, *names})
+        elif et == "nda_signed":
+            self.signers[proc_id].update({pid, *names})
+        elif et == "bid" and ev.get("unpriced_basis") != "condition_only" and prior != "exited":
+            self.offers[proc_id].update({pid, *names})
         change = ""
         delta: tuple[int | None, int | None, int | None] | None = None
         extra_exit: dict[str, Any] = {}
@@ -1087,9 +1048,6 @@ class ParticipationState:
                 self.open_units[proc_id].add(pid)
                 self.live_single[proc_id].add(pid)
 
-            if et == "nda_signed":
-                self._track_nda(proc_id, pid, is_cohort, lo, hi, pt, count_obj, from_cohorts)
-
         # ---- Exits & Whole-Company Signing ----
         elif et in spec.EXIT_EVENT_TYPES or (et == "merger_agreement_signed" and ev.get("partial_signing") is not True):
             signing = et == "merger_agreement_signed"
@@ -1144,6 +1102,16 @@ class ParticipationState:
                 actor = spec.EXIT_ACTOR_BY_EVENT_TYPE[et]
                 is_inf = ev.get("inferred") is True
                 exit_reason_code = str(ev.get("exit_reason") or "not_stated")
+                if (is_inf and actor == "target" and hi != 0
+                        and ev.get("inferred_basis") in {"not_invited", "open_at_signing"}
+                        and not self.has_offer(proc_id, pid)):
+                    latest = self.opened_on.get(proc_id) if ev["inferred_basis"] == "not_invited" else None
+                    opening = self.events[self.eid_to_row[latest[3]] - 1] if latest else {}
+                    if not explicitly_excluded(opening, pid, self.origins.get((proc_id, pid), ())):
+                        self._flag("high", "exit.target_without_bid",
+                                   "The seller cut is inferred without a recorded whole-company offer or explicit "
+                                   "exclusion. Check whether the party simply submitted no offer.",
+                                   ev=ev, row_num=row_num)
                 if exit_reason_code in {"would_not_improve", "value_at_earlier_offer", "value_below_earlier_offer"}:
                     self._flag(
                         "medium", "exit.valuation",
@@ -1498,6 +1466,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             "rival_exclusivity": "Auto-closed (rival granted exclusivity).",
             "missed_deadline": f"Auto-closed (did not submit by Round {rnum_disp} deadline)." if rnum_disp else "Auto-closed (did not submit by deadline).",
             "cohort_non_submitter": f"Auto-closed (non-submitting cohort remainder at Round {rnum_disp} deadline)." if rnum_disp else "Auto-closed (non-submitting cohort remainder).",
+            "no_recorded_bid": "No whole-company bid or explicit exclusion was reported. The exit date is an inferred cutoff.",
             "open_at_signing": "Auto-closed (not selected at signing).",
         }
         synth_reason, synth_quote, synth_page, synth_note = "not_stated", trig_ev["quote"], trig_ev["page"], note_by_basis[basis]
@@ -1911,6 +1880,12 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             count = hold = None
             if c is not None:
                 hold = cohort_keep(i, c, after, why, scope)
+                # A lower bound can be exhausted by named bidders. Retire the
+                # uncertainty without assigning an exit to a hypothetical bidder.
+                if (hold == _ZERO and c.remaining == (0, None, None) and c.named_ids <= c.emerged
+                        and (c.already_counted_ids or c.emerged) and not explicit and ai_info is None):
+                    state._close_cohort(proc, pid)
+                    continue
                 count = _exit_count(c.remaining, hold)
                 if count is None:
                     continue
@@ -1922,6 +1897,11 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                     if bid or not scope or not any(answered(i, pid, j, scope) for j in by_proc[proc] if j < i):
                         record_undo(i, pid, why, bid)
                     continue
+            # A round opening or signing can date a silent signer's departure
+            # without establishing that the seller eliminated them.
+            if (basis in {"not_invited", "open_at_signing"} and not explicit and ai_info is None
+                    and matches(proc, pid, state.signers[proc]) and not state.has_offer(proc, pid)):
+                why = "no_recorded_bid"
             synth = _make_synth(
                 proc_id=proc, pid=pid, is_cohort=group, exit_et=spec.INFERRED_BASIS_TO_EVENT_TYPE[why],
                 basis=why, trig_ev=ev, exit_rid=rid, exit_stage=stage,

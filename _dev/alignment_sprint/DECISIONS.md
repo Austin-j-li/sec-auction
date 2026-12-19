@@ -35,40 +35,122 @@ For a group, preserve only the members covered by that report.
 
 **Continuity.** Count a buyer once per spell. Contact alone gives no entry or exit.
 Stage admissions can differ from the number live. A considered late response can preserve a spell across an omitted invitation.
-Penford chose Ingredion for negotiations on October 3. Party D withdrew on October 8 ([proxy, pp. 30–31](../../raw_filing/penford_2014-12-29_DEFM14A.htm)).
+Penford chose only Ingredion for definitive negotiations on October 3. Party D withdrew on October 8.
+Deutsche Bank’s October 4 request for a letter kept Party A under consideration without admitting it to those negotiations.
+Count A’s October 4, 13 and 14 proposals as informal. A remained active until Penford signed with Ingredion on October 14
+([proxy, pp. 30–33](../../raw_filing/penford_2014-12-29_DEFM14A.htm), ¶72, rows 6477–83).
 Kraton J answered the earlier request during the later round. J stayed active until the July 20 target cut.
 An explicit exclusion or executed rival exclusivity ends the spell. A later report can supply the reason for that exit.
 An ignored unsolicited offer cannot restore eligibility.
 
-**Competition.** Count a possible member inside an earlier total until evidence establishes a separate entrant.
-Mac-Gray has four live bidders by July 24. Providence & Worcester has 25 signers and nine initial offers.
+**Competition.** A bidder is an independent decision-maker able to make its own whole-company offer.
+Parties under common control are one bidder from the start. A party that signs only to join an existing bidder adds a signature, not a bidder.
+Independent bidders that combine each count as entrants and form one bidder from that date. A regrouping is never an exit.
+Count bidders as they stand. A combined group leaves once, and a bidder absorbed into a group has neither left nor won.
+PetSmart’s Bidder 3 is one exit ([proxy, pp. 24–25](../../raw_filing/petsmart_2015-02-02_DEFM14A.htm)).
+Informatica’s Sponsors 2 and 6 teamed up before the restart and enter it as one bidder ([proxy, pp. 41–47](https://www.sec.gov/Archives/edgar/data/1080099/000104746915004851/a2224711zdefm14a.htm)).
+Keep every signature in the record. PharMerica has ten signatures and nine bidders. Walgreens declined in 2015
+and signed in June 2016 only as KKR’s minority co-investor
+([proxy, pp. 23–31](https://www.sec.gov/Archives/edgar/data/1388195/000156761917002126/s001856x2_defm14a.htm)).
+HMS has 20 signatures and 17 bidders. Veritas and two of its portfolio companies each signed.
+Party B is owned in part by Private Equity Firm D and the two evaluated the deal jointly from the start. Counting them apart gives 18
+([proxy, pp. 42–44](https://www.sec.gov/Archives/edgar/data/1196501/000104746921000410/a2242909zdefm14a.htm)).
+Count a possible member inside an earlier total until evidence establishes a separate entrant.
+Mac-Gray has four live bidders by July 24. Providence & Worcester has 25 signers at the first round and nine initial offers.
+Party C signs in July, so the deal has 26.
 That leaves 16 non-submitters. The target then cuts two of the nine, leaving seven.
+At Datalink's July 27 review, count Party A's March offer alongside the nine new indications.
+Of 23 signers, 13 made no offer. Record those departures as inferred with unknown motives.
+The board cut five of the ten bidders and advanced five. Only three advancing bidders are named.
+Do not infer that A missed a July deadline ([proxy, pp. 27–29](../../raw_filing/datalink_2016-11-29_DEFM14A.htm)).
+A bidder has entered once it is inside the sale process. It signs an NDA, receives confidential information,
+is admitted to a bidding stage or makes a whole-company offer. Take a stated total at face value.
+A draft sent or under discussion is not entry. Record a range when the filing leaves the number open.
+Every entrant to the company’s sale process counts, even if the seller would also sell a part.
+A party approached only about a part never counts. An entrant that later shows interest only in a part leaves then.
+At Synacor, 14 parties executed NDAs after outreach about the company and/or its software and services business. Count 14
+([offer to purchase, pp. 31–34](../../raw_filing/synacor_2021-03-03_SCTO-T.htm)).
+At CafePress, bid letters went to the buyer and six others. The buyer and eight others had met management or were reviewing materials.
+Nine more were reviewing materials or still discussing agreements. The filing does not say those materials were confidential.
+Record 7 to 18, with 9 as the likely figure
+([offer to purchase, p. 25](https://www.sec.gov/Archives/edgar/data/1117733/000119312518297975/d633307dex99a1a.htm)).
 
 **Exit actor.** A bidder that refuses to raise a standing offer stays live until withdrawal or target exclusion.
-A bidder may instead report a revised valuation and leave. A banker’s prediction of the target’s reaction alone is no target decision.
+An offer stands only if it answers the target’s current request. A bidder that does not answer a request for final offers leaves on its own account,
+reported if the filing says so and silent otherwise. A bidder that answers and is passed over or refused more time is cut by the target.
+Knology’s Bidder C and HMS’s Private Equity Firm C said they could not bid by the deadline. Esterline’s Party I said nothing.
+Informatica’s Sponsors 2 and 6 bid and were refused another week
+([Knology, p. 30](https://www.sec.gov/Archives/edgar/data/1096788/000119312512247034/d317830ddefm14a.htm), [HMS, p. 45](https://www.sec.gov/Archives/edgar/data/1196501/000104746921000410/a2242909zdefm14a.htm), [Esterline, pp. 36–37](https://www.sec.gov/Archives/edgar/data/33619/000119312518339843/d622564ddefm14a.htm), [Informatica, p. 47](https://www.sec.gov/Archives/edgar/data/1080099/000104746915004851/a2224711zdefm14a.htm)).
+A bidder may instead report a revised valuation and leave. That valuation is the reason for its exit, not a bid.
+A banker’s prediction of the target’s reaction alone is no target decision.
 Imprivata Sponsor B withdrew on June 29 below its earlier valuation. The subsequent committee decision adds no exit.
+Esterline’s Party B and PetSmart’s Bidder 3 left the same way without submitting
+([proxy, pp. 36–37](https://www.sec.gov/Archives/edgar/data/33619/000119312518339843/d622564ddefm14a.htm), [proxy, p. 25](../../raw_filing/petsmart_2015-02-02_DEFM14A.htm)).
+A price level stated by a bidder that stays in is an informal bid. Nutraceutical’s buyer said it could not offer more than USD 41.63,
+the target refused, and the buyer raised ([proxy, p. 36](https://www.sec.gov/Archives/edgar/data/1050007/000104746917004735/a2232756zdefm14a.htm)).
+When a new round or signing closes participation for an NDA signer with no whole-company bid in that spell,
+infer non-submission and leave the reason unknown. Preserve reported departures, explicit exclusions and rival exclusivity.
+Use the event date as an inferred cutoff. At Penford, Party C signed on September 15 and met management on September 25.
+The board chose Ingredion on October 3 without excluding the others, so signing on October 14 gives the cutoff,
+the latest C could have left. Penford reported no bid from C
+([proxy, pp. 28–32](../../raw_filing/penford_2014-12-29_DEFM14A.htm), ¶¶60, 72, row 6484).
 C1 counts bidder departures as dropouts. C2 censors only inferred bidder departures. Both exclude target cuts.
 
-**Commitment.** Judge each offer at communication. Later evidence can clarify its terms, but later completion cannot change them.
+**Commitment.** A bid is formal when the bidder demonstrates commitment through qualifying transaction documents,
+participation in an announced final round or definitive negotiations.
+Judge each offer at communication. Later evidence can clarify its terms, but later completion cannot change them.
 The window ends at the next offer, change of exclusivity, process request, exit or agreement for that bidder.
-An invitation matters for the announced final round. A separate early draft does not confer formality.
+An invitation matters for the announced final round. A board that demands one specific best price from a bidder already in that round
+renews its invitation. A looser request does not. A separate early draft does not confer formality.
 Qualifying documents remain effective until withdrawal or replacement. A first revised draft in definitive negotiation can confirm a standing offer.
+An executed agreement binds, so its price is formal in every reading. Signing supplies that observation,
+dated at signing, only where the signer has no formal offer at that price.
+At sTec, Western Digital returned with an informal range on June 10. The board’s June 11 request for its best price
+renewed its invitation to the existing final round. Count USD 6.85 as formal on June 14, with diligence still open.
+The June 20 draft confirms that price without adding another price observation ([proxy, pp. 30–34, 46](../../raw_filing/stec_2013-08-08_DEFM14A.htm), rows 7169–70).
+At Datalink, Insight offered USD 11.75 with a merger agreement markup on August 31, 2016. Its draft made closing depend
+on certain employees staying. Insight did not control that, so the offer is formal from submission.
+Insight dropped the term before the September 1 board review. The later USD 12.00 offer is a separate formal revision
+([proxy, pp. 29–31](../../raw_filing/datalink_2016-11-29_DEFM14A.htm), ¶¶19, 30).
 
 **Conditions.** Silence leaves an informal bid unclear unless the other evidence resolves its conditions.
-Keep confirmatory work distinct from broader incomplete diligence. An explicit financing shortfall overrides a waiver. Draft debt letters alone do not.
+Keep confirmatory work distinct from broader incomplete diligence. Financing is open only when the bid carries a financing condition or the filing says commitments were lacking.
+Such a statement overrides a waiver. Draft or unsigned letters alone show neither.
+A bidder still looking for financing has not arranged it, and neither has one that submits no commitment letters when its rivals do.
+Datalink’s Party C “was still exploring third-party financing”, Union Drilling’s Avista was “engaged in discussions with potential financing sources”
+and Informatica’s Sponsors 2 and 6 submitted no commitment letters. Those offers are informal
+([Datalink, p. 30](../../raw_filing/datalink_2016-11-29_DEFM14A.htm), [Union Drilling, p. 30](https://www.sec.gov/Archives/edgar/data/1133260/000119312512418759/d422080dprem14a.htm), [Informatica, p. 49](https://www.sec.gov/Archives/edgar/data/1080099/000104746915004851/a2224711zdefm14a.htm)).
 A formal offer with silent diligence or financing can receive None. This convention cannot prove completion.
-Required exclusivity or regulatory risk, including antitrust, alone makes an otherwise clean formal offer Light. Neither alone removes formal status.
+Required exclusivity, regulatory risk, including antitrust, or a closing condition the target or a third party must meet
+makes an otherwise clean formal offer Light. None of them removes formal status.
+At Synacor, count Centre Lane’s USD 2.20 per share as formal when offered on February 10, 2021. The parties had exchanged merger drafts.
+Centre Lane required a rise in Synacor’s termination fee from USD 3 million to USD 3.5 million, signing that day and an announcement
+before markets opened on February 11. Synacor could meet all three, so they are terms. Keep them in the record
+([offer to purchase, pp. 37–38](../../raw_filing/synacor_2021-03-03_SCTO-T.htm), row 616).
 
-**Estimation.** T1 starts from observable formality (T0). Heavy conditions remove formal status.
-These comprise contingent financing, at least two weeks of substantive diligence or a material right to reprice or withdraw.
+**Estimation.** T1 starts from observable formality (T0). An open item in the bidder’s own hands is a heavy condition and removes formal status.
+These comprise contingent financing, at least two weeks of substantive diligence or the bidder’s express right to reprice or withdraw.
+A condition the target or a third party must meet is a term and leaves the offer formal.
+At Apollo Education, the consortium agreed USD 9.50 on February 5, 2016 with regulatory and operating closing conditions.
+These are terms ([proxy, pp. 49–50](https://www.sec.gov/Archives/edgar/data/929887/000119312516514046/d147071ddefm14a.htm)).
 T1_T2 also excludes ranges and one-sided prices from formal status. A missing price alone causes no downgrade.
 Keep upfront and contingent value separate. Count the first formal upgrade at a standing price once per reading.
 A condition-only amendment preserves price and mix. A return to an older price after a different price is a revision.
+At Synacor, retain Centre Lane’s September 17, 2020 range of USD 1.35–1.41 per share. On September 22 it said it would
+consider a 10% to 25% increase subject to further diligence. Keep that verbal indication as informal and unpriced.
+Centre Lane gave no revised dollar price, so exclude the calculated range from price observations
+([offer to purchase, p. 33](../../raw_filing/synacor_2021-03-03_SCTO-T.htm)).
 
 ## Project conventions and evidence for review
 
-- Screen each process separately for at least two NDA signers and a whole-company bid. A failed attempt can qualify.
+- A process is an auction if at least two bidders entered before its first merger agreement was signed and it has a whole-company bid.
+  A bidder that offers without signing counts. A failed attempt can qualify. If a second bidder is in doubt, the test is undetermined and goes to review.
+  Count go-shop entrants separately. Nutraceutical and Premiere each had one bidder before signing and eight and three signers after
+  ([proxy, p. 40](https://www.sec.gov/Archives/edgar/data/1050007/000104746917004735/a2232756zdefm14a.htm),
+  [proxy, p. 39](https://www.sec.gov/Archives/edgar/data/880804/000119312515352749/d62309ddefm14a.htm)).
+  Alex has not yet agreed to the timing rule.
   Zep’s earlier attempt has no eventual buyer or agreed terms. Partial-only proposals stay outside whole-company counts.
+  Use the signed process for the deal’s count and auction status. Keep each attempt’s count in its own process row.
 - Live counts include the focal bidder. Use count bounds as the baseline. A point estimate is a sensitivity.
   Transfer a pooled subset once without guessing the type split. A group price range gives extrema, not individual prices.
 - Exact arithmetic can establish attrition without a motive. Mark such residuals inferred.
@@ -77,11 +159,15 @@ A condition-only amendment preserves price and mix. A return to an older price a
   This supports a June 15 withdrawal at the earlier valuation (row 6097).
 - The event sequence governs same-day actions. Sort dates cannot prove timing. Keep bounds across a deadline.
   Unknown recipients imply no automatic non-submission. A response belongs to its original request even after a round change.
-- Reassess conditions at each communication. Mac-Gray Party A disclosed a shortfall on September 10.
-  Its September 18 confirmation gives no fresh financing evidence. Use Not stated for that offer.
-  Only the financing persistence sensitivity carries Contingent forward. Each reading selects its own price observations.
-  Keep simultaneous alternatives distinct. The later Mac-Gray amendment leaves the USD 21.25 cash offer intact.
+- What a bidder says it still needs stays outstanding until the bidder drops it, the filing shows it resolved or a stated period has run.
+  Carry forward only a need the filing states. Apollo’s buyer made closing depend on a credit line on November 5, 2015,
+  raised its offer twice in December without mentioning it and took that risk on itself on January 26, 2016.
+  The December offers are informal ([proxy, pp. 38–47](https://www.sec.gov/Archives/edgar/data/929887/000119312516514046/d147071ddefm14a.htm)).
+  Mac-Gray Party A’s September 10 indication included no firm financing commitment, and its September 18 best-and-final restatement added none.
+  That offer is informal ([proxy, pp. 35–37](../../raw_filing/mac-gray_2013-12-04_DEFM14A.htm)). Alex has not agreed. His ¶48 keeps it formal.
+  Each reading selects its own price observations.
+  Keep simultaneous alternatives distinct. The October revision of the buyer’s commitment letter and liability cap leaves Mac-Gray’s USD 21.25 cash offer intact.
 - T1 is the baseline. T1u treats unclear conditions conservatively. T2 applies the price restriction alone.
-  T3 requires formal status in a final round. T1_fin_persist isolates the effect of a continuing shortfall.
+  T3 requires formal status in a final round. Judging each offer on its own words, without carrying a stated need forward, is the robustness reading.
 - Use the [general guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) for extraction boundaries.
   Check disputed examples against their filings. Agreement on adjudicated cases cannot establish accuracy on unseen deals.

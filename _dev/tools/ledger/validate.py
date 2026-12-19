@@ -206,6 +206,37 @@ def quote_in_filing(quote: str, filing_texts: tuple[str, ...]) -> bool:
     return bool(norm) and any(norm in t for t in filing_texts)
 
 
+_PRICE_CONTEXT = 500
+_AMOUNT = re.compile(
+    r"(?P<currency>[$£€¥]\s*|\b[A-Z]{3}\s+)?(?<![\d.,])"
+    r"(?P<value>\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)"
+    r"(?!\d|[.,]\d|\s*(?:%|(?i:percent|thousand|million|billion)\b))"
+    r"(?P<unit>\s+(?i:per|a)\s+(?i:share|unit)\b)?"
+)
+
+
+def _price_near_quote(upfront: dict[str, Any], quote: str, filing_texts: tuple[str, ...]) -> bool:
+    """Look for all stated endpoints around a single occurrence of the quote."""
+    prices = {Decimal(str(upfront[k])) for k in ("val", "lo", "hi") if k in upfront}
+    needle = spec.normalize_contiguous(quote)
+    for text in filing_texts:
+        start = text.find(needle)
+        while start >= 0:
+            # The next sentence may separate cash at closing from a contingent payment.
+            end = start + len(needle) + _PRICE_CONTEXT
+            amounts = set()
+            for match in _AMOUNT.finditer(text, max(0, start - _PRICE_CONTEXT)):
+                if match.end("value") > end:
+                    break
+                # A day of the month or a bidder count alone cannot support a price.
+                if match["currency"] or match["unit"] or "." in match["value"]:
+                    amounts.add(Decimal(match["value"].replace(",", "")))
+            if prices <= amounts:
+                return True
+            start = text.find(needle, start + 1)
+    return False
+
+
 # Pure-stdlib Draft 2020-12 JSON Schema evaluator (SSOT = spec.build_json_schema)
 def _compiled_re(pattern: str) -> re.Pattern[str]:
     rx = _RE_CACHE.get(pattern)
@@ -539,6 +570,11 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
+                        if (et == "bid" and ev.get("upfront") and
+                                not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
+                            self.warn("bid.price_not_near_quote", f"{path}.upfront",
+                                      "Check the upfront price or its calculation. The quote and the surrounding "
+                                      f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.", event_id=eid)
                     else:
                         self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote_s!r}.", event_id=eid)
             note_s = _str(ev.get("note"))

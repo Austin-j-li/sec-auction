@@ -25,7 +25,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.3"
+DERIVE_VERSION = "ledger-derive-v2.5"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -191,7 +191,7 @@ def derive_deal(
         if end is not None or before:
             previous[pid] = (end or before[0], part.live_at[eid][1])
 
-    bids, other_scope = derive_bids(part, audit)
+    bids, other_scope, signed = derive_bids(part, audit)
     deadlines, rounds_out, requests = build_deadlines_and_rounds(
         part, bids, spec.parse_iso_date(raw_deal.get("filing_date")),
     )
@@ -233,7 +233,8 @@ def derive_deal(
         parties=parties_out,
         rounds=rounds_out,
         deadlines=deadlines,
-        bids=bids,
+        # Counts above cover bids. A signing that first makes its price formal joins the price rows.
+        bids=sorted([*bids, *signed], key=lambda row: row["row"]),
         other_scope=other_scope,
         participation=part.participation,
         info_access=info_access,

@@ -99,7 +99,7 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "4298b7a73cd702da735f9559dc48842e7debde8bd03f9926a73cebe113e632e9"
+REPOSITORY_GUIDE_SHA256 = "4b06bec6cdb549595a801489dad68f03879a9d5487b0cc20501681317e8d8352"
 
 # These already-issued ledgers can be checked under today's rules without
 # changing their extraction history. Never use these hashes for dispatch.
@@ -369,6 +369,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
     "rival_exclusivity": "dropped_by_target",
     "missed_deadline": "did_not_submit",
     "cohort_non_submitter": "did_not_submit",
+    "no_recorded_bid": "did_not_submit",
     "open_at_signing": "not_selected_at_signing",
 }
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
@@ -1027,7 +1028,7 @@ def build_json_schema() -> dict[str, Any]:
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
                 "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
-                "reprice_or_walkaway": _true_flag("Set true only for stated right to reprice or non-standard walkaway condition."),
+                "reprice_or_walkaway": _true_flag("Set true only for the bidder's own express right to reprice or withdraw."),
                 "docs_only_remaining": _true_flag("Set true when only documentation remains."),
                 "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
             }, allOf=[

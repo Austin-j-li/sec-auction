@@ -815,71 +815,33 @@ def derive_proc_initiation(
     }
 
 
-def derive_proc_auction_screen(
-    proc_id: str,
-    pnum: int,
-    *,
-    nda_singles: set[str],
-    nda_cohorts: dict[str, tuple[int, int | None, int | None]],
-    uncertain_nda_singles: set[str],
-    uncertain_nda_cohorts: dict[str, int | None],
-    member_of_cohort: dict[tuple[str, str], str],
-    audit: AuditCollector,
-) -> dict[str, Any]:
-    """Derive ``Auction screen`` directly from ``ParticipationState`` NDA maps (zero double-subtraction)."""
-    emerged_by_cid: dict[str, set[str]] = defaultdict(set)
-    for (p_i, pid), cid in member_of_cohort.items():
-        if p_i == proc_id and pid not in nda_singles:
-            emerged_by_cid[cid].add(pid)
+def derive_proc_auction_screen(part: ParticipationState, proc_id: str, pnum: int, audit: AuditCollector) -> dict[str, Any]:
+    """An auction has at least two bidders inside the process before its first signing."""
+    rows = [r for r in part.participation if r["process_id"] == proc_id]
+    signing = next((r["row"] for r in rows if r["change"] == "win"), None)
 
-    total_lo = len(nda_singles)
-    hi_open = False
-    total_hi = len(nda_singles) + len(uncertain_nda_singles)
+    def entered(after: bool) -> tuple[int, int | None]:
+        found = [r for r in rows if r["change"].startswith("entry")
+                 and (signing is not None and r["row"] > signing) == after]
+        highs = [r["delta_hi"] for r in found]
+        return sum(r["delta_lo"] or 0 for r in found), None if None in highs else sum(highs)
 
-    for cid, (c_lo, c_hi, _) in nda_cohorts.items():
-        eff_lo = max(c_lo, len(emerged_by_cid.get(cid, ())))
-        eff_hi = c_hi if (c_hi is None or c_hi >= eff_lo) else eff_lo
-        total_lo += eff_lo
-        if eff_hi is None:
-            hi_open = True
-        else:
-            total_hi += eff_hi
+    def count(lo: int, hi: int | None) -> str:
+        if hi is None:
+            return f"at least {lo}"
+        return str(lo) if lo == hi else f"{lo}-{hi}"
 
-    for u_hi in uncertain_nda_cohorts.values():
-        if u_hi is None:
-            hi_open = True
-        else:
-            total_hi += u_hi
-
-    final_hi: int | None = None if hi_open else total_hi
-    met = total_lo >= 2
-    if not met and total_lo == 1 and (final_hi is None or final_hi >= 2):
-        audit.add(
-            "medium",
-            "auction_screen.uncertain_bound",
-            f"Process {pnum} NDA count bounds [{total_lo}, {final_hi if final_hi is not None else 'open'}] "
-            "do not confirm >1 NDA signer; conservatively coded Not met.",
-            process_id=proc_id,
-            process=pnum,
-        )
-
-    status_str = "Met" if met else "Not met"
-    if final_hi is not None and total_lo == final_hi:
-        noun = "party" if total_lo == 1 else "parties"
-        screen_txt = f"{status_str} (process {pnum}): {total_lo} {noun} signed NDAs"
-    elif final_hi is not None:
-        screen_txt = f"{status_str} (process {pnum}): {total_lo}-{final_hi} parties signed NDAs"
-    else:
-        noun = "party" if total_lo == 1 else "parties"
-        screen_txt = f"{status_str} (process {pnum}): at least {total_lo} {noun} signed NDAs"
-
-    return {
-        "status": status_str,
-        "lo": total_lo,
-        "hi": final_hi,
-        "met": int(met),
-        "text": screen_txt,
-    }
+    lo, hi = entered(False)
+    late_lo, late_hi = entered(True)
+    status = "Met" if lo >= 2 else "Undetermined" if hi is None or hi >= 2 else "Not met"
+    if status == "Undetermined":
+        audit.add("medium", "auction_screen.uncertain_bound",
+                  f"Process {pnum}: {count(lo, hi)} bidders entered. Check the filing for a second.",
+                  process_id=proc_id, process=pnum)
+    text = f"{status} (process {pnum}): {count(lo, hi)} entered"
+    if signing is not None:
+        text += " before signing" + (f", {count(late_lo, late_hi)} after" if late_lo or late_hi != 0 else "")
+    return {"status": status, "lo": lo, "hi": hi, "met": int(status == "Met"), "text": text}
 
 
 def build_processes_questions_and_deal(
@@ -937,16 +899,7 @@ def build_processes_questions_and_deal(
             eid_to_row=part.eid_to_row,
             scope_uncertain=part.scope_uncertain,
         )
-        scr_res = derive_proc_auction_screen(
-            proc_id,
-            pnum,
-            nda_singles=part.nda_singles.get(proc_id, set()),
-            nda_cohorts=part.nda_cohorts.get(proc_id, {}),
-            uncertain_nda_singles=part.uncertain_nda_singles.get(proc_id, set()),
-            uncertain_nda_cohorts=part.uncertain_nda_cohorts.get(proc_id, {}),
-            member_of_cohort=part.member_of_cohort,
-            audit=audit,
-        )
+        scr_res = derive_proc_auction_screen(part, proc_id, pnum, audit)
         local = outcomes[proc_id]
         signed = local["process_outcome"] == "signed"
         local_party = part.party_by_id.get(local["acquirer_id"], {})
@@ -1032,6 +985,8 @@ def build_processes_questions_and_deal(
         })
 
     p1 = processes_out[0]
+    # Use the auction that produced the signed deal. Keep the first attempt as the fallback.
+    screen_process = processes_out[-1] if final else p1
     combined_screen = "; ".join(pr["auction_screen"] for pr in processes_out)
     any_met = int(any(pr["auction_met"] == 1 for pr in processes_out))
     auto_exit_count = sum(1 for ev in derived_events if ev["is_synthetic"] == 1)
@@ -1072,10 +1027,10 @@ def build_processes_questions_and_deal(
         "initiation_first_event_id": p1["initiation_first_event_id"],
         "initiation_check": p1["initiation_check"],
         "auction_screen": combined_screen,
-        "auction_status": p1["auction_status"],
-        "auction_count_lo": p1["auction_count_lo"],
-        "auction_count_hi": p1["auction_count_hi"],
-        "auction_met": p1["auction_met"],
+        "auction_status": screen_process["auction_status"],
+        "auction_count_lo": screen_process["auction_count_lo"],
+        "auction_count_hi": screen_process["auction_count_hi"],
+        "auction_met": screen_process["auction_met"],
         "any_process_auction_met": any_met,
         "whole_company_bids": whole_bids_disp,
         "whole_company": whole_flag,
