@@ -1,14 +1,16 @@
 """Small, valid ledgers with independent expectations for the research rows."""
 
 import datetime as dt
+import io
 import json
 import re
 import sqlite3
 
 import duckdb
+import openpyxl
 import pytest
 
-from ledger import deadlines, derive, spec, store, validate
+from ledger import deadlines, derive, project, spec, store, validate
 
 
 def day(number):
@@ -393,6 +395,21 @@ def test_signing_makes_the_executed_price_formal_once_dated_at_signing():
             for b in derive.derive_deal(doc).bids] == [
         ("bid", 9.5, "Informal", 1, ""), ("merger_agreement_signed", 10, "Formal", 1, ""),
     ]
+
+
+def test_workbook_shows_each_readings_first_formal_observation_including_signing():
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=dict(financing="contingent")),
+        bid(t=4, reaffirms_prior=True), sign(t=5, r=1),
+    )
+    book = openpyxl.load_workbook(io.BytesIO(project.project_xlsx_bytes(result)), read_only=True)
+    rows = book["Deal ledger"].values
+    headers = next(rows)
+    fields = ("T1", "T1 price observation", "T1_alone", "T1_alone price observation")
+    assert [tuple(row[headers.index(field)] for field in fields) for row in rows][-2:] == [
+        ("Informal", 0, "Formal", 1), ("Formal", 1, "Formal", 0),
+    ]
+    book.close()
 
 
 def test_previous_spell_does_not_explain_a_cut_at_signing():
