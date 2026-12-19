@@ -369,7 +369,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
     "rival_exclusivity": "dropped_by_target",
     "missed_deadline": "did_not_submit",
     "cohort_non_submitter": "did_not_submit",
-    "no_recorded_bid": "did_not_submit",
+    "no_current_bid": "did_not_submit",
     "open_at_signing": "not_selected_at_signing",
 }
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
@@ -1078,7 +1078,7 @@ def build_json_schema() -> dict[str, Any]:
                 "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
                 "opening_trigger": _choice(ROUND_OPENING_TRIGGERS, "round_opened only: observable target action opening the round."),
                 "finality": _choice(FINALITIES, "round_opened only: substantive finality of the round."),
-                "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
+                "invited_ids": _id_array(PARTY_ID_PATTERN, "List the invitees, including bidders chosen for definitive negotiations without implying a lockout."),
                 "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
                 # Payload 3: Bid payload
                 "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),

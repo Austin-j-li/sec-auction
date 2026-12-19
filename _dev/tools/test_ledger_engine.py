@@ -285,9 +285,57 @@ def test_silent_signer_at_signing_has_no_invented_deadline():
     result = checked(opening(), nda(), nda("b2"), bid(), sign(r=1))
     silent, = exits(result, "b2")
     assert (silent["event_type"], silent["inferred_basis"], silent["source_event_id"]) == (
-        "did_not_submit", "no_recorded_bid", "e5",
+        "did_not_submit", "no_current_bid", "e5",
     )
     assert [d["deadline_class"] for d in result.deadlines] == ["no_deadline"]
+
+
+@pytest.mark.parametrize("cutoff", [
+    opening(2, 9, ["b1"]),
+    event("exclusivity_changed", "b1", 9, exclusivity_action="granted"),
+    sign(t=9, r=1),
+])
+@pytest.mark.parametrize("extended", [False, True])
+def test_inferred_exit_actor_depends_on_answering_the_latest_request_to_that_bidder(cutoff, extended):
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), bid("b2", 4), bid("b3", 4), reached(),
+        request(6, 7, recipient_party_ids=["b1", "b2"]), bid(t=7, request_id="e10", price=11),
+        *([reached(7, "extended", request_id="e10")] if extended else []),
+        request(8, 10, recipient_party_ids=[]), cutoff,
+    )
+    silent, = exits(result, "b2")
+    assert (silent["event_type"], silent["inferred_basis"], silent["exit_actor"], silent["exit_reason"]) == (
+        "did_not_submit", "no_current_bid", "bidder", "Not stated",
+    )
+    assert (silent["date_from"], silent["exit__inferred_as_dropout"], silent["exit__inferred_as_censoring"]) == (
+        day(9), "dropout", "censored",
+    )
+    passed_over, = exits(result, "b3")
+    assert (passed_over["exit_actor"], passed_over["date_from"]) == ("target", day(9))
+
+
+def test_explicit_cut_and_reported_actor_prevail_over_a_missing_response():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), reached(5, "extended"),
+        opening(2, 6, ["b1"], excluded_ids=["b2"]), event("dropped_by_target", "b3", 7), sign(),
+    )
+    assert [(row["party_id"], row["exit_actor"], row["exit_source"]) for row in result.participation
+            if row["exit_actor"]] == [("b2", "target", "layer3_auto"), ("b3", "target", "ai_reported")]
+
+
+def test_definitive_negotiation_alone_leaves_unselected_bidders_live_until_a_real_cutoff():
+    start = [
+        opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"),
+        opening(2, 4, ["b1"], "definitive_negotiation"), bid(t=5, r=2),
+    ]
+    assert not any(row["exit_actor"] for row in checked(*start).participation)
+    for cutoff in (sign(), event("exclusivity_changed", "b1", 10, 2, exclusivity_action="granted"),
+                   opening(3, 10, ["b1"])):
+        result = checked(*start, cutoff)
+        assert (result.rounds[1]["admitted_lo"], result.bids[2]["live_lo"]) == (1, 3)
+        assert [(row["party_id"], row["date_from"]) for row in result.participation if row["exit_actor"]] == [
+            ("b2", day(10)), ("b3", day(10)),
+        ]
 
 
 def test_datalink_earlier_offer_and_non_submitters_are_counted_once_with_or_without_a_residual_row():

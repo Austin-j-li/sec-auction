@@ -387,11 +387,3 @@ def request_schedule(
         elif warn and unlinked:
             warn(i, "deadline.unlinked_admission", f"Check whether the later admission at {unlinked['id']} included the bid request. If so, link that admission with request_id.")
     return schedule
-
-
-def deadline_scopes(events: list[dict[str, Any]]) -> dict[str, DeadlineScope]:
-    return {
-        events[s.reached_index]["id"]: s
-        for s in request_schedule(events)
-        if s.reached_index is not None
-    }
