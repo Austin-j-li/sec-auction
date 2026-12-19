@@ -131,6 +131,11 @@ def _condition_assessment(
         and dd in {"complete", "not_stated"}
         and fin in {"committed", "not_needed", "not_stated"}
     )
+    terms = [label for applies, label in (
+        (excl == "required", "Exclusivity required"),
+        (reg == "concern", "Regulatory concern"),
+        (cond.get("third_party_condition"), "Closing condition for the target or a third party"),
+    ) if applies and (clean or formal_silence)]
     if is_cohort and cond.get("cohort_conditions_vary"):
         level, basis = "Unclear", "Condition levels differ within the group"
     elif h1 or h2 or h3:
@@ -140,7 +145,7 @@ def _condition_assessment(
             (h2, "At least two weeks of substantive diligence"),
             (h3, "Bidder's right to reprice or withdraw"),
         ) if flag)
-    elif excl != "required" and reg in {"no_concern", "not_stated"} and (clean or formal_silence):
+    elif not terms and reg != "varies" and (clean or formal_silence):
         level = "None"
         basis = (
             "Diligence complete and funds committed or unnecessary"
@@ -151,11 +156,10 @@ def _condition_assessment(
             label for applies, label in (
                 (dd == "confirmatory", "Confirmatory diligence"),
                 (dd == "complete", "Diligence complete"),
-                (excl == "required" and (clean or formal_silence), "Exclusivity required"),
                 (cond.get("docs_only_remaining"), "Only documents remain"),
-                (reg == "concern" and (clean or formal_silence), "Regulatory concern"),
             ) if applies
         ]
+        reasons.extend(terms)
         if reasons:
             level, basis = "Light", " / ".join(reasons)
         else:
@@ -178,11 +182,14 @@ def _commitment(
     *,
     is_cohort: bool,
     documents: bool,
+    price_kind: str = "",
     final_round: bool = False,
     definitive_negotiation: bool = False,
 ) -> dict[str, Any]:
-    """Both bid scopes use the facts at this communication."""
-    if is_cohort and ev.get("mixed_cohort_formality"):
+    """Assess observable commitment and the conditions still outstanding."""
+    if price_kind == "upper_bound":
+        t0 = "Informal"
+    elif is_cohort and ev.get("mixed_cohort_formality"):
         t0 = ""
     else:
         t0 = "Formal" if documents or final_round or definitive_negotiation else "Informal"
@@ -217,7 +224,7 @@ def reading(t0: str, formal_if: bool) -> str:
 
 
 def _readings(
-    t0: str, level: str, persistent_level: str, price_kind: str, final_round: bool,
+    t0: str, level: str, alone: str, price_kind: str, final_round: bool,
 ) -> dict[str, str]:
     allowed_price = price_kind in T2_FORMAL_PRICE_KINDS
     return {
@@ -227,7 +234,7 @@ def _readings(
         "T2": reading(t0, allowed_price),
         "T1_T2": reading(t0, level != "Heavy" and allowed_price),
         "T3": reading(t0, final_round),
-        "T1_fin_persist": reading(t0, persistent_level != "Heavy"),
+        "T1_alone": reading(t0, alone != "Heavy"),
     }
 
 
@@ -236,15 +243,19 @@ class _Evidence(NamedTuple):
 
     documents: bool = False
     contingent: bool = False
+    diligence_2wk_plus: bool = False
     cash: int | None = None
 
-    def updated(self, event: dict[str, Any], financing: str, stock_kind: str, cash: int | None) -> "_Evidence":
+    def updated(self, event: dict[str, Any], stock_kind: str, cash: int | None) -> "_Evidence":
+        cond = event["conditions"]
+        financing = cond["financing"]
         amendment = event.get("unpriced_basis") == "condition_only"
         return _Evidence(
             not event.get("markup_withdrawn") and (
                 self.documents or (event.get("has_agreement_markup") is True and not amendment)
             ),
             self.contingent if financing == "not_stated" else financing == "contingent",
+            self.diligence_2wk_plus if cond["due_diligence"] == "not_stated" else cond.get("diligence_2wk_plus", False),
             self.cash if amendment or stock_kind == "not_stated" else cash,
         )
 
@@ -281,7 +292,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
     resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at)
 
     # Price history follows the actual offer links, including simultaneous choices.
-    # Documents and sensitivity assumptions may also change on unpriced amendments.
+    # Unpriced amendments can change the evidence for a standing offer.
     evidence: dict[tuple[str, str], _Evidence] = {}
     before_offer: dict[str, _Evidence] = {}
     after_offer: dict[str, _Evidence] = {}
@@ -357,6 +368,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
                 carry = _Evidence(
                     any(s.documents for s in prior),
                     any(s.contingent for s in prior),
+                    any(s.diligence_2wk_plus for s in prior),
                     next(iter(cash)) if len(cash) == 1 else None,
                 )
                 for unit in targets:
@@ -418,8 +430,8 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
                         **offer, **part.event_context(ev_idx),
                         **_commitment({}, is_cohort=False, documents=True), **formal, **first,
                         "event_type": et, "event": spec.EVENT_TYPE_TO_EXCEL[et],
-                        "conditions_basis": "Executed agreement", "conditions_fin_persist": "None",
-                        "financing_persistent": "Not stated", "participation_status": part.status_at.get(eid),
+                        "conditions_basis": "Executed agreement", "conditions_alone": "None",
+                        "financing_alone": "Not stated", "participation_status": part.status_at.get(eid),
                         "same_offer_as": offer["event_id"], "same_offer_of": offer["row"],
                         "alternative_to": "", "returns_to_older_price": 0, "inferred": "",
                         "flag": part.flag_text(eid), "note": ev.get("note") or "",
@@ -509,41 +521,39 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         before_offer[eid] = shared
         before = after_offer[same_as] if same_as else shared
 
-        cond = ev.get("conditions") or {}
-        fin = cond.get("financing", "not_stated")
-        after = after_offer[eid] = before.updated(ev, fin, stock_kind, ac)
+        cond = ev["conditions"]
+        fin = cond["financing"]
+        after = after_offer[eid] = before.updated(ev, stock_kind, ac)
         # Amend all standing alternatives without merging their separate evidence.
         if ev.get("unpriced_basis") == "condition_only":
             for ref in previous:
-                after_offer[ref] = after_offer[ref].updated(ev, fin, stock_kind, ac)
+                after_offer[ref] = after_offer[ref].updated(ev, stock_kind, ac)
         unit_anc = part.ancestors_at.get(eid, frozenset())
         finality = rnd.get("finality", "")
         negotiation = bool(negotiation_bases(key, unit_anc))
+        outstanding = {**cond, "financing": "contingent" if after.contingent else fin,
+                       "diligence_2wk_plus": after.diligence_2wk_plus}
         assessment = _commitment(
-            ev, is_cohort=is_cohort, documents=after.documents,
+            {**ev, "conditions": outstanding}, is_cohort=is_cohort, documents=after.documents, price_kind=price_kind,
             final_round=finality == "announced_final" and part.eligible_at.get(eid, False),
             definitive_negotiation=negotiation,
         )
-        persistent_fin = "contingent" if after.contingent else fin
         if sibling:
             # Only evidence common to every alternative can apply to an unspecified revision.
             other = evidence[key]
             evidence[key] = _Evidence(
                 other.documents and after.documents,
                 other.contingent and after.contingent,
+                other.diligence_2wk_plus and after.diligence_2wk_plus,
                 other.cash if other.cash == after.cash else None,
             )
         else:
             evidence[key] = after
 
         t0, level = assessment["T0"], assessment["conditions"]
-        persistent_level = level
-        if persistent_fin != fin:
-            persistent_level = derive_conditions(
-                {**cond, "financing": persistent_fin}, t0=t0, is_cohort=is_cohort,
-            )[0]
+        alone = derive_conditions(cond, t0=t0, is_cohort=is_cohort)[0]
         readings = _readings(
-            t0, level, persistent_level, price_kind,
+            t0, level, alone, price_kind,
             isinstance(rval, int) and rval >= 1 and finality in FINAL_ROUND_FINALITIES,
         )
 
@@ -572,12 +582,19 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             message = (
                 "Check for fresh evidence of a shortfall on this confirmation. If silent, use Not stated."
                 if fin == "contingent" else
-                "Check the new communication for financing evidence. Only the persistence sensitivity carries forward the earlier shortfall."
+                "T1 carries forward the earlier financing shortfall. Check whether the bidder resolved it."
             )
             audit.add(
                 "medium", "commitment.financing_evidence",
-                f"{message} T1: {readings['T1']}, price observation {selection['price_obs_terms__T1']}. "
-                f"With persistence: {readings['T1_fin_persist']}, price observation {selection['price_obs_terms__T1_fin_persist']}.",
+                f"{message} T1 {readings['T1']}, price observation {selection['price_obs_terms__T1']}. "
+                f"T1_alone {readings['T1_alone']}, price observation {selection['price_obs_terms__T1_alone']}.",
+                process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
+                event_id=eid, row=row_num, party_id=pid, who=part.who(pid),
+            )
+        if after.diligence_2wk_plus and cond["due_diligence"] == "not_stated":
+            audit.add(
+                "medium", "commitment.diligence_period",
+                "T1 carries forward the diligence requirement. Had the stated period run by this offer?",
                 process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
                 event_id=eid, row=row_num, party_id=pid, who=part.who(pid),
             )
@@ -616,8 +633,8 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "same_offer_of": part.eid_to_row.get(same_as),
             "returns_to_older_price": int(returns_to_older),
             "round_finality": spec.FINALITY_TO_EXCEL.get(finality, ""),
-            "financing_persistent": spec.FINANCING_TO_EXCEL.get(persistent_fin, "Not stated"),
-            "conditions_fin_persist": persistent_level,
+            "financing_alone": spec.FINANCING_TO_EXCEL[fin],
+            "conditions_alone": alone,
             "participation_status": status,
         }
         bids.append({

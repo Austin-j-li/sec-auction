@@ -397,7 +397,7 @@ MATERIAL_KINDS = (
 
 QUESTION_KINDS = ("substantive", "process")
 
-FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
+FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_alone")
 
 
 TOP_LEVEL_REQUIRED = ("schema_version", "deal", "processes", "parties", "events", "questions")
@@ -1023,10 +1023,11 @@ def build_json_schema() -> dict[str, Any]:
             ], description="Contingent CVR/earnout/milestone payment separate from upfront price."),
             "conditions": _object(list(CONDITION_ENUM_FIELDS), {
                 "due_diligence": _choice(DUE_DILIGENCE_VALUES),
-                "financing": _choice(FINANCING_VALUES, "Evidence for this communication. Use not_stated on a silent confirmation even after a prior shortfall."),
+                "financing": _choice(FINANCING_VALUES, "Use not_stated on a silent offer even after an earlier shortfall."),
                 "regulatory": _choice(REGULATORY_VALUES),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
+                "third_party_condition": _true_flag("Set true for a closing condition the target or a third party must meet."),
                 "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
                 "reprice_or_walkaway": _true_flag("Set true only for the bidder's own express right to reprice or withdraw."),
                 "docs_only_remaining": _true_flag("Set true when only documentation remains."),
@@ -1080,7 +1081,7 @@ def build_json_schema() -> dict[str, Any]:
                 "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
                 "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
                 # Payload 3: Bid payload
-                "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Assess conditions afresh."),
+                "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),
                 "same_offer_as": _pattern(EVENT_ID_PATTERN, "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."),
                 "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
                 "upfront": {"$ref": "#/$defs/upfront"},

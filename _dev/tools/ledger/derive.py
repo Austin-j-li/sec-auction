@@ -25,7 +25,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.5"
+DERIVE_VERSION = "ledger-derive-v2.6"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 

@@ -65,13 +65,13 @@ SWITCHES: list[dict[str, Any]] = [
         "default": "T1",
         "question": "Which Formality reading is primary.",
         "variants": {
-            "T0": "Qualifying documents, an invitation to the announced final round or definitive negotiation.",
-            "T1": "T0 formal with no Heavy conditions.",
+            "T0": "Qualifying documents, an invitation to the announced final round or definitive negotiation. A price ceiling is always informal.",
+            "T1": "T0 formal with no Heavy conditions. Contingent financing and two-week diligence needs carry across silent offers within a spell.",
             "T1u": "T0 formal with conditions assessed as None or Light.",
             "T2": "T0 formal with a point price or no available upfront figure. Ranges and one-sided bounds do not qualify.",
             "T1_T2": "Formal under both T1 and T2.",
             "T3": "T0 formal in a numbered announced or inferred final round.",
-            "T1_fin_persist": "Apply T1 with the financing persistence sensitivity.",
+            "T1_alone": "Apply T1 using only this offer's stated conditions, shown in financing_alone and conditions_alone.",
         },
     },
     {
@@ -122,16 +122,6 @@ SWITCHES: list[dict[str, Any]] = [
             "upfront_plus_cvr_covariate": "Pair price_low and price_high with cvr_earnout, cvr_unquantified and cvr_value.",
             "upfront": "price_low, price_high (lambda = 0 robustness)",
             "package": "package_low, package_high (lambda = 1 robustness, compared within one package_basis)",
-        },
-    },
-    {
-        "id": "financing_persistence",
-        "source": "Project sensitivity for financing",
-        "default": "contemporaneous",
-        "question": "Whether an earlier uncommitted/contingent financing disclosure persists across later silent revisions within an unbroken participation spell.",
-        "variants": {
-            "contemporaneous": "financing, conditions and T1 assess each communication afresh. Silence stays Not stated.",
-            "persistent_contingent": "financing_persistent, conditions_fin_persist and T1_fin_persist carry Contingent across silent revisions until another status or the end of the spell.",
         },
     },
     {
@@ -213,8 +203,8 @@ BID_COLUMNS: tuple[str, ...] = (
     *(f"formal_upgrade__{r}" for r in FORMALITY_READINGS), "formal_upgrade", "formal_upgrade_any",
     "formal_upgrade_readings", *(f"price_obs_terms__{r}" for r in FORMALITY_READINGS),
     *(f"price_obs_new__{r}" for r in FORMALITY_READINGS), "price_obs__same_price_as_new",
-    "price_obs__same_price_as_terms", "round_finality", *FORMALITY_READINGS, "financing_persistent",
-    "conditions_fin_persist", "live_lo", "live_hi", "live_point", "note", "quote", "page",
+    "price_obs__same_price_as_terms", "round_finality", *FORMALITY_READINGS, "financing_alone",
+    "conditions_alone", "live_lo", "live_hi", "live_point", "note", "quote", "page",
 )
 
 OTHER_SCOPE_COLUMNS: tuple[str, ...] = (

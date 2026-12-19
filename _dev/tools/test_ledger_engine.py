@@ -560,6 +560,73 @@ def test_mixed_conditions_keep_heavy_evidence_separate_from_the_group_classifica
     assert (row["conditions"], row["h3_walkaway"], row["T1"], row["T1u"]) == ("Unclear", 1, "Formal", "Informal")
 
 
+def test_stated_needs_carry_across_silent_offers_only_in_the_same_spell():
+    needs = dict(financing="contingent", due_diligence="incomplete", diligence_2wk_plus=True,
+                 reprice_or_walkaway=True)
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=needs),
+        bid(t=4, reaffirms_prior=True), bid(t=5, price=11, conditions=dict(financing="committed")),
+        bid(t=6, reaffirms_prior=True, conditions=dict(due_diligence="incomplete")),
+        bid(t=7, conditions=needs), event("withdrew", "b1", 8), event("re_entered", "b1", 9),
+        bid(t=10, has_agreement_markup=True),
+    )
+    _, silent, financed, revised, _, returned = result.bids
+    assert (silent["financing"], silent["financing_alone"], silent["conditions"], silent["conditions_alone"]) == (
+        "Contingent", "Not stated", "Heavy", "None",
+    )
+    assert [row["heavy_triggers"] for row in result.bids] == ["H1; H2; H3", "H1; H2", "H2", "", "H1; H2; H3", ""]
+    for row in (silent, financed):
+        assert (row["T1"], row["T1u"], row["T1_T2"], row["T1_alone"]) == (
+            "Informal", "Informal", "Informal", "Formal",
+        )
+    assert (silent["price_obs_terms__T1"], silent["price_obs_terms__T1_alone"]) == (0, 1)
+    assert (revised["formal_upgrade__T1"], revised["formal_upgrade__T1_alone"]) == (1, 0)
+    assert returned["T1"] == "Formal"
+    assert [(f["event_id"], f["priority"]) for f in result.audit_flags
+            if f["code"] == "commitment.diligence_period"] == [("e4", "medium"), ("e5", "medium")]
+
+
+def test_silent_price_revisions_carry_financing_until_an_explicit_resolution():
+    result = checked(
+        opening(), nda(), bid(conditions=dict(financing="contingent"), has_agreement_markup=True),
+        bid(t=4, price=11), bid(t=5, price=12),
+        bid(t=6, unpriced_basis="condition_only", conditions=dict(financing="not_needed")),
+        bid(t=7, reaffirms_prior=True),
+    )
+    for row in result.bids[1:3]:
+        assert (row["T1"], row["T1u"], row["T1_T2"], row["T1_alone"]) == (
+            "Informal", "Informal", "Informal", "Formal",
+        )
+    last = result.bids[-1]
+    assert (last["T1"], last["price_obs_terms__T1"], last["price_obs_terms__T1_alone"]) == ("Formal", 1, 0)
+    assert [f["event_id"] for f in result.audit_flags if f["code"] == "commitment.financing_evidence"] == ["e4", "e5"]
+
+
+def test_a_price_ceiling_is_informal_in_every_reading_but_a_range_can_be_formal():
+    result = checked(
+        opening(finality="announced_final"), nda(),
+        bid(upfront=dict(kind="upper_bound", hi=11), has_agreement_markup=True),
+        bid(t=4, reaffirms_prior=True), bid(t=5, upfront=dict(kind="range", lo=10, hi=11)),
+    )
+    for row in result.bids[:2]:
+        assert row["formality"] == "Informal"
+        assert {row[name] for name in spec.FORMALITY_READINGS} == {"Informal"}
+    assert (result.bids[-1]["T1"], result.bids[-1]["T1_T2"]) == ("Formal", "Informal")
+
+
+def test_a_third_party_closing_condition_is_light_and_preserves_formality():
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=dict(third_party_condition=True)),
+        bid(t=4, conditions=dict(third_party_condition=True, financing="contingent")),
+        bid(t=5, conditions=dict(third_party_condition=True, due_diligence="incomplete", financing="committed")),
+    )
+    term, heavy, unclear = result.bids
+    assert (term["conditions"], term["heavy_triggers"], term["T1"], term["T1u"]) == ("Light", "", "Formal", "Formal")
+    assert "third party" in term["conditions_basis"]
+    assert (heavy["conditions"], heavy["T1"]) == ("Heavy", "Informal")
+    assert (unclear["conditions"], unclear["T1u"]) == ("Unclear", "Informal")
+
+
 def test_an_exclusivity_requirement_cannot_make_an_incomplete_bid_cleaner():
     result = checked(opening(), nda(),
                      bid(has_agreement_markup=True, conditions=dict(due_diligence="incomplete")),
@@ -584,7 +651,8 @@ def test_simultaneous_reaffirmation_and_revision_do_not_share_branch_evidence():
         offers = {b["price_point"]: b for b in result.bids[-2:]}
         assert offers[10]["basis_documents"] == 1
         assert offers[12]["basis_documents"] == 0
-        assert offers[12]["financing_persistent"] == "Not stated"
+        assert offers[10]["financing"] == "Contingent"
+        assert offers[12]["financing"] == "Not stated"
 
 
 def test_exclusivity_expiry_without_other_evidence_ends_its_formality_basis():

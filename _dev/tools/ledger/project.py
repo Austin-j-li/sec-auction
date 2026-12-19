@@ -82,9 +82,10 @@ _LEDGER_COLUMNS = (
     ("C2", "exit__inferred_as_censoring", (12, 48)),
     ("T1 price observation", "price_obs_terms__T1", (12, 48)),
     ("T1_T2 price observation", "price_obs_terms__T1_T2", (12, 48)),
-    ("Financing with persistence", "financing_persistent", (12, 48)),
-    ("T1 with persistence", "T1_fin_persist", (12, 48)),
-    ("Price observation with persistence", "price_obs_terms__T1_fin_persist", (12, 48)),
+    ("Financing on this offer", "financing_alone", (12, 48)),
+    ("Conditions on this offer", "conditions_alone", (12, 48)),
+    ("T1_alone", "T1_alone", (12, 48)),
+    ("T1_alone price observation", "price_obs_terms__T1_alone", (12, 48)),
 )
 
 
