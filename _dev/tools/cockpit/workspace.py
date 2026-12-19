@@ -21,11 +21,13 @@ SHEETS = SECTIONS
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 # A past working revision, read only: "rev:0" is the starting base, "rev:N" is saved revision N.
 REV_ID = re.compile(r"rev:(0|[1-9][0-9]*)\Z")
-# Workbook snapshots share the revision sequence with ledgers. Keep them in place for audit.
+# Originals can live in the catalog or the runs table. Skip only recognizable
+# workbook snapshots. A broken ledger must still surface as an error.
 LEDGER_REVISIONS = """
-    SELECT r.* FROM revisions r WHERE NOT EXISTS (
-        SELECT 1 FROM versions v WHERE v.slug=r.slug AND v.id=r.base_id AND v.path LIKE '%.xlsx'
-    )
+    SELECT * FROM revisions WHERE CASE
+        WHEN json_valid(snapshot) THEN
+            json_type(snapshot, '$.sheets') IS NOT 'object' OR json_type(snapshot, '$.doc') IS NOT NULL
+        ELSE 1 END
 """
 VERSION_FIELDS = (
     "id",

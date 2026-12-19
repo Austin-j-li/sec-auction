@@ -29,7 +29,9 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
     return () => clearInterval(timer);
   }, [anyActive]);
   const known = new Set((deal.versions || []).map(version => version.id));
-  const books = (deal.workbooks || []).filter(book => !book.hidden || showHidden);
+  const archive = deal.workbooks || [];
+  const books = archive.filter(book => !book.hidden || showHidden);
+  const hidden = hiddenCount + archive.filter(book => book.hidden).length;
   return <div className="runs-tab paper-column">
     {books.length > 0 && <details className="workbook-archive" open={deal.pending}>
       <summary>{count(books.length, 'archived workbook')}</summary>
@@ -42,10 +44,10 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
       <span className="head-count mono">{jobs ? count(jobs.length, 'run') : ''}</span>
     </div>
     <p className="section-note">The model gets only the instruction, JSON schema, and this deal’s filing. It can repair mechanical errors once. A successful run creates a read-only original. You decide whether to use it as the base for an existing working copy.</p>
-    {hiddenCount > 0 && <Checkbox className="hidden-toggle" label={`Show hidden versions in the version list (${hiddenCount})`} checked={showHidden} onChange={(_, data) => onShowHidden(Boolean(data.checked))}/>}
+    {hidden > 0 && <Checkbox className="hidden-toggle" label={`Show hidden versions (${hidden})`} checked={showHidden} onChange={(_, data) => onShowHidden(Boolean(data.checked))}/>}
     {error && <Message type="error" title="Runs could not be loaded." detail={error}/>}
     {loading && !jobs && <Loading label="Loading runs"/>}
-    {jobs && !jobs.length && !error && !books.length && <Empty>No extraction runs for this deal yet.</Empty>}
+    {jobs && !jobs.length && !error && !archive.length && <Empty>No extraction runs for this deal yet.</Empty>}
     {jobs?.map(job => {
       const failure = ['failed', 'timed_out', 'cancelled'].includes(job.state) ? failureText(job) : null;
       const result = job.result || {}, checker = result.checker;

@@ -353,6 +353,31 @@ def test_workbook_rereads_require_selection_in_a_bulk_run(tmp_path, capsys):
     assert not app.runs.jobs("example")["jobs"]
 
 
+def test_workbook_history_in_catalog_does_not_mask_first_ledger(tmp_path):
+    app, fresh = workbook_workspace(tmp_path)
+    ws = app.workspace
+    catalog = ws.catalog()
+    book, = ws.item("example")["workbooks"]
+    catalog["deals"]["example"].update(versions=[book, fresh], default_base=book["id"])
+    save(ws.catalog_path, render_json(catalog))
+    with ws.write() as db:
+        db.execute("DELETE FROM versions")
+    assert app.deal("example")["workspace"]["base_version"] == fresh["id"]
+    assert not app.list_deals("local")[0]["blocked"]
+    assert [r["revision"] for r in ws.history("example")["history"]] == [0]
+    assert edit(app, update("e2", note="First ledger edit."))["workspace"]["revision"] == 2
+
+
+def test_catalog_ledger_keeps_saved_edits_without_imported_runs_table(tmp_path):
+    app = workspace(tmp_path)
+    edit(app, update("e2", note="First edit."))
+    with app.workspace.write() as db:
+        db.execute("DROP TABLE versions")
+    assert app.deal("example")["workspace"]["revision"] == 1
+    assert app.list_deals("local")[0]["working_revision"] == 1
+    assert [r["revision"] for r in app.workspace.history("example")["history"]] == [1, 0]
+
+
 def test_workbooks_stay_available_for_audit_and_out_of_working_ledgers(tmp_path):
     from cockpit import provenance
 

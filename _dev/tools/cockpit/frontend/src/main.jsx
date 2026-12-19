@@ -957,7 +957,8 @@ function App() {
                 <p className="mono pending-source">{deal.added ? <>{`Added by ${displayName(deal.added.added_by)}`}{deal.added.added_at ? ` · ${friendlyDate(deal.added.added_at)}` : ''}{` · ${deal.added.source_kind === 'seed' ? `seed row ${deal.added.seed_deal}` : 'pasted link'}`}{deal.added.document ? ` · ${deal.added.document}` : ''}
                   {deal.added.index_url && <> · <a href={deal.added.index_url} target="_blank" rel="noreferrer">EDGAR index</a></>}</> : <>Repository filing{deal.filing?.file ? ` · ${deal.filing.file}` : ''}</>}</p>
               </div>
-              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}/>
+              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
+                showHidden={showHidden} onShowHidden={setShowHidden}/>
             </div>
           </section> : <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''} ${showDock ? 'has-dock' : ''}`} aria-label="Deal workspace">
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
