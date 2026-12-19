@@ -99,7 +99,7 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "fbb65fc713b984280dd9a4c6e53d903e803d16bf142a1985352575f642931fb6"
+REPOSITORY_GUIDE_SHA256 = "07c5e4822d3b37c1137e3ff5ba9277509a73dee444142e370d02c91117e883d5"
 
 # These already-issued ledgers can be checked under today's rules without
 # changing their extraction history. Never use these hashes for dispatch.
