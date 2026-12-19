@@ -714,12 +714,7 @@ class Worker:
                     frozen["id"],
                 ),
             )
-            # The first completed ledger becomes the base even if a workbook predates it.
-            conn.execute("""INSERT INTO deal_bases (slug, version_id) VALUES (?,?)
-                         ON CONFLICT(slug) DO UPDATE SET version_id=excluded.version_id
-                         WHERE EXISTS (SELECT 1 FROM versions v WHERE v.slug=deal_bases.slug
-                                       AND v.id=deal_bases.version_id AND v.path LIKE '%.xlsx')""",
-                         (job["slug"], version_id))
+            self.workspace.pin_first_ledger(conn, job["slug"], version_id)
             conn.execute("UPDATE jobs SET state='completed', version_id=?, ended_at=? WHERE id=?", (version_id, _now(), job["id"]))
         return version_id
 

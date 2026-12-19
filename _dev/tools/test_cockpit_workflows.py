@@ -341,6 +341,16 @@ def workbook_workspace(root):
     return app, fresh
 
 
+def add_reading(db, fresh, ident, started):
+    checker = dict(schema_version=spec.SCHEMA_VERSION, schema_sha256=spec.schema_sha256())
+    db.execute("""INSERT INTO versions
+        (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,instruction_sha256,
+         filing_sha256,started_by,started_at,finished_at,receipts,checker)
+        VALUES ('example',?,?,?,?,'raw','A','A','high',?,?,?,'local',?,'2026-12-19T10:20','',?)""",
+        (ident, ident, fresh["path"], fresh["sha256"], fresh["instruction_version"], fresh["instruction_sha256"],
+         fresh["filing_sha256"], f"2026-12-19T{started}", json.dumps(checker)))
+
+
 def test_workbook_rereads_require_selection_in_a_bulk_run(tmp_path, capsys):
     from cockpit import runs
 
@@ -368,15 +378,25 @@ def test_workbook_history_in_catalog_does_not_mask_first_ledger(tmp_path):
     assert edit(app, update("e2", note="First ledger edit."))["workspace"]["revision"] == 2
 
 
-def test_catalog_workbook_keeps_first_completed_ledger_when_runs_finish_out_of_order(tmp_path):
+@pytest.mark.parametrize("catalogued", [False, True])
+def test_workbook_keeps_first_completed_ledger_when_runs_finish_out_of_order(tmp_path, catalogued):
     app, fresh = workbook_workspace(tmp_path)
     ws = app.workspace
-    book, = ws.item("example")["workbooks"]
-    catalog_item = dict(versions=[book], default_base=book["id"])
-    # Runs are listed by starting time. The second one finished first and is pinned.
-    runs = [dict(fresh, id="slow"), dict(fresh, id="fast")]
-    current = ws.combine(catalog_item, None, runs, "fast")
-    assert ws.base(current)["id"] == "fast"
+    if catalogued:
+        book, = ws.item("example")["workbooks"]
+        catalog = ws.catalog()
+        catalog["deals"]["example"].update(versions=[book], default_base=book["id"])
+        save(ws.catalog_path, render_json(catalog))
+        with ws.write() as db:
+            db.execute("DELETE FROM versions")
+    for ident, started in (("fast", "10:05"), ("slow", "10:00")):
+        with ws.write() as db:
+            add_reading(db, fresh, ident, started)
+            ws.pin_first_ledger(db, "example", ident)
+        assert app.deal("example")["workspace"]["base_version"] == "fast"
+        if ident == "fast":
+            app.trace.set_deal_review("example", dict(status="in_review", revision=0), "reviewer")
+    assert app.trace.deal_review("example")["status"] == "in_review"
 
 
 def test_catalog_ledger_keeps_saved_edits_without_imported_runs_table(tmp_path):
@@ -486,13 +506,7 @@ def test_workbooks_stay_available_for_audit_and_out_of_working_ledgers(tmp_path)
 
     # A fresh extraction starts at its own original. Earlier reviews never approve it.
     with ws.write() as db:
-        db.execute("""INSERT INTO versions
-            (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,instruction_sha256,
-             filing_sha256,started_by,started_at,finished_at,receipts,checker)
-            VALUES ('example','new','Fresh run',?,?,'raw','A','A','high',?,?,?,
-                    'local','2026-12-19','2026-12-19','',?)""",
-                   (fresh["path"], fresh["sha256"], fresh["instruction_version"], fresh["instruction_sha256"],
-                    fresh["filing_sha256"], json.dumps({"schema_version": spec.SCHEMA_VERSION, "schema_sha256": spec.schema_sha256()})))
+        add_reading(db, fresh, "new", "10:00")
     current = app.deal("example")
     assert current["workspace"]["base_version"] == "new" and current["workspace"]["revision"] == 0
     assert current["workspace"]["editable"] and not current["row_review"]

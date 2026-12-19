@@ -366,6 +366,14 @@ class Workspace:
             raise Conflict("this deal has no extraction yet")
         return self.version(item, ident)
 
+    def pin_first_ledger(self, conn: sqlite3.Connection, slug: str, ident: str) -> None:
+        """Only a workbook, whether catalogued or imported, may yield its place to a first ledger."""
+        current = conn.execute("SELECT version_id FROM deal_bases WHERE slug=?", (slug,)).fetchone()
+        if current and not any(book["id"] == current[0] for book in self.item(slug)["workbooks"]):
+            return
+        conn.execute("""INSERT INTO deal_bases (slug, version_id) VALUES (?,?)
+                     ON CONFLICT(slug) DO UPDATE SET version_id=excluded.version_id""", (slug, ident))
+
     def _revision_base(self, item: dict[str, Any], row: sqlite3.Row | None) -> dict[str, Any]:
         if row is None:
             return self.base(item)
