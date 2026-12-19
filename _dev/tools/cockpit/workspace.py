@@ -331,9 +331,11 @@ class Workspace:
         versions, workbooks = [], []
         for version in [*item.get("versions", []), *imported]:
             (workbooks if str(version.get("path")).lower().endswith(".xlsx") else versions).append(version)
-        base = item.get("default_base") or first_import
-        if any(book["id"] == base for book in workbooks):
-            base = None
+        # A catalog workbook must not mask the first completed ledger. Runs are
+        # listed by start time, which can differ from completion order.
+        archived = {book["id"] for book in workbooks}
+        base = next((ident for ident in (item.get("default_base"), first_import)
+                     if ident and ident not in archived), None)
         return {
             **item, "versions": versions, "workbooks": workbooks, "pending": not versions,
             "default_base": base or (versions[0]["id"] if versions else None),

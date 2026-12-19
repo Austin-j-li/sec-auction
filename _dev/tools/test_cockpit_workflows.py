@@ -368,6 +368,17 @@ def test_workbook_history_in_catalog_does_not_mask_first_ledger(tmp_path):
     assert edit(app, update("e2", note="First ledger edit."))["workspace"]["revision"] == 2
 
 
+def test_catalog_workbook_keeps_first_completed_ledger_when_runs_finish_out_of_order(tmp_path):
+    app, fresh = workbook_workspace(tmp_path)
+    ws = app.workspace
+    book, = ws.item("example")["workbooks"]
+    catalog_item = dict(versions=[book], default_base=book["id"])
+    # Runs are listed by starting time. The second one finished first and is pinned.
+    runs = [dict(fresh, id="slow"), dict(fresh, id="fast")]
+    current = ws.combine(catalog_item, None, runs, "fast")
+    assert ws.base(current)["id"] == "fast"
+
+
 def test_catalog_ledger_keeps_saved_edits_without_imported_runs_table(tmp_path):
     app = workspace(tmp_path)
     edit(app, update("e2", note="First edit."))
