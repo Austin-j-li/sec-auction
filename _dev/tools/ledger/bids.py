@@ -244,20 +244,54 @@ class _Evidence(NamedTuple):
 
     documents: bool = False
     contingent: bool = False
-    diligence_2wk_plus: bool = False
     cash: int | None = None
+    # Only outstanding diligence carries. A stated last day is inclusive.
+    diligence: str = ""
+    diligence_2wk_plus: bool = False
+    diligence_until: str = ""
 
     def updated(self, event: dict[str, Any], stock_kind: str, cash: int | None) -> "_Evidence":
         cond = event["conditions"]
         financing = cond["financing"]
         amendment = event.get("unpriced_basis") == "condition_only"
+        dd, long, until = self.diligence, self.diligence_2wk_plus, self.diligence_until
+        earliest = event.get("date") or event.get("date_from") or ""
+        if (until and earliest > until) or cond["due_diligence"] in {"complete", "confirmatory"} or cond.get("docs_only_remaining"):
+            dd, long, until = "", False, ""
+        if cond["due_diligence"] in {"not_begun", "incomplete"}:
+            dd = cond["due_diligence"]
+            if cond.get("diligence_2wk_plus") or cond.get("diligence_until"):
+                long, until = bool(cond.get("diligence_2wk_plus")), cond.get("diligence_until", "")
         return _Evidence(
-            not event.get("markup_withdrawn") and (
+            documents=not event.get("markup_withdrawn") and (
                 self.documents or (event.get("has_agreement_markup") is True and not amendment)
             ),
-            self.contingent if financing == "not_stated" else financing == "contingent",
-            self.diligence_2wk_plus if cond["due_diligence"] == "not_stated" else cond.get("diligence_2wk_plus", False),
-            self.cash if amendment or stock_kind == "not_stated" else cash,
+            contingent=not cond.get("docs_only_remaining") and (
+                self.contingent if financing == "not_stated" else financing == "contingent"
+            ),
+            cash=self.cash if amendment or stock_kind == "not_stated" else cash,
+            diligence=dd, diligence_2wk_plus=long, diligence_until=until,
+        )
+
+    @classmethod
+    def combine(cls, rows: list["_Evidence"], *, alternatives: bool) -> "_Evidence":
+        # An unspecified revision inherits only what all alternatives share.
+        # A joint bidder inherits the outstanding requirements of each member.
+        applies = all if alternatives else any
+        cash = {r.cash for r in rows if alternatives or r.cash is not None}
+        needs = [r for r in rows if r.diligence]
+        dd = ""
+        if needs and (not alternatives or len(needs) == len(rows)):
+            dd = "not_begun" if all(r.diligence == "not_begun" for r in needs) else "incomplete"
+        dates = [r.diligence_until for r in needs if r.diligence_until]
+        until = ""
+        if dd and dates and (alternatives or len(dates) == len(needs)):
+            until = min(dates) if alternatives else max(dates)
+        return cls(
+            documents=applies(r.documents for r in rows),
+            contingent=applies(r.contingent for r in rows),
+            cash=next(iter(cash)) if len(cash) == 1 else None,
+            diligence=dd, diligence_2wk_plus=applies(r.diligence_2wk_plus for r in rows), diligence_until=until,
         )
 
 
@@ -388,13 +422,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             for unit in set(sources + targets):
                 clear_unit(unit)
             if gc["action"] in NON_SPLIT_PROPAGATE_ACTIONS:
-                cash = {s.cash for s in prior if s.cash is not None}
-                carry = _Evidence(
-                    any(s.documents for s in prior),
-                    any(s.contingent for s in prior),
-                    any(s.diligence_2wk_plus for s in prior),
-                    next(iter(cash)) if len(cash) == 1 else None,
-                )
+                carry = _Evidence.combine(prior, alternatives=False)
                 for unit in targets:
                     evidence[unit] = carry
                     if carry_bases:
@@ -509,7 +537,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
                 signed.append({
                     **common, **offer, **_commitment({}, is_cohort=False, documents=True), **formal, **first,
                     "conditions_basis": "Executed agreement", "conditions_alone": "None",
-                    "financing_alone": "Not stated", "participation_status": part.status_at.get(eid),
+                    "due_diligence_alone": "Not stated", "financing_alone": "Not stated", "participation_status": part.status_at.get(eid),
                     "same_offer_as": same, "same_offer_of": part.eid_to_row.get(same),
                     "round_finality": spec.FINALITY_TO_EXCEL.get(rnd.get("finality"), ""),
                     "all_cash_persistent": ac, "returns_to_older_price": int(not refs and price_key in seen_prices[key]),
@@ -545,9 +573,9 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         cond = ev["conditions"]
         fin = cond["financing"]
         after = after_offer[eid] = before.updated(ev, stock_kind, ac)
-        # Amend all standing alternatives without merging their separate evidence.
-        if ev.get("unpriced_basis") == "condition_only":
-            for ref in previous:
+        amendment = ev.get("unpriced_basis") == "condition_only"
+        if amendment:
+            for ref in ((same_as,) if same_as else previous):
                 after_offer[ref] = after_offer[ref].updated(ev, stock_kind, ac)
         unit_anc = part.ancestors_at.get(eid, frozenset())
         bid_round = part.bid_round(ev)
@@ -559,22 +587,19 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             # numbered request. Pre-round requests belong to the first contest.
             if bid_round:
                 common.update(round_id=bid_round, round=part.round_val({"round_id": bid_round}))
+        dd = cond["due_diligence"]
         outstanding = {**cond, "financing": "contingent" if after.contingent else fin,
+                       "due_diligence": after.diligence if dd == "not_stated" and after.diligence else dd,
                        "diligence_2wk_plus": after.diligence_2wk_plus}
         assessment = _commitment(
             {**ev, "conditions": outstanding}, is_cohort=is_cohort, documents=after.documents, price_kind=price_kind,
             final_round=finality == "announced_final" and part.eligible_at.get(eid, False),
             definitive_negotiation=bool(negotiation),
         )
-        if sibling:
-            # Only evidence common to every alternative can apply to an unspecified revision.
-            other = evidence[key]
-            evidence[key] = _Evidence(
-                other.documents and after.documents,
-                other.contingent and after.contingent,
-                other.diligence_2wk_plus and after.diligence_2wk_plus,
-                other.cash if other.cash == after.cash else None,
-            )
+        if amendment and previous:
+            evidence[key] = _Evidence.combine([after_offer[ref] for ref in previous], alternatives=True)
+        elif sibling:
+            evidence[key] = _Evidence.combine([evidence[key], after], alternatives=True)
         else:
             evidence[key] = after
 
@@ -615,7 +640,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
                 process_id=proc_id, process=pnum, round_id=rid, round_val=rval,
                 event_id=eid, row=row_num, party_id=pid, who=part.who(pid),
             )
-        if after.diligence_2wk_plus and cond["due_diligence"] == "not_stated":
+        if after.diligence_2wk_plus and not after.diligence_until and not cond.get("diligence_2wk_plus"):
             audit.add(
                 "medium", "commitment.diligence_period",
                 "T1 carries forward the diligence requirement. Had the stated period run by this offer?",
@@ -657,6 +682,8 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             "same_offer_of": part.eid_to_row.get(same_as),
             "returns_to_older_price": int(returns_to_older),
             "round_finality": spec.FINALITY_TO_EXCEL.get(finality, ""),
+            "due_diligence_alone": spec.DUE_DILIGENCE_TO_EXCEL[dd],
+            "diligence_until": after.diligence_until,
             "financing_alone": spec.FINANCING_TO_EXCEL[fin],
             "conditions_alone": alone,
             "participation_status": status,

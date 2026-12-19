@@ -661,6 +661,10 @@ class LedgerValidator:
                         self.err("bid.cohort_only_flag", f"{path}.cvr.cohort_partial", "cvr.cohort_partial is cohort-only.", event_id=eid)
                     if isinstance(ev.get("conditions"), dict) and ev["conditions"].get("cohort_conditions_vary") is True:
                         self.err("bid.cohort_only_flag", f"{path}.conditions.cohort_conditions_vary", "cohort_conditions_vary is cohort-only.", event_id=eid)
+                until = spec.parse_iso_date(ev["conditions"].get("diligence_until"))
+                if until and d_from and until < d_from:
+                    self.err("bid.diligence_dates", f"{path}.conditions.diligence_until",
+                             "Remaining diligence cannot end before the offer.", event_id=eid)
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
                 if not is_cohort:

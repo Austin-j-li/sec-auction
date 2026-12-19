@@ -71,7 +71,7 @@ SWITCHES: list[dict[str, Any]] = [
             "T2": "T0 formal with a point price or no available upfront figure. Ranges and one-sided bounds do not qualify.",
             "T1_T2": "Formal under both T1 and T2.",
             "T3": "T0 formal in a numbered announced or inferred final round.",
-            "T1_alone": "Apply T1 using only this offer's stated conditions, shown in financing_alone and conditions_alone.",
+            "T1_alone": "Apply T1 using only this offer's stated conditions, shown in due_diligence_alone, financing_alone and conditions_alone.",
         },
     },
     {
@@ -206,6 +206,7 @@ BID_COLUMNS: tuple[str, ...] = (
     *(f"price_obs_new__{r}" for r in FORMALITY_READINGS), "price_obs__same_price_as_new",
     "price_obs__same_price_as_terms", "round_finality", *FORMALITY_READINGS, "financing_alone",
     "conditions_alone", "live_lo", "live_hi", "live_point", "note", "quote", "page",
+    "due_diligence_alone", "diligence_until",
 )
 
 OTHER_SCOPE_COLUMNS: tuple[str, ...] = (

@@ -737,6 +737,10 @@ def resolve_bid_terms(
                 continue
             else:
                 source = previous[0]
+            if ev.get("unpriced_basis") == "condition_only":
+                # Link to the affected alternative without repeating its price.
+                terms["effective_same_offer_as"] = source
+                continue
             prior = resolved[source]
             mismatch = next((name for name in fields if name in ev and ev[name] != prior[name]), None)
             if mismatch:
@@ -1024,7 +1028,8 @@ def build_json_schema() -> dict[str, Any]:
                 {"required": ["unquantified"], "not": {"required": ["max_value"]}},
             ], description="Contingent CVR/earnout/milestone payment separate from upfront price."),
             "conditions": _object(list(CONDITION_ENUM_FIELDS), {
-                "due_diligence": _choice(DUE_DILIGENCE_VALUES),
+                "due_diligence": _choice(DUE_DILIGENCE_VALUES, "Use not_stated on a silent offer even after a stated need."),
+                "diligence_until": _iso_date_ref("Last day of a stated diligence period, only when fixed by the filing. Never assume a two-week end date."),
                 "financing": _choice(FINANCING_VALUES, "Use not_stated on a silent offer even after an earlier shortfall."),
                 "regulatory": _choice(REGULATORY_VALUES),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
@@ -1036,7 +1041,8 @@ def build_json_schema() -> dict[str, Any]:
                 "cohort_conditions_vary": _true_flag("Cohort-only: overall condition levels differ. A difference in one term alone does not establish this."),
             }, allOf=[
                 {"if": {"required": ["antitrust"]}, "then": {"properties": {"regulatory": {"const": "concern"}}}},
-                {"if": {"required": ["diligence_2wk_plus"]}, "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
+                {"if": {"anyOf": [{"required": [k]} for k in ("diligence_2wk_plus", "diligence_until")]},
+                 "then": {"properties": {"due_diligence": {"enum": ["not_begun", "incomplete"]}}}},
                 {
                     "if": {"required": ["docs_only_remaining"]},
                     "then": {
@@ -1084,7 +1090,7 @@ def build_json_schema() -> dict[str, Any]:
                 "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
                 # Payload 3: Bid payload
                 "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),
-                "same_offer_as": _pattern(EVENT_ID_PATTERN, "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."),
+                "same_offer_as": _pattern(EVENT_ID_PATTERN, "Identify the standing offer being reaffirmed or the one alternative affected by a condition_only amendment. Omit for changes to all alternatives."),
                 "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
                 "upfront": {"$ref": "#/$defs/upfront"},
                 "unpriced_basis": _choice(UNPRICED_BASES),
@@ -1162,7 +1168,10 @@ def build_json_schema() -> dict[str, Any]:
                     "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr", "unpriced_basis")]}},
                     "else": {"required": ["stock"], "oneOf": [{"required": ["upfront"]}, {"required": ["unpriced_basis"]}]},
                 }),
-                {"if": {"required": ["same_offer_as"]}, "then": {"required": ["reaffirms_prior"]}},
+                {"if": {"required": ["same_offer_as"]}, "then": {"anyOf": [
+                    {"required": ["reaffirms_prior"]},
+                    {"required": ["unpriced_basis"], "properties": {"unpriced_basis": {"const": "condition_only"}}},
+                ]}},
                 {"if": {"required": ["markup_withdrawn"]}, "then": {"not": {"required": ["has_agreement_markup"]}}},
                 _when("event_type", {"const": "other_scope_bid"}, {
                     "required": ["other_scope", "stock", "conditions"],

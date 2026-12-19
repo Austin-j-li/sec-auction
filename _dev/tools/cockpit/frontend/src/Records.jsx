@@ -254,7 +254,7 @@ function DerivedStrip({ derivedEvent, derivedBid, readings, onJumpEvent }) {
     if (bid.price_obs_terms__T1 != null) {
       cells.push({ label: 'Price observation', value: `T1 ${bid.price_obs_terms__T1 ? 'Yes' : 'No'} · T1_T2 ${bid.price_obs_terms__T1_T2 ? 'Yes' : 'No'}` });
       cells.push({ label: 'This offer alone',
-        value: [`Financing ${bid.financing_alone}`, `Conditions ${bid.conditions_alone}`, `T1_alone ${bid.T1_alone}`,
+        value: [`Diligence ${bid.due_diligence_alone}`, `Financing ${bid.financing_alone}`, `Conditions ${bid.conditions_alone}`, `T1_alone ${bid.T1_alone}`,
           bid.price_obs_terms__T1_alone ? 'Price included' : 'Price excluded'].join(' · ') });
     }
     if (bid.response_timing) cells.push({ label: 'Bid timing', value: bid.response_timing });
@@ -491,6 +491,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const stockObj = ev.stock || {};
   const cvrObj = ev.cvr || {};
   const condObj = ev.conditions || {};
+  const amendment = ev.unpriced_basis === 'condition_only';
   const reaffirm = (checked, ref) => set(checked
     ? { reaffirms_prior: true, same_offer_as: ref || null, upfront: null, unpriced_basis: null, stock: null, cvr: null }
     : { reaffirms_prior: null, same_offer_as: null });
@@ -678,10 +679,10 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       <legend>Bid terms, commitment cues &amp; conditions</legend>
       <div className="field-grid compact-grid">
         {show('reaffirms_prior') && <Checkbox label="Reaffirm the standing offer" checked={Boolean(ev.reaffirms_prior)} disabled={!editable} onChange={(_, d) => reaffirm(Boolean(d.checked), ev.same_offer_as)}/>}
-        {(ev.reaffirms_prior || ev.same_offer_as) && show('same_offer_as') && fcell('same_offer_as', 'Earlier offer (if ambiguous)',
-          <Select value={text(ev.same_offer_as)} disabled={!editable} onChange={(_, d) => reaffirm(true, d.value)}>
-            <option value="">None</option>
-            {earlier.filter(other => WHOLE_BID_TYPES.has(other.event_type) && other.party_id === ev.party_id).map(other => (
+        {(ev.reaffirms_prior || ev.same_offer_as || amendment) && show('same_offer_as') && fcell('same_offer_as', 'Earlier offer (if ambiguous)',
+          <Select value={text(ev.same_offer_as)} disabled={!editable} onChange={(_, d) => set({ same_offer_as: d.value || null })}>
+            <option value="">{amendment ? 'All standing offers' : 'None'}</option>
+            {earlier.filter(other => WHOLE_BID_TYPES.has(other.event_type) && other.party_id === ev.party_id && other.unpriced_basis !== 'condition_only').map(other => (
               <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
             ))}
           </Select>)}
@@ -700,7 +701,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
         {!ev.reaffirms_prior && <>
         {show('upfront') && <>
           {fcell('upfront', 'Upfront price kind',
-            <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null, ...(d.value ? { unpriced_basis: null } : {}) })}>
+            <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null, ...(d.value ? { unpriced_basis: null, same_offer_as: null } : {}) })}>
               <option value="">None (unpriced / inherited)</option>
               {(choices?.upfront_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
             </Select>)}
@@ -708,7 +709,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'lower_bound') && <div className="field-cell"><Field label="upfront.lo"><NumberInput value={upfrontObj.lo} disabled={!editable} onCommit={val => setNested('upfront', { lo: val })}/></Field></div>}
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'upper_bound') && <div className="field-cell"><Field label="upfront.hi"><NumberInput value={upfrontObj.hi} disabled={!editable} onCommit={val => setNested('upfront', { hi: val })}/></Field></div>}
           {fcell('unpriced_basis', 'unpriced_basis',
-            <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null, ...(d.value ? { upfront: null } : {}) })}>
+            <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null, same_offer_as: null, ...(d.value ? { upfront: null } : {}) })}>
               <option value="">None</option>
               {(choices?.unpriced_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
             </Select>)}
@@ -746,6 +747,11 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
             {(choices?.due_diligence || []).map(v => <option key={v} value={v}>{choices?.due_diligence_labels?.[v] || v} ({v})</option>)}
           </Select>
         </Field></div>
+        {(condObj.diligence_until || ['incomplete', 'not_begun'].includes(condObj.due_diligence)) &&
+          <div className="field-cell"><Field label="Last stated day of diligence">
+            <Input type="date" value={text(condObj.diligence_until)} disabled={!editable}
+              onChange={(_, d) => setNested('conditions', { diligence_until: d.value || null })}/>
+          </Field></div>}
         <div className="field-cell"><Field label="conditions.financing">
           <Select value={text(condObj.financing)} disabled={!editable} onChange={(_, d) => setNested('conditions', { financing: d.value || null })}>
             <option value="">Select…</option>

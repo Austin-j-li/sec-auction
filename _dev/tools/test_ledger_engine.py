@@ -227,7 +227,11 @@ def test_stec_return_needs_a_fresh_invitation_and_markup_confirms_the_price_once
         bid(t=10, r=2, reaffirms_prior=True, has_agreement_markup=True), sign(t=11),
     )
     assert [(b["price_point"], b["T1"], b["price_obs_terms__T1"]) for b in result.bids] == [
-        (9.15, "Formal", 1), (None, "Informal", 1), (6.85, "Formal", 1), (6.85, "Formal", 0),
+        (9.15, "Formal", 1), (None, "Informal", 1), (6.85, "Formal", 1), (6.85, "Formal", 0), (6.85, "Formal", 0),
+    ]
+    # Only the conservative reading waits for signing while diligence is open.
+    assert [(b["event_type"], b["T1u"], b["price_obs_terms__T1u"]) for b in result.bids[-3:]] == [
+        ("bid", "Informal", 1), ("bid", "Informal", 0), ("merger_agreement_signed", "Formal", 1),
     ]
 
 
@@ -726,7 +730,7 @@ def test_stated_needs_carry_across_silent_offers_only_in_the_same_spell():
     result = checked(
         opening(), nda(), bid(has_agreement_markup=True, conditions=needs),
         bid(t=4, reaffirms_prior=True), bid(t=5, price=11, conditions=dict(financing="committed")),
-        bid(t=6, reaffirms_prior=True, conditions=dict(due_diligence="incomplete")),
+        bid(t=6, reaffirms_prior=True, conditions=dict(due_diligence="complete")),
         bid(t=7, conditions=needs), event("withdrew", "b1", 8), event("re_entered", "b1", 9),
         bid(t=10, has_agreement_markup=True),
     )
@@ -744,6 +748,56 @@ def test_stated_needs_carry_across_silent_offers_only_in_the_same_spell():
     assert returned["T1"] == "Formal"
     assert [(f["event_id"], f["priority"]) for f in result.audit_flags
             if f["code"] == "commitment.diligence_period"] == [("e4", "medium"), ("e5", "medium")]
+
+
+@pytest.mark.parametrize("status", ["incomplete", "not_begun"])
+def test_saying_diligence_is_still_open_does_not_resolve_a_stated_need(status):
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=dict(due_diligence=status)),
+        bid(t=4, price=11),
+        bid(t=5, price=12, conditions=dict(due_diligence=status, diligence_2wk_plus=True)),
+        bid(t=7, price=13, conditions=dict(due_diligence="incomplete")),
+        bid(t=21, price=14), bid(t=22, price=15, conditions=dict(due_diligence="confirmatory")),
+        bid(t=23, price=16),
+    )
+    _, silent, heavy, update, later, resolved, final = result.bids
+    assert (silent["conditions"], silent["conditions_alone"], silent["T1"], silent["T1u"]) == (
+        "Unclear", "None", "Formal", "Informal",
+    )
+    assert (silent["due_diligence"], silent["due_diligence_alone"]) == (
+        spec.DUE_DILIGENCE_TO_EXCEL[status], "Not stated",
+    )
+    assert [row["h2_diligence_2wk"] for row in (heavy, update, later, resolved, final)] == [1, 1, 1, 0, 0]
+    assert (update["T1"], update["T1_alone"], later["T1"], resolved["T1u"]) == (
+        "Informal", "Formal", "Informal", "Formal",
+    )
+
+
+def test_only_a_stated_end_or_resolution_can_retire_a_diligence_period():
+    need = dict(due_diligence="incomplete", diligence_2wk_plus=True, diligence_until=day(24))
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=need),
+        bid(t=18, price=11), bid(t=(23, 25), price=12), bid(t=26, price=13),
+        bid(t=27, price=14, conditions=dict(due_diligence="incomplete", diligence_2wk_plus=True)),
+        bid(t=28, price=15, conditions=dict(docs_only_remaining=True)),
+    )
+    assert [row["h2_diligence_2wk"] for row in result.bids] == [1, 1, 1, 0, 1, 0]
+    assert result.bids[3]["conditions"] == "None"
+    assert not validate.validate_ledger(ledger(opening(), nda(), bid(conditions=dict(need, diligence_until=day(1))))).ok
+
+
+@pytest.mark.parametrize("selected,expected", [("e3", "Formal"), ("e4", "Informal")])
+def test_an_amendment_can_apply_to_only_one_standing_alternative(selected, expected):
+    result = checked(
+        opening(), nda(), bid(price=21.25, has_agreement_markup=True, conditions=dict(financing="committed")),
+        bid(price=20, alternative_to="e3", has_agreement_markup=True, conditions=dict(financing="committed")),
+        bid(t=5, unpriced_basis="condition_only", same_offer_as="e4", conditions=dict(financing="contingent")),
+        bid(t=6, reaffirms_prior=True, same_offer_as=selected),
+    )
+    update, chosen = result.bids[-2:]
+    assert (update["price_point"], update["price_obs_terms__T1"], update["same_offer_as"]) == (None, 0, "e4")
+    assert (chosen["T1"], chosen["price_point"]) == (expected, 21.25 if selected == "e3" else 20)
+    assert chosen["all_cash_persistent"] == 1
 
 
 def test_silent_price_revisions_carry_financing_until_an_explicit_resolution():
