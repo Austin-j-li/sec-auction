@@ -319,6 +319,90 @@ def test_history_reports_compatibility_for_each_revisions_own_base(tmp_path):
     assert original["revision"] == 0 and not original["compatible"]
 
 
+def workbook_workspace(root):
+    app = workspace(root)
+    ws = app.workspace
+    catalog = ws.catalog()
+    item = catalog["deals"]["example"]
+    fresh = item["versions"].pop()
+    del item["default_base"]
+    save(ws.catalog_path, render_json(catalog))
+    path = "_dev/cockpit/state/versions/example/old/example.xlsx"
+    digest = save(root / path, b"original workbook")
+    with ws.write() as db:
+        db.execute("""INSERT INTO versions
+            (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,instruction_sha256,
+             filing_sha256,started_by,started_at,finished_at,receipts,checker)
+            VALUES ('example','old','Earlier run',?,?,'raw','A','A','high','v1.3','abc',?,
+                    'local','2026-10-10','2026-10-10','','{}')""", (path, digest, fresh["filing_sha256"]))
+        db.execute("INSERT INTO deal_bases VALUES ('example', 'old')")
+        db.execute("""INSERT INTO revisions VALUES ('example',1,'old',?,'2026-10-11','local',
+                   'Previous review','One change','[]','{"sheets":{},"row_review":{"e1":"reviewed"}}')""", (digest,))
+    return app, fresh
+
+
+def test_workbook_rereads_require_selection_in_a_bulk_run(tmp_path, capsys):
+    from cockpit import runs
+
+    app, _ = workbook_workspace(tmp_path)
+    flags = ["enqueue", "--repo-root", str(tmp_path), "--user", "local", "--dry-run"]
+    assert runs.main([*flags, "--all-pending"]) == 0
+    assert json.loads(capsys.readouterr().out)["enqueued"] == []
+    assert runs.main([*flags, "--deals", "example"]) == 0
+    assert json.loads(capsys.readouterr().out)["enqueued"] == ["example"]
+    assert not app.runs.jobs("example")["jobs"]
+
+
+def test_workbooks_stay_available_for_audit_and_out_of_working_ledgers(tmp_path):
+    from cockpit import provenance
+
+    app, fresh = workbook_workspace(tmp_path)
+    ws = app.workspace
+    old, = app.list_deals("local")
+    assert old["pending"] and old["workbook_count"] == 1 and not old["blocked"]
+    payload = app.deal("example")
+    assert payload["pending"] and not payload["workspace"]["editable"] and not payload["versions"]
+    book, = payload["workbooks"]
+    assert book["id"] == "old" and "path" not in book
+    assert provenance.download(app, "example", "old", "xlsx") == (
+        b"original workbook", "example-old.xlsx", provenance.XLSX_MEDIA_TYPE)
+    with pytest.raises(WorkspaceError):
+        provenance.download(app, "example", "old", "json")
+    with pytest.raises(WorkspaceError):
+        ws.export("example", "rev:1")
+    with ws.read() as db:
+        before = tuple(db.execute("SELECT * FROM revisions").fetchone())
+
+    # A fresh extraction starts at its own original. Earlier reviews never approve it.
+    with ws.write() as db:
+        db.execute("""INSERT INTO versions
+            (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,instruction_sha256,
+             filing_sha256,started_by,started_at,finished_at,receipts,checker)
+            VALUES ('example','new','Fresh run',?,?,'raw','A','A','high',?,?,?,
+                    'local','2026-12-19','2026-12-19','',?)""",
+                   (fresh["path"], fresh["sha256"], fresh["instruction_version"], fresh["instruction_sha256"],
+                    fresh["filing_sha256"], json.dumps({"schema_version": spec.SCHEMA_VERSION, "schema_sha256": spec.schema_sha256()})))
+    current = app.deal("example")
+    assert current["workspace"]["base_version"] == "new" and current["workspace"]["revision"] == 0
+    assert current["workspace"]["editable"] and not current["row_review"]
+    assert current["deal_review"]["status"] == "unreviewed"
+    assert current["workbooks"] == [book] and not app.list_deals("local")[0]["blocked"]
+    with pytest.raises(WorkspaceError):
+        ws.rebase_preview("example", "old")
+    with pytest.raises(WorkspaceError):
+        edit(app, {"type": "restore", "target_revision": 1})
+    edited = edit(app, update("e2", note="An edit to the new ledger."))
+    assert edited["workspace"]["revision"] == 2
+    assert [r["revision"] for r in ws.history("example")["history"]] == [2, 0]
+    assert app.list_deals("local")[0]["working_revision"] == 2
+    with ws.read() as db:
+        assert tuple(db.execute("SELECT * FROM revisions WHERE revision=1").fetchone()) == before
+        original = db.execute("SELECT path FROM versions WHERE id='old'").fetchone()[0]
+    (tmp_path / original).write_bytes(b"changed")
+    with pytest.raises(WorkspaceError, match="hash"):
+        provenance.download(app, "example", "old", "xlsx")
+
+
 def test_instruction_plan_verifies_both_files_before_replacing_the_pair(tmp_path):
     from pathlib import Path
     from cockpit import export_repo

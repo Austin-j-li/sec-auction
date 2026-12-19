@@ -436,7 +436,9 @@ def main(argv: list[str] | None = None) -> int:
     active = ck.runs.active_jobs_all()
     if args.all_pending:
         all_slugs = sorted(set(ck.workspace.catalog()["deals"]) | {r["slug"] for r in ck.deals.added()})
-        targets = [s for s in all_slugs if s not in hidden and ck.workspace.item(s).get("pending")]
+        # Existing workbook runs need an explicit selection for re-extraction.
+        targets = [s for s in all_slugs if s not in hidden
+                   and (item := ck.workspace.item(s))["pending"] and not item["workbooks"]]
     else:
         targets = list(args.deals)
     req: dict[str, Any] = {"action": "extract", "engine": args.engine, "timeout_minutes": args.timeout_minutes}

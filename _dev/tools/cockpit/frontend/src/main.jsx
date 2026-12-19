@@ -831,7 +831,8 @@ function App() {
   const lastSaved = deal?.workspace?.updated_by ? `Last saved by ${deal.workspace.updated_by}${deal.workspace.updated_at ? ` · ${friendlyDate(deal.workspace.updated_at)}` : ''}` : '';
   const immutable = deal?.workspace?.selected_version !== 'working';
   const versionActions = Boolean(canRun && immutable && shownVersion && !shownVersion.is_base && !versionLoading);
-  const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, 'No extraction yet']
+  const pendingLabel = deal?.workbooks?.length ? 'Excel archive' : 'No extraction yet';
+  const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, pendingLabel]
     : deal ? [deal.filing?.form_type, deal.filing?.date_filed, ...(immutable
       ? ['Original extraction, read only']
       : [`Working copy from ${baseLabel}`, `Revision ${deal.workspace?.revision}`])] : [];
@@ -951,12 +952,12 @@ function App() {
           {deal.pending ? <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''}`} aria-label="Deal workspace">
             <div className="workspace-scroll">
               <div className="pending-intro paper-column">
-                <h2>No extraction yet</h2>
-                <p>{canRun ? 'Start one with Extract. ' : ''}When the first run finishes it becomes this deal’s first version and the base of its working copy, and this page opens it.</p>
+                <h2>{pendingLabel}</h2>
+                <p>{deal.workbooks?.length > 0 && 'Earlier workbooks are available below for audit. '}{canRun && 'Choose Extract to start a new reading. '}The first successful reading opens here as an unreviewed working copy.</p>
                 <p className="mono pending-source">{deal.added ? <>{`Added by ${displayName(deal.added.added_by)}`}{deal.added.added_at ? ` · ${friendlyDate(deal.added.added_at)}` : ''}{` · ${deal.added.source_kind === 'seed' ? `seed row ${deal.added.seed_deal}` : 'pasted link'}`}{deal.added.document ? ` · ${deal.added.document}` : ''}
                   {deal.added.index_url && <> · <a href={deal.added.index_url} target="_blank" rel="noreferrer">EDGAR index</a></>}</> : <>Repository filing{deal.filing?.file ? ` · ${deal.filing.file}` : ''}</>}</p>
               </div>
-              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} versions={deal.versions}/>
+              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}/>
             </div>
           </section> : <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''} ${showDock ? 'has-dock' : ''}`} aria-label="Deal workspace">
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
@@ -987,7 +988,7 @@ function App() {
                 {tab === 'changes' && <ChangesTab data={changesData} loading={auxLoading} compare={compareState} onCompare={setCompare}/>}
                 {tab === 'history' && <HistoryTab data={historyData} loading={auxLoading} editable={editable} onRestore={restore} lastSaved={lastSaved} focus={focusRevision}
                   slug={slug} onCompareRevision={revision => { setCompare({ from: `rev:${revision}`, to: 'working' }); setTab('changes'); }}/>}
-                {tab === 'runs' && <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} versions={deal.versions}
+                {tab === 'runs' && <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
                   hiddenCount={orderedVersions.hiddenCount} showHidden={showHidden} onShowHidden={setShowHidden}/>}
               </>}
             </div>

@@ -39,6 +39,9 @@ def download(
     if version != "working" and not past:
         if not SAFE_ID.fullmatch(version or ""):
             raise Missing("unknown version")
+        if fmt == "xlsx" and any(book["id"] == version for book in item["workbooks"]):
+            book = workspace.version(item, version, workbook=True)
+            return workspace._path(book["path"]).read_bytes(), f"{slug}-{version}.xlsx", XLSX_MEDIA_TYPE
         base = workspace.version(item, version)
         raw_bytes = workspace._path(base["path"]).read_bytes()
         if fmt == "json":

@@ -1318,6 +1318,9 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .hidden-banner .message-title { display: flex; flex-wrap: wrap; align-items: center; gap: 0 var(--sp-2); }
 .cockpit .hidden-banner .fui-Button.link-button { min-height: 0; padding: 0 var(--sp-2); }
 .cockpit .toolbar-actions > .fui-Button.icon-button { flex: none; }
+.workbook-archive { margin-bottom: var(--sp-5); padding-bottom: var(--sp-4); border-bottom: var(--divider); }
+.workbook-archive summary { cursor: pointer; font-weight: var(--fw-medium); }
+.workbook-archive a { display: block; margin-top: var(--sp-2); color: var(--accent); overflow-wrap: anywhere; }
 .run-item { padding: var(--sp-4) 0; border-top: var(--divider); }
 .run-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-4); }
 .run-head strong { display: inline-flex; align-items: center; font-size: var(--fs-14); line-height: var(--lh-14); font-weight: var(--fw-medium); }

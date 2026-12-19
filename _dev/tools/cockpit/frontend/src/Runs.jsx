@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Button, Checkbox, Field, Input, Select } from '@fluentui/react-components';
 import { StopIcon, WarningIcon, XIcon } from '@phosphor-icons/react';
 import { count } from './api';
+import { exportLinks } from './downloads';
 import { defaultInstructionId, instructionOptionLabel, orderInstructions } from './instructions.js';
 import { accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_TIMEOUT, effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed, jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS, stateTone, TIMEOUT_RANGE, usageText, validTimeout } from './runs.js';
 import { displayName, shortTime } from './trace';
@@ -19,7 +20,7 @@ export function RunBadge({ jobs, onOpen }) {
   return <button type="button" className="run-badge" onClick={onOpen} title="Open the Runs tab"><Dot tone="warning"/><span className="mono">{label}</span></button>;
 }
 
-export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersion, versions, hiddenCount = 0, showHidden, onShowHidden }) {
+export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersion, deal, hiddenCount = 0, showHidden, onShowHidden }) {
   const [now, setNow] = useState(Date.now());
   const anyActive = (jobs || []).some(isActive);
   useEffect(() => {
@@ -27,8 +28,15 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [anyActive]);
-  const known = new Set((versions || []).map(version => version.id));
+  const known = new Set((deal.versions || []).map(version => version.id));
+  const books = (deal.workbooks || []).filter(book => !book.hidden || showHidden);
   return <div className="runs-tab paper-column">
+    {books.length > 0 && <details className="workbook-archive" open={deal.pending}>
+      <summary>{count(books.length, 'archived workbook')}</summary>
+      {books.map(book => <a key={book.id} href={exportLinks(deal.slug, book.id).xlsx.href} download>
+        {book.label || book.id} · {shortTime(book.started_at)} · Excel
+      </a>)}
+    </details>}
     <div className="section-head">
       <h2>Extraction runs</h2>
       <span className="head-count mono">{jobs ? count(jobs.length, 'run') : ''}</span>
@@ -37,7 +45,7 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
     {hiddenCount > 0 && <Checkbox className="hidden-toggle" label={`Show hidden versions in the version list (${hiddenCount})`} checked={showHidden} onChange={(_, data) => onShowHidden(Boolean(data.checked))}/>}
     {error && <Message type="error" title="Runs could not be loaded." detail={error}/>}
     {loading && !jobs && <Loading label="Loading runs"/>}
-    {jobs && !jobs.length && !error && <Empty>No extraction runs for this deal yet.</Empty>}
+    {jobs && !jobs.length && !error && !books.length && <Empty>No extraction runs for this deal yet.</Empty>}
     {jobs?.map(job => {
       const failure = ['failed', 'timed_out', 'cancelled'].includes(job.state) ? failureText(job) : null;
       const result = job.result || {}, checker = result.checker;
