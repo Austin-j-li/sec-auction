@@ -1449,6 +1449,8 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
     scopes = {events[s.reached_index]["id"]: s for s in requests if s.reached_index is not None}
     linked = {eid: s for s in scopes.values() for eid in s.response_ids | s.late_bid_ids}
     accepted_late = {eid for s in scopes.values() for eid in s.late_bid_ids}
+    # A revised due date does not make the original solicitation a newer request.
+    requests.sort(key=lambda s: (s.start_index, s.setting_index), reverse=True)
     by_proc: dict[str, list[int]] = defaultdict(list)
     existing = set()
     starts: dict[tuple[str, str], int] = {}
@@ -1646,8 +1648,10 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         proc = events[i]["process_id"]
         names = {frozenset([pid]), *state.origins.get((proc, pid), ())}
         start = starts.get((proc, pid), 0)
-        for request in reversed(requests):
-            if request.added_at.get(pid, request.setting_index) >= i or events[request.start_index]["process_id"] != proc:
+        for request in requests:
+            if request.setting_index >= i or events[request.start_index]["process_id"] != proc:
+                continue
+            if request.added_at.get(pid, 0) >= i:
                 continue
             # A linked answer can identify a recipient even when the roster is unknown.
             if answered_before(i, pid, request):

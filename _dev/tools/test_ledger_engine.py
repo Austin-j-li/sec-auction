@@ -325,6 +325,16 @@ def test_explicit_cut_and_reported_actor_prevail_over_a_missing_response():
             if row["exit_actor"]] == [("b2", "target", "layer3_auto"), ("b3", "target", "ai_reported")]
 
 
+def test_extending_an_older_request_does_not_replace_the_latest_request_for_exit_attribution():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(3, 8), bid("b2", 4, request_id="e5"),
+        request(5, 9), event("deadline_revised", t=6, request_id="e5", prior_due_date=day(8), due_date=day(11)),
+        bid("b3", 7, request_id="e7"), bid(t=7, request_id="e7"), sign(r=1),
+    )
+    assert [(row["party_id"], row["exit_actor"]) for row in result.participation
+            if row["exit_actor"]] == [("b2", "bidder"), ("b3", "target")]
+
+
 def test_definitive_negotiation_alone_leaves_unselected_bidders_live_until_a_real_cutoff():
     start = [
         opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"),
