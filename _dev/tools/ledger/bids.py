@@ -529,14 +529,17 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             for ref in previous:
                 after_offer[ref] = after_offer[ref].updated(ev, stock_kind, ac)
         unit_anc = part.ancestors_at.get(eid, frozenset())
-        finality = rnd.get("finality", "")
-        negotiation = bool(negotiation_bases(key, unit_anc))
+        bid_round = part.bid_round(ev)
+        finality = part.round_by_id.get(bid_round, {}).get("finality", "")
+        negotiation = negotiation_bases(key, unit_anc)
+        if bid_round != rid:
+            negotiation.discard("round")
         outstanding = {**cond, "financing": "contingent" if after.contingent else fin,
                        "diligence_2wk_plus": after.diligence_2wk_plus}
         assessment = _commitment(
             {**ev, "conditions": outstanding}, is_cohort=is_cohort, documents=after.documents, price_kind=price_kind,
             final_round=finality == "announced_final" and part.eligible_at.get(eid, False),
-            definitive_negotiation=negotiation,
+            definitive_negotiation=bool(negotiation),
         )
         if sibling:
             # Only evidence common to every alternative can apply to an unspecified revision.
@@ -552,10 +555,7 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
 
         t0, level = assessment["T0"], assessment["conditions"]
         alone = derive_conditions(cond, t0=t0, is_cohort=is_cohort)[0]
-        readings = _readings(
-            t0, level, alone, price_kind,
-            isinstance(rval, int) and rval >= 1 and finality in FINAL_ROUND_FINALITIES,
-        )
+        readings = _readings(t0, level, alone, price_kind, finality in FINAL_ROUND_FINALITIES)
 
         # A new price starts a fresh sequence. Track upgrades separately on
         # each path, even when an intervening amendment changes only conditions.

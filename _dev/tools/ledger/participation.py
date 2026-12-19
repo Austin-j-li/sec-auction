@@ -295,7 +295,8 @@ class ParticipationState:
         self.proc_has_prior_nda_or_bid: set[str] = set()
         # Participation evidence resets on re-entry.
         self.signers: dict[str, set[str]] = defaultdict(set)
-        self.offers: dict[str, set[str]] = defaultdict(set)
+        self.offers: dict[str, dict[str, Bounds]] = defaultdict(dict)
+        self.standing_at_open: dict[str, dict[str, tuple[int, int | None, set[str]]]] = {}
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
         self.opened_on: dict[str, tuple[tuple[str, str], int, str, str]] = {}
@@ -316,6 +317,10 @@ class ParticipationState:
             return int(self.round_by_id[rid]["round_num"])
         st = ev.get("stage")
         return 0 if st == "pre" else ("post" if st == "post" else "")
+
+    def bid_round(self, bid: dict[str, Any]) -> str:
+        """A linked response belongs to its solicitation, even if another round is open."""
+        return self.request_round.get(bid.get("request_id"), bid.get("round_id") or "")
 
     def _flag(self, priority: str, code: str, message: str, *, ev: dict[str, Any], row_num: int | None, pid: str | None = None) -> None:
         proc_id = ev["process_id"]
@@ -692,6 +697,29 @@ class ParticipationState:
             if self.covered_by(proc, member, {cohort.cohort_id})
         }
 
+    def _live_group(self, proc: str, cohort: CohortState) -> tuple[Bounds, set[str]]:
+        visible = self._live_members(proc, cohort)
+        n = len(visible)
+        total = _total([cohort.remaining if cohort.has_remaining() else _ZERO, (n, n, n)])
+        return total, visible | (cohort.named_ids - cohort.emerged)
+
+    def standing_bidders(self, proc: str) -> dict[str, tuple[int, int | None, set[str]]]:
+        """Count standing offers in the units still live as the first round opens."""
+        bidders = {}
+        for pid, group in self.live_units_for_triggers(proc):
+            if not self.has_offer(proc, pid):
+                continue
+            if not group:
+                bidders[pid] = (1, 1, {pid})
+                continue
+            live, members = self._live_group(proc, self.open_cohorts[proc][pid])
+            offered = self.offers[proc].get(pid, live)
+            # The offer can cover a subset of the group, and some members may have left.
+            hi = min((n for n in (live[1], offered[1]) if n is not None), default=None)
+            names = members & self.offers[proc].keys()
+            bidders[pid] = (max(len(names), min(live[0], offered[0])), hi, names)
+        return bidders
+
     def _admit(self, key: tuple[str, str], pid: str, ev: dict[str, Any] | None = None) -> None:
         """Count invitations separately from live but uninvited participants."""
         admitted = self.admissions[key]
@@ -715,10 +743,7 @@ class ParticipationState:
             cohort = self.open_cohorts[proc_id].get(pid)
             if not cohort:
                 return
-            visible = self._live_members(proc_id, cohort)
-            n = len(visible)
-            members = visible | (cohort.named_ids - cohort.emerged)
-            total = _total([cohort.remaining if cohort.has_remaining() else _ZERO, (n, n, n)])
+            total, members = self._live_group(proc_id, cohort)
         admitted[pid] = (total, members)
 
     def admitted_at(self) -> dict[tuple[str, str], Bounds]:
@@ -944,11 +969,13 @@ class ParticipationState:
                 prior = "live"
         if et == "re_entered":
             self.signers[proc_id].difference_update({pid, *names})
-            self.offers[proc_id].difference_update({pid, *names})
+            for member in {pid, *names}:
+                self.offers[proc_id].pop(member, None)
         elif et == "nda_signed":
             self.signers[proc_id].update({pid, *names})
         elif et == "bid" and ev.get("unpriced_basis") != "condition_only" and prior != "exited":
-            self.offers[proc_id].update({pid, *names})
+            self.offers[proc_id][pid] = (max(lo or 0, len(names)), hi, pt)
+            self.offers[proc_id].update(dict.fromkeys(names, _ONE))
         change = ""
         delta: tuple[int | None, int | None, int | None] | None = None
         extra_exit: dict[str, Any] = {}
@@ -1216,12 +1243,13 @@ class ParticipationState:
                 shift_live_state(self.openings[opening_info[0]], state_before, state_after)
 
         key = (proc_id, rid)
-        earlier_request = et == "bid" and self.request_round.get(ev.get("request_id"), rid) != rid
+        earlier_request = et == "bid" and self.bid_round(ev) != rid
         eligible = self.access[rid].admits(
             pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request or et == "re_entered"
         )
         if et == "bid":
-            self.eligible_at[eid] = eligible and not ev.get("uninvited")
+            # Uninvited refers to the open round, not the earlier solicitation.
+            self.eligible_at[eid] = earlier_request or (eligible and not ev.get("uninvited"))
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (
@@ -1985,4 +2013,6 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             infer(i, ev, "rival_exclusivity")
         elif scope:
             infer(i, ev, "missed_deadline", scope)
+        if et == "round_opened" and ev["round_num"] == 1:
+            state.standing_at_open[ev["round_id"]] = state.standing_bidders(proc)
     return state

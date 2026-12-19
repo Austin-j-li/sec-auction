@@ -348,7 +348,7 @@ def test_datalink_earlier_offer_and_non_submitters_are_counted_once_with_or_with
     residual = event("withdrew", "c5", 6, n=13, from_cohorts=["c1", "c2"], inferred=True)
     for result in (checked(*start, *next_round), checked(*start, residual, *next_round)):
         assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
-        assert (result.rounds[0]["bids_received_count"], result.rounds[1]["admitted_lo"]) == (9, 5)
+        assert (result.rounds[0]["bids_received_count"], result.rounds[1]["admitted_lo"]) == (10, 5)
         assert sum(r["count_lo"] for r in result.participation if r["exit_actor"] == "target") == 5
         silent, = [r for r in result.participation if r["exit_actor"] == "bidder"]
         assert (silent["count_lo"], silent["exit__inferred_as_dropout"],
@@ -758,6 +758,54 @@ def test_partial_departure_preserves_the_remaining_members_standing_offer():
         result = checked(opening(), nda("c1", n=5), bid("c1", n=5),
                          event("withdrew", "c1", 4, n=n), bid("c1", 5, n=5 - n, reaffirms_prior=True))
         assert live(result)[-1] == (5 - n, 5 - n)
+
+
+@pytest.mark.parametrize("documents", [False, True])
+def test_a_late_answer_counts_in_its_requested_round_and_gains_no_later_finality(documents):
+    result = checked(
+        opening(), nda(), nda("b2"), request(), bid(t=4), reached(5, "extended_late_bid"),
+        opening(2, 6, ["b1", "b2"], "first_final_request", "announced_final"),
+        bid("b2", 7, 2, request_id="e4", **({"has_agreement_markup": True} if documents else {})),
+        bid(t=8, r=2), sign(),
+    )
+    assert [r["bids_received_count"] for r in result.rounds] == [2, 1]
+    late = result.bids[1]
+    assert (late["request_id"], late["response_timing"], late["basis_final_round"]) == ("e4", "accepted late", 0)
+    assert (late["round_finality"], late["T0"], late["T3"]) == (
+        "Not final", "Formal" if documents else "Informal", "Informal",
+    )
+    assert next(row for row in result.events if row["event_id"] == late["event_id"])["round"] == 2
+
+
+def test_round_one_counts_only_standing_pre_round_offers_once_in_the_same_process():
+    result = checked(
+        bid("b1", 1, "pre"), bid("b2", 1, "pre"), bid("b3", 1, "pre"), bid("b4", 1, "pre"),
+        bid("b1", 2, "pre", reaffirms_prior=True), event("withdrew", "b2", 2, "pre"),
+        event("withdrew", "b3", 2, "pre"), event("re_entered", "b3", 3, "pre"),
+        bid("b5", 3, "pre", unpriced_basis="condition_only"),
+        opening(t=4), bid("b4", 5), bid("b6", 5),
+    )
+    assert result.rounds[0]["bids_received"] == "3 (Buyer b1, Buyer b4, Buyer b6)"
+    assert len(result.bids) == 8
+    restarted = checked(
+        bid("b1", 1, "pre"), event("process_terminated", t=2, r="pre"),
+        event("process_restarted", t=120, r="pre", process=2), nda("b1", 121, "pre", process=2),
+        opening(t=122, process=2), bid("b2", 123, process=2),
+    )
+    assert restarted.rounds[0]["bidders_bid"] == "Buyer b2"
+
+
+def test_standing_offers_count_the_bidders_still_live_at_the_first_opening():
+    result = checked(
+        bid("b1", 1, "pre"), bid("c1", 1, "pre", n=6, names=["b3"]),
+        event("bidding_group_changed", "b2", 2, "pre",
+              group_change=dict(action="rename", from_party_ids=["b1"], to_party_ids=["b2"])),
+        event("withdrew", "b3", 2, "pre"), event("withdrew", "c1", 2, "pre", n=2),
+        opening(t=3),
+    )
+    assert result.rounds[0]["bids_received"] == "4 (Buyer b2, Buyer c1)"
+    subset = checked(nda("c1", 1, "pre", n=6), bid("c1", 2, "pre", n=3), opening(t=3))
+    assert subset.rounds[0]["bids_received_count"] == 3
 
 
 @pytest.mark.parametrize("amendment", [False, True])

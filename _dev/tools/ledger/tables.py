@@ -343,33 +343,32 @@ def build_events_and_info_access(part: ParticipationState, bids, other_scope, re
 
 
 def _round_bidders(
-    bids: list[dict[str, Any]], events: dict[str, dict[str, Any]],
+    part: ParticipationState, opening: dict[str, Any], bids: list[dict[str, Any]],
 ) -> tuple[int, int | None, list[str]]:
     """Count distinct respondents. A subset of entrants need not be a subset of respondents."""
-    if not bids:
-        return 0, 0, []
     # Each count includes its named respondents. Keep them until the final
     # union, including when the same person appears on two different offers.
     Count = tuple[int, int | None, set[str]]
-    units: dict[str, Count] = {}
-    labels = {}
+    units: dict[str, Count] = dict(part.standing_at_open.get(opening["round_id"], {}))
     for bid in bids:
         pid = bid["party_id"]
-        count = events[bid["event_id"]].get("count")
+        count = part.events[bid["row"] - 1].get("count")
         lo, hi, names = units.get(pid, (0, 0, set()))
-        names.update(count.get("named_ids", ()) if count else (pid,))
+        names = names.union(count.get("named_ids", ()) if count else (pid,))
         new_hi = bid["count_hi"]
         units[pid] = (
             max(lo, bid["count_lo"] or 0, len(names)),
             None if hi is None or new_hi is None else max(hi, new_hi, len(names)),
             names,
         )
-        labels[pid] = bid["who"]
+    if not units:
+        return 0, 0, []
 
     capacity: dict[str, int | None] = {}
     parents: dict[str, set[str]] = defaultdict(set)
-    for row in events.values():
-        if row["process_id"] != bids[0]["process_id"]:
+    end = bids[-1]["event_id"] if bids else opening["id"]
+    for row in part.events:
+        if row["process_id"] != opening["process_id"]:
             continue
         pid = row["party_id"]
         if row["event_type"] in ENTRY_EVENT_TYPES | {"re_entered"}:
@@ -380,7 +379,7 @@ def _round_bidders(
                 capacity.setdefault(pid, count_bounds(count)[1])
                 for name in count.get("named_ids", ()):
                     parents[name].add(pid)
-        if row["id"] == bids[-1]["event_id"]:
+        if row["id"] == end:
             break
 
     def combine(rows: list[Count], *, nested: bool = False) -> Count:
@@ -427,7 +426,7 @@ def _round_bidders(
     lo, hi, _ = tally(set(related))
     # A fully named group already represented by individual offers adds no label.
     return lo, hi, sorted(
-        labels[pid] for pid, (_, upper, names) in units.items()
+        part.who(pid) for pid, (_, upper, names) in units.items()
         if pid in names or not names or upper != len(names) or not names.issubset(units)
     )
 
@@ -574,10 +573,10 @@ def build_deadlines_and_rounds(
         deadline_classes_str = "; ".join(d["deadline_class"] for d in reached_evs) or ("not_reached" if due_rows else "no_deadline")
 
         round_bids = [
-            b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid
+            b for b in bids if b["process_id"] == proc_id and part.bid_round(b) == rid
             and b["participation_status"] == "live" and b["unpriced_basis"] != "condition_only"
         ]
-        bid_lo, bid_hi, sorted_bidders = _round_bidders(round_bids, ev_by_id)
+        bid_lo, bid_hi, sorted_bidders = _round_bidders(part, open_ev, round_bids)
         if bid_hi is not None and bid_lo == bid_hi:
             bids_rec_count: int | None = bid_lo
             if bid_lo == 0:
