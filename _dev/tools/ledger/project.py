@@ -82,9 +82,10 @@ _LEDGER_COLUMNS = (
     ("C2", "exit__inferred_as_censoring", (12, 48)),
     ("T1 price observation", "price_obs_terms__T1", (12, 48)),
     ("T1_T2 price observation", "price_obs_terms__T1_T2", (12, 48)),
-    ("Financing with persistence", "financing_persistent", (12, 48)),
-    ("T1 with persistence", "T1_fin_persist", (12, 48)),
-    ("Price observation with persistence", "price_obs_terms__T1_fin_persist", (12, 48)),
+    ("Financing on this offer", "financing_alone", (12, 48)),
+    ("Conditions on this offer", "conditions_alone", (12, 48)),
+    ("T1_alone", "T1_alone", (12, 48)),
+    ("T1_alone price observation", "price_obs_terms__T1_alone", (12, 48)),
 )
 
 
@@ -227,8 +228,8 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
     ws.append(headers)
 
     bids = {bid["event_id"]: bid for bid in derived.bids}
-    for ev in derived.events:
-        bid = bids.get(ev["event_id"], {})
+    for event in derived.events:
+        ev = {**event, **bids.get(event["event_id"], {})}
         basis = ", ".join(label for key, label in (
             ("basis_documents", "Documents"), ("basis_final_round", "Final round"),
             ("basis_definitive_neg", "Definitive negotiation"),
@@ -236,8 +237,8 @@ def _write_deal_ledger_sheet(ws: Worksheet, derived: DerivedDeal) -> None:
         differences = ", ".join(f"{key} {ev[key]}" for key in FORMALITY_READINGS
                                 if ev.get(key) and ev[key] != ev.get("T1"))
         values = {
-            **bid, **ev, "basis": basis, "differences": differences, "count": _fmt_count(ev),
-            "live": _fmt_range(ev.get("live_lo"), ev.get("live_hi")), "note": _fmt_note(ev),
+            **ev, "basis": basis, "differences": differences, "count": _fmt_count(event),
+            "live": _fmt_range(event.get("live_lo"), event.get("live_hi")), "note": _fmt_note(ev),
             "source": _fmt_quote_and_page(ev),
         }
         synthetic = ev.get("is_synthetic")

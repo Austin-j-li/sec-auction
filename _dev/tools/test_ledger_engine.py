@@ -1,14 +1,16 @@
 """Small, valid ledgers with independent expectations for the research rows."""
 
 import datetime as dt
+import io
 import json
 import re
 import sqlite3
 
 import duckdb
+import openpyxl
 import pytest
 
-from ledger import deadlines, derive, spec, store, validate
+from ledger import deadlines, derive, project, spec, store, validate
 
 
 def day(number):
@@ -285,9 +287,79 @@ def test_silent_signer_at_signing_has_no_invented_deadline():
     result = checked(opening(), nda(), nda("b2"), bid(), sign(r=1))
     silent, = exits(result, "b2")
     assert (silent["event_type"], silent["inferred_basis"], silent["source_event_id"]) == (
-        "did_not_submit", "no_recorded_bid", "e5",
+        "did_not_submit", "no_current_bid", "e5",
     )
     assert [d["deadline_class"] for d in result.deadlines] == ["no_deadline"]
+
+
+@pytest.mark.parametrize("cutoff", [
+    opening(2, 9, ["b1"]),
+    event("exclusivity_changed", "b1", 9, exclusivity_action="granted"),
+    sign(t=9, r=1),
+])
+@pytest.mark.parametrize("extended", [False, True])
+def test_inferred_exit_actor_depends_on_answering_the_latest_request_to_that_bidder(cutoff, extended):
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), bid("b2", 4), bid("b3", 4), reached(),
+        request(6, 7, recipient_party_ids=["b1", "b2"]), bid(t=7, request_id="e10", price=11),
+        *([reached(7, "extended", request_id="e10")] if extended else []),
+        request(8, 10, recipient_party_ids=[]), cutoff,
+    )
+    silent, = exits(result, "b2")
+    assert (silent["event_type"], silent["inferred_basis"], silent["exit_actor"], silent["exit_reason"]) == (
+        "did_not_submit", "no_current_bid", "bidder", "Not stated",
+    )
+    assert (silent["date_from"], silent["exit__inferred_as_dropout"], silent["exit__inferred_as_censoring"]) == (
+        day(9), "dropout", "censored",
+    )
+    passed_over, = exits(result, "b3")
+    assert (passed_over["exit_actor"], passed_over["date_from"]) == ("target", day(9))
+
+
+def test_explicit_cut_and_reported_actor_prevail_over_a_missing_response():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), reached(5, "extended"),
+        opening(2, 6, ["b1"], excluded_ids=["b2"]), event("dropped_by_target", "b3", 7), sign(),
+    )
+    assert [(row["party_id"], row["exit_actor"], row["exit_source"]) for row in result.participation
+            if row["exit_actor"]] == [("b2", "target", "layer3_auto"), ("b3", "target", "ai_reported")]
+
+
+def test_extending_an_older_request_does_not_replace_the_latest_request_for_exit_attribution():
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(3, 8), bid("b2", 4, request_id="e5"),
+        request(5, 9), event("deadline_revised", t=6, request_id="e5", prior_due_date=day(8), due_date=day(11)),
+        bid("b3", 7, request_id="e7"), bid(t=7, request_id="e7"), sign(r=1),
+    )
+    assert [(row["party_id"], row["exit_actor"]) for row in result.participation
+            if row["exit_actor"]] == [("b2", "bidder"), ("b3", "target")]
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_a_renamed_bidder_keeps_its_answer_to_the_latest_request(close):
+    result = checked(
+        opening(), nda(), nda("b2"), request(), bid("b2", 4),
+        event("bidding_group_changed", "b3", 4,
+              group_change=dict(action="rename", from_party_ids=["b2"], to_party_ids=["b3"])),
+        bid(t=4), *([reached()] if close else []), sign(r=1),
+    )
+    passed_over, = exits(result, "b3")
+    assert (passed_over["exit_actor"], passed_over["date_from"]) == ("target", day(10))
+
+
+def test_definitive_negotiation_alone_leaves_unselected_bidders_live_until_a_real_cutoff():
+    start = [
+        opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"),
+        opening(2, 4, ["b1"], "definitive_negotiation"), bid(t=5, r=2),
+    ]
+    assert not any(row["exit_actor"] for row in checked(*start).participation)
+    for cutoff in (sign(), event("exclusivity_changed", "b1", 10, 2, exclusivity_action="granted"),
+                   opening(3, 10, ["b1"])):
+        result = checked(*start, cutoff)
+        assert (result.rounds[1]["admitted_lo"], result.bids[2]["live_lo"]) == (1, 3)
+        assert [(row["party_id"], row["date_from"]) for row in result.participation if row["exit_actor"]] == [
+            ("b2", day(10)), ("b3", day(10)),
+        ]
 
 
 def test_datalink_earlier_offer_and_non_submitters_are_counted_once_with_or_without_a_residual_row():
@@ -300,7 +372,7 @@ def test_datalink_earlier_offer_and_non_submitters_are_counted_once_with_or_with
     residual = event("withdrew", "c5", 6, n=13, from_cohorts=["c1", "c2"], inferred=True)
     for result in (checked(*start, *next_round), checked(*start, residual, *next_round)):
         assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
-        assert (result.rounds[0]["bids_received_count"], result.rounds[1]["admitted_lo"]) == (9, 5)
+        assert (result.rounds[0]["bids_received_count"], result.rounds[1]["admitted_lo"]) == (10, 5)
         assert sum(r["count_lo"] for r in result.participation if r["exit_actor"] == "target") == 5
         silent, = [r for r in result.participation if r["exit_actor"] == "bidder"]
         assert (silent["count_lo"], silent["exit__inferred_as_dropout"],
@@ -345,6 +417,21 @@ def test_signing_makes_the_executed_price_formal_once_dated_at_signing():
             for b in derive.derive_deal(doc).bids] == [
         ("bid", 9.5, "Informal", 1, ""), ("merger_agreement_signed", 10, "Formal", 1, ""),
     ]
+
+
+def test_workbook_shows_each_readings_first_formal_observation_including_signing():
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=dict(financing="contingent")),
+        bid(t=4, reaffirms_prior=True), sign(t=5, r=1),
+    )
+    book = openpyxl.load_workbook(io.BytesIO(project.project_xlsx_bytes(result)), read_only=True)
+    rows = book["Deal ledger"].values
+    headers = next(rows)
+    fields = ("T1", "T1 price observation", "T1_alone", "T1_alone price observation")
+    assert [tuple(row[headers.index(field)] for field in fields) for row in rows][-2:] == [
+        ("Informal", 0, "Formal", 1), ("Formal", 1, "Formal", 0),
+    ]
+    book.close()
 
 
 def test_previous_spell_does_not_explain_a_cut_at_signing():
@@ -560,6 +647,73 @@ def test_mixed_conditions_keep_heavy_evidence_separate_from_the_group_classifica
     assert (row["conditions"], row["h3_walkaway"], row["T1"], row["T1u"]) == ("Unclear", 1, "Formal", "Informal")
 
 
+def test_stated_needs_carry_across_silent_offers_only_in_the_same_spell():
+    needs = dict(financing="contingent", due_diligence="incomplete", diligence_2wk_plus=True,
+                 reprice_or_walkaway=True)
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=needs),
+        bid(t=4, reaffirms_prior=True), bid(t=5, price=11, conditions=dict(financing="committed")),
+        bid(t=6, reaffirms_prior=True, conditions=dict(due_diligence="incomplete")),
+        bid(t=7, conditions=needs), event("withdrew", "b1", 8), event("re_entered", "b1", 9),
+        bid(t=10, has_agreement_markup=True),
+    )
+    _, silent, financed, revised, _, returned = result.bids
+    assert (silent["financing"], silent["financing_alone"], silent["conditions"], silent["conditions_alone"]) == (
+        "Contingent", "Not stated", "Heavy", "None",
+    )
+    assert [row["heavy_triggers"] for row in result.bids] == ["H1; H2; H3", "H1; H2", "H2", "", "H1; H2; H3", ""]
+    for row in (silent, financed):
+        assert (row["T1"], row["T1u"], row["T1_T2"], row["T1_alone"]) == (
+            "Informal", "Informal", "Informal", "Formal",
+        )
+    assert (silent["price_obs_terms__T1"], silent["price_obs_terms__T1_alone"]) == (0, 1)
+    assert (revised["formal_upgrade__T1"], revised["formal_upgrade__T1_alone"]) == (1, 0)
+    assert returned["T1"] == "Formal"
+    assert [(f["event_id"], f["priority"]) for f in result.audit_flags
+            if f["code"] == "commitment.diligence_period"] == [("e4", "medium"), ("e5", "medium")]
+
+
+def test_silent_price_revisions_carry_financing_until_an_explicit_resolution():
+    result = checked(
+        opening(), nda(), bid(conditions=dict(financing="contingent"), has_agreement_markup=True),
+        bid(t=4, price=11), bid(t=5, price=12),
+        bid(t=6, unpriced_basis="condition_only", conditions=dict(financing="not_needed")),
+        bid(t=7, reaffirms_prior=True),
+    )
+    for row in result.bids[1:3]:
+        assert (row["T1"], row["T1u"], row["T1_T2"], row["T1_alone"]) == (
+            "Informal", "Informal", "Informal", "Formal",
+        )
+    last = result.bids[-1]
+    assert (last["T1"], last["price_obs_terms__T1"], last["price_obs_terms__T1_alone"]) == ("Formal", 1, 0)
+    assert [f["event_id"] for f in result.audit_flags if f["code"] == "commitment.financing_evidence"] == ["e4", "e5"]
+
+
+def test_a_price_ceiling_is_informal_in_every_reading_but_a_range_can_be_formal():
+    result = checked(
+        opening(finality="announced_final"), nda(),
+        bid(upfront=dict(kind="upper_bound", hi=11), has_agreement_markup=True),
+        bid(t=4, reaffirms_prior=True), bid(t=5, upfront=dict(kind="range", lo=10, hi=11)),
+    )
+    for row in result.bids[:2]:
+        assert row["formality"] == "Informal"
+        assert {row[name] for name in spec.FORMALITY_READINGS} == {"Informal"}
+    assert (result.bids[-1]["T1"], result.bids[-1]["T1_T2"]) == ("Formal", "Informal")
+
+
+def test_a_third_party_closing_condition_is_light_and_preserves_formality():
+    result = checked(
+        opening(), nda(), bid(has_agreement_markup=True, conditions=dict(third_party_condition=True)),
+        bid(t=4, conditions=dict(third_party_condition=True, financing="contingent")),
+        bid(t=5, conditions=dict(third_party_condition=True, due_diligence="incomplete", financing="committed")),
+    )
+    term, heavy, unclear = result.bids
+    assert (term["conditions"], term["heavy_triggers"], term["T1"], term["T1u"]) == ("Light", "", "Formal", "Formal")
+    assert "third party" in term["conditions_basis"]
+    assert (heavy["conditions"], heavy["T1"]) == ("Heavy", "Informal")
+    assert (unclear["conditions"], unclear["T1u"]) == ("Unclear", "Informal")
+
+
 def test_an_exclusivity_requirement_cannot_make_an_incomplete_bid_cleaner():
     result = checked(opening(), nda(),
                      bid(has_agreement_markup=True, conditions=dict(due_diligence="incomplete")),
@@ -584,7 +738,8 @@ def test_simultaneous_reaffirmation_and_revision_do_not_share_branch_evidence():
         offers = {b["price_point"]: b for b in result.bids[-2:]}
         assert offers[10]["basis_documents"] == 1
         assert offers[12]["basis_documents"] == 0
-        assert offers[12]["financing_persistent"] == "Not stated"
+        assert offers[10]["financing"] == "Contingent"
+        assert offers[12]["financing"] == "Not stated"
 
 
 def test_exclusivity_expiry_without_other_evidence_ends_its_formality_basis():
@@ -642,6 +797,75 @@ def test_partial_departure_preserves_the_remaining_members_standing_offer():
         result = checked(opening(), nda("c1", n=5), bid("c1", n=5),
                          event("withdrew", "c1", 4, n=n), bid("c1", 5, n=5 - n, reaffirms_prior=True))
         assert live(result)[-1] == (5 - n, 5 - n)
+
+
+@pytest.mark.parametrize("documents", [False, True])
+def test_a_late_answer_counts_in_its_requested_round_and_gains_no_later_finality(documents):
+    result = checked(
+        opening(), nda(), nda("b2"), request(), bid(t=4), reached(5, "extended_late_bid"),
+        opening(2, 6, ["b1", "b2"], "first_final_request", "announced_final"),
+        bid("b2", 7, 2, request_id="e4", **({"has_agreement_markup": True} if documents else {})),
+        bid(t=8, r=2), sign(),
+    )
+    assert [r["bids_received_count"] for r in result.rounds] == [2, 1]
+    late = result.bids[1]
+    assert (late["request_id"], late["response_timing"], late["basis_final_round"]) == ("e4", "accepted late", 0)
+    assert (late["round_finality"], late["T0"], late["T3"]) == (
+        "Not final", "Formal" if documents else "Informal", "Informal",
+    )
+    assert next(row for row in result.events if row["event_id"] == late["event_id"])["round"] == 2
+
+
+def test_round_one_counts_only_standing_pre_round_offers_once_in_the_same_process():
+    result = checked(
+        bid("b1", 1, "pre"), bid("b2", 1, "pre"), bid("b3", 1, "pre"), bid("b4", 1, "pre"),
+        bid("b1", 2, "pre", reaffirms_prior=True), event("withdrew", "b2", 2, "pre"),
+        event("withdrew", "b3", 2, "pre"), event("re_entered", "b3", 3, "pre"),
+        bid("b5", 3, "pre", unpriced_basis="condition_only"),
+        opening(t=4), bid("b4", 5), bid("b6", 5),
+    )
+    assert result.rounds[0]["bids_received"] == "3 (Buyer b1, Buyer b4, Buyer b6)"
+    assert len(result.bids) == 8
+    restarted = checked(
+        bid("b1", 1, "pre"), event("process_terminated", t=2, r="pre"),
+        event("process_restarted", t=120, r="pre", process=2), nda("b1", 121, "pre", process=2),
+        opening(t=122, process=2), bid("b2", 123, process=2),
+    )
+    assert restarted.rounds[0]["bidders_bid"] == "Buyer b2"
+
+
+def test_standing_offers_count_the_bidders_still_live_at_the_first_opening():
+    result = checked(
+        bid("b1", 1, "pre"), bid("c1", 1, "pre", n=6, names=["b3"]),
+        event("bidding_group_changed", "b2", 2, "pre",
+              group_change=dict(action="rename", from_party_ids=["b1"], to_party_ids=["b2"])),
+        event("withdrew", "b3", 2, "pre"), event("withdrew", "c1", 2, "pre", n=2),
+        opening(t=3),
+    )
+    assert result.rounds[0]["bids_received"] == "4 (Buyer b2, Buyer c1)"
+
+
+def test_only_live_members_of_a_pre_round_bidding_subset_count_at_the_first_opening():
+    group = nda("c1", 1, "pre", n=6)
+    offer = bid("c1", 2, "pre", n=3)
+    assert checked(group, offer, opening(t=3)).rounds[0]["bids_received_count"] == 3
+    uncertain = checked(group, offer, event("withdrew", "c1", 3, "pre", n=2), opening(t=4))
+    assert (uncertain.rounds[0]["bidders_bid_lo"], uncertain.rounds[0]["bidders_bid_hi"]) == (1, 3)
+    named = checked(
+        group, bid("c1", 2, "pre", n=3, names=["b1", "b2", "b3"]),
+        event("withdrew", "b1", 3, "pre"), opening(t=4),
+    )
+    assert named.rounds[0]["bids_received_count"] == 2
+
+
+def test_a_pre_round_group_offer_does_not_stand_after_the_group_splits():
+    result = checked(
+        bid("b1", 1, "pre"),
+        event("bidding_group_changed", "b2", 2, "pre",
+              group_change=dict(action="split", from_party_ids=["b1"], to_party_ids=["b2", "b3"])),
+        opening(t=3),
+    )
+    assert result.rounds[0]["bids_received_count"] == 0
 
 
 @pytest.mark.parametrize("amendment", [False, True])

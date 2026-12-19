@@ -236,7 +236,7 @@ function DerivedStrip({ derivedEvent, derivedBid, readings, onJumpEvent }) {
   if (bid) {
     const cues = [bid.basis_documents && 'Documents', bid.basis_final_round && 'Final round',
       bid.basis_definitive_neg && 'Definitive negotiation'].filter(Boolean);
-    const other = (readings || []).filter(r => bid[r] && !['T0', 'T1', 'T1_T2'].includes(r) && bid[r] !== bid.T1);
+    const other = (readings || []).filter(r => bid[r] && !['T0', 'T1', 'T1_T2', 'T1_alone'].includes(r) && bid[r] !== bid.T1);
     cells.push({ label: 'Formality', value: ['T0', 'T1', 'T1_T2'].filter(r => bid[r]).map(r => r + ' ' + bid[r]).join(' · ') });
     if (cues.length) cells.push({ label: 'Basis for T0', value: cues.join(' · ') });
     if (other.length) cells.push({ label: 'Other results', value: other.map(r => r + ' ' + bid[r]).join(' · ') });
@@ -253,8 +253,9 @@ function DerivedStrip({ derivedEvent, derivedBid, readings, onJumpEvent }) {
     if (bid.cvr_terms) cells.push({ label: 'Contingent payment', value: [bid.cvr_value, bid.cvr_terms].filter(v => v != null).join(' · ') });
     if (bid.price_obs_terms__T1 != null) {
       cells.push({ label: 'Price observation', value: `T1 ${bid.price_obs_terms__T1 ? 'Yes' : 'No'} · T1_T2 ${bid.price_obs_terms__T1_T2 ? 'Yes' : 'No'}` });
-      cells.push({ label: 'With financing persistence',
-        value: [bid.financing_persistent, bid.T1_fin_persist, bid.price_obs_terms__T1_fin_persist ? 'Price included' : 'Price excluded'].join(' · ') });
+      cells.push({ label: 'This offer alone',
+        value: [`Financing ${bid.financing_alone}`, `Conditions ${bid.conditions_alone}`, `T1_alone ${bid.T1_alone}`,
+          bid.price_obs_terms__T1_alone ? 'Price included' : 'Price excluded'].join(' · ') });
     }
     if (bid.response_timing) cells.push({ label: 'Bid timing', value: bid.response_timing });
     if (bid.participation_status) cells.push({ label: 'Participation', value: bid.participation_status });
@@ -765,6 +766,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
         </Field></div>
         <div className="field-cell span-all checkbox-row">
           <Checkbox label="antitrust" checked={Boolean(condObj.antitrust)} disabled={!editable} onChange={(_, d) => setNested('conditions', { antitrust: Boolean(d.checked) })}/>
+          <Checkbox label="third_party_condition" checked={Boolean(condObj.third_party_condition)} disabled={!editable} onChange={(_, d) => setNested('conditions', { third_party_condition: Boolean(d.checked) })}/>
           <Checkbox label="diligence_2wk_plus" checked={Boolean(condObj.diligence_2wk_plus)} disabled={!editable} onChange={(_, d) => setNested('conditions', { diligence_2wk_plus: Boolean(d.checked) })}/>
           <Checkbox label="reprice_or_walkaway" checked={Boolean(condObj.reprice_or_walkaway)} disabled={!editable} onChange={(_, d) => setNested('conditions', { reprice_or_walkaway: Boolean(d.checked) })}/>
           <Checkbox label="docs_only_remaining" checked={Boolean(condObj.docs_only_remaining)} disabled={!editable} onChange={(_, d) => setNested('conditions', { docs_only_remaining: Boolean(d.checked) })}/>

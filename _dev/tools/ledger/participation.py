@@ -10,8 +10,7 @@ from typing import Any
 
 from . import spec
 from .deadlines import (
-    DeadlineScope, RoundAccess, covered, deadline_scopes, explicitly_excluded, link_parents,
-    observe_entry,
+    DeadlineScope, RoundAccess, covered, explicitly_excluded, link_parents, observe_entry, request_schedule,
 )
 
 Bounds = tuple[int, int | None, int | None]
@@ -299,7 +298,9 @@ class ParticipationState:
         self.confirmed_entries: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
         # Participation evidence resets on re-entry.
         self.signers: dict[str, set[str]] = defaultdict(set)
-        self.offers: dict[str, set[str]] = defaultdict(set)
+        # Offer ID and live population at submission, before any later departures.
+        self.offers: dict[str, dict[str, tuple[str, Bounds]]] = defaultdict(dict)
+        self.standing_at_open: dict[str, dict[str, tuple[int, int | None, set[str]]]] = {}
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
         self.opened_on: dict[str, tuple[tuple[str, str], int, str, str]] = {}
@@ -320,6 +321,10 @@ class ParticipationState:
             return int(self.round_by_id[rid]["round_num"])
         st = ev.get("stage")
         return 0 if st == "pre" else ("post" if st == "post" else "")
+
+    def bid_round(self, bid: dict[str, Any]) -> str:
+        """A linked response belongs to its solicitation, even if another round is open."""
+        return self.request_round.get(bid.get("request_id"), bid.get("round_id") or "")
 
     def _flag(self, priority: str, code: str, message: str, *, ev: dict[str, Any], row_num: int | None, pid: str | None = None) -> None:
         proc_id = ev["process_id"]
@@ -711,6 +716,40 @@ class ParticipationState:
             if self.covered_by(proc, member, {cohort.cohort_id})
         }
 
+    def _live_group(self, proc: str, cohort: CohortState) -> tuple[Bounds, set[str]]:
+        visible = self._live_members(proc, cohort)
+        n = len(visible)
+        total = _total([cohort.remaining if cohort.has_remaining() else _ZERO, (n, n, n)])
+        return total, visible | (cohort.named_ids - cohort.emerged)
+
+    def standing_bidders(self, proc: str) -> dict[str, tuple[int, int | None, set[str]]]:
+        """Count standing offers in the units still live as the first round opens."""
+        bidders = {}
+        for pid, group in self.live_units_for_triggers(proc):
+            if pid not in self.offers[proc]:
+                continue
+            if not group:
+                bidders[pid] = (1, 1, {pid})
+                continue
+            live, members = self._live_group(proc, self.open_cohorts[proc][pid])
+            eid, original = self.offers[proc][pid]
+            count = self.events[self.eid_to_row[eid] - 1].get("count")
+            named = set((count or {}).get("named_ids", ()))
+            lo, hi, pt, _ = count_bounds(count)
+            offered = (max(lo or 0, len(named)), hi, pt)
+            # Unknown departures could all be respondents or all be non-respondents.
+            if original == offered:
+                lo, hi, _ = live
+                named = members
+            elif original != live:
+                lo = _minus(offered, _minus(original, live))[0]
+                gone = len(named - members)
+                hi = _minus(offered, (gone, gone, gone))[1]
+            hi = min((n for n in (live[1], hi) if n is not None), default=None)
+            if hi != 0:
+                bidders[pid] = (max(len(named & members), lo), hi, named & members)
+        return bidders
+
     def _admit(self, key: tuple[str, str], pid: str, ev: dict[str, Any] | None = None) -> None:
         """Count invitations separately from live but uninvited participants."""
         admitted = self.admissions[key]
@@ -734,10 +773,7 @@ class ParticipationState:
             cohort = self.open_cohorts[proc_id].get(pid)
             if not cohort:
                 return
-            visible = self._live_members(proc_id, cohort)
-            n = len(visible)
-            members = visible | (cohort.named_ids - cohort.emerged)
-            total = _total([cohort.remaining if cohort.has_remaining() else _ZERO, (n, n, n)])
+            total, members = self._live_group(proc_id, cohort)
         admitted[pid] = (total, members)
 
     def admitted_at(self) -> dict[tuple[str, str], Bounds]:
@@ -963,11 +999,10 @@ class ParticipationState:
                 prior = "live"
         if et == "re_entered":
             self.signers[proc_id].difference_update({pid, *names})
-            self.offers[proc_id].difference_update({pid, *names})
+            for member in {pid, *names}:
+                self.offers[proc_id].pop(member, None)
         elif et == "nda_signed":
             self.signers[proc_id].update({pid, *names})
-        elif et == "bid" and ev.get("unpriced_basis") != "condition_only" and prior != "exited":
-            self.offers[proc_id].update({pid, *names})
         change = ""
         delta: tuple[int | None, int | None, int | None] | None = None
         extra_exit: dict[str, Any] = {}
@@ -1155,6 +1190,13 @@ class ParticipationState:
             gc = ev.get("group_change") or {}
             from_ids = list(gc.get("from_party_ids") or ())
             to_ids = list(gc.get("to_party_ids") or ())
+            offers = self.offers[proc_id]
+            inherited = spec.inherited_offer(gc, {offers[f] for f in from_ids if f in offers})
+            for tid in to_ids:
+                if inherited:
+                    offers[tid] = inherited
+                else:
+                    offers.pop(tid, None)
             live_sources: list[str] = []
             prior_statuses: dict[str, str | None] = {}
             for fid in from_ids:
@@ -1235,12 +1277,17 @@ class ParticipationState:
                 shift_live_state(self.openings[opening_info[0]], state_before, state_after)
 
         key = (proc_id, rid)
-        earlier_request = et == "bid" and self.request_round.get(ev.get("request_id"), rid) != rid
+        earlier_request = et == "bid" and self.bid_round(ev) != rid
         eligible = self.access[rid].admits(
             pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request or et == "re_entered"
         )
         if et == "bid":
-            self.eligible_at[eid] = eligible and not ev.get("uninvited")
+            # Uninvited refers to the open round, not the earlier solicitation.
+            self.eligible_at[eid] = earlier_request or (eligible and not ev.get("uninvited"))
+            if ev.get("unpriced_basis") != "condition_only" and prior != "exited":
+                cohort = self.open_cohorts[proc_id].get(pid)
+                original = self._live_group(proc_id, cohort)[0] if cohort else _ONE
+                self.offers[proc_id].update(dict.fromkeys({pid, *names}, (eid, original)))
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (
@@ -1436,9 +1483,12 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
     events = data["events"]
     party_by_id, round_by_id = state.party_by_id, state.round_by_id
     rounds_by_proc_num = {(r["process_id"], int(r["round_num"])): rid for rid, r in round_by_id.items()}
-    scopes = deadline_scopes(events)
+    requests = request_schedule(events)
+    scopes = {events[s.reached_index]["id"]: s for s in requests if s.reached_index is not None}
     linked = {eid: s for s in scopes.values() for eid in s.response_ids | s.late_bid_ids}
     accepted_late = {eid for s in scopes.values() for eid in s.late_bid_ids}
+    # A revised due date does not make the original solicitation a newer request.
+    requests.sort(key=lambda s: (s.start_index, s.setting_index), reverse=True)
     by_proc: dict[str, list[int]] = defaultdict(list)
     existing = set()
     starts: dict[tuple[str, str], int] = {}
@@ -1484,7 +1534,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             "rival_exclusivity": "Auto-closed (rival granted exclusivity).",
             "missed_deadline": f"Auto-closed (did not submit by Round {rnum_disp} deadline)." if rnum_disp else "Auto-closed (did not submit by deadline).",
             "cohort_non_submitter": f"Auto-closed (non-submitting cohort remainder at Round {rnum_disp} deadline)." if rnum_disp else "Auto-closed (non-submitting cohort remainder).",
-            "no_recorded_bid": "No whole-company bid or explicit exclusion was reported. The exit date is an inferred cutoff.",
+            "no_current_bid": "No current whole-company offer was recorded. The exit date is an inferred cutoff.",
             "open_at_signing": "Auto-closed (not selected at signing).",
         }
         synth_reason, synth_quote, synth_page, synth_note = "not_stated", trig_ev["quote"], trig_ev["page"], note_by_basis[basis]
@@ -1624,7 +1674,31 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             return False
         proc = events[i]["process_id"]
         start = max(scope.start_index, starts.get((proc, pid), 0), starts.get((proc, bid["party_id"]), 0))
-        return j >= start and _bid_names(bid, pid)
+        # A response can still stand under the bidder's new name.
+        offer = state.offers[proc].get(pid)
+        return j >= start and (_bid_names(bid, pid) or (offer is not None and offer[0] == bid["id"]))
+
+    def answered_before(i: int, pid: str, scope: DeadlineScope) -> bool:
+        return any(answered(i, pid, j, scope) for j in by_proc[events[i]["process_id"]] if scope.start_index < j < i)
+
+    def silent_exit(i: int, pid: str, basis: str) -> bool:
+        """Judge the last request delivered to this bidder, even if no cutoff was reached."""
+        proc = events[i]["process_id"]
+        names = {frozenset([pid]), *state.origins.get((proc, pid), ())}
+        start = starts.get((proc, pid), 0)
+        for request in requests:
+            if request.setting_index >= i or events[request.start_index]["process_id"] != proc:
+                continue
+            if request.added_at.get(pid, 0) >= i:
+                continue
+            # A linked answer can identify a recipient even when the roster is unknown.
+            if answered_before(i, pid, request):
+                return False
+            if request.includes(pid, names, start, events):
+                return True
+        # Without a request, a round change or signing still dates a silent NDA signer's departure.
+        return (basis != "rival_exclusivity" and matches(proc, pid, state.signers[proc])
+                and not state.has_offer(proc, pid))
 
     def continuation(i: int, pid: str, after: list[int], scope: DeadlineScope | None) -> tuple[bool, dict[str, Any] | None]:
         trigger = events[i]
@@ -1632,7 +1706,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         if scope:
             if matches(proc, pid, scope.extension_ids):
                 return True, None
-            if any(answered(i, pid, j, scope) for j in by_proc[proc] if j < i):
+            if answered_before(i, pid, scope):
                 return True, None
         first_stage = True
         for j in after:
@@ -1914,14 +1988,11 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             elif (scope or basis == "not_invited") and not explicit:
                 keep, bid = continuation(i, pid, after, scope)
                 if keep:
-                    if bid or not scope or not any(answered(i, pid, j, scope) for j in by_proc[proc] if j < i):
+                    if bid or not scope or not answered_before(i, pid, scope):
                         record_undo(i, pid, why, bid)
                     continue
-            # A round opening or signing can date a silent signer's departure
-            # without establishing that the seller eliminated them.
-            if (basis in {"not_invited", "open_at_signing"} and not explicit and ai_info is None
-                    and matches(proc, pid, state.signers[proc]) and not state.has_offer(proc, pid)):
-                why = "no_recorded_bid"
+            if not scope and not explicit and ai_info is None and silent_exit(i, pid, basis):
+                why = "no_current_bid"
             synth = _make_synth(
                 proc_id=proc, pid=pid, is_cohort=group, exit_et=spec.INFERRED_BASIS_TO_EVENT_TYPE[why],
                 basis=why, trig_ev=ev, exit_rid=rid, exit_stage=stage,
@@ -1968,7 +2039,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         proc, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
         scope = scopes.get(ev["id"])
         opening = et == "round_opened" and (
-            ev.get("invited_ids") or ev.get("excluded_ids") or selections.get(ev["round_id"])
+            ev.get("excluded_ids") or (ev["opening_trigger"] != "definitive_negotiation" and (
+                ev.get("invited_ids") or selections.get(ev["round_id"])
+            ))
         )
         lock = et == "exclusivity_changed" and ev.get("exclusivity_action") == "granted"
         signing = et == "merger_agreement_signed" and not ev.get("partial_signing")
@@ -1986,4 +2059,6 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             infer(i, ev, "rival_exclusivity")
         elif scope:
             infer(i, ev, "missed_deadline", scope)
+        if et == "round_opened" and ev["round_num"] == 1:
+            state.standing_at_open[ev["round_id"]] = state.standing_bidders(proc)
     return state

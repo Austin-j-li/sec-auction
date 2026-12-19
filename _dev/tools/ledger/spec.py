@@ -369,7 +369,7 @@ INFERRED_BASIS_TO_EVENT_TYPE: dict[str, str] = {
     "rival_exclusivity": "dropped_by_target",
     "missed_deadline": "did_not_submit",
     "cohort_non_submitter": "did_not_submit",
-    "no_recorded_bid": "did_not_submit",
+    "no_current_bid": "did_not_submit",
     "open_at_signing": "not_selected_at_signing",
 }
 INFERRED_BASES = tuple(k for k, et in INFERRED_BASIS_TO_EVENT_TYPE.items() if et in INFERRED_EVENT_TYPES)
@@ -397,7 +397,7 @@ MATERIAL_KINDS = (
 
 QUESTION_KINDS = ("substantive", "process")
 
-FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_fin_persist")
+FORMALITY_READINGS = ("T0", "T1", "T1u", "T2", "T1_T2", "T3", "T1_alone")
 
 
 TOP_LEVEL_REQUIRED = ("schema_version", "deal", "processes", "parties", "events", "questions")
@@ -589,6 +589,13 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
     return rounds
 
 
+def inherited_offer(group: dict[str, Any], prior_refs: set):
+    """Only a single unambiguous offer stands after a change of bidding unit."""
+    if group.get("action") != "split" and len(prior_refs) == 1:
+        return next(iter(prior_refs))
+    return None
+
+
 def resolve_bid_terms(
     events: list[dict[str, Any]],
     *,
@@ -670,8 +677,7 @@ def resolve_bid_terms(
                 prior_refs = {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
                 for fid in f_ids:
                     standing_bid.pop((proc_id, fid), None)
-                if gc.get("action") != "split" and len(prior_refs) == 1:
-                    inherited_ref = next(iter(prior_refs))
+                if inherited_ref := inherited_offer(gc, prior_refs):
                     for tid in t_ids:
                         standing_bid[(proc_id, tid)] = inherited_ref
                 else:
@@ -1025,10 +1031,11 @@ def build_json_schema() -> dict[str, Any]:
             ], description="Contingent CVR/earnout/milestone payment separate from upfront price."),
             "conditions": _object(list(CONDITION_ENUM_FIELDS), {
                 "due_diligence": _choice(DUE_DILIGENCE_VALUES),
-                "financing": _choice(FINANCING_VALUES, "Evidence for this communication. Use not_stated on a silent confirmation even after a prior shortfall."),
+                "financing": _choice(FINANCING_VALUES, "Use not_stated on a silent offer even after an earlier shortfall."),
                 "regulatory": _choice(REGULATORY_VALUES),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
+                "third_party_condition": _true_flag("Set true for a closing condition the target or a third party must meet."),
                 "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
                 "reprice_or_walkaway": _true_flag("Set true only for the bidder's own express right to reprice or withdraw."),
                 "docs_only_remaining": _true_flag("Set true when only documentation remains."),
@@ -1079,10 +1086,10 @@ def build_json_schema() -> dict[str, Any]:
                 "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
                 "opening_trigger": _choice(ROUND_OPENING_TRIGGERS, "round_opened only: observable target action opening the round."),
                 "finality": _choice(FINALITIES, "round_opened only: substantive finality of the round."),
-                "invited_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: invitation roster. Omission of a party from this list can imply exclusion. For definitive negotiation, list the selected bidders."),
+                "invited_ids": _id_array(PARTY_ID_PATTERN, "List the invitees, including bidders chosen for definitive negotiations without implying a lockout."),
                 "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
                 # Payload 3: Bid payload
-                "reaffirms_prior": _true_flag("bid only: confirms a standing offer in the same spell. Inherit price, stock and contingent consideration. Assess conditions afresh."),
+                "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),
                 "same_offer_as": _pattern(EVENT_ID_PATTERN, "bid only: optional FK to disambiguate which standing offer is reaffirmed (e.g. simultaneous alternatives)."),
                 "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
                 "upfront": {"$ref": "#/$defs/upfront"},
