@@ -93,7 +93,7 @@ def cell(value: Any) -> Any:
 def standing_offer_terms(data: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Offer links depend on actual exits, including partial departures and later returns."""
     part = synthesize_exits(data, data["deal"].get("slug") or "unknown-deal")
-    return spec.resolve_bid_terms(part.events, status_at=part.status_at)
+    return spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=data["deal"])
 
 
 def _participation_audit(part: ParticipationState) -> AuditCollector:
@@ -195,7 +195,9 @@ def derive_deal(
     deadlines, rounds_out, requests = build_deadlines_and_rounds(
         part, bids, spec.parse_iso_date(raw_deal.get("filing_date")),
     )
-    derived_events, info_access = build_events_and_info_access(part, bids, other_scope, requests)
+    # Preserve the executed mix on the event even if this price was already formal.
+    derived_events, info_access = build_events_and_info_access(part, [*bids, *signed], other_scope, requests)
+    signing_prices = [s for s in signed if s["price_obs_terms__T1"] or s["formal_upgrade_any"]]
 
     # A terminated agreement remains evidence about its own process only.
     outcomes = {p["id"]: {"process_outcome": "open", "acquirer_id": "", "merger_signed": "",
@@ -234,7 +236,7 @@ def derive_deal(
         rounds=rounds_out,
         deadlines=deadlines,
         # Counts above cover bids. A signing that first makes its price formal joins the price rows.
-        bids=sorted([*bids, *signed], key=lambda row: row["row"]),
+        bids=sorted([*bids, *signing_prices], key=lambda row: row["row"]),
         other_scope=other_scope,
         participation=part.participation,
         info_access=info_access,

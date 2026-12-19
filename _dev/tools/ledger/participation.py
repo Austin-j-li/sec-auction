@@ -513,6 +513,18 @@ class ParticipationState:
             if not c.has_remaining():
                 self._close_cohort(proc, c.cohort_id)
 
+    def _confirm_remaining(self, proc: str, population: Population, row: int) -> None:
+        """A counted response can prove a larger minimum before any individual emerges."""
+        groups = self.open_cohorts[proc].values()
+        elsewhere = {name for c in groups if c.population is not population for name in c.named_ids}
+        minimum = sum(
+            max(0, c.remaining[0] - len((c.named_ids - c.emerged) & elsewhere))
+            for c in groups if c.population is population and c.has_remaining()
+        )
+        if minimum > population.unidentified:
+            self.confirmed_entries[proc][row] += minimum - population.unidentified
+            population.unidentified = minimum
+
     def _separate_sources(self, proc: str, ev: dict[str, Any]) -> None:
         """Later evidence about one source can narrow an earlier unsplit total."""
         groups = self.open_cohorts[proc]
@@ -997,6 +1009,12 @@ class ParticipationState:
         prior = self.status.get((proc_id, pid))
         names = set((count_obj or {}).get("named_ids") or ())
         fully_named = bool(names) and hi == len(names)
+        if (prior is None and et == "bid" and ev.get("uninvited") and not ev.get("request_id")
+                and from_cohorts and not self._sources(proc_id, from_cohorts)
+                and all(self.status.get((proc_id, parent)) == "exited" for parent in from_cohorts)
+                and not names & self.live_single[proc_id]):
+            # A newly named subset of an excluded group has no independent entry.
+            self.status[proc_id, pid] = prior = "exited"
         live_members = set()
         if is_cohort and et in ENTRY_EVENT_TYPES and pid in self.open_cohorts[proc_id]:
             live_members = self._live_members(proc_id, self.open_cohorts[proc_id][pid])
@@ -1042,9 +1060,12 @@ class ParticipationState:
                     c = self.open_cohorts[proc_id][pid]
                     named = set((count_obj or {}).get("named_ids") or ())
                     c.named_ids.update(x for x in named if self.status.get((proc_id, x)) is None)
-                    net_min = max(0, (lo or 0) - len(live_members | (named & self.live_single[proc_id])))
+                    net_min = max(len(c.named_ids - c.emerged), (lo or 0) - len(live_members | (named & self.live_single[proc_id])))
                     if et != "nda_signed" and c.remaining[1] is not None and net_min > c.remaining[1]:
                         self._flag("high", "block.cohort_overcount", f"{self.who(pid)} reports {net_min} units from at most {c.remaining[1]} still in the cohort.", ev=ev, row_num=row_num)
+                    elif et != "nda_signed" and net_min > c.remaining[0]:
+                        c.remaining = _joint_count([c.remaining], (net_min, None, None))
+                        self._confirm_remaining(proc_id, c.population, row_num)
             elif prior == "exited":
                 if et == "bid" and ev.get("uninvited") and not ev.get("request_id"):
                     self._flag("medium", "participation.bid_after_exit", f"Uninvited offer from excluded {self.who(pid)} in process {pnum}. The bidder stays out.", ev=ev, row_num=row_num)
@@ -1082,6 +1103,8 @@ class ParticipationState:
                     proc_id, pid, btype_raw, pos, net, pending, counted,
                     population=source.population if sources else None,
                 )
+                if sources:
+                    self._confirm_remaining(proc_id, source.population, row_num)
                 if c_kind == "range":
                     self._flag("medium", "count.range_cohort", f"Cohort {self.who(pid)} entered with range [{lo}, {hi}].", ev=ev, row_num=row_num)
             else:
@@ -1668,7 +1691,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 return True
             if et == "exclusivity_changed" and row.get("exclusivity_action") in {"granted", "extended"}:
                 return True
-            if et == "other_material_event" and row.get("material_kind") in {"price_feedback", "target_requirement", "preferred_bidder"}:
+            if et == "other_material_event" and row.get("material_kind") in {
+                "offer_review", "price_feedback", "target_requirement", "preferred_bidder",
+            }:
                 return True
             if (
                 et == "bid" and not row.get("uninvited")
@@ -1745,12 +1770,12 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                     return True, row
                 break
             if et == "round_opened":
-                if first_stage and scope and invited_at(row, pid):
+                if invited_at(row, pid):
                     return True, None
                 first_stage = False
-            if first_stage:
-                if et == "stage_admission" and _bid_names(row, pid):
-                    return True, None
+            if et == "stage_admission" and _bid_names(row, pid):
+                return True, None
+            if first_stage or not scope:
                 if et == "deadline_set" or (not scope and et == "deadline_revised"):
                     if matches(proc, pid, set(row.get("recipient_party_ids", ()))):
                         return True, None
@@ -1870,6 +1895,8 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             row = events[j]
             et, other = row["event_type"], row["party_id"]
             if et == "round_opened":
+                if can_advance and locks_out(row, pid):
+                    return c.remaining
                 if scope and next_opening:
                     break
                 next_opening = row
@@ -1903,19 +1930,20 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             if et == "deadline_set" and not next_opening and can_advance:
                 if matches(proc, pid, set(row.get("recipient_party_ids", ()))):
                     return c.remaining
-            late = scope and row["id"] in scope.late_bid_ids
+            if et not in {"bid", "stage_admission"} or not draws_from(c, row):
+                continue
+            response = (scope and row["id"] in scope.late_bid_ids) or (
+                can_advance and et == "bid" and row.get("uninvited")
+                and considered(j, other, later(j, other))
+            )
             admitted = et == "stage_admission" and can_advance and (
                 row.get("round_id") == ev.get("round_id")
                 or (next_opening and row is selections.get(next_opening["round_id"], {}).get(other))
             )
-            if not (late or admitted):
-                continue
-            if draws_from(c, row):
-                step = _net_step(row, state)
-                if late:
-                    responses[other].append(step)
-                else:
-                    admissions[other].append(_total([departed[other], step]))
+            if response:
+                responses[other].append(_net_step(row, state))
+            elif admitted:
+                admissions[other].append(_total([departed[other], _net_step(row, state)]))
 
         invited = next_opening if scope else ev if basis == "not_invited" else None
         if can_advance and invited and invited_at(invited, pid) and not admissions and not responses:

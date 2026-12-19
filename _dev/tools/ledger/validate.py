@@ -570,7 +570,7 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
-                        if (et == "bid" and ev.get("upfront") and
+                        if (et in {"bid", "merger_agreement_signed"} and ev.get("upfront") and
                                 not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
                             self.warn("bid.price_not_near_quote", f"{path}.upfront",
                                       "Check the upfront price or its calculation. The quote and the surrounding "
@@ -643,7 +643,7 @@ class LedgerValidator:
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
 
-            if valid_et and et in spec.BID_EVENT_TYPES:
+            if valid_et and (et in spec.BID_EVENT_TYPES or et == "merger_agreement_signed"):
                 if et == "bid":
                     whole_bids += 1
                     if isinstance(ev.get("upfront"), dict) and _str(ev["upfront"].get("kind")) == "range":
@@ -661,14 +661,14 @@ class LedgerValidator:
                         self.err("bid.cohort_only_flag", f"{path}.cvr.cohort_partial", "cvr.cohort_partial is cohort-only.", event_id=eid)
                     if isinstance(ev.get("conditions"), dict) and ev["conditions"].get("cohort_conditions_vary") is True:
                         self.err("bid.cohort_only_flag", f"{path}.conditions.cohort_conditions_vary", "cohort_conditions_vary is cohort-only.", event_id=eid)
-                until = spec.parse_iso_date(ev["conditions"].get("diligence_until"))
+                until = spec.parse_iso_date(ev.get("conditions", {}).get("diligence_until"))
                 if until and d_from and until < d_from:
                     self.err("bid.diligence_dates", f"{path}.conditions.diligence_until",
                              "Remaining diligence cannot end before the offer.", event_id=eid)
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
                 if not is_cohort:
-                    for field_name, code in ev["conditions"].items():
+                    for field_name, code in ev.get("conditions", {}).items():
                         if code == "varies":
                             self.err("bid.cohort_only_value", f"{path}.conditions.{field_name}", "Only a cohort can report varying conditions.", event_id=eid)
                     if ev.get("stock", {}).get("kind") == "varies":

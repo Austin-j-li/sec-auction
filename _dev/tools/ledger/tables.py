@@ -284,7 +284,7 @@ TABLE_SCHEMAS: dict[str, tuple[str, ...]] = {
 
 def build_events_and_info_access(part: ParticipationState, bids, other_scope, requests):
     """Use the finished offers, including any deadline adjustment to live counts."""
-    offers = {b["event_id"]: b for b in (*bids, *other_scope) if b["event_type"] in spec.BID_EVENT_TYPES}
+    offers = {b["event_id"]: b for b in (*bids, *other_scope)}
     events, info_access = [], []
     for index, ev in enumerate(part.events):
         eid, pid, et = ev["id"], ev["party_id"], ev["event_type"]

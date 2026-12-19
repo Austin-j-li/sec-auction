@@ -1,9 +1,9 @@
 # Current decisions
 
 The assigned SEC filing governs facts. For Alex’s method, use the latest meeting decision first, then the latest applicable [voice note](../../ref/alex_voice_notes_2026-08.docx).
-Keep compatible detail from the [workbook](../../ref/deal_details_Alex_2026.xlsx) and [collection instructions](../../ref/CollectionInstructions_Alex_2026.pdf).
-Paragraphs below refer to the August notes. Rows refer to the workbook’s `deal_details` sheet.
-A workbook entry can reflect the original Chicago coding. Red cells identify Alex’s edits.
+Keep compatible detail from the [collection instructions](../../ref/CollectionInstructions_Alex_2026.pdf).
+Use the [workbook](../../ref/deal_details_Alex_2026.xlsx) only for comparison. It contains older Chicago coding and Alex’s edits in red.
+Paragraphs below refer to the August notes. Row numbers refer to the workbook’s `deal_details` sheet.
 
 ## Alex’s method and joint decisions
 
@@ -34,12 +34,15 @@ A missed deadline or an omitted invitation alone cannot move a reported exit.
 For a group, preserve only the members covered by that report.
 
 **Continuity.** Count a buyer once per spell. Contact alone gives no entry or exit.
-Stage admissions can differ from the number live. A considered late response can preserve a spell across an omitted invitation.
+Stage admissions can differ from the number live. A target response to an offer or board or committee consideration
+can preserve a spell across an omitted invitation. Consideration alone confers no admission.
+Record a first or renewed invitation separately when it supplies the evidence for entry or admission.
 Penford chose only Ingredion for definitive negotiations on October 3. Party D withdrew on October 8.
 Deutsche Bank’s October 4 request for a letter kept Party A under consideration without admitting it to those negotiations.
 Count A’s October 4, 13 and 14 proposals as informal. A remained active until Penford signed with Ingredion on October 14
 ([proxy, pp. 30–33](../../raw_filing/penford_2014-12-29_DEFM14A.htm), ¶72, rows 6477–83).
-Kraton J answered the earlier request during the later round. J stayed active until the July 20 target cut.
+Kraton J answered the earlier request during the later round. J stayed active until the July 20 target cut
+([proxy, pp. 35–36](../../raw_filing/kraton_2021-11-04_DEFM14A.htm)).
 An explicit exclusion or executed rival exclusivity ends the spell. A later report can supply the reason for that exit.
 An ignored unsolicited offer cannot restore eligibility.
 
@@ -56,6 +59,7 @@ HMS has 20 signatures and 17 bidders. Veritas and two of its portfolio companies
 Party B is owned in part by Private Equity Firm D and the two evaluated the deal jointly from the start. Counting them apart gives 18
 ([proxy, pp. 42–44](https://www.sec.gov/Archives/edgar/data/1196501/000104746921000410/a2242909zdefm14a.htm)).
 Count a possible member inside an earlier total until evidence establishes a separate entrant.
+Distinct members later identified inside a bounded group can raise its minimum. They leave its ceiling unchanged.
 Mac-Gray has four live bidders by July 24. Providence & Worcester has 25 signers at the first round and nine initial offers.
 Party C signs in July, so the deal has 26.
 That leaves 16 non-submitters. The target then cuts two of the nine, leaving seven.
@@ -90,7 +94,8 @@ A price level stated by a bidder that stays in is an informal bid. Nutraceutical
 the target refused, and the buyer raised ([proxy, p. 36](https://www.sec.gov/Archives/edgar/data/1050007/000104746917004735/a2232756zdefm14a.htm)).
 When a new round or signing closes participation for an NDA signer with no whole-company bid in that spell,
 infer non-submission and leave the reason unknown. Preserve reported departures, explicit exclusions and rival exclusivity.
-Use the event date as an inferred cutoff. At Penford, Party C signed on September 15 and met management on September 25.
+Use the closing event’s date as the inferred cutoff. Selection for definitive negotiations alone leaves that date open.
+At Penford, Party C signed on September 15 and met management on September 25.
 The board chose Ingredion on October 3 without excluding the others, so signing on October 14 gives the cutoff,
 the latest C could have left. Penford reported no bid from C
 ([proxy, pp. 28–32](../../raw_filing/penford_2014-12-29_DEFM14A.htm), ¶¶60, 72, row 6484).
@@ -103,9 +108,12 @@ The window ends at the next offer, change of exclusivity, process request, exit 
 An invitation matters for the announced final round. A board that demands one specific best price from a bidder already in that round
 renews its invitation. A looser request does not. A separate early draft does not confer formality.
 Qualifying documents remain effective until withdrawal or replacement. A first revised draft in definitive negotiation can confirm a standing offer.
-An executed agreement binds, so its price is formal in every reading. Signing supplies that observation,
-dated at signing, only where the signer has no formal offer at that price.
-At sTec, Western Digital returned with an informal range on June 10. The board’s June 11 request for its best price
+An executed agreement binds. Record its own upfront price, stock share and contingent terms at signing.
+For each reading, count a formal observation at execution only if the standing price was not already formal.
+A later amendment changes terms on its own date. Keep the original terms on the signing event and final terms on the deal.
+If the original amount is missing, use a single standing point offer only when the disclosed consideration is consistent with it.
+Never select a range endpoint or guess among alternatives.
+At sTec, Western Digital returned with an informal range on June 10. On June 11 the board refused a range and demanded one specific best price. This
 renewed its invitation to the existing final round. Count USD 6.85 as formal on June 14, with diligence still open.
 The June 20 draft confirms that price without adding another price observation ([proxy, pp. 30–34, 46](../../raw_filing/stec_2013-08-08_DEFM14A.htm), rows 7169–70).
 At Datalink, Insight offered USD 11.75 with a merger agreement markup on August 31, 2016. Its draft made closing depend
@@ -114,8 +122,8 @@ Insight dropped the term before the September 1 board review. The later USD 12.0
 ([proxy, pp. 29–31](../../raw_filing/datalink_2016-11-29_DEFM14A.htm), ¶¶19, 30).
 
 **Conditions.** Silence leaves an informal bid unclear unless the other evidence resolves its conditions.
-Keep confirmatory work distinct from broader incomplete diligence. Financing is open only when the bid carries a financing condition or the filing says commitments were lacking.
-Such a statement overrides a waiver. Draft or unsigned letters alone show neither.
+Keep confirmatory work distinct from broader incomplete diligence. A financing condition or stated lack of commitments leaves financing open.
+Evidence that funds remain to be arranged overrides a waiver. Draft or unsigned letters alone establish neither coverage nor a shortfall.
 A bidder still looking for financing has not arranged it, and neither has one that submits no commitment letters when its rivals do.
 Datalink’s Party C “was still exploring third-party financing”, Union Drilling’s Avista was “engaged in discussions with potential financing sources”
 and Informatica’s Sponsors 2 and 6 submitted no commitment letters. Those offers are informal
@@ -143,8 +151,9 @@ Centre Lane gave no revised dollar price, so exclude the calculated range from p
 
 ## Project conventions and evidence for review
 
-- A process is an auction if at least two bidders entered before its first merger agreement was signed and it has a whole-company bid.
-  A bidder that offers without signing counts. A failed attempt can qualify. If a second bidder is in doubt, the test is undetermined and goes to review.
+- An auction requires at least two entrants and a whole-company offer, both before the first whole-company signing.
+  A bidder that offers without signing an NDA counts. For a failed attempt, test the same criteria through its end.
+  Without a qualifying offer the test fails. With an offer and a second entrant in doubt it is undetermined and goes to review.
   Count go-shop entrants separately. Nutraceutical and Premiere each had one bidder before signing and eight and three signers after
   ([proxy, p. 40](https://www.sec.gov/Archives/edgar/data/1050007/000104746917004735/a2232756zdefm14a.htm),
   [proxy, p. 39](https://www.sec.gov/Archives/edgar/data/880804/000119312515352749/d62309ddefm14a.htm)).
@@ -154,7 +163,7 @@ Centre Lane gave no revised dollar price, so exclude the calculated range from p
 - Live counts include the focal bidder. Use count bounds as the baseline. A point estimate is a sensitivity.
   Transfer a pooled subset once without guessing the type split. A group price range gives extrema, not individual prices.
 - Exact arithmetic can establish attrition without a motive. Mark such residuals inferred.
-  In comparisons, generic `Drop` can match either bidder exit label. It cannot match a target exclusion.
+  In workbook comparisons, generic `Drop` can match either bidder exit label. It cannot match a target exclusion.
   Imprivata Sponsor A asked whether to proceed near its earlier price. Talks ended after an adviser forecast no board interest.
   This supports a June 15 withdrawal at the earlier valuation (row 6097).
 - The event sequence governs same-day actions. Sort dates cannot prove timing. Keep bounds across a deadline.
@@ -171,3 +180,28 @@ Centre Lane gave no revised dollar price, so exclude the calculated range from p
   T3 requires formal status in a final round. Judging each offer on its own words, without carrying a stated need forward, is the robustness reading.
 - Use the [general guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) for extraction boundaries.
   Check disputed examples against their filings. Agreement on adjudicated cases cannot establish accuracy on unseen deals.
+
+## Reading the public answer key
+
+The [key](answer_key.csv) compares ten questions on each of 16 filings. The system column uses the saved December 17 ledgers recalculated under the current engine. The independent reading and legacy workbook are comparison columns. Neither determines the score.
+
+- `Austin's ruling` identifies a decision on that case above. `rule applied` uses a general decision and the cited filing. `adjudicated` gives the filing basis for a disputed reading. `filing evidence` preserves a limit in the disclosure. `sources agree` means the independent reading and the system agree with the key.
+- Only `yes` counts as a full match. Compare the primary answer, including both bounds of every interval. A likely figure or alternative earns no credit. `floor only`, `ceiling only` and `prices only` describe partial matches. The HMS primary count is 17.
+- Use the signed process. Read the entrant bounds and auction status from its deal row. Count subsequent entries separately after the first signing. Use execution dates and match the acquirer to its bidding group.
+- For formal bids, take each row through signing with `T1 = Formal` and `price_obs_terms__T1 = 1`. Compare bidder, per-share price and both date bounds. A sort date cannot make an interval exact. A repeated confirmation adds no observation. Dates without a year use the signing year. The filing references supply dates where the key abbreviates a price list.
+- For exits, count a named entrant’s final outcome before signing. Discard exits followed by re-entry, including an eventual winner’s earlier exit. Sum disjoint cohort portions. A target exit is a cut. A reported bidder departure counts as left and an inferred bidder departure as silent. Keep absorptions separate. Apollo’s open bounds do not identify the split between withdrawals and silence.
+
+For questions 4–6, match the purpose and timing of the solicitation. Count distinct bidders on the first competitive request and the final call, and admissions to the stage after preliminary offers. Use `bidders_bid_lo/hi` and `admitted_lo/hi` from the corresponding rounds. The IDs below locate those stages in the saved ledgers. The filing determines the key independently, including earlier offers still considered and accepted late responses.
+
+| Deal | First offers | Advanced | Final offers |
+|---|---|---|---|
+| Datalink, Mac-Gray, sTec | r1 | r2 | r3 |
+| Kraton | r1 | r3 | r3 |
+| PetSmart, Apollo Education, CafePress, Esterline, Knology | r1 | r2 | r2 |
+| Synacor | r3 | r4 | r7 |
+| HMS, Informatica | r2 | r3 | r3 |
+| PharMerica | r2 | r5 | r5 |
+| Union Drilling | r4 | r5 | r5 |
+| Nutraceutical, Premiere Global | n/a | n/a | n/a |
+
+Datalink’s October contacts revisited the August final proposals. Kraton’s July 6 request sought improvements before the July 20 selection. PharMerica continued preliminary outreach through April before inviting KKR alone to submit a final proposal. Union Drilling’s first competitive request was in May, followed by the June contest between B and Avista. The cited rows give the filing pages.

@@ -99,7 +99,7 @@ def unit_key(who: Any) -> str:
 
 SCHEMA_VERSION = "ledger-json-v2"
 INSTRUCTION_VERSION = "v2.2"
-REPOSITORY_GUIDE_SHA256 = "4b06bec6cdb549595a801489dad68f03879a9d5487b0cc20501681317e8d8352"
+REPOSITORY_GUIDE_SHA256 = "6cfffc91d1417eae07e9764cd7af43d0a0a7a4dae2405881fa36486519e110c0"
 
 # These already-issued ledgers can be checked under today's rules without
 # changing their extraction history. Never use these hashes for dispatch.
@@ -391,7 +391,7 @@ INFO_KINDS = (
 )
 
 MATERIAL_KINDS = (
-    "admission_refused", "price_feedback", "target_requirement", "bidder_response", "preferred_bidder",
+    "admission_refused", "offer_review", "price_feedback", "target_requirement", "bidder_response", "preferred_bidder",
     "process_request", "valuation_remark", "other",
 )
 
@@ -430,7 +430,7 @@ _EVENT_FIELDS = {
     "exclusivity_changed": {"exclusivity_action", "exclusivity_days"},
     "differential_info": {"info_kind", "recipient_party_ids", "excluded_party_ids"},
     "other_material_event": {"material_kind"},
-    "merger_agreement_signed": {"partial_signing"},
+    "merger_agreement_signed": {"partial_signing", "upfront", "stock", "cvr"},
 }
 for _kinds, _fields in (
     (COUNT_ALLOWED_EVENT_TYPES, {"count"}),
@@ -589,16 +589,40 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
     return rounds
 
 
+def _final_agreement(events: list[dict[str, Any]], deal: dict[str, Any]) -> dict[str, Any] | None:
+    """Find the signing covered by deal-level terms, if they were not set by a later amendment."""
+    for i in range(len(events) - 1, -1, -1):
+        event = events[i]
+        if event["event_type"] in PROCESS_MARKER_EVENT_TYPES:
+            break
+        if event["event_type"] != "merger_agreement_signed" or event.get("partial_signing"):
+            continue
+        if (event.get("upfront") and "agreed_upfront_price" in deal
+                and event["upfront"]["val"] != deal["agreed_upfront_price"]):
+            break
+        if any(
+            row["event_type"] == "bid" and row["party_id"] == event["party_id"]
+            and row.get("upfront", {}).get("kind") == "point"
+            and ("agreed_upfront_price" not in deal or row["upfront"]["val"] == deal["agreed_upfront_price"])
+            for row in events[i + 1:]
+        ):
+            break
+        return event
+    return None
+
+
 def resolve_bid_terms(
     events: list[dict[str, Any]],
     *,
     status_at: dict[str, str | None] | None = None,
+    deal: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Resolve the standing whole-company offer once for validation, review and derivation.
 
     Simultaneous alternatives share the offers that preceded their communication.
     A condition-only amendment reports no price and leaves those offers in force.
     """
+    agreement = _final_agreement(events, deal) if deal else None
     standing_bid: dict[tuple[str, str], tuple[str, ...]] = {}
     alternative_group: dict[str, str] = {}
     resolved: dict[str, dict[str, Any]] = {}
@@ -696,9 +720,8 @@ def resolve_bid_terms(
                     cohort_exact_rem[(proc_id, fcs[0])] = max(0, cohort_exact_rem[(proc_id, fcs[0])] - 1)
             seen_parties.add((proc_id, pid))
 
-        if et == "merger_agreement_signed" and isinstance(eid, str) and isinstance(pid, str):
-            resolved[eid] = {"previous_offer_ids": standing_bid.get((proc_id, pid), ())}
-        if not isinstance(eid, str) or et not in BID_EVENT_TYPES or not isinstance(pid, str):
+        signing = et == "merger_agreement_signed" and not ev.get("partial_signing")
+        if not isinstance(eid, str) or not isinstance(pid, str) or (et not in BID_EVENT_TYPES and not signing):
             continue
 
         alt = ev.get("alternative_to")
@@ -719,6 +742,27 @@ def resolve_bid_terms(
             "effective_same_offer_as": None,
             **{name: ev.get(name) for name in fields},
         }
+        if signing:
+            # Terms stated at execution take precedence. Old ledgers sometimes
+            # identify the original price only through one standing point offer.
+            if ev is agreement:
+                if not terms["upfront"] and "agreed_upfront_price" in deal:
+                    terms["upfront"] = {"kind": "point", "val": deal["agreed_upfront_price"]}
+                if not terms["stock"] and "agreed_stock_pct" in deal:
+                    terms["stock"] = {"kind": "exact", "pct": deal["agreed_stock_pct"]}
+                if not terms["cvr"] and "agreed_cvr_max" in deal:
+                    terms["cvr"] = {"max_value": deal["agreed_cvr_max"]}
+            if not terms["upfront"] and len(previous) == 1:
+                prior = resolved[previous[0]]
+                same_package = all(not terms[k] or terms[k] == prior[k] for k in ("stock", "cvr"))
+                if same_package and (prior["upfront"] or {}).get("kind") == "point":
+                    terms.update({k: prior[k] for k in fields})
+            if terms["upfront"] and not terms["stock"]:
+                terms["stock"] = {"kind": "not_stated"}
+            # A later confirmation is of the signed agreement, even when its
+            # price differed from every alternative the bidder had offered.
+            standing_bid[key] = (eid,)
+            continue
         if isinstance(alt, str) and alt in resolved and not siblings:
             terms.update(error="fk.alternative_to", message=f"Alternative {alt!r} is no longer a standing offer.")
             continue
@@ -922,7 +966,7 @@ def build_json_schema() -> dict[str, Any]:
                 "target_name": _nonempty_str("Legal name of the target company."),
                 "target_short_name": _nonempty_str("Short target name for display/prose (default 'Target')."),
                 "acquirer_type_note": _nonempty_str("Optional extra context on acquirer type."),
-                "agreed_consideration": _nonempty_str("Plain-English agreed price and consideration."),
+                "agreed_consideration": _nonempty_str("Final agreed price and consideration. Keep earlier terms on their signing event."),
                 "agreed_upfront_price": {"type": "number", "exclusiveMinimum": 0, "description": "Agreed guaranteed upfront per-share price if stated."},
                 "agreed_stock_pct": {
                     "type": "number",
@@ -1086,8 +1130,8 @@ def build_json_schema() -> dict[str, Any]:
                 "round_num": {"type": "integer", "minimum": 1, "description": "round_opened only: consecutive round number 1..R_p within process_id."},
                 "opening_trigger": _choice(ROUND_OPENING_TRIGGERS, "round_opened only: observable target action opening the round."),
                 "finality": _choice(FINALITIES, "round_opened only: substantive finality of the round."),
-                "invited_ids": _id_array(PARTY_ID_PATTERN, "List the invitees, including bidders chosen for definitive negotiations without implying a lockout."),
-                "excluded_ids": _id_array(PARTY_ID_PATTERN, "round_opened only: parties explicitly told they were excluded."),
+                "invited_ids": _id_array(PARTY_ID_PATTERN, "Complete opening roster or bidders selected for definitive negotiation. Omission alone establishes no explicit exclusion. Record first or renewed admission with stage_admission."),
+                "excluded_ids": _id_array(PARTY_ID_PATTERN, "Parties the target explicitly excluded at the opening."),
                 # Payload 3: Bid payload
                 "reaffirms_prior": _true_flag("Confirm a standing offer in this spell, inheriting price, stock and contingent consideration."),
                 "same_offer_as": _pattern(EVENT_ID_PATTERN, "Identify the standing offer being reaffirmed or the one alternative affected by a condition_only amendment. Omit for changes to all alternatives."),
@@ -1098,7 +1142,7 @@ def build_json_schema() -> dict[str, Any]:
                 "stock": {"$ref": "#/$defs/stock"},
                 "cvr": {"$ref": "#/$defs/cvr"},
                 "has_agreement_markup": _true_flag("Agreement draft or markup delivered with the bid, in response to a joint request, or as a qualifying document confirmation under Section 5."),
-                "uninvited": _true_flag("No invitation to the open round, or unsolicited outside a round. A considered late response to an earlier round also carries the original request_id. An ignored offer has no request_id."),
+                "uninvited": _true_flag("No invitation to the open round, or unsolicited outside a round. A considered late response keeps its original request_id. For a returning final-round bidder, a request for a best offer renews admission only if the board requires one specific price."),
                 "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
                 "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
                 "conditions": {"$ref": "#/$defs/conditions"},
@@ -1123,7 +1167,7 @@ def build_json_schema() -> dict[str, Any]:
                     "minItems": 0,
                 },
                 "excluded_party_ids": _id_array(PARTY_ID_PATTERN, "differential_info: live parties excluded."),
-                "material_kind": _choice(MATERIAL_KINDS),
+                "material_kind": _choice(MATERIAL_KINDS, "Use offer_review under the bidder for board or committee consideration of an offer without a reply. Review alone confers no admission."),
                 "partial_signing": _true_flag("merger_agreement_signed only: emit true for non-whole-company signing (omit for whole-company signing)."),
             }, allOf=[
                 {
@@ -1162,6 +1206,11 @@ def build_json_schema() -> dict[str, Any]:
                 },
                 _when("event_type", {"const": "round_opened"}, {"required": ["round_id", "round_num", "opening_trigger", "finality"]}),
                 *_event_constraints(),
+                _when("event_type", {"const": "merger_agreement_signed"}, {
+                    "if": {"required": ["partial_signing"]},
+                    "then": {"not": {"anyOf": [{"required": [k]} for k in ("upfront", "stock", "cvr")]}},
+                    "else": {"properties": {"upfront": {"properties": {"kind": {"const": "point"}}}}},
+                }),
                 _when("event_type", {"const": "bid"}, {
                     "required": ["conditions"],
                     "if": {"required": ["reaffirms_prior"]},

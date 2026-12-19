@@ -323,26 +323,8 @@ def _price_observations(
     }
 
 
-def _signed_terms(deal: dict, offers: list[dict]) -> dict:
-    """The agreement controls. Fall back only to an unambiguous standing point offer."""
-    price = valid_pos_num(deal.get("agreed_upfront_price"))
-    if price is None:
-        if len(offers) != 1 or unpack_upfront(offers[0].get("upfront"))[3] != "point":
-            return {}
-        if not {"agreed_stock_pct", "agreed_cvr_max"}.intersection(deal):
-            return offers[0]
-        price = unpack_upfront(offers[0].get("upfront"))[2]
-    stock = deal.get("agreed_stock_pct")
-    cvr = valid_pos_num(deal.get("agreed_cvr_max"))
-    return {
-        "upfront": {"kind": "point", "val": price},
-        "stock": {"kind": "exact", "pct": stock} if stock is not None else {"kind": "not_stated"},
-        "cvr": {"max_value": cvr} if cvr is not None else None,
-    }
-
-
 def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[dict], list[dict], list[dict]]:
-    resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at)
+    resolved_terms = spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=part.data["deal"])
 
     # Price history follows the actual offer links, including simultaneous choices.
     # Unpriced amendments can change the evidence for a standing offer.
@@ -355,20 +337,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
     # that predates the return, including facts inherited through a cohort.
     negotiating: dict[tuple[str, str], dict[str, int]] = defaultdict(dict)
     reset_at: dict[tuple[str, str], int] = {}
-    # Final deal terms cannot date an earlier signing or a later price amendment.
-    last_process = part.data["processes"][-1]["id"]
-    final_signing = next((
-        ev for ev in reversed(part.events) if ev["process_id"] == last_process
-        and ev["event_type"] in {"process_terminated", "merger_agreement_signed"} and not ev.get("partial_signing")
-    ), None)
-    if final_signing and any(
-        row["event_type"] == "bid" and row["party_id"] == final_signing["party_id"]
-        and row["process_id"] == last_process and row.get("upfront")
-        and unpack_upfront(row["upfront"])[2] == part.data["deal"].get("agreed_upfront_price")
-        for row in part.events[part.eid_to_row[final_signing["id"]]:]
-    ):
-        final_signing = None
-
     def negotiation_bases(unit: tuple[str, str], parents: frozenset[str]) -> set[str]:
         bases = set(negotiating.get(unit, ()))
         for parent in parents:
@@ -484,12 +452,6 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
 
         whole = et == "bid" or signing
         terms = resolved_terms[eid] if whole else ev
-        if signing:
-            previous = terms["previous_offer_ids"]
-            terms = _signed_terms(part.data["deal"] if ev is final_signing else {},
-                                  [resolved_terms[ref] for ref in previous])
-            if not terms:
-                continue
         if terms.get("error"):
             audit.add(
                 "high", "block.invalid_standing_offer", terms["message"],
@@ -525,25 +487,37 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
 
         price_key = (price_low, price_high, cvr_flag, cvr_value, cvr_partial)
         if signing:
+            evidence[key] = after_offer[eid] = _Evidence(documents=True, cash=ac)
+            previous = terms["previous_offer_ids"]
+            # An undisclosed revision cannot establish a new price. Compare
+            # the executed amount to the last priced communication in this spell.
+            while previous and not any(ref in price_history for ref in previous):
+                previous = resolved_terms[previous[0]]["previous_offer_ids"]
             # Signing supplies a formal observation only for readings in which
             # this standing price (including contingent value) was not yet formal.
             refs = [ref for ref in previous if ref in price_history and price_history[ref][0] == price_key]
             prior = set().union(*(price_history[ref][1] for ref in refs)) if refs else None
             formal = dict.fromkeys(FORMALITY_READINGS, "Formal")
-            first = _price_observations(formal, usable=True, reaffirmed=bool(refs), prior_formal=prior)
-            if not refs or first["formal_upgrade_any"]:
-                live_lo, live_hi, live_pt = part.live_at.get(part.events[ev_idx - 1]["id"], (None, None, None))
-                same = refs[0] if len(refs) == 1 else ""
-                signed.append({
-                    **common, **offer, **_commitment({}, is_cohort=False, documents=True), **formal, **first,
-                    "conditions_basis": "Executed agreement", "conditions_alone": "None",
-                    "due_diligence_alone": "Not stated", "financing_alone": "Not stated", "participation_status": part.status_at.get(eid),
-                    "same_offer_as": same, "same_offer_of": part.eid_to_row.get(same),
-                    "round_finality": spec.FINALITY_TO_EXCEL.get(rnd.get("finality"), ""),
-                    "all_cash_persistent": ac, "returns_to_older_price": int(not refs and price_key in seen_prices[key]),
-                    "inferred": "", "count_lo": count_lo, "count_hi": count_hi,
-                    "live_lo": live_lo, "live_hi": live_hi, "live_point": live_pt,
-                })
+            first = _price_observations(formal, usable=price_point is not None, reaffirmed=bool(refs), prior_formal=prior)
+            live_lo, live_hi, live_pt = part.live_at.get(part.events[ev_idx - 1]["id"], (None, None, None))
+            same = ""
+            if len(refs) == 1 and refs[0] in terms["previous_offer_ids"]:
+                if resolved_terms[refs[0]]["stock"] == terms["stock"]:
+                    same = refs[0]
+            signed.append({
+                **common, **offer, **_commitment({}, is_cohort=False, documents=True), **formal, **first,
+                "conditions_basis": "Executed agreement", "conditions_alone": "None",
+                "due_diligence_alone": "Not stated", "financing_alone": "Not stated",
+                "participation_status": part.status_at.get(eid),
+                "same_offer_as": same, "same_offer_of": part.eid_to_row.get(same),
+                "round_finality": spec.FINALITY_TO_EXCEL.get(rnd.get("finality"), ""),
+                "all_cash_persistent": ac, "returns_to_older_price": int(not refs and price_key in seen_prices[key]),
+                "inferred": "", "count_lo": count_lo, "count_hi": count_hi,
+                "live_lo": live_lo, "live_hi": live_hi, "live_point": live_pt,
+            })
+            if price_point is not None:
+                price_history[eid] = (price_key, set(FORMALITY_READINGS))
+                seen_prices[key].add(price_key)
             continue
 
         has_documents = ev.get("has_agreement_markup") is True and not ev.get("markup_withdrawn")
