@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger, Select, Textarea } from '@fluentui/react-components';
 import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon, XIcon } from '@phosphor-icons/react';
 import Filing from './Filing';
+import Comments from './Comments';
 import AskAstra from './AskAstra';
 import SplitPane from './SplitPane';
 import TabScroller from './TabScroller';
@@ -384,6 +385,7 @@ function App() {
   }
   function openRevision(revision) {
     if (revision == null) return;
+    if (deal?.workbooks?.some(book => book.revisions.includes(revision))) return openRuns();
     setTab('history'); setFocusRevision({ revision, nonce: Date.now() }); setMobilePane('workspace');
   }
   function openThread(target, threadId) {
@@ -812,7 +814,7 @@ function App() {
   const compareState = deal && {
     from: compareFrom, to: compareTo, isDefault: compareDefault,
     options: [...allVersions.working, ...allVersions.originals].map(item => ({ id: item.id, label: item.id === 'working' ? 'Working copy' : versionOptionLabel(item) }))
-      .concat(Array.from({ length: deal.workspace?.revision || 0 }, (_, i) => deal.workspace.revision - 1 - i).map(n => ({ id: `rev:${n}`, label: `Revision ${n} · read only` }))),
+      .concat((deal.workspace?.prior_revisions || []).map(n => ({ id: `rev:${n}`, label: `Revision ${n} · read only` }))),
   };
   const shownVersion = orderedVersions.originals.find(item => item.id === version);
   const canRun = Boolean(session.can_edit && knownUser(session.user));
@@ -959,6 +961,9 @@ function App() {
               </div>
               <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
                 showHidden={showHidden} onShowHidden={setShowHidden}/>
+              {(threads?.length > 0 || threadsError) && <div className="discussion paper-column">
+                <Comments trace={{ ...trace, canComment: false }} target={{ kind: 'deal' }} heading="Earlier discussion"/>
+              </div>}
             </div>
           </section> : <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''} ${showDock ? 'has-dock' : ''}`} aria-label="Deal workspace">
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}

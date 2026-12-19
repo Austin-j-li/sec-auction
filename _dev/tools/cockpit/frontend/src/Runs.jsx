@@ -35,9 +35,14 @@ export function RunsTab({ jobs, error, loading, canCancel, onCancel, onOpenVersi
   return <div className="runs-tab paper-column">
     {books.length > 0 && <details className="workbook-archive" open={deal.pending}>
       <summary>{count(books.length, 'archived workbook')}</summary>
-      {books.map(book => <a key={book.id} href={exportLinks(deal.slug, book.id).xlsx.href} download>
-        {book.label || book.id} · {shortTime(book.started_at)} · Excel
-      </a>)}
+      {books.map(book => <div key={book.id}>
+        <a href={exportLinks(deal.slug, book.id).xlsx.href} download>
+          {book.label || book.id} · {shortTime(book.started_at)} · Excel
+        </a>
+        {book.revisions.map(n => <a key={n} href={exportLinks(deal.slug, `archive:${n}`).json.href} download>
+          Revision {n} · Saved sheets and review notes · JSON
+        </a>)}
+      </div>)}
     </details>}
     <div className="section-head">
       <h2>Extraction runs</h2>

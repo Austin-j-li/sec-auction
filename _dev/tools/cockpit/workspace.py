@@ -23,12 +23,10 @@ SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 REV_ID = re.compile(r"rev:(0|[1-9][0-9]*)\Z")
 # Originals can live in the catalog or the runs table. Skip only recognizable
 # workbook snapshots. A broken ledger must still surface as an error.
-LEDGER_REVISIONS = """
-    SELECT * FROM revisions WHERE CASE
-        WHEN json_valid(snapshot) THEN
-            json_type(snapshot, '$.sheets') IS NOT 'object' OR json_type(snapshot, '$.doc') IS NOT NULL
-        ELSE 1 END
-"""
+WORKBOOK_SNAPSHOT = """CASE WHEN json_valid(snapshot) THEN
+    json_type(snapshot, '$.sheets') IS 'object' AND json_type(snapshot, '$.doc') IS NULL
+    ELSE 0 END"""
+LEDGER_REVISIONS = f"SELECT * FROM revisions WHERE NOT ({WORKBOOK_SNAPSHOT})"
 VERSION_FIELDS = (
     "id",
     "label",
@@ -408,6 +406,7 @@ class Workspace:
                 for statement in schema:
                     conn.execute(statement)
             add_column(conn, "deal_review", "review_sha256", "TEXT")
+            add_column(conn, "deal_review", "base_id", "TEXT")
             add_column(conn, "activity", "version_id", "TEXT")
             add_column(conn, "threads", "base_id", "TEXT")
             add_column(conn, "jobs", "cancelled_by", "TEXT")
@@ -537,7 +536,11 @@ class Workspace:
             }
             for version in item.get("versions", [])
         ]
-        payload["workbooks"] = self.workbook_list(item)
+        payload["workbooks"] = self.workbook_list(slug, item)
+        revision = payload["workspace"]["revision"]
+        prior = query_rows(conn, f"SELECT revision FROM ({LEDGER_REVISIONS}) WHERE slug=? AND revision<? ORDER BY revision DESC",
+                           (slug, revision)) if revision else []
+        payload["workspace"]["prior_revisions"] = [r["revision"] for r in prior] + ([0] if revision else [])
         payload["row_review"] = state.get("row_review", {})
         if state.get("review_evidence") or payload["derived"]["error"]:
             payload["row_review"] = _display_marks(state, payload["derived"])
@@ -589,10 +592,30 @@ class Workspace:
             self._receipts[key] = value if isinstance(value, dict) else None
         return self._receipts[key]
 
-    @staticmethod
-    def workbook_list(item):
-        return [{key: book.get(key) for key in ("id", "label", "started_at", "hidden")}
-                for book in item["workbooks"]]
+    def workbook_list(self, slug, item):
+        if not item["workbooks"]:
+            return []
+        with self.read() as conn:
+            rows = query_rows(conn, f"""SELECT base_id, revision FROM revisions
+                              WHERE slug=? AND ({WORKBOOK_SNAPSHOT}) ORDER BY revision DESC""", (slug,))
+        return [
+            {**{key: book.get(key) for key in ("id", "label", "started_at", "hidden")},
+             "revisions": [r["revision"] for r in rows if r["base_id"] == book["id"]]}
+            for book in item["workbooks"]
+        ]
+
+    def workbook_snapshot(self, slug, item, revision):
+        """An audit copy preserves the saved sheets and decisions without interpreting them as ledger facts."""
+        with self.read() as conn:
+            rows = query_rows(conn, f"SELECT * FROM revisions WHERE slug=? AND revision=? AND ({WORKBOOK_SNAPSHOT})",
+                              (slug, revision))
+        if not rows or not any(book["id"] == rows[0]["base_id"] and book.get("sha256") == rows[0]["base_sha256"]
+                               for book in item["workbooks"]):
+            raise Missing("unknown workbook revision")
+        entry = dict(rows[0])
+        for key in ("changes", "snapshot"):
+            entry[key] = json.loads(entry[key])
+        return render_json(entry)
 
     def pending_payload(self, slug: str, item: dict[str, Any]) -> dict[str, Any]:
         """A catalog or added deal before its first run: filing only, nothing editable."""
@@ -633,7 +656,7 @@ class Workspace:
             "background_block": filing.background_block,
             "pages_reliable": filing.pages_reliable,
             "versions": [],
-            "workbooks": self.workbook_list(item),
+            "workbooks": self.workbook_list(slug, item),
             "row_review": {},
             "choices": {},
             "workspace": {

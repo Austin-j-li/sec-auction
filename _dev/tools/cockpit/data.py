@@ -845,7 +845,8 @@ class Cockpit:
                     evidence = None
                     deal.update(_unreadable(slug, exc, workspace=True))
                 if actor is not None:
-                    deal["deal_review"] = trace._review_status(row["revision"] if row else 0, rebase, reviews.get(slug), evidence)
+                    review = trace._ledger_review(reviews.get(slug), item)
+                    deal["deal_review"] = trace._review_status(row["revision"] if row else 0, rebase, review, evidence)
             deal["workbook_count"] = len(item["workbooks"])
             if actor is not None:
                 deal["unseen"] = unseen.get(slug, {"since": None, "by": {}, "latest_activity_id": 0})

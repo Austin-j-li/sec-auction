@@ -370,6 +370,9 @@ class Runs:
         ident = request.get("version_id") if isinstance(request, dict) else None
         if action not in ("hide", "unhide"): raise WorkspaceError("unknown version action")
         if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident): raise WorkspaceError("invalid version_id")
+        archived = {book["id"] for book in item["workbooks"]}
+        if ident in archived:
+            raise Conflict("Archived workbooks are read-only.")
         if action == "hide" and self.workspace.working_base(slug, item)["id"] == ident:
             raise Conflict("the working copy's base cannot be hidden")
 
@@ -381,7 +384,7 @@ class Runs:
             conn.execute("UPDATE versions SET hidden=?, hidden_by=?, hidden_at=? WHERE slug=? AND id=?", (1 if action == "hide" else 0, user, now, slug, ident))
             from cockpit import trace
             trace._activity(conn, slug, user, action, summary=f"{'Hid' if action == 'hide' else 'Unhid'} {row['label']}", at=now)
-        return {"versions": imported_versions(self.workspace, slug)}
+        return {"versions": [v for v in imported_versions(self.workspace, slug) if v["id"] not in archived]}
 
 
 def connected(conn: sqlite3.Connection, user: str, provider: str, expires: str | None = None) -> None:

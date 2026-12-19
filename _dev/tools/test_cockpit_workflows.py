@@ -378,6 +378,81 @@ def test_catalog_ledger_keeps_saved_edits_without_imported_runs_table(tmp_path):
     assert [r["revision"] for r in app.workspace.history("example")["history"]] == [1, 0]
 
 
+def test_archived_comments_survive_backup_before_the_first_ledger(tmp_path):
+    from cockpit import backup
+
+    app, _ = workbook_workspace(tmp_path)
+    with app.workspace.write() as db:
+        db.execute("""INSERT INTO threads VALUES ('t','example','row','Events','e1','old',
+                   'Old event','local','2026-10-11',NULL,NULL)""")
+        db.execute("""INSERT INTO comments VALUES ('m','t',NULL,'local','2026-10-11',
+                   'Check the earlier date.',NULL,NULL,NULL)""")
+    note, = app.trace.comments("example")["threads"]
+    assert note["target_missing"] and note["comments"][0]["body"] == "Check the earlier date."
+    assert backup.snapshot(app)["summary"]["example"]["comments"] == 1
+
+
+def test_archived_edits_and_activity_link_to_the_correct_original(tmp_path):
+    from cockpit import provenance, trace
+
+    app, fresh = workbook_workspace(tmp_path)
+    ws = app.workspace
+    with ws.write() as db:
+        trace._activity(db, "example", "local", "extraction", summary="Earlier run", version_id="old")
+    activity, = app.trace.activity("local", account=True)["items"]
+    assert activity["workbook"] and activity["version_id"] == "old"
+    with pytest.raises(WorkspaceError, match="read-only"):
+        app.runs.version_action("example", "local", dict(action="hide", version_id="old"))
+    book, = app.deal("example")["workbooks"]
+    assert book["revisions"] == [1]
+    content, name, kind = provenance.download(app, "example", "archive:1", "json")
+    assert name == "example-workbook-r1.json" and kind == provenance.JSON_MEDIA_TYPE
+    audit = json.loads(content)
+    assert audit["base_id"] == book["id"] and audit["reason"] == "Previous review"
+    assert audit["snapshot"]["row_review"] == {"e1": "reviewed"}
+    assert audit["changes"] == []
+    with pytest.raises(WorkspaceError):
+        provenance.download(app, "example", "archive:1", "xlsx")
+    catalog = ws.catalog()
+    catalog["deals"]["example"]["versions"].append(fresh)
+    save(ws.catalog_path, render_json(catalog))
+    edited = edit(app, update("e2", note="First edit."))
+    assert edited["workspace"]["prior_revisions"] == [0]
+    assert edited["workbooks"] == [book]
+    assert provenance.download(app, "example", "archive:1", "json")[0] == content
+    with pytest.raises(WorkspaceError):
+        provenance.download(app, "example", "archive:2", "json")
+    with pytest.raises(WorkspaceError):
+        app.workspace.compare("example", "rev:1", "working")
+    saved = edit(app, update("e2", note="Second edit."))
+    assert saved["workspace"]["prior_revisions"] == [2, 0]
+    assert ws.compare("example", "rev:2", "working")["changes"]
+
+
+@pytest.mark.parametrize(("status", "revision"), [("reviewed", 0), ("in_review", 0), ("reviewed", 1)])
+def test_workbook_review_does_not_follow_the_first_ledger(tmp_path, status, revision):
+    app, fresh = workbook_workspace(tmp_path)
+    ws = app.workspace
+    with ws.write() as db:
+        db.execute("""INSERT INTO deal_review (slug,status,revision,actor,at)
+                   VALUES ('example',?,?,'old-reviewer','2026-10-12')""", (status, revision))
+    catalog = ws.catalog()
+    catalog["deals"]["example"]["versions"].append(fresh)
+    save(ws.catalog_path, render_json(catalog))
+    current = app.deal("example")
+    for review in (current["deal_review"], app.trace.deal_review("example"), app.list_deals("local")[0]["deal_review"]):
+        assert review["status"] == "unreviewed" and not review["edited_since"]
+        assert not review["recorded_status"] and not review["actor"]
+    with ws.read() as db:
+        assert db.execute("SELECT actor FROM deal_review").fetchone()[0] == "old-reviewer"
+    app.trace.set_deal_review("example", dict(status="in_review", revision=0), "new-reviewer")
+    assert app.list_deals("local")[0]["deal_review"]["status"] == "in_review"
+    app.trace.set_deal_review("example", dict(status="reviewed", revision=0,
+                              review_sha256=current["workspace"]["review_sha256"]), "new-reviewer")
+    assert app.trace.deal_review("example")["status"] == "reviewed"
+    assert app.deal("example")["deal_review"]["actor"] == "new-reviewer"
+
+
 def test_workbooks_stay_available_for_audit_and_out_of_working_ledgers(tmp_path):
     from cockpit import provenance
 

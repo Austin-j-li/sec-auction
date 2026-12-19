@@ -128,6 +128,7 @@ def test_pre_migration_review_is_readable_but_needs_confirmation(tmp_path):
     db_path = app.workspace.db_path
     with app.workspace.write() as db:
         db.execute("ALTER TABLE deal_review DROP COLUMN review_sha256")
+        db.execute("ALTER TABLE deal_review DROP COLUMN base_id")
         db.execute("INSERT INTO deal_review VALUES('example','reviewed',0,'alex','then')")
     status = app.trace.deal_review("example")
     assert status["outdated"] and status["status"] == "in_review"
