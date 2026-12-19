@@ -570,7 +570,7 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
-                        if (et == "bid" and ev.get("upfront") and
+                        if (et in {"bid", "merger_agreement_signed"} and ev.get("upfront") and
                                 not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
                             self.warn("bid.price_not_near_quote", f"{path}.upfront",
                                       "Check the upfront price or its calculation. The quote and the surrounding "
@@ -643,7 +643,7 @@ class LedgerValidator:
             if ev.get("outside_cohorts") is True and role != "bidder":
                 self.err("count.outside_cohorts_single_only", f"{path}.outside_cohorts", "outside_cohorts is single-bidder only.", event_id=eid)
 
-            if valid_et and et in spec.BID_EVENT_TYPES:
+            if valid_et and (et in spec.BID_EVENT_TYPES or et == "merger_agreement_signed"):
                 if et == "bid":
                     whole_bids += 1
                     if isinstance(ev.get("upfront"), dict) and _str(ev["upfront"].get("kind")) == "range":
@@ -664,7 +664,7 @@ class LedgerValidator:
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
                 if not is_cohort:
-                    for field_name, code in ev["conditions"].items():
+                    for field_name, code in ev.get("conditions", {}).items():
                         if code == "varies":
                             self.err("bid.cohort_only_value", f"{path}.conditions.{field_name}", "Only a cohort can report varying conditions.", event_id=eid)
                     if ev.get("stock", {}).get("kind") == "varies":

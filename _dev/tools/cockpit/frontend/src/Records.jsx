@@ -481,6 +481,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
   const show = field => shown.has(field);
   // A stale count stays visible so it can still be cleared by hand.
   const showCount = show('count') || Boolean(ev.count);
+  const signingTerms = et === 'merger_agreement_signed' && !ev.partial_signing;
   const showCoreFlags = show('inferred') || show('reused_nda') || show('scope_pivot_partial') || show('partial_signing');
 
   const countObj = ev.count || {};
@@ -560,7 +561,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       {show('reused_nda') && <Checkbox label="reused_nda" checked={Boolean(ev.reused_nda)} disabled={!editable} onChange={(_, d) => set({ reused_nda: Boolean(d.checked) })}/>}
       {show('scope_pivot_partial') && <Checkbox label="scope_pivot_partial" checked={Boolean(ev.scope_pivot_partial)} disabled={!editable} onChange={(_, d) => set({ scope_pivot_partial: Boolean(d.checked) })}/>}
       {show('partial_signing') && <Checkbox label="partial_signing (non-whole-company signing)" checked={Boolean(ev.partial_signing)} disabled={!editable}
-        onChange={(_, d) => set({ partial_signing: Boolean(d.checked) })}/>}
+        onChange={(_, d) => set({ partial_signing: Boolean(d.checked), ...(d.checked ? { upfront: null, stock: null, cvr: null } : {}) })}/>}
     </div>}
 
     {fcell('note', 'Note',
@@ -673,8 +674,8 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
       </div>
     </fieldset>}
 
-    {show('conditions') && <fieldset className="payload-group span-all">
-      <legend>Bid terms, commitment cues &amp; conditions</legend>
+    {(show('conditions') || signingTerms) && <fieldset className="payload-group span-all">
+      <legend>{signingTerms ? 'Consideration at signing' : 'Bid terms, commitment cues & conditions'}</legend>
       <div className="field-grid compact-grid">
         {show('reaffirms_prior') && <Checkbox label="Reaffirm the standing offer" checked={Boolean(ev.reaffirms_prior)} disabled={!editable} onChange={(_, d) => reaffirm(Boolean(d.checked), ev.same_offer_as)}/>}
         {(ev.reaffirms_prior || ev.same_offer_as) && show('same_offer_as') && fcell('same_offer_as', 'Earlier offer (if ambiguous)',
@@ -684,7 +685,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
               <option key={other.id} value={other.id}>{other.id} · {other.date || other.when || ''} · {other.party_id}</option>
             ))}
           </Select>)}
-        {fcell('alternative_to', 'alternative_to',
+        {show('alternative_to') && fcell('alternative_to', 'alternative_to',
           <Select value={text(ev.alternative_to)} disabled={!editable} onChange={(_, d) => set({ alternative_to: d.value || null })}>
             <option value="">None</option>
             {earlier.filter(other => BID_TYPES.has(other.event_type) && other.party_id === ev.party_id && other.round_id === ev.round_id && other.stage === ev.stage).map(other => (
@@ -700,13 +701,13 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
         {show('upfront') && <>
           {fcell('upfront', 'Upfront price kind',
             <Select value={text(upfrontObj.kind)} disabled={!editable} onChange={(_, d) => set({ upfront: d.value ? { kind: d.value } : null, ...(d.value ? { unpriced_basis: null } : {}) })}>
-              <option value="">None (unpriced / inherited)</option>
-              {(choices?.upfront_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
+              <option value="">{signingTerms ? 'None stated here' : 'None (unpriced / inherited)'}</option>
+              {(signingTerms ? ['point'] : choices?.upfront_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
             </Select>)}
           {upfrontObj.kind === 'point' && <div className="field-cell"><Field label="upfront.val"><NumberInput value={upfrontObj.val} disabled={!editable} onCommit={val => setNested('upfront', { val })}/></Field></div>}
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'lower_bound') && <div className="field-cell"><Field label="upfront.lo"><NumberInput value={upfrontObj.lo} disabled={!editable} onCommit={val => setNested('upfront', { lo: val })}/></Field></div>}
           {(upfrontObj.kind === 'range' || upfrontObj.kind === 'upper_bound') && <div className="field-cell"><Field label="upfront.hi"><NumberInput value={upfrontObj.hi} disabled={!editable} onCommit={val => setNested('upfront', { hi: val })}/></Field></div>}
-          {fcell('unpriced_basis', 'unpriced_basis',
+          {show('unpriced_basis') && fcell('unpriced_basis', 'unpriced_basis',
             <Select value={text(ev.unpriced_basis)} disabled={!editable} onChange={(_, d) => set({ unpriced_basis: d.value || null, ...(d.value ? { upfront: null } : {}) })}>
               <option value="">None</option>
               {(choices?.unpriced_basis || []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
@@ -715,8 +716,8 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
 
         {fcell('stock', 'Stock kind',
           <Select value={text(stockObj.kind)} disabled={!editable} onChange={(_, d) => set({ stock: d.value ? { kind: d.value } : null })}>
-            <option value="">None (inherited)</option>
-            {(choices?.stock_kind || []).map(k => <option key={k} value={k}>{k}</option>)}
+            <option value="">{signingTerms ? 'None stated here' : 'None (inherited)'}</option>
+            {(choices?.stock_kind || []).filter(k => isCohort || k !== 'varies').map(k => <option key={k} value={k}>{k}</option>)}
           </Select>)}
         {stockObj.kind === 'exact' && <div className="field-cell"><Field label="stock.pct (0–100)"><NumberInput value={stockObj.pct} disabled={!editable} onCommit={val => setNested('stock', { pct: val })}/></Field></div>}
         {stockObj.kind === 'range' && <>
@@ -732,6 +733,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
         </div>
 
         </>}
+        {show('conditions') && <>
         <div className="field-cell span-all checkbox-row">
           <Checkbox label="has_agreement_markup" checked={Boolean(ev.has_agreement_markup)} disabled={!editable} onChange={(_, d) => set({ has_agreement_markup: Boolean(d.checked) })}/>
           <Checkbox label="uninvited" checked={Boolean(ev.uninvited)} disabled={!editable} onChange={(_, d) => set({ uninvited: Boolean(d.checked) })}/>
@@ -770,6 +772,7 @@ function EventEditorForm({ deal, ev, choices, editable, dirtyFields, authors, on
           <Checkbox label="docs_only_remaining" checked={Boolean(condObj.docs_only_remaining)} disabled={!editable} onChange={(_, d) => setNested('conditions', { docs_only_remaining: Boolean(d.checked) })}/>
           {isCohort && <Checkbox label="cohort_conditions_vary" checked={Boolean(condObj.cohort_conditions_vary)} disabled={!editable} onChange={(_, d) => setNested('conditions', { cohort_conditions_vary: Boolean(d.checked) })}/>}
         </div>
+        </>}
       </div>
     </fieldset>}
 
