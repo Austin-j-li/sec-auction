@@ -296,10 +296,9 @@ class ParticipationState:
         self.closed_procs: set[str] = set()
         self.proc_has_prior_nda_or_bid: set[str] = set()
         self.confirmed_entries: dict[str, dict[int, int]] = defaultdict(lambda: defaultdict(int))
-        # Participation evidence resets on re-entry.
-        self.signers: dict[str, set[str]] = defaultdict(set)
-        # Offer ID and live population at submission, before any later departures.
-        self.offers: dict[str, dict[str, tuple[str, Bounds]]] = defaultdict(dict)
+        # All answers in the current spell survive renames and regrouping.
+        # Each records the population at submission for pre-round attrition.
+        self.offers: dict[str, dict[str, dict[str, Bounds]]] = defaultdict(dict)
         self.standing_at_open: dict[str, dict[str, tuple[int, int | None, set[str]]]] = {}
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
@@ -726,28 +725,35 @@ class ParticipationState:
         """Count standing offers in the units still live as the first round opens."""
         bidders = {}
         for pid, group in self.live_units_for_triggers(proc):
-            if pid not in self.offers[proc]:
+            prior = {eid: size for eid, size in self.offers[proc].get(pid, {}).items()
+                     if self.events[self.eid_to_row[eid] - 1].get("stage") == "pre"}
+            if not prior:
                 continue
             if not group:
                 bidders[pid] = (1, 1, {pid})
                 continue
             live, members = self._live_group(proc, self.open_cohorts[proc][pid])
-            eid, original = self.offers[proc][pid]
-            count = self.events[self.eid_to_row[eid] - 1].get("count")
-            named = set((count or {}).get("named_ids", ()))
-            lo, hi, pt, _ = count_bounds(count)
-            offered = (max(lo or 0, len(named)), hi, pt)
-            # Unknown departures could all be respondents or all be non-respondents.
-            if original == offered:
-                lo, hi, _ = live
-                named = members
-            elif original != live:
-                lo = _minus(offered, _minus(original, live))[0]
-                gone = len(named - members)
-                hi = _minus(offered, (gone, gone, gone))[1]
-            hi = min((n for n in (live[1], hi) if n is not None), default=None)
+            responses = []
+            labels = set()
+            for eid, original in prior.items():
+                count = self.events[self.eid_to_row[eid] - 1].get("count")
+                named = set((count or {}).get("named_ids", ()))
+                lo, hi, pt, _ = count_bounds(count)
+                offered = (max(lo or 0, len(named)), hi, pt)
+                # Unknown departures could all be respondents or all be non-respondents.
+                if original == offered:
+                    lo, hi, _ = live
+                    named = members
+                elif original != live:
+                    lo = _minus(offered, _minus(original, live))[0]
+                    gone = len(named - members)
+                    hi = _minus(offered, (gone, gone, gone))[1]
+                hi = min((n for n in (live[1], hi) if n is not None), default=None)
+                responses.append((lo or 0, hi, None))
+                labels.update(named & members)
+            lo, hi, _ = _largest(responses)
             if hi != 0:
-                bidders[pid] = (max(len(named & members), lo), hi, named & members)
+                bidders[pid] = (max(len(labels), lo), None if hi is None else max(len(labels), hi), labels)
         return bidders
 
     def _admit(self, key: tuple[str, str], pid: str, ev: dict[str, Any] | None = None) -> None:
@@ -998,11 +1004,8 @@ class ParticipationState:
                 # The remainder can be empty while known members still participate.
                 prior = "live"
         if et == "re_entered":
-            self.signers[proc_id].difference_update({pid, *names})
             for member in {pid, *names}:
                 self.offers[proc_id].pop(member, None)
-        elif et == "nda_signed":
-            self.signers[proc_id].update({pid, *names})
         change = ""
         delta: tuple[int | None, int | None, int | None] | None = None
         extra_exit: dict[str, Any] = {}
@@ -1191,10 +1194,11 @@ class ParticipationState:
             from_ids = list(gc.get("from_party_ids") or ())
             to_ids = list(gc.get("to_party_ids") or ())
             offers = self.offers[proc_id]
-            inherited = spec.inherited_offer(gc, {offers[f] for f in from_ids if f in offers})
+            # Answers retain their identity even if no single price can be inherited.
+            answers = {eid: size for f in from_ids for eid, size in offers.get(f, {}).items()}
             for tid in to_ids:
-                if inherited:
-                    offers[tid] = inherited
+                if answers and gc["action"] != "split":
+                    offers[tid] = answers.copy()
                 else:
                     offers.pop(tid, None)
             live_sources: list[str] = []
@@ -1275,19 +1279,27 @@ class ParticipationState:
                 ))
             ):
                 shift_live_state(self.openings[opening_info[0]], state_before, state_after)
+                if opening_info[1] == 1:
+                    # Opening decisions precede the pre-round exits they cause.
+                    self.standing_at_open[opening_info[0][1]] = self.standing_bidders(proc_id)
 
         key = (proc_id, rid)
-        earlier_request = et == "bid" and self.bid_round(ev) != rid
+        requested = self.bid_round(ev) if et == "bid" else rid
+        origins = self.origins.get((proc_id, pid), ())
         eligible = self.access[rid].admits(
-            pid, self.origins.get((proc_id, pid), ()), require_invitation=earlier_request or et == "re_entered"
+            pid, origins, require_invitation=requested != rid or et == "re_entered"
         )
         if et == "bid":
-            # Uninvited refers to the open round, not the earlier solicitation.
-            self.eligible_at[eid] = earlier_request or (eligible and not ev.get("uninvited"))
+            # A late response needs an invitation to the round that solicited it.
+            self.eligible_at[eid] = (
+                self.access[requested].admits(pid, origins, require_invitation=True)
+                if requested != rid else eligible and not ev.get("uninvited")
+            )
             if ev.get("unpriced_basis") != "condition_only" and prior != "exited":
                 cohort = self.open_cohorts[proc_id].get(pid)
                 original = self._live_group(proc_id, cohort)[0] if cohort else _ONE
-                self.offers[proc_id].update(dict.fromkeys({pid, *names}, (eid, original)))
+                for member in {pid, *names}:
+                    self.offers[proc_id].setdefault(member, {})[eid] = original
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (
@@ -1674,9 +1686,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             return False
         proc = events[i]["process_id"]
         start = max(scope.start_index, starts.get((proc, pid), 0), starts.get((proc, bid["party_id"]), 0))
-        # A response can still stand under the bidder's new name.
-        offer = state.offers[proc].get(pid)
-        return j >= start and (_bid_names(bid, pid) or (offer is not None and offer[0] == bid["id"]))
+        return j >= start and (_bid_names(bid, pid) or bid["id"] in state.offers[proc].get(pid, {}))
 
     def answered_before(i: int, pid: str, scope: DeadlineScope) -> bool:
         return any(answered(i, pid, j, scope) for j in by_proc[events[i]["process_id"]] if scope.start_index < j < i)
@@ -1686,7 +1696,14 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         proc = events[i]["process_id"]
         names = {frozenset([pid]), *state.origins.get((proc, pid), ())}
         start = starts.get((proc, pid), 0)
+        # An announced final invitation can ask for offers without a due date.
+        # A later notice to other parties cannot revoke that invitation.
+        final = next((j for j in reversed(by_proc[proc]) if start <= j < i
+                      and events[j].get("finality") == "announced_final"
+                      and state.access[events[j]["round_id"]].admits(pid, names, require_invitation=True)), None)
         for request in requests:
+            if final is not None and request.start_index < final:
+                break
             if request.setting_index >= i or events[request.start_index]["process_id"] != proc:
                 continue
             if request.added_at.get(pid, 0) >= i:
@@ -1695,10 +1712,19 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             if answered_before(i, pid, request):
                 return False
             if request.includes(pid, names, start, events):
-                return True
-        # Without a request, a round change or signing still dates a silent NDA signer's departure.
-        return (basis != "rival_exclusivity" and matches(proc, pid, state.signers[proc])
-                and not state.has_offer(proc, pid))
+                # A seller who ends the contest early has cut off the chance to answer.
+                due = events[request.setting_index].get("due_date")
+                day = events[i].get("date") or events[i].get("date_from")
+                reached = request.reached_index is not None and request.reached_index < i
+                return reached or not due or bool(day and day > due)
+        if basis == "rival_exclusivity":
+            return False
+        if final is not None:
+            rid = events[final]["round_id"]
+            return not any(state.bid_round(state.events[state.eid_to_row[ref] - 1]) == rid
+                           for ref in state.offers[proc].get(pid, ()))
+        # Everyone here entered, including a returning bidder or a party admitted to diligence.
+        return not state.has_offer(proc, pid)
 
     def continuation(i: int, pid: str, after: list[int], scope: DeadlineScope | None) -> tuple[bool, dict[str, Any] | None]:
         trigger = events[i]

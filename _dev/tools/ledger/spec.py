@@ -589,13 +589,6 @@ def extract_rounds_from_events(events: list[dict[str, Any]]) -> list[dict[str, A
     return rounds
 
 
-def inherited_offer(group: dict[str, Any], prior_refs: set):
-    """Only a single unambiguous offer stands after a change of bidding unit."""
-    if group.get("action") != "split" and len(prior_refs) == 1:
-        return next(iter(prior_refs))
-    return None
-
-
 def resolve_bid_terms(
     events: list[dict[str, Any]],
     *,
@@ -677,7 +670,8 @@ def resolve_bid_terms(
                 prior_refs = {standing_bid[(proc_id, fid)] for fid in f_ids if (proc_id, fid) in standing_bid}
                 for fid in f_ids:
                     standing_bid.pop((proc_id, fid), None)
-                if inherited_ref := inherited_offer(gc, prior_refs):
+                if gc.get("action") != "split" and len(prior_refs) == 1:
+                    inherited_ref = next(iter(prior_refs))
                     for tid in t_ids:
                         standing_bid[(proc_id, tid)] = inherited_ref
                 else:

@@ -325,6 +325,68 @@ def test_inferred_exit_actor_depends_on_answering_the_latest_request_to_that_bid
     assert (passed_over["exit_actor"], passed_over["date_from"]) == ("target", day(9))
 
 
+@pytest.mark.parametrize("cutoff", [
+    event("exclusivity_changed", "b1", 5, 2, exclusivity_action="granted"),
+    sign("b1", 5, 2), opening(3, 5, ["b1"]),
+])
+def test_ending_a_contest_before_offers_are_due_is_a_seller_cut(cutoff):
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"),
+        opening(2, 4, ["b1", "b2"], "first_final_request", "announced_final"),
+        request(4, 25, r=2), bid(t=5, r=2), cutoff,
+    )
+    cut, = exits(result, "b2")
+    assert (cut["exit_actor"], cut["exit__inferred_as_dropout"], cut["date_from"]) == (
+        "target", "target_exclusion", day(5),
+    )
+
+
+@pytest.mark.parametrize("later_request", [False, True])
+def test_non_submission_in_a_final_round_without_a_stated_deadline(later_request):
+    result = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), bid("b2", 4), bid("b3", 4), reached(),
+        opening(2, 6, ["b1", "b2", "b3"], "stage_admission", "announced_final"),
+        *([request(7, 9, 2, recipient_party_ids=["b1", "b3"])] if later_request else []),
+        bid(t=8, r=2), bid("b3", 8, 2), *([reached(9, r=2)] if later_request else []), sign(),
+    )
+    assert [(r["party_id"], r["exit_actor"]) for r in result.participation if r["exit_actor"]] == [
+        ("b2", "bidder"), ("b3", "target"),
+    ]
+    if not later_request:
+        assert result.rounds[-1]["due_dates"] == "none stated"
+
+
+def test_silent_non_bidders_include_diligence_admissions_and_returning_bidders():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"), event("withdrew", "b2", 4),
+        opening(2, 5, ["b1", "b2", "c1"]), event("re_entered", "b2", 5, 2),
+        admission("c1", 6, n=3), bid(t=7, r=2), sign(),
+    )
+    assert {(r["party_id"], r["count_lo"]) for r in result.participation
+            if r["event_type"] == "did_not_submit"} == {("b2", 1), ("c1", 3)}
+    assert not any(f["code"] == "exit.target_without_bid" for f in result.audit_flags)
+
+
+def test_respondents_retain_their_answers_across_a_rename_or_merger():
+    renamed = checked(
+        opening(), nda(), nda("b2"), request(), bid(t=4), bid("b2", 4), reached(5, "passed_without_action"),
+        event("bidding_group_changed", "b3", 6, group_change=dict(
+            action="rename", from_party_ids=["b2"], to_party_ids=["b3"])),
+        bid("b3", 7, price=11), sign(r=1),
+    )
+    assert exits(renamed, "b3")[0]["exit_actor"] == "target"
+    assert renamed.rounds[0]["bids_received_count"] == 2
+    merged = checked(
+        opening(), nda(), nda("b2"), nda("b3"), request(3, 8), bid(t=4), bid("b2", 4), bid("b3", 5),
+        event("bidding_group_changed", "b4", 6, group_change=dict(
+            action="merge", from_party_ids=["b2", "b3"], to_party_ids=["b4"])),
+        bid("b4", 7, price=11), reached(8), sign(r=1),
+    )
+    assert merged.rounds[0]["bids_received_count"] == 3
+    cut, = exits(merged, "b4")
+    assert (cut["date_from"], cut["exit_actor"]) == (day(10), "target")
+
+
 def test_explicit_cut_and_reported_actor_prevail_over_a_missing_response():
     result = checked(
         opening(), nda(), nda("b2"), nda("b3"), request(), bid(t=4), reached(5, "extended"),
@@ -446,7 +508,9 @@ def test_workbook_shows_each_readings_first_formal_observation_including_signing
 def test_previous_spell_does_not_explain_a_cut_at_signing():
     result = checked(
         opening(), nda(), nda("b2"), bid(), bid("b2"), event("withdrew", "b2", 4),
-        event("re_entered", "b2", 5), admission("b2", 6, 1), sign(r=1),
+        event("re_entered", "b2", 5), admission("b2", 6, 1),
+        event("not_selected_at_signing", "b2", 10, inferred=True, inferred_basis="open_at_signing",
+              exit_reason="terms_or_process"), sign(r=1),
     )
     assert [f["party_id"] for f in result.audit_flags if f["code"] == "exit.target_without_bid"] == ["b2"]
 
@@ -824,7 +888,42 @@ def test_a_late_answer_counts_in_its_requested_round_and_gains_no_later_finality
     assert (late["round_finality"], late["T0"], late["T3"]) == (
         "Not final", "Formal" if documents else "Informal", "Informal",
     )
+    assert (late["round_id"], late["round"]) == ("r1", 1)
     assert next(row for row in result.events if row["event_id"] == late["event_id"])["round"] == 2
+
+
+def test_answer_to_a_pre_round_request_counts_in_round_one_without_its_finality():
+    result = checked(
+        nda("b1", 1, "pre"), request(2, 3, "pre"), reached(3, "extended_late_bid", "pre"),
+        opening(1, 4, ["b1"], "first_final_request", "announced_final"),
+        bid(t=5, request_id="e2"), sign(r=1),
+    )
+    assert result.rounds[0]["bids_received_count"] == 1
+    assert result.bids[0]["basis_final_round"] == 0
+
+
+def test_a_link_to_a_request_with_unknown_recipients_does_not_prove_an_invitation():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"),
+        opening(2, 4, ["b1"], "first_final_request", "announced_final"),
+        request(4, 5, 2, recipient_party_ids=[]), reached(5, "extended_late_bid", 2),
+        opening(3, 6, ["b1", "b2"], "pause_reopen"),
+        bid("b2", 7, 3, request_id="e7", uninvited=True), sign(r=3),
+    )
+    late = next(b for b in result.bids if b["event_id"] == "e10")
+    assert (late["basis_final_round"], late["T0"], late["T1"], late["T3"]) == (
+        0, "Informal", "Informal", "Informal",
+    )
+
+
+def test_opening_cuts_and_partial_revisions_change_only_the_affected_standing_offers():
+    cut = checked(
+        bid("b1", 1, "pre"), bid("b2", 1, "pre"), opening(1, 4, ["b1"]),
+        event("dropped_by_target", "b2", 4, "pre"), sign(r=1),
+    )
+    assert cut.rounds[0]["bids_received_count"] == 1
+    revised = checked(bid("c1", 1, "pre", n=4), bid("c1", 2, "pre", n=2, price=11), opening(t=3))
+    assert revised.rounds[0]["bids_received_count"] == 4
 
 
 def test_round_one_counts_only_standing_pre_round_offers_once_in_the_same_process():
@@ -1147,7 +1246,9 @@ def test_members_of_a_returning_group_do_not_borrow_the_first_invitation(remaini
     assert live(result) == [(5, 5)] * 4
     assert [row["basis_final_round"] for row in result.bids] == [1, 0, 1, 1]
     assert [row.get("request_id") for row in result.bids] == [None, None, "e8", "e8"]
-    assert [row["inferred_basis"] for row in exits(result, "c1")] == ["", "open_at_signing"]
+    assert [(row["inferred_basis"], row["date_from"]) for row in exits(result, "c1")] == [
+        ("", day(6)), ("no_current_bid", day(11)),
+    ]
 
 
 @pytest.mark.parametrize("cut", [

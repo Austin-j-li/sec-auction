@@ -351,20 +351,9 @@ def _round_bidders(
     # union, including when the same person appears on two different offers.
     Count = tuple[int, int | None, set[str]]
     units: dict[str, Count] = dict(part.standing_at_open.get(opening["round_id"], {}))
-    for bid in bids:
-        pid = bid["party_id"]
-        count = part.events[bid["row"] - 1].get("count")
-        lo, hi, names = units.get(pid, (0, 0, set()))
-        names = names.union(count.get("named_ids", ()) if count else (pid,))
-        new_hi = bid["count_hi"]
-        units[pid] = (
-            max(lo, bid["count_lo"] or 0, len(names)),
-            None if hi is None or new_hi is None else max(hi, new_hi, len(names)),
-            names,
-        )
-    if not units:
-        return 0, 0, []
-
+    answers = {bid["event_id"]: bid for bid in bids}
+    represented = {}
+    opened = False
     capacity: dict[str, int | None] = {}
     parents: dict[str, set[str]] = defaultdict(set)
     end = bids[-1]["event_id"] if bids else opening["id"]
@@ -380,8 +369,32 @@ def _round_bidders(
                 capacity.setdefault(pid, count_bounds(count)[1])
                 for name in count.get("named_ids", ()):
                     parents[name].add(pid)
+        opened |= row["id"] == opening["id"]
+        if opened and (change := row.get("group_change")):
+            # A rename or joint revision adds no new respondent. Earlier
+            # independent responses still count separately.
+            sources = [represented.get(src, src) for src in change["from_party_ids"]]
+            previous = next((src for src in sources if src in units), None)
+            for dest in change["to_party_ids"]:
+                if previous and change["action"] != "split":
+                    represented[dest] = previous
+                else:
+                    represented.pop(dest, None)
+        if bid := answers.get(row["id"]):
+            pid = represented.get(pid, pid)
+            lo, hi, names = units.get(pid, (0, 0, set()))
+            new_names = row["count"].get("named_ids", ()) if row.get("count") else (pid,)
+            names = names.union(represented.get(name, name) for name in new_names)
+            new_hi = bid["count_hi"]
+            units[pid] = (
+                max(lo, bid["count_lo"] or 0, len(names)),
+                None if hi is None or new_hi is None else max(hi, new_hi, len(names)),
+                names,
+            )
         if row["id"] == end:
             break
+    if not units:
+        return 0, 0, []
 
     def combine(rows: list[Count], *, nested: bool = False) -> Count:
         names = set().union(*(row[2] for row in rows))
@@ -574,7 +587,7 @@ def build_deadlines_and_rounds(
         deadline_classes_str = "; ".join(d["deadline_class"] for d in reached_evs) or ("not_reached" if due_rows else "no_deadline")
 
         round_bids = [
-            b for b in bids if b["process_id"] == proc_id and part.bid_round(b) == rid
+            b for b in bids if b["process_id"] == proc_id and b["round_id"] == rid
             and b["participation_status"] == "live" and b["unpriced_basis"] != "condition_only"
         ]
         bid_lo, bid_hi, sorted_bidders = _round_bidders(part, open_ev, round_bids)

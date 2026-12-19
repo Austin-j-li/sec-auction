@@ -555,6 +555,10 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         negotiation = negotiation_bases(key, unit_anc)
         if bid_round != rid:
             negotiation.discard("round")
+            # Preserve the arrival in events. Bids and round totals use the original
+            # numbered request. Pre-round requests belong to the first contest.
+            if bid_round:
+                common.update(round_id=bid_round, round=part.round_val({"round_id": bid_round}))
         outstanding = {**cond, "financing": "contingent" if after.contingent else fin,
                        "diligence_2wk_plus": after.diligence_2wk_plus}
         assessment = _commitment(
