@@ -1035,7 +1035,7 @@ def build_json_schema() -> dict[str, Any]:
                 "regulatory": _choice(REGULATORY_VALUES),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
-                "third_party_condition": _true_flag("Set true for a closing condition the target or a third party must meet."),
+                "third_party_condition": _true_flag("Set true for a signing or closing condition the target or a third party must meet."),
                 "diligence_2wk_plus": _true_flag("Set true only when >=2 weeks is tied to remaining non-confirmatory diligence."),
                 "reprice_or_walkaway": _true_flag("Set true only for the bidder's own express right to reprice or withdraw."),
                 "docs_only_remaining": _true_flag("Set true when only documentation remains."),

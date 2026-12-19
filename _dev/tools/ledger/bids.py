@@ -134,7 +134,7 @@ def _condition_assessment(
     terms = [label for applies, label in (
         (excl == "required", "Exclusivity required"),
         (reg == "concern", "Regulatory concern"),
-        (cond.get("third_party_condition"), "Closing condition for the target or a third party"),
+        (cond.get("third_party_condition"), "Term the target or a third party must meet"),
     ) if applies and (clean or formal_silence)]
     if is_cohort and cond.get("cohort_conditions_vary"):
         level, basis = "Unclear", "Condition levels differ within the group"
@@ -212,6 +212,7 @@ def _commitment(
         "financing": spec.FINANCING_TO_EXCEL.get(cond.get("financing"), "Not stated"),
         "regulatory": spec.REGULATORY_TO_EXCEL.get(cond.get("regulatory"), "Not stated"),
         "antitrust": "Y" if cond.get("antitrust") is True else "",
+        "third_party_condition": "Y" if cond.get("third_party_condition") is True else "",
         "exclusivity": spec.EXCLUSIVITY_TO_EXCEL.get(cond.get("exclusivity"), "Not stated"),
     }
 

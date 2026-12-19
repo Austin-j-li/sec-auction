@@ -189,6 +189,7 @@ _COMMITMENT = (
     "formality", "basis_documents", "basis_final_round", "basis_definitive_neg", "conditions",
     "conditions_basis", "h1_financing", "h2_diligence_2wk", "h3_walkaway", "heavy_triggers",
     "docs_only_remaining", "due_diligence", "financing", "regulatory", "antitrust", "exclusivity",
+    "third_party_condition",
 )
 
 BID_COLUMNS: tuple[str, ...] = (

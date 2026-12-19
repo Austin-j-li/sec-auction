@@ -1773,7 +1773,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 break
             if row["event_type"] != "round_opened":
                 continue
-            if invited_at(row, pid):
+            if row["opening_trigger"] == "definitive_negotiation" or invited_at(row, pid):
                 return True
             after = later(i, pid)
             report = covering_exit(pid, state.open_cohorts[proc].get(pid), after)
@@ -1920,6 +1920,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 if scope.extension_ids is None or not scope.includes(pid, names, starts.get((proc, pid), 0), events):
                     continue
             elif basis == "not_invited" and not explicit:
+                # A selection can explicitly exclude one rival while leaving others live.
+                if ev["opening_trigger"] == "definitive_negotiation":
+                    continue
                 if invited_at(ev, pid):
                     # A counted admission may narrow a parent invitation.
                     steps = selections.get(ev["round_id"], {})
@@ -2039,9 +2042,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         proc, pid, et = ev["process_id"], ev["party_id"], ev["event_type"]
         scope = scopes.get(ev["id"])
         opening = et == "round_opened" and (
-            ev.get("excluded_ids") or (ev["opening_trigger"] != "definitive_negotiation" and (
-                ev.get("invited_ids") or selections.get(ev["round_id"])
-            ))
+            ev.get("invited_ids") or ev.get("excluded_ids") or selections.get(ev["round_id"])
         )
         lock = et == "exclusivity_changed" and ev.get("exclusivity_action") == "granted"
         signing = et == "merger_agreement_signed" and not ev.get("partial_signing")

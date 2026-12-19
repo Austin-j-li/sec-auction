@@ -57,6 +57,7 @@ _LEDGER_COLUMNS = (
     ("Regulatory", "regulatory", (12, 16)),
     ("Antitrust", "antitrust", (10, 12)),
     ("Exclusivity", "exclusivity", (12, 16)),
+    ("Target or third-party condition", "third_party_condition", (16, 28)),
     ("Count", "count", (8, 12)),
     ("Live bidders", "live", (11, 14)),
     ("Exit reason", "exit_reason", (18, 28)),

@@ -264,18 +264,27 @@ def test_penford_letter_for_board_review_keeps_party_a_active_outside_negotiatio
     assert (departure["event_type"], departure["date_from"]) == ("not_selected_at_signing", day(8))
 
 
-def test_penford_silence_is_distinct_from_a_cut_or_later_withdrawal():
+@pytest.mark.parametrize("trigger,omitted,cutoff", [
+    ("stage_admission", False, 4),
+    ("definitive_negotiation", False, 10),
+    ("definitive_negotiation", True, 10),
+])
+def test_penford_silence_is_distinct_from_a_cut_or_later_withdrawal(trigger, omitted, cutoff):
+    inference = event("dropped_by_target", "b2", 4, inferred=True, inferred_basis="not_invited",
+                      exit_reason="terms_or_process")
     result = checked(
         opening(), nda(), nda("b2"), nda("b3"), nda("b4"), nda("b5"), bid(), bid("b2"),
-        opening(2, 4, ["b1"], "definitive_negotiation", excluded_ids=["b3"]),
-        event("withdrew", "b5", 7), sign(),
+        opening(2, 4, ["b1"], trigger, excluded_ids=["b3"]),
+        *([inference] if omitted else []), event("withdrew", "b5", 7), sign(),
     )
     silent, = exits(result, "b4")
     assert (silent["event_type"], silent["inferred"], silent["exit_reason"], silent["date_from"]) == (
-        "did_not_submit", "Y", "Not stated", day(4),
+        "did_not_submit", "Y", "Not stated", day(cutoff),
     )
     assert (silent["exit__inferred_as_dropout"], silent["exit__inferred_as_censoring"]) == ("dropout", "censored")
-    assert {r["party_id"] for r in result.participation if r["exit_actor"] == "target"} == {"b2", "b3"}
+    assert {(r["party_id"], r["date_from"]) for r in result.participation if r["exit_actor"] == "target"} == {
+        ("b2", day(cutoff)), ("b3", day(4)),
+    }
     reported, = exits(result, "b5")
     assert (reported["event_type"], reported["date_from"], reported["exit__inferred_as_censoring"]) == (
         "withdrew", day(7), "dropout",
@@ -710,6 +719,8 @@ def test_a_third_party_closing_condition_is_light_and_preserves_formality():
     term, heavy, unclear = result.bids
     assert (term["conditions"], term["heavy_triggers"], term["T1"], term["T1u"]) == ("Light", "", "Formal", "Formal")
     assert "third party" in term["conditions_basis"]
+    assert [b["third_party_condition"] for b in result.bids] == ["Y", "Y", "Y"]
+    assert [e["third_party_condition"] for e in result.events if e["event_type"] == "bid"] == ["Y", "Y", "Y"]
     assert (heavy["conditions"], heavy["T1"]) == ("Heavy", "Informal")
     assert (unclear["conditions"], unclear["T1u"]) == ("Unclear", "Informal")
 
@@ -999,7 +1010,8 @@ def test_store_verifies_the_assigned_document_and_emits_the_same_observations(tm
     # A standalone analyst folder named 'runs' is not itself a provider receipt.
     src = tmp_path / "runs" / "case" / "example.json"
     src.parent.mkdir(parents=True)
-    doc = ledger(opening(), nda(), nda("b2"), bid(), bid("b2"), event("withdrew", "b2", 5), sign(t=6, r=1))
+    doc = ledger(opening(), nda(), nda("b2"), bid(conditions={"third_party_condition": True}),
+                 bid("b2"), event("withdrew", "b2", 5), sign(t=6, r=1))
     doc["deal"]["slug"] = " "
     src.write_text(json.dumps(doc), encoding="utf-8")
     root = tmp_path / "raw_filing"
@@ -1021,6 +1033,7 @@ def test_store_verifies_the_assigned_document_and_emits_the_same_observations(tm
         for view in store.ESTIMATION_VIEWS:
             ids = db.execute(f"SELECT event_id FROM {view} ORDER BY event_id").fetchall()
             assert ids == ([("e4",), ("e5",), ("e7",)] if "bids" in view else [("e6",)])
+        assert db.execute("SELECT event_id FROM v_estimation_bids_t1 WHERE third_party_condition = 'Y'").fetchall() == [("e4",)]
         rows = db.execute("SELECT event_id,live_lo,live_hi FROM bids ORDER BY event_id").fetchall()
     finally:
         db.close()
