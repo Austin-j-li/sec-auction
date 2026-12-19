@@ -758,17 +758,22 @@ class LedgerValidator:
                 self.err("bid.alternative_dates", path, "Simultaneous alternatives have disjoint dates.", event_id=eid)
 
         # Reuse the same participation history for departures and standing prices.
-        # Only report conflicts on submitted rows. An inferred cutoff is not an editable row.
+        # Replaying an invalid group size would invent how many bidders left.
         links = any(e.get("reaffirms_prior") or e.get("same_offer_as") or e.get("alternative_to") for e in events)
         part = None
         if (links or any(e["event_type"] in spec.EXIT_EVENT_TYPES for e in events)) and not missing_party and not any(
-            err.code in {"id.duplicate", "fk.process_id", "fk.round_id", "fk.round_process_mismatch"} for err in self.errors
+            err.code.startswith("count.") or err.code in {"id.duplicate", "fk.process_id", "fk.round_id", "fk.round_process_mismatch"}
+            for err in self.errors
         ):
             part = synthesize_exits(self.data, deal.get("slug") or "unknown-deal")
             for flag in part.audit.flags:
-                eid = flag["event_id"]
-                if (flag["code"] in {"block.exit_no_entry", "block.duplicate_exit", "block.cohort_overcount", "block.participation_underflow"}
-                        and eid in event_by_id and event_by_id[eid]["event_type"] in spec.EXIT_EVENT_TYPES):
+                if flag["code"] not in {"block.exit_no_entry", "block.duplicate_exit", "block.cohort_overcount", "block.participation_underflow"}:
+                    continue
+                # A group exit may be counted at an earlier cutoff or expanded by name.
+                # Point to the report that supplied the count, never to an inferred row.
+                row = part.events[part.eid_to_row[flag["event_id"]] - 1]
+                eid = row.get("_superseded_event_id") or row.get("_source_event_id") or row["id"]
+                if eid in event_by_id and event_by_id[eid]["event_type"] in spec.EXIT_EVENT_TYPES:
                     self.err(flag["code"], f"events[{event_idx_by_id[eid]}]", flag["message"], event_id=eid)
 
         if links:

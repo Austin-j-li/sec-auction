@@ -566,7 +566,7 @@ class ParticipationState:
         if capacity is not None and count[0] > capacity:
             self._flag(
                 "high", "block.cohort_overcount",
-                f"{self.who(cohort.cohort_id)} has at most {capacity} units left, but {ev['id']} uses {count[0]}.",
+                f"{self.who(cohort.cohort_id)} has at most {capacity} bidders left. This event counts {count[0]}.",
                 ev=ev, row_num=row_num,
             )
         # Identified members and reported departures can prove more entrants than

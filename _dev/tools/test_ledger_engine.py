@@ -208,6 +208,39 @@ def test_repair_keeps_supported_members_and_flags_only_the_repeated_departure():
     checked(*start, event("re_entered", "b2", 5), event("withdrew", "b2", 7), sign(r=1))
 
 
+@pytest.mark.parametrize("lockout", [False, True])
+def test_missing_group_size_is_a_repair_error_before_counting_exits(lockout):
+    cutoff = [event("exclusivity_changed", "b1", 4, exclusivity_action="granted")] if lockout else []
+    doc = ledger(opening(), nda(), nda("c1", n=3), bid(), *cutoff,
+                 event("withdrew", "c1", 5), sign(t=6, r=1))
+    error, = validate.validate_ledger(doc).mechanical_errors
+    assert (error.code, error.event_id) == ("count.required", doc["events"][-2]["id"])
+
+
+def test_repair_links_a_named_members_missing_entry_to_the_reported_group_exit():
+    doc = ledger(opening(), nda(), nda("c1", n=2), bid(),
+                 event("withdrew", "c1", 5, n=2, names=["b2"]), sign(t=6, r=1))
+    parties = {p["id"]: p for p in doc["parties"]}
+    parties["c1"]["bidder_type"] = "financial"
+    parties["b2"]["bidder_type"] = "strategic"
+    error, = validate.validate_ledger(doc).mechanical_errors
+    assert (error.code, error.event_id, error.path) == ("block.exit_no_entry", "e5", "events[4]")
+    parties["b2"]["bidder_type"] = "financial"
+    assert validate.validate_ledger(doc).ok
+
+
+def test_repair_attributes_excess_departures_to_the_report_not_the_earlier_cutoff():
+    doc = ledger(opening(), nda(), nda("c1", n=2), bid(),
+                 event("exclusivity_changed", "b1", 4, exclusivity_action="granted"),
+                 event("withdrew", "c1", 5, n=5), sign(t=6, r=1))
+    errors = validate.validate_ledger(doc).to_mechanical_errors_dict()["errors"]
+    assert {e["code"] for e in errors} == {"block.cohort_overcount", "block.participation_underflow"}
+    assert {(e["event_id"], e["path"]) for e in errors} == {("e6", "events[5]")}
+    assert "auto_" not in json.dumps(errors)
+    doc["events"][5]["count"]["n"] = 2
+    assert validate.validate_ledger(doc).ok
+
+
 @pytest.mark.parametrize("kind", ["contact", "bidder_interest"])
 def test_one_repair_report_identifies_all_bad_cohort_and_partial_only_links(kind):
     doc = ledger(
