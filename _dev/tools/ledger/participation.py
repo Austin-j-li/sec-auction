@@ -295,7 +295,8 @@ class ParticipationState:
         self.proc_has_prior_nda_or_bid: set[str] = set()
         # Participation evidence resets on re-entry.
         self.signers: dict[str, set[str]] = defaultdict(set)
-        self.offers: dict[str, dict[str, Bounds]] = defaultdict(dict)
+        # Offer position and live population at submission, before any later departures.
+        self.offers: dict[str, dict[str, tuple[int, Bounds]]] = defaultdict(dict)
         self.standing_at_open: dict[str, dict[str, tuple[int, int | None, set[str]]]] = {}
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
@@ -707,17 +708,28 @@ class ParticipationState:
         """Count standing offers in the units still live as the first round opens."""
         bidders = {}
         for pid, group in self.live_units_for_triggers(proc):
-            if not self.has_offer(proc, pid):
+            if pid not in self.offers[proc]:
                 continue
             if not group:
                 bidders[pid] = (1, 1, {pid})
                 continue
             live, members = self._live_group(proc, self.open_cohorts[proc][pid])
-            offered = self.offers[proc].get(pid, live)
-            # The offer can cover a subset of the group, and some members may have left.
-            hi = min((n for n in (live[1], offered[1]) if n is not None), default=None)
-            names = members & self.offers[proc].keys()
-            bidders[pid] = (max(len(names), min(live[0], offered[0])), hi, names)
+            pos, original = self.offers[proc][pid]
+            count = self.events[pos].get("count")
+            named = set((count or {}).get("named_ids", ()))
+            lo, hi, pt, _ = count_bounds(count)
+            offered = (max(lo or 0, len(named)), hi, pt)
+            # Unknown departures could all be respondents or all be non-respondents.
+            if original == offered:
+                lo, hi, _ = live
+                named = members
+            elif original != live:
+                lo = _minus(offered, _minus(original, live))[0]
+                gone = len(named - members)
+                hi = _minus(offered, (gone, gone, gone))[1]
+            hi = min((n for n in (live[1], hi) if n is not None), default=None)
+            if hi != 0:
+                bidders[pid] = (max(len(named & members), lo), hi, named & members)
         return bidders
 
     def _admit(self, key: tuple[str, str], pid: str, ev: dict[str, Any] | None = None) -> None:
@@ -973,9 +985,6 @@ class ParticipationState:
                 self.offers[proc_id].pop(member, None)
         elif et == "nda_signed":
             self.signers[proc_id].update({pid, *names})
-        elif et == "bid" and ev.get("unpriced_basis") != "condition_only" and prior != "exited":
-            self.offers[proc_id][pid] = (max(lo or 0, len(names)), hi, pt)
-            self.offers[proc_id].update(dict.fromkeys(names, _ONE))
         change = ""
         delta: tuple[int | None, int | None, int | None] | None = None
         extra_exit: dict[str, Any] = {}
@@ -1163,6 +1172,13 @@ class ParticipationState:
             gc = ev.get("group_change") or {}
             from_ids = list(gc.get("from_party_ids") or ())
             to_ids = list(gc.get("to_party_ids") or ())
+            offers = self.offers[proc_id]
+            inherited = spec.inherited_offer(gc, {offers[f] for f in from_ids if f in offers})
+            for tid in to_ids:
+                if inherited:
+                    offers[tid] = inherited
+                else:
+                    offers.pop(tid, None)
             live_sources: list[str] = []
             prior_statuses: dict[str, str | None] = {}
             for fid in from_ids:
@@ -1250,6 +1266,10 @@ class ParticipationState:
         if et == "bid":
             # Uninvited refers to the open round, not the earlier solicitation.
             self.eligible_at[eid] = earlier_request or (eligible and not ev.get("uninvited"))
+            if ev.get("unpriced_basis") != "condition_only" and prior != "exited":
+                cohort = self.open_cohorts[proc_id].get(pid)
+                original = self._live_group(proc_id, cohort)[0] if cohort else _ONE
+                self.offers[proc_id].update(dict.fromkeys({pid, *names}, (pos, original)))
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (

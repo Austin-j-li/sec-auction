@@ -831,8 +831,29 @@ def test_standing_offers_count_the_bidders_still_live_at_the_first_opening():
         opening(t=3),
     )
     assert result.rounds[0]["bids_received"] == "4 (Buyer b2, Buyer c1)"
-    subset = checked(nda("c1", 1, "pre", n=6), bid("c1", 2, "pre", n=3), opening(t=3))
-    assert subset.rounds[0]["bids_received_count"] == 3
+
+
+def test_only_live_members_of_a_pre_round_bidding_subset_count_at_the_first_opening():
+    group = nda("c1", 1, "pre", n=6)
+    offer = bid("c1", 2, "pre", n=3)
+    assert checked(group, offer, opening(t=3)).rounds[0]["bids_received_count"] == 3
+    uncertain = checked(group, offer, event("withdrew", "c1", 3, "pre", n=2), opening(t=4))
+    assert (uncertain.rounds[0]["bidders_bid_lo"], uncertain.rounds[0]["bidders_bid_hi"]) == (1, 3)
+    named = checked(
+        group, bid("c1", 2, "pre", n=3, names=["b1", "b2", "b3"]),
+        event("withdrew", "b1", 3, "pre"), opening(t=4),
+    )
+    assert named.rounds[0]["bids_received_count"] == 2
+
+
+def test_a_pre_round_group_offer_does_not_stand_after_the_group_splits():
+    result = checked(
+        bid("b1", 1, "pre"),
+        event("bidding_group_changed", "b2", 2, "pre",
+              group_change=dict(action="split", from_party_ids=["b1"], to_party_ids=["b2", "b3"])),
+        opening(t=3),
+    )
+    assert result.rounds[0]["bids_received_count"] == 0
 
 
 @pytest.mark.parametrize("amendment", [False, True])
