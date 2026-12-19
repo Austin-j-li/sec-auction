@@ -335,6 +335,18 @@ def test_extending_an_older_request_does_not_replace_the_latest_request_for_exit
             if row["exit_actor"]] == [("b2", "bidder"), ("b3", "target")]
 
 
+@pytest.mark.parametrize("close", [False, True])
+def test_a_renamed_bidder_keeps_its_answer_to_the_latest_request(close):
+    result = checked(
+        opening(), nda(), nda("b2"), request(), bid("b2", 4),
+        event("bidding_group_changed", "b3", 4,
+              group_change=dict(action="rename", from_party_ids=["b2"], to_party_ids=["b3"])),
+        bid(t=4), *([reached()] if close else []), sign(r=1),
+    )
+    passed_over, = exits(result, "b3")
+    assert (passed_over["exit_actor"], passed_over["date_from"]) == ("target", day(10))
+
+
 def test_definitive_negotiation_alone_leaves_unselected_bidders_live_until_a_real_cutoff():
     start = [
         opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"),

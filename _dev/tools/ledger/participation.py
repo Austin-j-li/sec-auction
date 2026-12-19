@@ -295,8 +295,8 @@ class ParticipationState:
         self.proc_has_prior_nda_or_bid: set[str] = set()
         # Participation evidence resets on re-entry.
         self.signers: dict[str, set[str]] = defaultdict(set)
-        # Offer position and live population at submission, before any later departures.
-        self.offers: dict[str, dict[str, tuple[int, Bounds]]] = defaultdict(dict)
+        # Offer ID and live population at submission, before any later departures.
+        self.offers: dict[str, dict[str, tuple[str, Bounds]]] = defaultdict(dict)
         self.standing_at_open: dict[str, dict[str, tuple[int, int | None, set[str]]]] = {}
 
         self.openings: dict[tuple[str, str], dict[str, Any]] = {}
@@ -714,8 +714,8 @@ class ParticipationState:
                 bidders[pid] = (1, 1, {pid})
                 continue
             live, members = self._live_group(proc, self.open_cohorts[proc][pid])
-            pos, original = self.offers[proc][pid]
-            count = self.events[pos].get("count")
+            eid, original = self.offers[proc][pid]
+            count = self.events[self.eid_to_row[eid] - 1].get("count")
             named = set((count or {}).get("named_ids", ()))
             lo, hi, pt, _ = count_bounds(count)
             offered = (max(lo or 0, len(named)), hi, pt)
@@ -1269,7 +1269,7 @@ class ParticipationState:
             if ev.get("unpriced_basis") != "condition_only" and prior != "exited":
                 cohort = self.open_cohorts[proc_id].get(pid)
                 original = self._live_group(proc_id, cohort)[0] if cohort else _ONE
-                self.offers[proc_id].update(dict.fromkeys({pid, *names}, (pos, original)))
+                self.offers[proc_id].update(dict.fromkeys({pid, *names}, (eid, original)))
         if key in self.admissions:
             invited = self.admissions[key].get(pid)
             if (
@@ -1658,7 +1658,9 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
             return False
         proc = events[i]["process_id"]
         start = max(scope.start_index, starts.get((proc, pid), 0), starts.get((proc, bid["party_id"]), 0))
-        return j >= start and _bid_names(bid, pid)
+        # A response can still stand under the bidder's new name.
+        offer = state.offers[proc].get(pid)
+        return j >= start and (_bid_names(bid, pid) or (offer is not None and offer[0] == bid["id"]))
 
     def answered_before(i: int, pid: str, scope: DeadlineScope) -> bool:
         return any(answered(i, pid, j, scope) for j in by_proc[events[i]["process_id"]] if scope.start_index < j < i)
