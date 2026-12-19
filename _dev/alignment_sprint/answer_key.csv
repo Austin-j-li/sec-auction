@@ -1,0 +1,161 @@
+deal,name,group,row,item,fresh_reader,legacy_workbook,ai_system,key,basis,why,system_matches
+datalink,Datalink,development,1,Entered before signing,23,23,23,23,sources agree,Proxy p.36: 23 of 27 signed.,yes
+datalink,Datalink,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+datalink,Datalink,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+datalink,Datalink,development,4,First-round bidders,10,9,9,10,Austin's ruling,Party A's March offer counts beside the nine new indications.,no
+datalink,Datalink,development,5,Advanced,5,5 (implied),5,5,sources agree,,yes
+datalink,Datalink,development,6,Final-round bidders,3,3,3,3,sources agree,,yes
+datalink,Datalink,development,7,Formal bids,"6: B 12.00; Insight 11.75; C 11.25; Insight 12.00, 11.00, 11.25",7: adds C 11.00 on 30 Aug,5: omits Insight 11.75,"5: B 12.00 (30 Aug); Insight 11.75 (31 Aug), 12.00 (1 Sept), 11.00 (1 Nov), 11.25 (2 Nov). Party C's two offers are informal","three-way verdict, 2 of 3","Astra has both of C's offers formal. Claude first had only C's 11.25 formal and changed after checking: C's draft had no financing condition on either date, and the board kept citing C's 'financing arrangements' and 'less certainty of closing' (pp.30-33).",no
+datalink,Datalink,development,8,Exits before signing,"3 left, 6 cut, 13 silent","22 drops, no split","3 left, 5 cut, 14 silent","3 left, 6 cut, 13 silent",Austin's ruling,13 signers made no offer; five of the ten first-round bidders were cut; Party C answered and was passed over.,no
+datalink,Datalink,development,9,Winner and price,"Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25",sources agree,,yes
+datalink,Datalink,development,10,Signing date,2016-11-06,2016-11-01,2016-11-06,2016-11-06,sources agree,"The workbook date is the last bid, not the signing.",yes
+kraton,Kraton,development,1,Entered before signing,11,11,11,11,sources agree,The workbook reaches 11 by including four segment-only parties.,yes
+kraton,Kraton,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+kraton,Kraton,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+kraton,Kraton,development,4,First-round bidders,5,5,4,5,Austin's ruling,Party J's late indication answered the first request.,no
+kraton,Kraton,development,5,Advanced,3,3 (implied),3,3,sources agree,,yes
+kraton,Kraton,development,6,Final-round bidders,2,2,2,2,sources agree,,yes
+kraton,Kraton,development,7,Formal bids,"5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00",1: signing price only,5: same as reader,"5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00",sources agree,The workbook uses the legacy formal rule.,yes
+kraton,Kraton,development,8,Exits before signing,"3 left, 3 cut, 4 silent","9 drops, no split","3 left, 3 cut, 4 silent","3 left, 3 cut, 4 silent",sources agree,,yes
+kraton,Kraton,development,9,Winner and price,"DL Chemical, USD 46.50","DL Chemical, USD 46.50","DL Chemical, USD 46.50","DL Chemical, USD 46.50",sources agree,,yes
+kraton,Kraton,development,10,Signing date,2021-09-27,2021-09-27,2021-09-27,2021-09-27,sources agree,,yes
+mac-gray,Mac-Gray,development,1,Entered before signing,20,20,20,20,sources agree,,yes
+mac-gray,Mac-Gray,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+mac-gray,Mac-Gray,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+mac-gray,Mac-Gray,development,4,First-round bidders,4,4,3,4,Austin's ruling,Party A's June proposal was reviewed with the three July indications.,no
+mac-gray,Mac-Gray,development,5,Advanced,4,4 (implied),4,4,sources agree,,yes
+mac-gray,Mac-Gray,development,6,Final-round bidders,3,3,3,3,sources agree,,yes
+mac-gray,Mac-Gray,development,7,Formal bids,"2: CSC 20.75, 21.25",4: adds A 18-19 and B 21.50,4: adds A 18-19 and B 19.00,2: CSC 20.75 (18 Sept); CSC 21.25 (21 Sept),"three-way verdict, 3 of 3",Under Austin's 19 December rule that a stated need carries forward. Parties A and B had no firm financing commitment (p.35).,no
+mac-gray,Mac-Gray,development,8,Exits before signing,"1 left, 2 cut, 16 silent","18 drops, 2 by seller","1 left, 2 cut, 16 silent","1 left, 2 cut, 16 silent",sources agree,,yes
+mac-gray,Mac-Gray,development,9,Winner and price,"CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25",sources agree,,yes
+mac-gray,Mac-Gray,development,10,Signing date,2013-10-14,2013-10-14,2013-10-14,2013-10-14,sources agree,,yes
+petsmart,PetSmart,development,1,Entered before signing,15,15,15,15,sources agree,,yes
+petsmart,PetSmart,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+petsmart,PetSmart,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+petsmart,PetSmart,development,4,First-round bidders,6,6,6,6,sources agree,,yes
+petsmart,PetSmart,development,5,Advanced,4,4 (implied),4,4,sources agree,,yes
+petsmart,PetSmart,development,6,Final-round bidders,2,"2 formal, Bidder 3 informal",3,2,Austin's ruling,Bidder 3 stated a valuation as it left. That is not an offer.,no
+petsmart,PetSmart,development,7,Formal bids,5,5,6: adds Bidder 3 at 78 or less,"5: Buyer Group 80.70 and Bidder 2 80.35 (10 Dec); Bidder 2 81.50, Buyer Group 82.50 and 83.00 (12 Dec)",Austin's ruling,Same ruling as row 6.,no
+petsmart,PetSmart,development,8,Exits before signing,"11 left, 3 cut, 0 silent",12 drops plus 2 by seller,"10 left, 3 cut, 0 silent","10 left, 3 cut, 0 silent, 1 absorbed into Bidder 3",Austin's ruling,"Bidders are counted as they stood, so Bidder 3 leaves once.",yes
+petsmart,PetSmart,development,9,Winner and price,"BC Partners group, USD 83.00","BC Partners group, USD 83.00","BC Partners group, USD 83.00","BC Partners group, USD 83.00",sources agree,,yes
+petsmart,PetSmart,development,10,Signing date,2014-12-14,2014-12-14,2014-12-14,2014-12-14,sources agree,,yes
+stec,sTec,development,1,Entered before signing,6,6,6,6,sources agree,,yes
+stec,sTec,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+stec,sTec,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+stec,sTec,development,4,First-round bidders,3,3,2,3,Austin's ruling,The proxy says three submitted written indications (p.27).,no
+stec,sTec,development,5,Advanced,2,2,2,2,sources agree,,yes
+stec,sTec,development,6,Final-round bidders,1,1,1,1,sources agree,,yes
+stec,sTec,development,7,Formal bids,2: WDC 9.15 on 28 May; 6.85 on 14 June,2: same,2: WDC 9.15; 6.85 dated 20 June,2: WDC 9.15 (28 May); 6.85 (14 June),Austin's ruling,6.85 is formal on 14 June.,no
+stec,sTec,development,8,Exits before signing,"4 left, 1 cut, 0 silent","3 drops plus 2 by seller (E, F)","4 left, 1 cut, 0 silent","4 left, 1 cut, 0 silent",sources agree,Under your entry rule a bidder that wants only a part leaves at that point (p.28).,yes
+stec,sTec,development,9,Winner and price,"Western Digital, USD 6.85","Western Digital, USD 6.85","Western Digital, USD 6.85","Western Digital, USD 6.85",sources agree,,yes
+stec,sTec,development,10,Signing date,2013-06-23,2013-06-23,2013-06-23,2013-06-23,sources agree,,yes
+synacor,Synacor,development,1,Entered before signing,14 to 15,"14, or 15 with Company E",14,14,Austin's ruling,The filing's stated total.,yes
+synacor,Synacor,development,2,Entered after signing,0,0,0,0,sources agree,,yes
+synacor,Synacor,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+synacor,Synacor,development,4,First-round bidders,2,2,2,2,sources agree,,yes
+synacor,Synacor,development,5,Advanced,2,not recorded,1,1,"three-way verdict, 2 of 3",Astra says 2. On 23 September the seller signed Company E's letter of intent and 'terminated other active discussions' (p.34).,yes
+synacor,Synacor,development,6,Final-round bidders,1,1,1,1,sources agree,,yes
+synacor,Synacor,development,7,Formal bids,1: CLP 2.20 at signing,1: CLP 2.20 at signing,2: adds CLP 2.00 on 27 Jan,2: Centre Lane 2.00 (21 Jan); 2.20 (10 Feb),"three-way verdict, 3 of 3 on the prices, 2 of 3 on the date",Astra dates 2.00 after 27 January. Centre Lane's counsel delivered its draft agreement on 21 January (p.37).,prices only
+synacor,Synacor,development,8,Exits before signing,"2 left, 0 cut, 11 to 12 silent","18 drops, no split","13 left, 0 cut, 0 silent","2 left, 0 cut, 11 silent","three-way verdict, 3 of 3",,no
+synacor,Synacor,development,9,Winner and price,"Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20",sources agree,,yes
+synacor,Synacor,development,10,Signing date,2021-02-10,2021-02-10,2021-02-10,2021-02-10,sources agree,,yes
+apollo-education-group,Apollo Education,unseen,1,Entered before signing,18 to 19,14,16 or more,18 to 19,"three-way verdict, 3 of 3",,floor only
+apollo-education-group,Apollo Education,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+apollo-education-group,Apollo Education,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+apollo-education-group,Apollo Education,unseen,4,First-round bidders,5,6,5,5,sources agree,Proxy p.36: five preliminary indications.,yes
+apollo-education-group,Apollo Education,unseen,5,Advanced,3,not recorded,4,3,"three-way verdict, 3 of 3",,no
+apollo-education-group,Apollo Education,unseen,6,Final-round bidders,2,2,2,2,sources agree,,yes
+apollo-education-group,Apollo Education,unseen,7,Formal bids,"3: 9.00, 9.25, 9.50",8: every bid from 2 Nov on,6: C 10-11; 10.00; 10.50; 9.00; 9.25; 9.50,"4: Consortium C 10-11 (2 Nov); buyer group 9.00 (26 Jan), 9.25 (2 Feb), 9.50 (5 Feb)","three-way verdict, 3 of 3",Under Austin's 19 December rule. The buyer required a credit line from 5 November until it took that risk at 9.00.,no
+apollo-education-group,Apollo Education,unseen,8,Exits before signing,"6 to 7 left, 2 cut, 7 to 8 silent","16 drops, no split","5 or more left, 13 cut, 0 silent","2 cut (the fifth September bidder and Consortium C), 4 absorbed into groups, and 11 to 12 who left or went silent in unknown proportion","three-way verdict, 2 of 3","Claude had Consortium C leaving on its own and Bidder D cut, and accepts the majority: C's refusal was conditional and a rival's exclusivity ended it (p.44).",no
+apollo-education-group,Apollo Education,unseen,9,Winner and price,"Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50",sources agree,,yes
+apollo-education-group,Apollo Education,unseen,10,Signing date,2016-02-07,2016-02-05,2016-02-07,2016-02-07,sources agree,"The workbook date is the last bid, not the signing.",yes
+cafepress,CafePress,unseen,1,Entered before signing,9 to 18,9 to 19,7,"7 to 18, likely 9",Austin's ruling,Seven received bid letters; the filing leaves the rest open.,floor only
+cafepress,CafePress,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+cafepress,CafePress,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+cafepress,CafePress,unseen,4,First-round bidders,3,3,3,3,sources agree,,yes
+cafepress,CafePress,unseen,5,Advanced,1,not recorded,1,1,sources agree,,yes
+cafepress,CafePress,unseen,6,Final-round bidders,1,1,1,1,sources agree,,yes
+cafepress,CafePress,unseen,7,Formal bids,"4: 1.50, 1.30, 1.45; 1.48 at signing on 28 Sept",1: 1.48 at signing,4: same prices; 1.48 dated 26 Sept,4: 1.50 (14 Sept); 1.30 (24 Sept); 1.45 (25 Sept); 1.48 (26 Sept),"three-way verdict, 3 of 3",,yes
+cafepress,CafePress,unseen,8,Exits before signing,"2 left, 0 cut, 6 or more silent","8 drops, no split","0 left, 2 cut, 4 silent","2 cut, 4 silent among the six rivals who received bid letters; up to 11 more silent if more than seven entered","three-way verdict, 3 of 3",,yes
+cafepress,CafePress,unseen,9,Winner and price,"Snapfish, USD 1.48","Snapfish, USD 1.48","Snapfish, USD 1.48","Snapfish, USD 1.48",sources agree,,yes
+cafepress,CafePress,unseen,10,Signing date,2018-09-28,2018-09-27,2018-09-28,2018-09-28,sources agree,"The workbook date is the last bid, not the signing.",yes
+esterline-technologies,Esterline,unseen,1,Entered before signing,12,12,12,12,sources agree,,yes
+esterline-technologies,Esterline,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+esterline-technologies,Esterline,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+esterline-technologies,Esterline,unseen,4,First-round bidders,8,9,9,9,"three-way verdict, 2 of 3","Carbon says 8: the proxy's nine may count Party H's bid for part of the company, not Party J's e-mail (p.35, 37).",yes
+esterline-technologies,Esterline,unseen,5,Advanced,5,5,5,5,sources agree,,yes
+esterline-technologies,Esterline,unseen,6,Final-round bidders,2,2,3,2,Austin's ruling,Party B stated a valuation as it left. That is not an offer.,no
+esterline-technologies,Esterline,unseen,7,Formal bids,6,6,7: adds Party B 98-103,6: TransDigm 114.50 and Party A 110.00 (5 Oct); 120.50 and 118.00 (8 Oct); Party A 120.00 and TransDigm 122.50 (9 Oct),Austin's ruling,Same ruling as row 6.,no
+esterline-technologies,Esterline,unseen,8,Exits before signing,"4 left, 4 cut, 3 silent","12 drops, no split","3 left, 5 cut, 3 silent","4 left, 4 cut, 3 silent",Austin's ruling,"Party I did not answer the final request and said nothing, so it is silent, not cut.",no
+esterline-technologies,Esterline,unseen,9,Winner and price,"TransDigm, USD 122.50","TransDigm, USD 122.50","TransDigm, USD 122.50","TransDigm, USD 122.50",sources agree,,yes
+esterline-technologies,Esterline,unseen,10,Signing date,2018-10-09,2018-10-09,2018-10-09,2018-10-09,sources agree,,yes
+hms-holdings,HMS Holdings,unseen,1,Entered before signing,17 to 18,18,18,"17, with 18 as the alternative",Austin's ruling,Party B and Firm D are one bidder.,no
+hms-holdings,HMS Holdings,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+hms-holdings,HMS Holdings,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+hms-holdings,HMS Holdings,unseen,4,First-round bidders,4,4,4,4,sources agree,,yes
+hms-holdings,HMS Holdings,unseen,5,Advanced,4,not recorded,4,4,sources agree,,yes
+hms-holdings,HMS Holdings,unseen,6,Final-round bidders,1,1,2,1,"three-way verdict, 3 of 3",,no
+hms-holdings,HMS Holdings,unseen,7,Formal bids,"2: Gainwell 36.50, 37.00",1: signing price only,2: same as reader,"2: Gainwell 36.50, 37.00",sources agree,The workbook uses the legacy formal rule.,yes
+hms-holdings,HMS Holdings,unseen,8,Exits before signing,"10 left, 0 cut, 6 silent","17 drops, no split","9 left, 1 cut, 5 silent","10 left, 0 cut, 6 silent",Austin's ruling,"Firm C did not answer the final request and said so, so it left on its own.",no
+hms-holdings,HMS Holdings,unseen,9,Winner and price,"Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00",sources agree,,yes
+hms-holdings,HMS Holdings,unseen,10,Signing date,2020-12-20,2020-12-21,2020-12-20,2020-12-20,sources agree,"The workbook date is the last bid, not the signing.",yes
+informatica,Informatica,unseen,1,Entered before signing,8 to 9,12 across both attempts,9,8,Austin's ruling,Sponsors 2 and 6 enter the restarted process as one bidder.,no
+informatica,Informatica,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+informatica,Informatica,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+informatica,Informatica,unseen,4,First-round bidders,3,3,2,3,Austin's ruling,Sponsor 10's late indication answered the preliminary request.,no
+informatica,Informatica,unseen,5,Advanced,"4 to 6, unknown",not recorded,6,"unknown, 4 to 6",sources agree,The filing does not say who received final-round letters.,yes
+informatica,Informatica,unseen,6,Final-round bidders,3,3,4,3,Austin's ruling,Only three made final bids (p.49).,no
+informatica,Informatica,unseen,7,Formal bids,5,5,7: adds Sponsors 2/6 at 44.50 and a second Permira 48.00,5: Permira 47.50 and Sponsor 1 46.55 (2 Apr); Permira 48.00 (4 Apr); Sponsor 1 48.25 and Permira 48.75 (6 Apr). The joint 44.50 is informal,"three-way verdict, 2 of 3","Astra has the joint bid formal. Claude first agreed and changed after checking: the proxy says only Permira and Sponsor 1 'submitted fully negotiated acquisition agreements, equity commitment letters and debt commitments' (p.49).",no
+informatica,Informatica,unseen,8,Exits before signing,"5 left, 2 cut, 0 silent",18 drops across both attempts,"6 left, 1 cut, 0 silent","5 left, 2 cut, 0 silent",Austin's ruling,"Sponsors 2 and 6 answered and were refused another week, so the seller cut them.",no
+informatica,Informatica,unseen,9,Winner and price,"Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75",sources agree,,yes
+informatica,Informatica,unseen,10,Signing date,2015-04-06,2015-04-06,2015-04-06,2015-04-06,sources agree,,yes
+knology,Knology,unseen,1,Entered before signing,21,21,21,21,sources agree,,yes
+knology,Knology,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+knology,Knology,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+knology,Knology,unseen,4,First-round bidders,5,5,4,5,Austin's ruling,Bidder D's late indication answered the first request.,no
+knology,Knology,unseen,5,Advanced,5,not recorded,5,5,sources agree,,yes
+knology,Knology,unseen,6,Final-round bidders,1,1,2,1,Austin's ruling,Only WOW made a final-round offer.,no
+knology,Knology,unseen,7,Formal bids,"2: WOW 19.25, 19.75",2: same,2: same,"2: WOW 19.25, 19.75",sources agree,,yes
+knology,Knology,unseen,8,Exits before signing,"5 left, 0 cut, 15 silent","21 drops, no split","4 left, 1 cut, 15 silent","5 left, 0 cut, 15 silent",Austin's ruling,"Bidder C did not answer the final request and said so, so it left on its own.",no
+knology,Knology,unseen,9,Winner and price,"WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75",sources agree,,yes
+knology,Knology,unseen,10,Signing date,2012-04-18,2012-04-17,2012-04-18,2012-04-18,sources agree,"The workbook date is the last bid, not the signing.",yes
+nutraceutical-international,Nutraceutical,unseen,1,Entered before signing,1,1,1,1,sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,2,Entered after signing,8,8,8,8,sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,3,Auction,no,yes (legacy flag),no,no,sources agree,The legacy workbook flags every deal as an auction.,yes
+nutraceutical-international,Nutraceutical,unseen,4,First-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,5,Advanced,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,6,Final-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,7,Formal bids,"4: 41.29, 40.78, 41.41, 41.80",1: 41.80 at signing,"4: 40.78, 41.41, 41.63 as a ceiling, 41.80",3: 40.78 (3 May); 41.41 (7 May); 41.80 (8 May),"three-way verdict, 3 of 3",,no
+nutraceutical-international,Nutraceutical,unseen,8,Exits before signing,0,not applicable,0 before signing,0,sources agree,Eight go-shop parties left after signing.,yes
+nutraceutical-international,Nutraceutical,unseen,9,Winner and price,"HGGC, USD 41.80","HGGC, USD 41.80","HGGC, USD 41.80","HGGC, USD 41.80",sources agree,,yes
+nutraceutical-international,Nutraceutical,unseen,10,Signing date,2017-05-21,2017-05-21,2017-05-21,2017-05-21,sources agree,,yes
+pharmerica,PharMerica,unseen,1,Entered before signing,9,10 signatures,11,9,Austin's ruling,"Ten signatures, nine bidders.",no
+pharmerica,PharMerica,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+pharmerica,PharMerica,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+pharmerica,PharMerica,unseen,4,First-round bidders,1,1,4,4,"three-way verdict, 2 of 3",Claude had 1 and accepts the majority: four buyers gave verbal price indications in November 2015 and all four stayed in (p.24).,yes
+pharmerica,PharMerica,unseen,5,Advanced,1,not recorded,1,1,sources agree,,yes
+pharmerica,PharMerica,unseen,6,Final-round bidders,1,1,1,1,sources agree,,yes
+pharmerica,PharMerica,unseen,7,Formal bids,"2: 28.75, 29.25",1: 29.25 at signing,2: same as reader,"2: 28.75, 29.25",sources agree,The workbook uses the legacy formal rule.,yes
+pharmerica,PharMerica,unseen,8,Exits before signing,"8 left, 0 cut, 0 silent","12 drops, 4 of them from the 2015 phase","9 left, 0 cut, 0 silent","8 left, 0 cut, 0 silent",Austin's ruling,Follows row 1.,no
+pharmerica,PharMerica,unseen,9,Winner and price,"KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25",sources agree,,yes
+pharmerica,PharMerica,unseen,10,Signing date,2017-08-01,2017-08-01,2017-08-01,2017-08-01,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,1,Entered before signing,1,1,1,1,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,2,Entered after signing,3,3,3,3,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,3,Auction,no,yes (legacy flag),no,no,sources agree,The legacy workbook flags every deal as an auction.,yes
+premiere-global-services,Premiere Global,unseen,4,First-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,5,Advanced,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,6,Final-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
+premiere-global-services,Premiere Global,unseen,7,Formal bids,1: 14.00 at signing on 10 Sept,1: 14.00 dated 30 Aug,1: 14.00 dated 12 Aug,1: 14.00 (30 Aug),"three-way verdict, 3 of 3",,no
+premiere-global-services,Premiere Global,unseen,8,Exits before signing,0,not applicable,0 before signing,0,sources agree,Three go-shop parties left after signing.,yes
+premiere-global-services,Premiere Global,unseen,9,Winner and price,"Siris Capital, USD 14.00","Siris Capital, USD 14.00","Siris Capital, USD 14.00","Siris Capital, USD 14.00",sources agree,,yes
+premiere-global-services,Premiere Global,unseen,10,Signing date,2015-09-10,2015-08-30,2015-09-10,2015-09-10,sources agree,"The workbook date is the last bid, not the signing.",yes
+union-drilling,Union Drilling,unseen,1,Entered before signing,6,"5, no NDA row for Avista",6,6,sources agree,Avista bid before it signed.,yes
+union-drilling,Union Drilling,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
+union-drilling,Union Drilling,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
+union-drilling,Union Drilling,unseen,4,First-round bidders,3,"4, adds Bidder E's April range",3,3,sources agree,,yes
+union-drilling,Union Drilling,unseen,5,Advanced,2,not recorded,2,2,sources agree,,yes
+union-drilling,Union Drilling,unseen,6,Final-round bidders,2,2,2,2,sources agree,June round. A later stage had Avista alone.,yes
+union-drilling,Union Drilling,unseen,7,Formal bids,2: Bidder B 6.50 on 18 June; Avista 6.50 at signing,3: A in 2010; B 6.50; Avista 6.50 on 30 July,4: A 5.82; Avista 6.50 on 2 June and 29 July; B 6.50 on 6 June,2: Bidder B 6.50 (18 June); Avista 6.50 at signing (24 Sept),"three-way verdict, 3 of 3 on Bidder B, 2 of 3 on Avista",Astra dates Avista at 30 July. Claude first agreed and changed after checking: on 24 July Avista's counsel said it was 'engaged in discussions with potential financing sources' (p.30).,no
+union-drilling,Union Drilling,unseen,8,Exits before signing,"4 left, 1 cut, 0 silent","7 drops, no split","4 left, 1 cut, 0 silent","4 left, 1 cut, 0 silent",sources agree,,yes
+union-drilling,Union Drilling,unseen,9,Winner and price,"Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50",sources agree,,yes
+union-drilling,Union Drilling,unseen,10,Signing date,2012-09-24,2012-07-30,2012-09-24,2012-09-24,sources agree,"The workbook date is the last bid, not the signing.",yes
