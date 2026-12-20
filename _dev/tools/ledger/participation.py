@@ -10,7 +10,8 @@ from typing import Any
 
 from . import spec
 from .deadlines import (
-    DeadlineScope, RoundAccess, covered, explicitly_excluded, link_parents, observe_entry, request_schedule,
+    DeadlineScope, RoundAccess, covered, explicitly_excluded, link_group_member, link_parents,
+    observe_entry, request_schedule,
 )
 
 Bounds = tuple[int, int | None, int | None]
@@ -1260,8 +1261,7 @@ class ParticipationState:
                     self.origins.pop((proc_id, tid), None)
                     self.member_of_cohort.pop((proc_id, tid), None)
                     self.awaiting_detail.discard((proc_id, tid))
-                for fid in from_ids:
-                    self._link_ancestor(proc_id, tid, fid)
+                link_group_member(self.origins, proc_id, tid, gc)
 
             if live_sources:
                 for tid in to_ids:
@@ -1691,6 +1691,11 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 break
         return rows
 
+    def target_response(row: dict[str, Any]) -> bool:
+        return row["event_type"] == "other_material_event" and row.get("material_kind") in {
+            "offer_review", "price_feedback", "target_requirement", "preferred_bidder",
+        }
+
     def considered(j: int, pid: str, following: list[int]) -> bool:
         """A target response or a subsequent recorded exit can refute a silent exit."""
         bid = events[j]
@@ -1715,9 +1720,7 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 return True
             if et == "exclusivity_changed" and row.get("exclusivity_action") in {"granted", "extended"}:
                 return True
-            if et == "other_material_event" and row.get("material_kind") in {
-                "offer_review", "price_feedback", "target_requirement", "preferred_bidder",
-            }:
+            if target_response(row):
                 return True
             if (
                 et == "bid" and not row.get("uninvited")
@@ -1798,6 +1801,11 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
                 first_stage = False
             if et == "stage_admission" and _bid_names(row, pid):
                 return True, None
+            # A request to someone else does not remove an existing offer that
+            # the seller is still considering. It confers no new invitation.
+            if (not scope and other == pid and target_response(row) and state.has_offer(proc, pid)
+                    and not missed_request(i, pid, "not_invited")):
+                return True, row
             if first_stage or not scope:
                 if et == "deadline_set" or (not scope and et == "deadline_revised"):
                     if matches(proc, pid, set(row.get("recipient_party_ids", ()))):

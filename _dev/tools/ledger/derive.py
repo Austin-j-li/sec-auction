@@ -25,7 +25,7 @@ from .tables import (
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.6"
+DERIVE_VERSION = "ledger-derive-v2.7"
 TOOL_VERSION = spec.INSTRUCTION_VERSION
 
 
@@ -119,7 +119,10 @@ def _participation_audit(part: ParticipationState) -> AuditCollector:
                  f"Synthesized {ev['event_type']} ({basis}) for {part.who(pid)} "
                  f"anchored on {source} (#{part.eid_to_row.get(source)}).")
     for trigger, pid, basis, evidence in part.kept:
-        if evidence and evidence["event_type"] != "bid":
+        if evidence and evidence["event_type"] == "other_material_event":
+            message = (f"The seller continued considering {part.who(pid)}’s offer at {evidence['id']}. "
+                       f"Omission from the invitation list at {trigger['id']} did not establish exclusion.")
+        elif evidence and evidence["event_type"] != "bid":
             message = (f"Retained the reported exit for {part.who(pid)} at {evidence['id']}. "
                        f"Omission from the invitation list at {trigger['id']} did not establish exclusion.")
         else:

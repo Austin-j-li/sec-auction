@@ -20,6 +20,16 @@ def link_parents(origins, process: str, child: str, parents: Collection[str]) ->
             links.update(origins.get((process, next(iter(group))), ()))
 
 
+def link_group_member(origins, process: str, party: str, change: dict[str, Any]) -> None:
+    for source in change["from_party_ids"]:
+        link_parents(origins, process, party, (source,))
+    if change["action"] == "split":
+        # Returning partners may reuse pre-merger IDs. Neither speaks for the other
+        # after the split, even when one keeps the bidding group's name.
+        key = (process, party)
+        origins[key] = {group for group in origins[key] if group.isdisjoint(change["to_party_ids"])}
+
+
 def covered(groups: Collection[frozenset[str]], ids: Collection[str]) -> bool:
     return any(group.issubset(ids) for group in groups)
 
@@ -141,6 +151,8 @@ class DeadlineScope:
     response_ids: set[str] = field(default_factory=set)
     late_bid_ids: set[str] = field(default_factory=set)
     added_at: dict[str, int] = field(default_factory=dict)
+    # When a group separates, retain delivery of the earlier joint letter only.
+    split_at: dict[str, int] = field(default_factory=dict)
     # Already counted at a reached cutoff. Satisfy the extension without
     # reclassifying the response as a second bid in the deadline table.
     prior_responses: set[str] = field(default_factory=set)
@@ -154,6 +166,8 @@ class DeadlineScope:
         if self.extension_ids and covered(names, self.extension_ids):
             return False
         limit = len(events) if before is None else before
+        if start <= self.split_at.get(pid, -1) < limit:
+            return True
         if any(start <= sent < limit and covered(names, {party}) for party, sent in self.added_at.items()):
             return True
         # An unnamed member of pooled groups received the request if every
@@ -277,6 +291,7 @@ def request_schedule(
                                     access=scope.access, added_at=dict(scope.added_at) if inherit else {})
                 if inherit:
                     new.extension_ids = previous
+                    new.split_at = scope.split_at.copy()
                 for ref in scope.response_ids | scope.late_bid_ids | scope.prior_responses:
                     if inherit or (recipients and covered(response_names[ref], recipients)):
                         if before_due and ref in scope.response_ids:
@@ -306,11 +321,21 @@ def request_schedule(
                 origins.pop((proc, party), None)
         if et == "bidding_group_changed":
             group = ev["group_change"]
+            if group["action"] == "split":
+                # Preserve the old request's recipients without changing its
+                # reported roster or passing a new letter between former partners.
+                for scope in active:
+                    if events[scope.start_index]["process_id"] != proc:
+                        continue
+                    for source in group["from_party_ids"]:
+                        names = {frozenset([source]), *origins.get((proc, source), ())}
+                        if scope.includes(source, names, starts, events, before=i):
+                            scope.split_at.update(dict.fromkeys(group["to_party_ids"], i))
+                            break
             for party in group["to_party_ids"]:
                 if party not in group["from_party_ids"]:
                     origins.pop((proc, party), None)
-                for source in group["from_party_ids"]:
-                    link_parents(origins, proc, party, (source,))
+                link_group_member(origins, proc, party, group)
         if et in {"nda_signed", "stage_admission", "bid", "re_entered"}:
             if et == "re_entered" or ev.get("outside_cohorts"):
                 origins.pop((proc, pid), None)

@@ -963,6 +963,55 @@ def test_group_keeps_the_solicited_members_request(destination):
     assert not exits(result, destination)
 
 
+@pytest.mark.parametrize("group,partners", [("b3", ["b1", "b2"]), ("b1", ["b2", "b1"]), ("b3", ["b4", "b5"])])
+@pytest.mark.parametrize("cutoff", ["open_at_signing", "rival_exclusivity", "not_invited"])
+def test_separate_bidders_do_not_share_a_later_selection(group, partners, cutoff):
+    winner, rival = partners
+    selection = []
+    if cutoff == "rival_exclusivity":
+        selection.append(event("exclusivity_changed", winner, 8, exclusivity_action="granted"))
+    elif cutoff == "not_invited":
+        selection.append(opening(2, 8, [winner]))
+    result = checked(
+        opening(), nda(), nda("b2"),
+        event("bidding_group_changed", group, 4,
+              group_change=dict(action="merge", from_party_ids=["b1", "b2"], to_party_ids=[group])),
+        event("bidding_group_changed", winner, 6,
+              group_change=dict(action="split", from_party_ids=[group], to_party_ids=partners)),
+        bid(winner, 7), bid(rival, 7), *selection, sign(winner, 10, 2 if cutoff == "not_invited" else 1),
+    )
+    cut, = exits(result, rival)
+    assert cut["exit_actor"] == "target" and cut["inferred_basis"] == cutoff
+    assert not exits(result, winner)
+
+
+def test_after_a_split_a_bid_cannot_answer_the_other_bidders_new_request():
+    doc = ledger(
+        opening(), nda(), nda("b2"),
+        event("bidding_group_changed", "b3", 3,
+              group_change=dict(action="merge", from_party_ids=["b1", "b2"], to_party_ids=["b3"])),
+        event("bidding_group_changed", "b1", 4,
+              group_change=dict(action="split", from_party_ids=["b3"], to_party_ids=["b1", "b2"])),
+        request(5, 7, recipient_party_ids=["b1"]), bid("b2", 6, request_id="e6"),
+    )
+    assert "deadline.response" in {issue.code for issue in validate.validate_ledger(doc).mechanical_errors}
+
+
+@pytest.mark.parametrize("group", ["b1", "b3"])
+def test_a_request_delivered_to_the_joint_bidder_survives_its_split(group):
+    result = checked(
+        opening(), nda(), nda("b2"),
+        event("bidding_group_changed", group, 3,
+              group_change=dict(action="merge", from_party_ids=["b1", "b2"], to_party_ids=[group])),
+        request(4, 7, recipient_party_ids=[group]),
+        event("bidding_group_changed", "b1", 5,
+              group_change=dict(action="split", from_party_ids=[group], to_party_ids=["b1", "b2"])),
+        bid("b2", 6, request_id="e5"), reached(7, request_id="e5"),
+    )
+    assert result.bids[0]["request_id"] == "e5"
+    assert not exits(result, "b2")
+
+
 def test_counted_exits_revoke_only_the_covered_invitations():
     roster = deadlines.RoundAccess(invited=frozenset({"c1", "b1", "b2"}))
     roster = roster.observe(event("withdrew", "c1", n=1, names=["b1"]))
@@ -1666,6 +1715,43 @@ def test_omission_preserves_a_later_explicit_cut_or_a_considered_uninvited_offer
         assert [(r["date_from"], r["exit_actor"]) for r in exits(considered, "b2")] == [(day(10), "target")]
     ignored = checked(*start, approach, sign())
     assert [r["date_from"] for r in exits(ignored, "b2")] == [day(4)]
+
+
+@pytest.mark.parametrize("evidence", ["offer_review", "price_feedback"])
+def test_later_consideration_keeps_a_standing_bid_live_without_inviting_it_to_a_new_call(evidence):
+    start = [opening(), nda(), nda("b2"), bid(), bid("b2"), opening(2, 4, ["b2"], "selective_request")]
+    review = event("other_material_event", "b1", 6, 2, material_kind=evidence)
+    result = checked(*start, bid("b2", 5, 2), review, sign())
+    assert not exits(result, "b1")
+    assert any("continued considering" in flag["message"] and "e8" in flag["message"]
+               for flag in result.audit_flags if flag["code"] == "auto_exit.undo_not_invited")
+    assert live(result)[-1] == (2, 2)
+    assert result.rounds[1]["admitted_lo"] == result.rounds[1]["admitted_hi"] == 1
+    assert result.rounds[1]["bids_received_count"] == 1
+    cut, = exits(checked(*start, review, sign("b2")), "b1")
+    assert (cut["date_from"], cut["exit_actor"]) == (day(10), "target")
+    cut, = exits(checked(*start, sign("b2")), "b1")
+    assert cut["date_from"] == day(4)
+
+
+def test_a_later_review_cannot_revive_a_bidder_explicitly_excluded():
+    result = checked(
+        opening(), nda(), nda("b2"), bid("b2"), opening(2, 4, ["b1"], excluded_ids=["b2"]),
+        event("other_material_event", "b2", 6, 2, material_kind="offer_review"), sign(),
+    )
+    cut, = exits(result, "b2")
+    assert cut["date_from"] == day(4)
+
+
+def test_review_of_a_stale_offer_does_not_excuse_an_unanswered_final_request():
+    result = checked(
+        opening(), nda(), nda("b2"), bid(), bid("b2"),
+        opening(2, 4, ["b1", "b2"], "first_final_request", "announced_final"), bid("b1", 5, 2),
+        opening(3, 6, ["b1"], "selective_request"),
+        event("other_material_event", "b2", 7, 3, material_kind="offer_review"), sign(r=3),
+    )
+    exit_row, = exits(result, "b2")
+    assert (exit_row["date_from"], exit_row["exit_actor"]) == (day(6), "bidder")
 
 
 def test_signed_terms_replace_estimates_and_do_not_inherit_old_package_components():
