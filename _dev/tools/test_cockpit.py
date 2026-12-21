@@ -392,11 +392,20 @@ def test_http_server_routes_and_csrf_guard(tmp_path):
 
 
 def test_cloudflare_access_jwt_verification(monkeypatch):
-    from jwcrypto import jwk, jwt
-    key = jwk.JWK.generate(kty="RSA", size=2048, kid="k1", use="sig", alg="RS256")
-    jwks = json.dumps({"keys": [json.loads(key.export_public())]})
+    monkeypatch.delenv(access.TEAM_ENV, raising=False)
+    monkeypatch.delenv(access.AUD_ENV, raising=False)
+    assert access.settings() is None and access.Verifier().email("not-a-jwt") is None
+
     monkeypatch.setenv(access.TEAM_ENV, "team.cloudflareaccess.com")
     monkeypatch.setenv(access.AUD_ENV, "aud-tag")
+    assert access.settings() == ("https://team.cloudflareaccess.com", "aud-tag")
+    if access.jwt is None:
+        assert not access.Verifier().configured and access.Verifier().email("not-a-jwt") is None
+        return
+
+    jwk, jwt = access.jwk, access.jwt
+    key = jwk.JWK.generate(kty="RSA", size=2048, kid="k1", use="sig", alg="RS256")
+    jwks = json.dumps({"keys": [json.loads(key.export_public())]})
     monkeypatch.setattr(access, "fetch_keys", lambda url: jwks)
     v = access.Verifier()
     now = int(access.wall_clock())
