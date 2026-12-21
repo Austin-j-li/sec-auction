@@ -1482,7 +1482,6 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .modal .extract-warning { display: flex; align-items: flex-start; gap: var(--sp-2); margin-top: var(--sp-3); font-size: var(--fs-12); line-height: var(--lh-12); color: var(--warning); }
 .modal .extract-warning svg { flex: none; }
 .modal .extract-info { margin-top: var(--sp-3); font-size: var(--fs-12); line-height: var(--lh-12); color: var(--ink-2); }
-.modal .earlier-toggle { margin-top: var(--sp-2); }
 .extract-modal { max-height: 90dvh; overflow-y: auto; }
 .instructions-layout { display: grid; grid-template-columns: minmax(220px, 300px) minmax(0, 1fr); gap: var(--sp-6); align-items: start; }
 .instruction-list ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--ink); }
@@ -1549,9 +1548,62 @@ details[open] > summary .caret { transform: rotate(90deg); }
 
 .review-priorities { padding: 14px 16px; border: 1px solid var(--rule-strong); border-radius: 6px; }
 .review-priorities h3 { margin: 0; }
+.review-tier { margin-bottom: var(--sp-4); padding: 14px 16px; border: 1px solid var(--rule-strong); border-radius: var(--radius-2); background: var(--paper); }
+.review-tier-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-3); margin-bottom: var(--sp-3); }
+.review-tier-head h3 { font-size: var(--fs-14); line-height: var(--lh-14); font-weight: var(--fw-bold); }
+.review-clear-line { display: flex; align-items: center; gap: 6px; color: var(--ink-2); }
+.decision-group { margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: var(--hairline); }
+.decision-group-head { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-3); }
+.decision-list { display: grid; gap: var(--sp-3); margin-top: var(--sp-2); }
+.decision-card { padding: var(--sp-3); border: var(--hairline); border-radius: var(--radius-1); background: var(--ground); }
+.decision-card-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-3); margin-bottom: var(--sp-2); }
+.decision-rec { margin: var(--sp-1) 0; }
+.decision-jumps { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-2); }
+.decision-flag-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-2); }
+.decision-pill { font-size: var(--fs-12); font-weight: var(--fw-medium); padding: 1px 6px; border-radius: var(--radius-1); border: 1px solid var(--rule-strong); background: var(--tint); }
+.signoff-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--sp-3); margin-bottom: var(--sp-3); }
+.signoff-chip { display: grid; gap: 2px; padding: var(--sp-3); border: var(--hairline); border-radius: var(--radius-1); background: var(--ground); }
+.signoff-block { margin-top: var(--sp-3); padding-top: var(--sp-3); border-top: var(--hairline); }
+.signoff-table-wrap { overflow-x: auto; margin-top: var(--sp-2); }
+.signoff-table { width: 100%; border-collapse: collapse; font-size: var(--fs-13); }
+.signoff-table th, .signoff-table td { text-align: left; padding: 6px 8px; border-bottom: var(--hairline); vertical-align: top; }
+.signoff-table th { font-size: var(--fs-12); color: var(--ink-3); font-weight: var(--fw-medium); white-space: nowrap; }
+.review-priorities-body .review-links:first-of-type { border-top: 0; }
 .review-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; padding: 7px 0; border-top: 1px solid var(--rule); }
 .review-links strong { flex: 1 1 158px; font-size: 13px; font-weight: 600; }
 .review-links span { flex: 2 1 210px; display: flex; flex-wrap: wrap; gap: 4px; }
 .review-links button { cursor: pointer; border: 1px solid #cddce9; color: #164e78; background: #f6fafc; padding: 3px 7px; border-radius: 4px; font-size: 12px; }
 .review-links button.checked { color: #226242; border-color: #b7d9c6; background: #eff8f2; }
 .review-links button:hover { text-decoration: underline; border-color: currentColor; }
+
+/* ── Ask Astra ──────────────────────────────────────────────────────── */
+.ask-view { display: flex; flex-direction: column; height: 100%; min-height: 320px; max-width: 880px; }
+.ask-view .ask-thread { flex: 1; overflow: auto; padding-bottom: var(--sp-5); overflow-wrap: anywhere; }
+.ask-view .message { margin: var(--sp-4) 0; }
+.ask-context { border-top: var(--divider); padding-top: var(--sp-4); }
+.ask-workbook { margin: var(--sp-4) 0; font-size: var(--fs-14); line-height: var(--lh-14); }
+.ask-workbook summary { cursor: pointer; color: var(--accent); font-weight: var(--fw-medium); }
+.ask-workbook article { padding: var(--sp-3) 0; border-top: var(--hairline); }
+.ask-workbook p, .ask-workbook .fine-print { margin: var(--sp-2) 0; }
+.ask-workbook .ask-event { margin-right: var(--sp-2); }
+.ask-passage { margin: var(--sp-3) 0; padding-left: var(--sp-4); border-left: 2px solid var(--quote-rule); }
+.ask-passage > span { display: block; font: var(--fs-14)/var(--lh-14) var(--font-serif); }
+.ask-passage cite { display: block; color: var(--ink-3); font: var(--fs-12)/var(--lh-12) var(--font-mono); margin-top: var(--sp-2); }
+.cockpit .ask-passage .link-button { margin-left: -6px; font-size: var(--fs-12); }
+.ask-suggestions { display: grid; justify-items: start; margin: var(--sp-5) 0; }
+.cockpit .ask-suggestions .link-button { text-align: left; margin-left: -6px; }
+.ask-turn { padding: var(--sp-5) 0; border-top: var(--hairline); }
+.ask-question, .ask-answer { white-space: pre-wrap; font-size: var(--fs-14); line-height: var(--lh-14); margin: var(--sp-2) 0; }
+.ask-question { font-weight: var(--fw-medium); }
+.ask-name { display: block; margin-top: var(--sp-5); color: var(--accent); }
+.ask-event { border: 0; padding: 0; color: var(--accent); background: none; text-decoration: underline; }
+.ask-proposal { padding-top: var(--sp-3); }
+.ask-proposal h3 { font-size: var(--fs-14); margin-bottom: var(--sp-3); }
+.ask-proposal .fui-Field { margin: var(--sp-4) 0 var(--sp-3); }
+.ask-proposal .mechanical-panel { margin: var(--sp-3) 0; }
+.ask-form { flex: none; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); padding: var(--sp-4) var(--pane-pad); border-top: var(--divider); background: var(--ground); }
+.ask-form .fui-Textarea { width: 100%; }
+.ask-scope, .ask-actions { display: flex; align-items: center; gap: var(--sp-3); }
+.ask-scope, .ask-scope .fui-Select { min-width: 0; }
+.ask-actions { flex-wrap: wrap; justify-content: space-between; }
+.ask-actions .fine-print { flex: 1 1 200px; }

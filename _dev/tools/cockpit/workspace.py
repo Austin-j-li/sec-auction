@@ -14,7 +14,7 @@ from typing import Any
 
 from cockpit import query_rows
 from cockpit import data
-from ledger import derive, normalize, spec, validate
+from ledger import derive, normalize, spec
 
 SECTIONS = ("processes", "parties", "events", "questions")
 SHEETS = SECTIONS
@@ -27,6 +27,14 @@ WORKBOOK_SNAPSHOT = """CASE WHEN json_valid(snapshot) THEN
     json_type(snapshot, '$.sheets') IS 'object' AND json_type(snapshot, '$.doc') IS NULL
     ELSE 0 END"""
 LEDGER_REVISIONS = f"SELECT * FROM revisions WHERE NOT ({WORKBOOK_SNAPSHOT})"
+LEDGER_REBASE_MAX = (
+    f"SELECT MAX(a.revision) FROM activity a JOIN ({LEDGER_REVISIONS}) r "
+    f"ON r.slug=a.slug AND r.revision=a.revision WHERE a.slug=? AND a.kind='rebase'"
+)
+LEDGER_REBASE_ALL = (
+    f"SELECT a.slug, MAX(a.revision) AS rev FROM activity a JOIN ({LEDGER_REVISIONS}) r "
+    f"ON r.slug=a.slug AND r.revision=a.revision WHERE a.kind='rebase' GROUP BY a.slug"
+)
 VERSION_FIELDS = (
     "id",
     "label",
@@ -331,11 +339,10 @@ class Workspace:
         versions, workbooks = [], []
         for version in [*item.get("versions", []), *imported]:
             (workbooks if str(version.get("path")).lower().endswith(".xlsx") else versions).append(version)
-        # A catalog workbook must not mask the first completed ledger. Runs are
-        # listed by start time, which can differ from completion order.
         archived = {book["id"] for book in workbooks}
-        base = next((ident for ident in (item.get("default_base"), first_import)
-                     if ident and ident not in archived), None)
+        base = item.get("default_base") or first_import
+        if base in archived:
+            base = None
         return {
             **item, "versions": versions, "workbooks": workbooks, "pending": not versions,
             "default_base": base or (versions[0]["id"] if versions else None),
@@ -367,9 +374,13 @@ class Workspace:
         return self.version(item, ident)
 
     def pin_first_ledger(self, conn: sqlite3.Connection, slug: str, ident: str) -> None:
-        """Only a workbook, whether catalogued or imported, may yield its place to a first ledger."""
+        """Pin the first ledger only when no active JSON ledger exists yet."""
+        item = self.item(slug)
+        archived = {book["id"] for book in item["workbooks"]}
         current = conn.execute("SELECT version_id FROM deal_bases WHERE slug=?", (slug,)).fetchone()
-        if current and not any(book["id"] == current[0] for book in self.item(slug)["workbooks"]):
+        if current and current[0] not in archived:
+            return
+        if any(v.get("id") != ident for v in item["versions"]):
             return
         conn.execute("""INSERT INTO deal_bases (slug, version_id) VALUES (?,?)
                      ON CONFLICT(slug) DO UPDATE SET version_id=excluded.version_id""", (slug, ident))
@@ -698,21 +709,6 @@ class Workspace:
             else:
                 raise Missing("unknown version")
             return self._payload(slug, item, state, row, base, version, conn, working_row)
-
-    def export(self, slug: str, version: str = "working") -> bytes:
-        """Pure JSON UTF-8 bytes for working, rev:N, or a stored version."""
-        item = self.item(slug)
-        if REV_ID.fullmatch(version or ""):
-            with self.read() as conn:
-                state, base, _ = self._past(slug, item, conn, version)
-            return self._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
-        if version != "working":
-            if not SAFE_ID.fullmatch(version or ""):
-                raise Missing("unknown version")
-            return self._path(self.version(item, version)["path"]).read_bytes()
-        with self.read() as conn:
-            state, row, base = self._state(slug, item, conn)
-            return render_json(state["doc"]) if row else self._path(base["path"]).read_bytes()
 
     def history(self, slug: str) -> dict[str, Any]:
         item = self.item(slug)

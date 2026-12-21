@@ -20,14 +20,45 @@ def link_parents(origins, process: str, child: str, parents: Collection[str]) ->
             links.update(origins.get((process, next(iter(group))), ()))
 
 
-def link_group_member(origins, process: str, party: str, change: dict[str, Any]) -> None:
+def link_group_member(
+    origins,
+    process: str,
+    party: str,
+    change: dict[str, Any],
+    prior_origins: dict[str, set[frozenset[str]]] | None = None,
+) -> None:
     for source in change["from_party_ids"]:
         link_parents(origins, process, party, (source,))
     if change["action"] == "split":
         # Returning partners may reuse pre-merger IDs. Neither speaks for the other
         # after the split, even when one keeps the bidding group's name.
         key = (process, party)
-        origins[key] = {group for group in origins[key] if group.isdisjoint(change["to_party_ids"])}
+        own = {ancestor for group in (prior_origins or {}).get(party, ()) for ancestor in group}
+        siblings = set(change["to_party_ids"]) - {party}
+        sibling_ancestors = {
+            ancestor
+            for sibling in siblings
+            for group in (prior_origins or {}).get(sibling, ())
+            for ancestor in group
+        }
+        drop = set(change["to_party_ids"]) | (sibling_ancestors - own)
+        origins[key] = {group for group in origins[key] if group.isdisjoint(drop)}
+    elif change["action"] == "member_left" and any(
+        frozenset([party]) in origins.get((process, source), ())
+        for source in change["from_party_ids"]
+    ):
+        key = (process, party)
+        own = (prior_origins or {}).get(party, set())
+        from_set = set(change["from_party_ids"])
+        kept: set[frozenset[str]] = set()
+        for group in origins[key]:
+            if group in own:
+                kept.add(group)
+            elif len(group) == 1:
+                ancestor = next(iter(group))
+                if ancestor in from_set or frozenset([party]) in origins.get((process, ancestor), ()):
+                    kept.add(group)
+        origins[key] = kept
 
 
 def covered(groups: Collection[frozenset[str]], ids: Collection[str]) -> bool:
@@ -332,10 +363,11 @@ def request_schedule(
                         if scope.includes(source, names, starts, events, before=i):
                             scope.split_at.update(dict.fromkeys(group["to_party_ids"], i))
                             break
+            prior_origins = {party: set(origins.get((proc, party), ())) for party in group["to_party_ids"]}
             for party in group["to_party_ids"]:
                 if party not in group["from_party_ids"]:
                     origins.pop((proc, party), None)
-                link_group_member(origins, proc, party, group)
+                link_group_member(origins, proc, party, group, prior_origins)
         if et in {"nda_signed", "stage_admission", "bid", "re_entered"}:
             if et == "re_entered" or ev.get("outside_cohorts"):
                 origins.pop((proc, pid), None)

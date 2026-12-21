@@ -20,7 +20,6 @@ import csv
 import hashlib
 import json
 import re
-import sqlite3
 import sys
 import threading
 from array import array
@@ -794,7 +793,7 @@ class Cockpit:
     def list_deals(self, actor=None) -> list[dict[str, Any]]:
         """Batch the overview reads. One unreadable deal must not hide the others."""
         from cockpit import runs, trace
-        from cockpit.workspace import LEDGER_REVISIONS
+        from cockpit.workspace import LEDGER_REBASE_ALL, LEDGER_REVISIONS
 
         if not self.workspace.available:
             return self._read_only_deals()
@@ -813,8 +812,7 @@ class Cockpit:
                 SELECT r.* FROM revisions r JOIN (SELECT slug, MAX(revision) AS revision FROM ({LEDGER_REVISIONS}) GROUP BY slug) latest
                 USING (slug, revision)
             """)}
-            rebases = {r["slug"]: r["rev"] or 0 for r in query_rows(conn,
-                       "SELECT slug, MAX(revision) AS rev FROM activity WHERE kind='rebase' GROUP BY slug")}
+            rebases = {r["slug"]: r["rev"] or 0 for r in query_rows(conn, LEDGER_REBASE_ALL)}
             if actor is not None:
                 reviews = {r["slug"]: r for r in query_rows(conn, "SELECT * FROM deal_review")}
         if actor is not None:
@@ -941,15 +939,24 @@ def _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root, fili
         derived_dict.update(deal=None, processes=[])
         block_flags = []
     derived_dict.update(derive_version=derive.DERIVE_VERSION, error=derive_error)
-    high_count = sum(flag["priority"] == "high" and not flag["code"].startswith("block.")
-                     for flag in derived_dict["audit_flags"])
+    non_block = [flag for flag in derived_dict["audit_flags"] if not flag["code"].startswith("block.")]
+    high_count = sum(flag["priority"] == "high" for flag in non_block)
+    medium_count = sum(flag["priority"] == "medium" for flag in non_block)
+    editorial_codes = {"note.word_count", "exclusivity.duplicate_request"}
+    editorial_warnings = sum(w.code in editorial_codes for w in val_report.semantic_warnings)
+    substantive_warnings = val_report.warning_count - editorial_warnings
+    questions_count = len(doc.get("questions") or []) if isinstance(doc.get("questions"), list) else 0
 
     check_summary = {
         "status": val_report.status,
         "errors": val_report.error_count,
         "warnings": val_report.warning_count,
+        "substantive_warnings": substantive_warnings,
+        "editorial_warnings": editorial_warnings,
         "block_flags": len(block_flags),
         "high_flags": high_count,
+        "medium_flags": medium_count,
+        "decisions": high_count + medium_count + questions_count,
         "derive_error": derive_error,
         "schema_version": doc.get("schema_version"),
         "quotes_verified": verified and val_report.quote_stats.match_rate == 1,

@@ -2,8 +2,8 @@ import { useEffect, useState } from 'react';
 import { Button, Field, Input } from '@fluentui/react-components';
 import { ArrowSquareOutIcon, CaretRightIcon } from '@phosphor-icons/react';
 import { accountAction, json } from './api';
-import { dateWithYear, GROUP_LABELS, planUsageText } from './runs';
-import { displayName, knownUser, shortTime } from './trace';
+import { GROUP_LABELS, planUsageText } from './runs';
+import { dateWithYear, displayName, knownUser, shortTime } from './trace';
 import { Dot, Loading } from './ui';
 
 const PROVIDERS = ['claude', 'chatgpt', 'antigravity'];

@@ -1,8 +1,4 @@
-"""Canonical extraction engines, models, effort levels, and service tiers.
-
-Imported by `sandbox/run_model.py`, `effort_sweep.py`, and `cockpit/runs.py`, and served to
-the cockpit frontend via `GET /api/account`. Edit here to add, retire, or re-default models.
-"""
+"""Canonical extraction engines, models, effort levels, and service tiers."""
 from __future__ import annotations
 
 import re
@@ -11,7 +7,6 @@ from typing import Literal, TypedDict
 Provider = Literal["opus", "sol", "agy"]
 Account = Literal["claude", "chatgpt", "antigravity"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
-ServiceTier = Literal["standard", "priority"]
 FastMode = Literal["optional", "always"] | None
 
 
@@ -40,14 +35,14 @@ PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": 
 ASTRA_ENGINE = "astra63"
 
 
-def _engine(provider: Provider, model: str, label: str, *, legacy: bool = False, default: Effort = "high",
+def _engine(provider: Provider, model: str, label: str, *, default: Effort = "high",
             efforts: tuple[Effort, ...] | None = None, note: str | None = None) -> EngineSpec:
     account = ACCOUNTS[provider]
     return EngineSpec(
         label=label, name=f"Claude {label}" if provider == "opus" else label,
         provider=provider, model=model, account=account, group=account,
         efforts=efforts or PROVIDER_EFFORTS[provider], default_effort=default,
-        fast_mode="optional" if provider == "sol" else None, legacy=legacy, experimental=False, note=note,
+        fast_mode="optional" if provider == "sol" else None, legacy=False, experimental=False, note=note,
     )
 
 
@@ -56,14 +51,10 @@ ENGINES = {
     "opus55": _engine("opus", "claude-opus-5-5", "Opus 5.5"),
     "fable52": _engine("opus", "claude-fable-5-2", "Fable 5.2"),
     ASTRA_ENGINE: _engine("sol", "gpt-6.3-astra", "GPT-6.3-Astra"),
-    "sol62": _engine("sol", "gpt-6.2-sol", "GPT-6.2-Sol", legacy=True),
-    "astra62": _engine("sol", "gpt-6.2-astra", "GPT-6.2-Astra", legacy=True),
     "neon4": _engine("agy", "gemini-4-neon", "Gemini 4 Neon", default="xhigh"),
     "carbon4": _engine("agy", "gemini-4-carbon", "Gemini 4 Carbon", efforts=("low", "medium", "high"),
                        note="Requires a Google AI Ultra or Enterprise plan."),
     "hydrogen4": _engine("agy", "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    "sol61": _engine("sol", "gpt-6.1-sol", "GPT-6.1-Sol", legacy=True),
-    "astra6": _engine("sol", "gpt-6-astra", "GPT-6-Astra", legacy=True),
 }
 
 DEFAULT_ENGINE = ASTRA_ENGINE
@@ -83,12 +74,12 @@ def served_model_matches(provider: str, model: str, effort: str, summary: object
     if not isinstance(served, list):
         return False
     if provider == "agy":
-        def normalized(value: str) -> str:
+        def normalize_id(value: str) -> str:
             return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
 
-        expected = normalized(f"{model}-{effort}")
+        expected = normalize_id(f"{model}-{effort}")
         names = served or [summary.get("init_model")]
-        return all(isinstance(name, str) and normalized(name) == expected for name in names)
+        return all(isinstance(name, str) and normalize_id(name) == expected for name in names)
     return served == [model] or (provider == "sol" and not served and summary.get("turn_completed") is True)
 
 
@@ -96,7 +87,7 @@ def default_model(provider: Provider) -> str:
     primary = ENGINES[DEFAULT_ENGINE]
     if primary["provider"] == provider:
         return primary["model"]
-    return next(s["model"] for s in ENGINES.values() if s["provider"] == provider and not s["legacy"])
+    return next(spec["model"] for spec in ENGINES.values() if spec["provider"] == provider)
 
 
 def allowed_efforts(provider: Provider, model: str | None) -> tuple[Effort, ...]:

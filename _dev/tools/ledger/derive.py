@@ -18,10 +18,10 @@ from .normalize import normalize
 from .participation import AuditCollector, ParticipationState, synthesize_exits
 from .tables import (
     AUDIT_FLAG_COLUMNS, BID_COLUMNS, DEADLINE_COLUMNS, DEAL_COLUMNS, EVENT_COLUMNS, INFO_ACCESS_COLUMNS,
-    INITIATION_CODE_TO_EXCEL, INITIATION_EXCEL_TO_CODE, OTHER_SCOPE_COLUMNS, PARTICIPATION_COLUMNS,
-    PARTY_COLUMNS, PRICE_UNIT_DISPLAY, PROCESS_COLUMNS, QUESTION_COLUMNS, READINGS_MANIFEST,
-    ROUND_COLUMNS, SWITCHES, TABLE_SCHEMAS, build_deadlines_and_rounds, build_events_and_info_access,
-    build_parties, build_processes_questions_and_deal,
+    INITIATION_CODE_TO_EXCEL, OTHER_SCOPE_COLUMNS, PARTICIPATION_COLUMNS, PARTY_COLUMNS,
+    PRICE_UNIT_DISPLAY, PROCESS_COLUMNS, QUESTION_COLUMNS, READINGS_MANIFEST, ROUND_COLUMNS,
+    TABLE_SCHEMAS, build_deadlines_and_rounds, build_events_and_info_access, build_parties,
+    build_processes_questions_and_deal,
 )
 
 
@@ -61,11 +61,6 @@ class DerivedDeal:
     def blockers(self) -> list[dict[str, Any]]:
         """Hard stops shared by review, export and estimation."""
         return [flag for flag in self.audit_flags if flag["code"].startswith("block.")]
-
-    @property
-    def deal_rows(self) -> list[dict[str, Any]]:
-        """Per-process deal rows (used for ``deal.csv``)."""
-        return self.processes
 
     def to_tables(self) -> dict[str, list[dict[str, Any]]]:
         """Return all canonical Layer 3 tables keyed by SQLite table name."""
@@ -109,10 +104,17 @@ def _participation_audit(part: ParticipationState) -> AuditCollector:
             continue
         pid, source = ev["party_id"], ev["_source_event_id"]
         if prior := ev.get("_superseded_event_id"):
+            if ev.get("_preserved_reason") and ev.get("_preserved_quote"):
+                detail = f"superseded later AI exit {prior} while preserving its exit reason and quote."
+            elif ev.get("_preserved_quote"):
+                detail = f"superseded later AI exit {prior} while preserving its quote."
+            elif ev.get("_preserved_reason"):
+                detail = f"superseded later AI exit {prior} while preserving its exit reason."
+            else:
+                detail = f"replaced later inferred exit {prior}."
             note(ev, pid, "medium", "exit.superseded_by_earlier_trigger",
                  f"Anchored exit for {part.who(pid)} at earliest trigger {source} "
-                 f"(#{part.eid_to_row.get(source)}, {ev['inferred_basis']}); "
-                 f"superseded later AI exit {prior} while preserving its exit reason and quote.")
+                 f"(#{part.eid_to_row.get(source)}, {ev['inferred_basis']}); {detail}")
         else:
             basis = ev.get("inferred_basis") or "named_cohort_exit"
             note(ev, pid, "low", f"auto_exit.{basis}",

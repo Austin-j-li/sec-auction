@@ -19,7 +19,6 @@ INITIATION_CODE_TO_EXCEL: dict[str, str] = {
     "mixed": "mixed",
     "activist": "activist-influenced",
 }
-INITIATION_EXCEL_TO_CODE: dict[str, str] = {v: k for k, v in INITIATION_CODE_TO_EXCEL.items()}
 
 PRICE_UNIT_DISPLAY: dict[str, str] = {
     "per_share": "per share",
@@ -36,105 +35,6 @@ READINGS_MANIFEST: dict[str, Any] = {
     "package": "Upfront price plus the stated per-share contingent maximum where available. Check package_basis before comparing sums.",
     "default": "T1",
 }
-
-SWITCHES: list[dict[str, Any]] = [
-    {
-        "id": "count_ranges",
-        "source": "Current decisions, Competition and project conventions",
-        "default": "bounds",
-        "question": "How estimation uses counts that are stated ranges or bounds.",
-        "variants": {
-            "bounds": "Use live_lo, live_hi, count_lo and count_hi. Keep bounds from stated ranges and qualifiers.",
-            "point_approx": "Use live_point only for sensitivity. About N gives N. Nearly N gives max(1, N - 1).",
-            "one_bound": "live_lo or live_hi alone",
-        },
-    },
-    {
-        "id": "unclear",
-        "source": "Current decisions, Conditions and Estimation",
-        "default": "T1",
-        "question": "How to treat Unclear conditions on an otherwise formal bid. Mixed cohort formality stays missing.",
-        "variants": {
-            "T1": "Unclear conditions preserve T0.",
-            "T1u": "Unclear conditions remove formal status.",
-        },
-    },
-    {
-        "id": "formality_reading",
-        "source": "Current decisions, Estimation and project conventions",
-        "default": "T1",
-        "question": "Which Formality reading is primary.",
-        "variants": {
-            "T0": "Qualifying documents, an invitation to the announced final round or definitive negotiation. A price ceiling is always informal.",
-            "T1": "T0 formal with no Heavy conditions. Contingent financing and two-week diligence needs carry across silent offers within a spell.",
-            "T1u": "T0 formal with conditions assessed as None or Light.",
-            "T2": "T0 formal with a point price or no available upfront figure. Ranges and one-sided bounds do not qualify.",
-            "T1_T2": "Formal under both T1 and T2.",
-            "T3": "T0 formal in a numbered announced or inferred final round.",
-            "T1_alone": "Apply T1 using only this offer's stated conditions, shown in due_diligence_alone, financing_alone and conditions_alone.",
-        },
-    },
-    {
-        "id": "deadline_outcomes",
-        "source": "Current decisions, Rounds and deadlines",
-        "default": "de_facto_extended",
-        "question": "How Deadline outcome labels map to deadline classes.",
-        "variants": {
-            "de_facto_extended": "Enforced is hard. An extension, a considered late bid or passage without action is extended. Unclear is missing. A notice alone is not_reached. A round without a due date is no_deadline.",
-        },
-    },
-    {
-        "id": "same_price_revisions",
-        "source": "Current decisions, Estimation",
-        "default": "terms_dedup",
-        "question": "Whether a same-price revision of terms is a new price observation.",
-        "variants": {
-            "terms_dedup": "price_obs_terms__R counts a new price or the first formal upgrade at a standing price under reading R. The price key includes upfront bounds and contingent value and coverage.",
-            "new_observation": "price_obs_new__R also counts priced revisions at the same price. Unpriced amendments yield no price observation.",
-        },
-    },
-    {
-        "id": "same_offer_restatements",
-        "source": "Current decisions, Estimation",
-        "default": "upgrades_only",
-        "question": "Whether a same_offer_as row enters price observations.",
-        "variants": {
-            "upgrades_only": "A reaffirmation enters price_obs_*__R only for formal_upgrade__R = 1. A return to an older price after a different price is a new revision.",
-            "all_kept": "The bids table retains every whole-company bid, including reaffirmations and unpriced amendments.",
-        },
-    },
-    {
-        "id": "inferred_exits",
-        "source": "Current decisions, Exit actor",
-        "default": "dropout",
-        "question": "Whether bidder-side inferred exits enter as dropouts or as censoring (target exclusions are always target_exclusion).",
-        "variants": {
-            "dropout": "exit__inferred_as_dropout (C1 baseline: bidder withdrew/did_not_submit -> dropout; target exclusions -> target_exclusion)",
-            "censoring": "exit__inferred_as_censoring (C2 robustness: bidder inferred exits -> censored, reported -> dropout; target exclusions -> target_exclusion)",
-        },
-    },
-    {
-        "id": "estimation_price",
-        "source": "Current decisions, Estimation",
-        "default": "upfront_plus_cvr_covariate",
-        "question": "How upfront prices and contingent CVR/earnout payments enter estimation.",
-        "variants": {
-            "upfront_plus_cvr_covariate": "Pair price_low and price_high with cvr_earnout, cvr_unquantified and cvr_value.",
-            "upfront": "price_low, price_high (lambda = 0 robustness)",
-            "package": "package_low, package_high (lambda = 1 robustness, compared within one package_basis)",
-        },
-    },
-    {
-        "id": "all_cash_persistence",
-        "source": "Project sensitivity for cash and stock",
-        "default": "contemporaneous",
-        "question": "Whether an earlier explicit cash/stock consideration disclosure persists across later silent revisions within an unbroken participation spell.",
-        "variants": {
-            "contemporaneous": "all_cash uses the offer's stock share. Reaffirmations inherit the standing mix. An undisclosed mix stays missing.",
-            "persistent_spell": "all_cash_persistent carries the last cash indicator across silent revisions and condition-only changes within a spell.",
-        },
-    },
-]
 
 
 DEAL_COLUMNS: tuple[str, ...] = (
@@ -203,10 +103,9 @@ BID_COLUMNS: tuple[str, ...] = (
     "returns_to_older_price", "same_price_revision",
     *(f"formal_upgrade__{r}" for r in FORMALITY_READINGS), "formal_upgrade", "formal_upgrade_any",
     "formal_upgrade_readings", *(f"price_obs_terms__{r}" for r in FORMALITY_READINGS),
-    *(f"price_obs_new__{r}" for r in FORMALITY_READINGS), "price_obs__same_price_as_new",
-    "price_obs__same_price_as_terms", "round_finality", *FORMALITY_READINGS, "financing_alone",
-    "conditions_alone", "live_lo", "live_hi", "live_point", "note", "quote", "page",
-    "due_diligence_alone", "diligence_until",
+    *(f"price_obs_new__{r}" for r in FORMALITY_READINGS), "round_finality", *FORMALITY_READINGS,
+    "financing_alone", "conditions_alone", "live_lo", "live_hi", "live_point", "note", "quote",
+    "page", "due_diligence_alone", "diligence_until",
 )
 
 OTHER_SCOPE_COLUMNS: tuple[str, ...] = (
@@ -351,7 +250,17 @@ def _round_bidders(
     # Each count includes its named respondents. Keep them until the final
     # union, including when the same person appears on two different offers.
     Count = tuple[int, int | None, set[str]]
-    units: dict[str, Count] = dict(part.standing_at_open.get(opening["round_id"], {}))
+    rid = opening["round_id"]
+    missed_in_round = {
+        row["party_id"] for row in part.events
+        if row["process_id"] == opening["process_id"]
+        and row.get("round_id") == rid
+        and row["event_type"] == "did_not_submit"
+    }
+    units: dict[str, Count] = {
+        pid: val for pid, val in part.standing_at_open.get(rid, {}).items()
+        if pid not in missed_in_round
+    }
     answers = {bid["event_id"]: bid for bid in bids}
     represented = {}
     opened = False

@@ -17,7 +17,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from ledger import derive, project, store, validate  # noqa: E402
-from ledger.spec import FORBIDDEN_OUT, UnsafeOutputPathError, ensure_safe_output_path
+from ledger.spec import UnsafeOutputPathError, ensure_safe_output_path
 
 
 def build_parser() -> argparse.ArgumentParser:

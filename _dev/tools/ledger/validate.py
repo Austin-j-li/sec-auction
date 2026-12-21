@@ -575,19 +575,35 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
-                        if (et in {"bid", "merger_agreement_signed"} and ev.get("upfront") and
-                                not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
-                            self.warn("bid.price_not_near_quote", f"{path}.upfront",
-                                      "Check the upfront price or its calculation. The quote and the surrounding "
-                                      f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.", event_id=eid)
+                        upfront = ev.get("upfront")
+                        agreed_price = deal.get("agreed_upfront_price")
+                        agreed_match = (
+                            et == "merger_agreement_signed"
+                            and isinstance(upfront, dict)
+                            and upfront.get("kind") == "point"
+                            and _is_num(upfront.get("val"))
+                            and _is_num(agreed_price)
+                            and Decimal(str(upfront["val"])) == Decimal(str(agreed_price))
+                        )
+                        if (
+                            et in {"bid", "merger_agreement_signed"}
+                            and upfront
+                            and not agreed_match
+                            and not _price_near_quote(upfront, quote_s, self.filing_texts)
+                        ):
+                            self.warn(
+                                "bid.price_not_near_quote",
+                                f"{path}.upfront",
+                                "Check the upfront price or its calculation. The quote and the surrounding "
+                                f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.",
+                                event_id=eid,
+                            )
                     else:
                         self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote_s!r}.", event_id=eid)
             note_s = _str(ev.get("note"))
             if note_s:
                 nwc = _words(note_s)
-                if nwc > spec.NOTE_ERROR_WORDS:
-                    self.err("note.too_long", f"{path}.note", f"Note has {nwc} words (> {spec.NOTE_ERROR_WORDS}).", event_id=eid)
-                elif nwc > spec.NOTE_WARN_WORDS:
+                if nwc > spec.NOTE_WARN_WORDS:
                     self.warn("note.word_count", f"{path}.note", f"Note has {nwc} words (target <= {spec.NOTE_WARN_WORDS}).", event_id=eid)
 
             rid, stage = _str(ev.get("round_id")), _str(ev.get("stage"))
@@ -682,6 +698,8 @@ class LedgerValidator:
                     self.err("bid.partial_cvr", f"{path}.cvr.max_value", "Do not assign whole-company per-share contingent value to other scope.", event_id=eid)
                 if proc_id and pid and isinstance(ev.get("conditions"), dict) and _str(ev["conditions"].get("exclusivity")) in {"requested", "required"} and eid:
                     bid_excl_reqs[(proc_id, pid, d_from if d_from == d_to else None)] = eid
+                if et == "merger_agreement_signed" and ev.get("partial_signing") is not True and stage == "pre":
+                    self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
             elif valid_et and et in spec.EXIT_EVENT_TYPES:
                 ib = ev.get("inferred_basis")
                 if ib and spec.INFERRED_BASIS_TO_EVENT_TYPE.get(ib) != et:
@@ -702,8 +720,6 @@ class LedgerValidator:
                     self.err("deadline.last_late_bid_date_forbidden", f"{path}.last_late_bid_date", "last_late_bid_date requires deadline_outcome=='extended_late_bid'.", event_id=eid)
             elif valid_et and et == "exclusivity_changed" and proc_id and pid and _str(ev.get("exclusivity_action")) == "requested":
                 excl_reqs.append((path, proc_id, pid, d_from if d_from == d_to else None, eid))
-            elif valid_et and et == "merger_agreement_signed" and ev.get("partial_signing") is not True and stage == "pre":
-                self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
 
             if valid_proc and proc_id and valid_et and et is not None:
                 sequence = proc_by_id[proc_id]["process_num"]
@@ -849,7 +865,7 @@ class LedgerValidator:
             self.err("questions.substantive_cap", "questions", f"Found {sub_q} substantive questions (max {spec.SUBSTANTIVE_QUESTION_CAP}).")
         trigger5 = any(r["opening_trigger"] in spec.PROCESS_QUESTION_TRIGGERS for r in round_by_id.values())
         if (len(proc_by_id) > 1 or trigger5 or inferred_openings) and proc_q == 0:
-            self.warn("questions.process_missing", "questions", "Multiple processes, Trigger-5 reopen, or inferred round opening with no kind=='process' question.")
+            self.warn("questions.process_missing", "questions", "Multiple processes, post-exclusivity/pause reopen, or inferred round opening with no kind=='process' question.")
 
 
 # Public validation entry points

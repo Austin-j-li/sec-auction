@@ -16,6 +16,7 @@ from cockpit import query_rows
 from cockpit import data
 from ledger import derive, spec, validate
 from cockpit.workspace import (
+    LEDGER_REBASE_MAX,
     SECTIONS,
     SHEETS,
     Conflict,
@@ -138,10 +139,10 @@ def _review_hash(slug, doc, base, entry, derived) -> str:
 
 
 def _ledger_review(row, item):
-    """Revision zero exists in both formats. A workbook review belongs to its archive."""
+    """Revision zero exists in both formats. A pre-ledger workbook review has no base_id."""
     if row and item["workbooks"]:
         base = row["base_id"] if "base_id" in row.keys() else None
-        if not base or any(book["id"] == base for book in item["workbooks"]):
+        if not base:
             return None
     return row
 
@@ -173,7 +174,7 @@ def _deal_review(conn, slug: str, workspace: Workspace, working=None):
     """Read the recorded decision against the working copy, including when viewing another version."""
     results = query_rows(conn, "SELECT * FROM deal_review WHERE slug=?", (slug,))
     review = _ledger_review(results[0], workspace.item(slug)) if results else None
-    rebases = query_rows(conn, "SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'", (slug,))
+    rebases = query_rows(conn, LEDGER_REBASE_MAX, (slug,))
     rebase = (rebases[0][0] or 0) if rebases else 0
     if working is not None:
         return _review_status(working["revision"], rebase, review, working.get("review_sha256"))
@@ -223,8 +224,8 @@ class Trace:
             if version == "working":
                 for row in query_rows(
                     conn,
-                    "SELECT revision, at, actor, changes FROM revisions WHERE slug=? AND base_id=? AND revision > "
-                    "COALESCE((SELECT MAX(revision) FROM activity WHERE slug=? AND kind='rebase'), 0) ORDER BY revision",
+                    f"SELECT revision, at, actor, changes FROM revisions WHERE slug=? AND base_id=? AND revision > "
+                    f"COALESCE(({LEDGER_REBASE_MAX}), 0) ORDER BY revision",
                     (slug, base_id, slug),
                 ):
                     for change in json.loads(row["changes"]):
@@ -415,8 +416,6 @@ class Trace:
             if account:
                 archived.update((r["slug"], r["id"]) for r in query_rows(
                     conn, "SELECT slug, id FROM versions WHERE path LIKE '%.xlsx'"))
-                archived.update((s, v["id"]) for s, info in catalog.items() for v in info.get("versions", [])
-                                if str(v.get("path")).lower().endswith(".xlsx"))
             seen_cache: dict[str, dict[str, Any] | None] = {}
             items = []
             for row in rows:

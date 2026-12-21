@@ -38,6 +38,7 @@ SCHEMA = (
 )
 USERS = ("austin", "alex", "local")
 NAMES = {"austin": "Austin", "alex": "Alex", "local": "Local"}
+PROVIDER_LABELS = {"claude": "Claude", "chatgpt": "ChatGPT", "antigravity": "Antigravity"}
 EFFORTS = models.EFFORTS
 AGY_EFFORTS = models.AGY_EFFORTS
 ENGINES = models.ENGINES
@@ -133,6 +134,17 @@ def codex_login(auth: Path) -> dict[str, Any] | None:
         return None
     return {"expires_at": expires.isoformat(timespec="seconds"), "last_refresh": document.get("last_refresh"),
             "hours_left": (expires - dt.datetime.now(dt.timezone.utc)).total_seconds() / 3600}
+
+
+def credential_for(user: str, account: str) -> tuple[str, Path, bool]:
+    if account == "claude":
+        path = token_path(user)
+        return "SEC_CLAUDE_OAUTH_TOKEN_FILE", path, path.is_file()
+    if account == "antigravity":
+        path = antigravity_token_path(user)
+        return "SEC_AGY_AUTH_FILE", path, antigravity_login(path) is not None
+    path = codex_home(user) / "auth.json"
+    return "SEC_CODEX_AUTH_FILE", path, path.is_file()
 
 
 def job_account(params: dict[str, Any] | None) -> str:
@@ -294,11 +306,6 @@ class Runs:
                     job["result"]["checker"] = {**checker, **recorded}
         return {"jobs": jobs}
 
-    def active_jobs(self, slug: str) -> int:
-        with self.workspace.read() as conn:
-            found = query_rows(conn, f"SELECT COUNT(*) AS n FROM jobs WHERE slug=? AND kind='extract' AND state IN ({','.join('?' * len(ACTIVE))})", (slug, *ACTIVE))
-            return found[0]["n"] if found else 0
-
     def active_jobs_all(self) -> dict[str, int]:
         """Active extraction count per deal slug in one query, for GET /api/deals."""
         with self.workspace.read() as conn:
@@ -327,13 +334,15 @@ class Runs:
 
         with self.workspace.write() as conn:
             if action == "extract":
-                if conn.execute("SELECT 1 FROM hidden_deals WHERE slug=?", (slug,)).fetchone(): raise Conflict("unhide the deal first")
+                if conn.execute("SELECT 1 FROM hidden_deals WHERE slug=?", (slug,)).fetchone():
+                    raise Conflict("unhide the deal first")
                 engine_id = request.get("engine", DEFAULT_ENGINE)
                 if not isinstance(engine_id, str) or engine_id not in ENGINES:
                     raise WorkspaceError("unknown engine")
                 engine = ENGINES[engine_id]
                 effort, minutes = request.get("effort", DEFAULT_EFFORT[engine_id]), request.get("timeout_minutes", models.TIMEOUT_MINUTES_DEFAULT)
-                if effort not in engine["efforts"]: raise WorkspaceError("invalid effort")
+                if effort not in engine["efforts"]:
+                    raise WorkspaceError("invalid effort")
                 min_minutes, max_minutes = models.TIMEOUT_MINUTES_BOUNDS
                 if type(minutes) is not int or not min_minutes <= minutes <= max_minutes:
                     raise WorkspaceError(f"time limit must be {min_minutes} to {max_minutes} minutes")
@@ -343,12 +352,13 @@ class Runs:
                     raise WorkspaceError("Fast service applies only to supported ChatGPT engines") from exc
                 if engine["fast_mode"] == "always":
                     service_tier = "priority"
-                if engine["account"] == "claude" and (not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='claude'", (user,)).fetchone() or not token_path(user).is_file()):
-                    raise Conflict("connect your Claude account in Settings first")
-                if engine["account"] == "chatgpt" and (not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='chatgpt'", (user,)).fetchone() or not (codex_home(user) / "auth.json").is_file()):
-                    raise Conflict("connect your ChatGPT account in Settings first")
-                if engine["account"] == "antigravity" and (not conn.execute("SELECT 1 FROM accounts WHERE user=? AND provider='antigravity'", (user,)).fetchone() or antigravity_login(antigravity_token_path(user)) is None):
-                    raise Conflict("connect your Antigravity account in Settings first")
+                account = engine["account"]
+                has_account = conn.execute(
+                    "SELECT 1 FROM accounts WHERE user=? AND provider=?",
+                    (user, account),
+                ).fetchone()
+                if not (has_account and credential_for(user, account)[2]):
+                    raise Conflict(f"connect your {PROVIDER_LABELS[account]} account in Settings first")
                 params = {"engine": engine_id, "engine_label": engine["label"], "model": engine["model"], "provider": engine["provider"], "account": engine["account"],
                           "schema_version": spec.SCHEMA_VERSION, "schema_sha256": schema_sha, "filing_sha256": filing_sha,
                           "date_filed": date_filed,
@@ -356,7 +366,8 @@ class Runs:
                 conn.execute("INSERT INTO jobs (id, kind, slug, actor, created_at, state, params) VALUES (?, 'extract', ?, ?, ?, 'queued', ?)", (uuid.uuid4().hex, slug, user, _now(), json.dumps(params)))
             elif action == "cancel":
                 job = conn.execute("SELECT * FROM jobs WHERE id=? AND slug=? AND kind='extract'", (request.get("job_id"), slug)).fetchone()
-                if job is None: raise Missing("unknown job")
+                if job is None:
+                    raise Missing("unknown job")
                 if job["state"] not in CANCELLABLE:
                     raise Conflict("this job can no longer be cancelled")
                 conn.execute("UPDATE jobs SET cancel_requested=1, cancelled_by=COALESCE(cancelled_by, ?) WHERE id=?", (user, job["id"]))
@@ -368,8 +379,10 @@ class Runs:
         item = self.workspace.item(slug)
         action = request.get("action") if isinstance(request, dict) else None
         ident = request.get("version_id") if isinstance(request, dict) else None
-        if action not in ("hide", "unhide"): raise WorkspaceError("unknown version action")
-        if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident): raise WorkspaceError("invalid version_id")
+        if action not in ("hide", "unhide"):
+            raise WorkspaceError("unknown version action")
+        if not isinstance(ident, str) or not SAFE_ID.fullmatch(ident):
+            raise WorkspaceError("invalid version_id")
         archived = {book["id"] for book in item["workbooks"]}
         if ident in archived:
             raise Conflict("Archived workbooks are read-only.")
@@ -378,8 +391,10 @@ class Runs:
 
         with self.workspace.write() as conn:
             row = conn.execute("SELECT * FROM versions WHERE slug=? AND id=?", (slug, ident)).fetchone()
-            if row is None: raise Missing("only versions made in the cockpit can be hidden")
-            if bool(row["hidden"]) == (action == "hide"): raise Conflict(f"version already {'hidden' if row['hidden'] else 'shown'}")
+            if row is None:
+                raise Missing("only versions made in the cockpit can be hidden")
+            if bool(row["hidden"]) == (action == "hide"):
+                raise Conflict(f"version already {'hidden' if row['hidden'] else 'shown'}")
             now = _now()
             conn.execute("UPDATE versions SET hidden=?, hidden_by=?, hidden_at=? WHERE slug=? AND id=?", (1 if action == "hide" else 0, user, now, slug, ident))
             from cockpit import trace
@@ -445,8 +460,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         targets = list(args.deals)
     req: dict[str, Any] = {"action": "extract", "engine": args.engine, "timeout_minutes": args.timeout_minutes}
-    if args.effort: req["effort"] = args.effort
-    if args.service_tier: req["service_tier"] = args.service_tier
+    if args.effort:
+        req["effort"] = args.effort
+    if args.service_tier:
+        req["service_tier"] = args.service_tier
     enqueued, skipped = [], []
     try:
         # A change to the default or a draft cannot silently split one batch in two.
