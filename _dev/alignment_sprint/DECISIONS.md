@@ -29,6 +29,7 @@ A further request inside an announced final round continues that round.
 A same-round request to improve by a later date before decisive action extends the request.
 Price feedback alone sets no deadline. A new round has its own requests.
 Count continued talks without action as an extension. Leave an unclear outcome missing.
+Verbal-only due dates without a recorded outcome are never date-parsed; silent recipients default to bidder departures at signing or next stage, and review is flagged only when a live silent bidder’s exit depends on that verbal deadline.
 Keep the reported exit date and actor unless an earlier lockout ended participation.
 A missed deadline or an omitted invitation alone cannot move a reported exit.
 For a group, preserve only the members covered by that report.
@@ -49,7 +50,8 @@ An ignored unsolicited offer cannot restore eligibility.
 **Competition.** A bidder is an independent decision-maker able to make its own whole-company offer.
 Parties under common control are one bidder from the start. A party that signs only to join an existing bidder adds a signature, not a bidder.
 Independent bidders that combine each count as entrants and form one bidder from that date. A regrouping is never an exit.
-Count bidders as they stand. A combined group leaves once, and a bidder absorbed into a group has neither left nor won.
+Count bidders as they stand. A combined group leaves once when it quits as a group, and a bidder absorbed into a group has neither left nor won.
+When a consortium dissolves after answering a request and neither former partner bids alone, keep the joint bid on its date and record both ex-partners symmetrically as bidder departures by the deadline (or on the breakup date if after the deadline), reported or silent partner by partner as the filing states; if the target rejected the joint bid first, that rejection governs as a target cut.
 PetSmart’s Bidder 3 is one exit ([proxy, pp. 24–25](../../raw_filing/petsmart_2015-02-02_DEFM14A.htm)).
 Informatica’s Sponsors 2 and 6 teamed up before the restart and enter it as one bidder ([proxy, pp. 41–47](https://www.sec.gov/Archives/edgar/data/1080099/000104746915004851/a2224711zdefm14a.htm)).
 Keep every signature in the record. PharMerica has ten signatures and nine bidders. Walgreens declined in 2015
@@ -168,8 +170,8 @@ Centre Lane gave no revised dollar price, so exclude the calculated range from p
   This supports a June 15 withdrawal at the earlier valuation (row 6097).
 - The event sequence governs same-day actions. Sort dates cannot prove timing. Keep bounds across a deadline.
   Unknown recipients imply no automatic non-submission. A response belongs to its original request even after a round change.
-- What a bidder says it still needs stays outstanding until the bidder drops it, the filing shows it resolved or a stated period has run.
-  Carry forward only a need the filing states. Apollo’s buyer made closing depend on a credit line on November 5, 2015,
+- Stated heavy buyer-held hurdles (contingent financing or two-plus weeks of substantive diligence) stay outstanding across silent offers until the bidder drops them, the filing shows them resolved or a stated period has run. Ordinary shorter incomplete diligence does not carry forward onto later silent formal offers.
+  Carry forward only a hurdle the filing states. Apollo’s buyer made closing depend on a credit line on November 5, 2015,
   raised its offer twice in December without mentioning it and took that risk on itself on January 26, 2016.
   The December offers are informal ([proxy, pp. 38–47](https://www.sec.gov/Archives/edgar/data/929887/000119312516514046/d147071ddefm14a.htm)).
   Mac-Gray Party A’s September 10 indication included no firm financing commitment, and its September 18 best-and-final restatement added none.
@@ -178,7 +180,7 @@ Centre Lane gave no revised dollar price, so exclude the calculated range from p
   Keep simultaneous alternatives distinct. The October revision of the buyer’s commitment letter and liability cap leaves Mac-Gray’s USD 21.25 cash offer intact.
 - T1 is the baseline. T1u treats unclear conditions conservatively. T2 applies the price restriction alone.
   T3 requires formal status in a final round. Judging each offer on its own words, without carrying a stated need forward, is the robustness reading.
-- Use the [general guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) for extraction boundaries.
+- Use the lean `v2.3` [general guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) for extraction boundaries. On December 20, Austin ratified the lean guide over the 152-word minimal text from the blinded ablation trial because balanced bidder accounting (5/6 vs. 1/6 unblocked records) is required alongside headline answer-key score, restored the three dropped economic rules (final-round continuations, simultaneous alternatives, dual-scope outreach), and moved the label from `v2.2` to `v2.3`.
   Check disputed examples against their filings. Agreement on adjudicated cases cannot establish accuracy on unseen deals.
 
 ## Reading the public answer key

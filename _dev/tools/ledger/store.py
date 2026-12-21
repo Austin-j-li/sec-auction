@@ -70,7 +70,7 @@ _INTEGER_COLUMNS: frozenset[str] = frozenset({
     "is_acquirer", "is_reached", "is_synthetic", "live_hi", "live_lo", "live_max_hi", "live_open_hi",
     "live_open_lo", "live_open_point", "live_point", "non_us", "number_of_processes",
     "other_scope_bid_count", "other_scope_count", "participation_count", "party_count", "position",
-    "price_obs__same_price_as_new", "price_obs__same_price_as_terms", "process", "process_count",
+    "process", "process_count",
     "question_count", "recipient_count", "returns_to_older_price", "reused_nda", "round_count", "row",
     "same_offer_of", "scope_only_partial", "scope_pivot_partial", "who_was_in_count", "whole_bid_count",
     "whole_company", "whole_company_signing",
@@ -253,7 +253,7 @@ def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
             cvr_earnout cvr_unquantified cvr_value cvr_terms cvr_cohort_partial package_low package_high package_basis
             stock_pct stock_kind stock_lo stock_hi all_cash all_cash_persistent formality_reading formal_upgrade_reading
             price_obs_terms__{reading} price_obs_new__{reading} T0 T1 T1u T2 T1_T2 T3
-            financing_persistent conditions_fin_persist T1_fin_persist conditions h1_financing h2_diligence_2wk
+            financing_alone conditions_alone T1_alone conditions h1_financing h2_diligence_2wk
             h3_walkaway due_diligence financing regulatory antitrust exclusivity round_finality returns_to_older_price
             same_offer_as same_offer_of live_lo live_hi live_point initiation auction_status auction_met estimation_sample
         """, {**process, "formality_reading": f"b.{reading}", "formal_upgrade_reading": f"b.formal_upgrade__{reading}"})
@@ -381,11 +381,8 @@ def receipt_issues(
         issues.append("receipt.json_sha256")
     if receipt.get("ledger_schema") != spec.SCHEMA_VERSION:
         issues.append("receipt.ledger_schema")
-    archived = (cell.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256
-                and cell.get("instruction_sha256") == spec.ARCHIVED_GUIDE_SHA256)
-    schema_sha = spec.ARCHIVED_SCHEMA_SHA256 if archived else spec.schema_sha256()
     for key, expected in (
-        ("schema_version", spec.SCHEMA_VERSION), ("schema_sha256", schema_sha),
+        ("schema_version", spec.SCHEMA_VERSION), ("schema_sha256", spec.schema_sha256()),
         ("instruction_version", spec.INSTRUCTION_VERSION), ("instruction_sha256", cell.get("instruction_sha256")),
         ("filing_sha256", cell.get("filing_sha256")),
     ):
@@ -394,8 +391,7 @@ def receipt_issues(
     if not spec.parse_iso_date(cell.get("date_filed")) or receipt.get("date_filed") != cell.get("date_filed"):
         issues.append("receipt.date_filed")
     check = receipt.get("check_summary")
-    checker = "ledger.validate.v2.2" if archived else validate.CHECKER_VERSION
-    if (receipt.get("checker_version") != checker or not isinstance(check, dict)
+    if (receipt.get("checker_version") != validate.CHECKER_VERSION or not isinstance(check, dict)
             or check.get("ok") is not True or check.get("errors") != 0 or check.get("mechanical_errors") != 0):
         issues.append("receipt.validation")
     quotes = receipt.get("quote_stats")
@@ -457,12 +453,11 @@ def _read_object(path: Path) -> dict[str, Any]:
 
 
 def planned_cells(plan: dict[str, Any], *, replay: bool = False) -> dict[str, dict[str, Any]]:
-    """Dispatch requires the current schema. Replay additionally accepts a verified prior release."""
+    """Validate sweep plan cells against the current schema and guide."""
     records = plan.get("cells")
-    archived = replay and plan.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256
     if (plan.get("plan_version") != PLAN_VERSION or not isinstance(records, list) or not records
             or plan.get("schema_version") != spec.SCHEMA_VERSION
-            or (not archived and plan.get("schema_sha256") != spec.schema_sha256())
+            or plan.get("schema_sha256") != spec.schema_sha256()
             or plan.get("instruction_version") != spec.INSTRUCTION_VERSION):
         raise StoreError("The plan does not match the current ledger and guide. Prepare a new plan.")
     try:
@@ -487,7 +482,6 @@ def planned_cells(plan: dict[str, Any], *, replay: bool = False) -> dict[str, di
                 or any(cell.get(k) != v for k, v in arms[cell["arm_id"]].items())
                 or cell.get("output_format") != "json" or not cell.get("needs_schema_file")
                 or not cell.get("instruction_sha256")
-                or (archived and cell["instruction_sha256"] != spec.ARCHIVED_GUIDE_SHA256)
                 or any(guide.get(k) != cell.get(f"instruction_{k}") for k in ("sha256", "path", "name"))
                 or any(plan.get(k) != cell.get(k) for k in (
                     "schema_path", "schema_sha256", "schema_version", "instruction_version",
@@ -500,12 +494,7 @@ def planned_cells(plan: dict[str, Any], *, replay: bool = False) -> dict[str, di
 
 
 def replay_plan(path: Path) -> dict[str, dict[str, Any]]:
-    plan = _read_object(path)
-    if plan.get("schema_sha256") == spec.ARCHIVED_SCHEMA_SHA256:
-        schema = path.with_name("schema.json")
-        if not schema.is_file() or _sha256_file(schema) != spec.ARCHIVED_SCHEMA_SHA256:
-            raise StoreError("The original schema is missing or differs from the archived assignment.")
-    return planned_cells(plan, replay=True)
+    return planned_cells(_read_object(path), replay=True)
 
 
 def _filing_candidates(root: Path, slug: str) -> list[Path]:
@@ -799,7 +788,6 @@ def build_store(
             "sqlite_sha256": sqlite_sha,
             "views": list(ESTIMATION_VIEWS),
             "readings": dict(derive.READINGS_MANIFEST),
-            "switches": derive.SWITCHES,
             "inputs": manifest_inputs,
             "sqlite_tables": {
                 **{t_name: len(stacked[t_name]) for t_name in derive.TABLE_SCHEMAS},

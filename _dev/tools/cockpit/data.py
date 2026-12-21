@@ -20,7 +20,6 @@ import csv
 import hashlib
 import json
 import re
-import sqlite3
 import sys
 import threading
 from array import array
@@ -794,6 +793,7 @@ class Cockpit:
     def list_deals(self, actor=None) -> list[dict[str, Any]]:
         """Batch the overview reads. One unreadable deal must not hide the others."""
         from cockpit import runs, trace
+        from cockpit.workspace import LEDGER_REBASE_ALL, LEDGER_REVISIONS
 
         if not self.workspace.available:
             return self._read_only_deals()
@@ -808,12 +808,11 @@ class Cockpit:
             for row in query_rows(conn, "SELECT * FROM versions ORDER BY started_at, id"):
                 versions.setdefault(row["slug"], []).append(runs.version_json(row))
             bases = {r["slug"]: r["version_id"] for r in query_rows(conn, "SELECT slug, version_id FROM deal_bases")}
-            revisions = {r["slug"]: r for r in query_rows(conn, """
-                SELECT r.* FROM revisions r JOIN (SELECT slug, MAX(revision) AS revision FROM revisions GROUP BY slug) latest
+            revisions = {r["slug"]: r for r in query_rows(conn, f"""
+                SELECT r.* FROM revisions r JOIN (SELECT slug, MAX(revision) AS revision FROM ({LEDGER_REVISIONS}) GROUP BY slug) latest
                 USING (slug, revision)
             """)}
-            rebases = {r["slug"]: r["rev"] or 0 for r in query_rows(conn,
-                       "SELECT slug, MAX(revision) AS rev FROM activity WHERE kind='rebase' GROUP BY slug")}
+            rebases = {r["slug"]: r["rev"] or 0 for r in query_rows(conn, LEDGER_REBASE_ALL)}
             if actor is not None:
                 reviews = {r["slug"]: r for r in query_rows(conn, "SELECT * FROM deal_review")}
         if actor is not None:
@@ -830,7 +829,8 @@ class Cockpit:
             if item["pending"]:
                 filing = added.get(slug) or item.get("filing") or entry
                 deal = {
-                    **_listing(slug, name, filing), "target": name, "pending": True, "review_status": "no extraction yet",
+                    **_listing(slug, name, filing), "target": name, "pending": True,
+                    "review_status": "No current ledger" if item["workbooks"] else "no extraction yet",
                     "rows": None, "parties": None, "rounds": None, "questions": None, "check": None, "blocked": False,
                     "quotes_located": None, "quotes_total": None, "added_by": added.get(slug, {}).get("added_by"),
                 }
@@ -843,7 +843,9 @@ class Cockpit:
                     evidence = None
                     deal.update(_unreadable(slug, exc, workspace=True))
                 if actor is not None:
-                    deal["deal_review"] = trace._review_status(row["revision"] if row else 0, rebase, reviews.get(slug), evidence)
+                    review = trace._ledger_review(reviews.get(slug), item)
+                    deal["deal_review"] = trace._review_status(row["revision"] if row else 0, rebase, review, evidence)
+            deal["workbook_count"] = len(item["workbooks"])
             if actor is not None:
                 deal["unseen"] = unseen.get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
                 deal["active_jobs"] = active.get(slug, 0)
@@ -937,15 +939,24 @@ def _analyze(slug, entry, doc, filing_path, digest, base_digest, repo_root, fili
         derived_dict.update(deal=None, processes=[])
         block_flags = []
     derived_dict.update(derive_version=derive.DERIVE_VERSION, error=derive_error)
-    high_count = sum(flag["priority"] == "high" and not flag["code"].startswith("block.")
-                     for flag in derived_dict["audit_flags"])
+    non_block = [flag for flag in derived_dict["audit_flags"] if not flag["code"].startswith("block.")]
+    high_count = sum(flag["priority"] == "high" for flag in non_block)
+    medium_count = sum(flag["priority"] == "medium" for flag in non_block)
+    editorial_codes = {"note.word_count", "exclusivity.duplicate_request"}
+    editorial_warnings = sum(w.code in editorial_codes for w in val_report.semantic_warnings)
+    substantive_warnings = val_report.warning_count - editorial_warnings
+    questions_count = len(doc.get("questions") or []) if isinstance(doc.get("questions"), list) else 0
 
     check_summary = {
         "status": val_report.status,
         "errors": val_report.error_count,
         "warnings": val_report.warning_count,
+        "substantive_warnings": substantive_warnings,
+        "editorial_warnings": editorial_warnings,
         "block_flags": len(block_flags),
         "high_flags": high_count,
+        "medium_flags": medium_count,
+        "decisions": high_count + medium_count + questions_count,
         "derive_error": derive_error,
         "schema_version": doc.get("schema_version"),
         "quotes_verified": verified and val_report.quote_stats.match_rate == 1,

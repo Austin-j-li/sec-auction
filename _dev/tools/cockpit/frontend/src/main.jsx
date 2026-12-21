@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuList, MenuPopover, MenuTrigger, Select, Textarea } from '@fluentui/react-components';
-import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon, XIcon } from '@phosphor-icons/react';
+import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon } from '@phosphor-icons/react';
 import Filing from './Filing';
+import Comments from './Comments';
 import AskAstra from './AskAstra';
 import SplitPane from './SplitPane';
 import TabScroller from './TabScroller';
@@ -13,15 +14,17 @@ import SettingsPage from './Settings';
 import InstructionsPage from './Instructions.jsx';
 import { ExtractDialog, RunBadge, RunsTab } from './Runs.jsx';
 import AddDealDialog from './AddDeal';
-import { compact, DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from './Records';
-import { ChangesTab, friendlyDate, HistoryTab, ReviewTab } from './Review';
-import { Dot, Loading, Message } from './ui';
+import { DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from './Records';
+import { ChangesTab, HistoryTab, ReviewTab } from './Review';
+import { compact, Dot, friendlyDate, Loading, Message, Modal } from './ui';
 import { cockpitTheme } from './theme';
-import { askAstra, commentAction, compareQuery, count, dealVisibility, jobAction, json, markSeen, markSeenOnLeave, saveDeal, sectionItems, setDealReview, text, versionAction } from './api';
+import {
+  askAstra, commentAction, compareQuery, count, dealVisibility, exportLinks, hiddenLine,
+  jobAction, json, markSeen, markSeenOnLeave, REVIEW_STATUSES, reviewByline, saveDeal,
+  sectionItems, setDealReview, text, versionAction,
+} from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
 import { isActive, isImported, orderVersions, rebaseLines, versionOptionLabel } from './runs.js';
-import { hiddenLine, REVIEW_STATUSES, reviewByline } from './deals';
-import { exportLinks } from './downloads';
 import './style.css';
 
 const TABS = [
@@ -384,6 +387,7 @@ function App() {
   }
   function openRevision(revision) {
     if (revision == null) return;
+    if (deal?.workbooks?.some(book => book.revisions.includes(revision))) return openRuns();
     setTab('history'); setFocusRevision({ revision, nonce: Date.now() }); setMobilePane('workspace');
   }
   function openThread(target, threadId) {
@@ -721,7 +725,7 @@ function App() {
       const result = await saveDeal(slug, session, {
         revision: snapshot.revision,
         base_sha256: snapshot.base_sha256,
-        derive_version: deal.derived.derive_version,
+        derive_version: deal.derived?.derive_version,
         proposal_id: proposal?.proposal_id,
         reason: proposal?.reason || reason.trim() || 'Cockpit edit',
         operations: proposal?.operations || ops,
@@ -812,7 +816,7 @@ function App() {
   const compareState = deal && {
     from: compareFrom, to: compareTo, isDefault: compareDefault,
     options: [...allVersions.working, ...allVersions.originals].map(item => ({ id: item.id, label: item.id === 'working' ? 'Working copy' : versionOptionLabel(item) }))
-      .concat(Array.from({ length: deal.workspace?.revision || 0 }, (_, i) => deal.workspace.revision - 1 - i).map(n => ({ id: `rev:${n}`, label: `Revision ${n} · read only` }))),
+      .concat((deal.workspace?.prior_revisions || []).map(n => ({ id: `rev:${n}`, label: `Revision ${n} · read only` }))),
   };
   const shownVersion = orderedVersions.originals.find(item => item.id === version);
   const canRun = Boolean(session.can_edit && knownUser(session.user));
@@ -831,7 +835,8 @@ function App() {
   const lastSaved = deal?.workspace?.updated_by ? `Last saved by ${deal.workspace.updated_by}${deal.workspace.updated_at ? ` · ${friendlyDate(deal.workspace.updated_at)}` : ''}` : '';
   const immutable = deal?.workspace?.selected_version !== 'working';
   const versionActions = Boolean(canRun && immutable && shownVersion && !shownVersion.is_base && !versionLoading);
-  const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, 'No extraction yet']
+  const pendingLabel = deal?.workbooks?.length ? 'Excel archive' : 'No extraction yet';
+  const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, pendingLabel]
     : deal ? [deal.filing?.form_type, deal.filing?.date_filed, ...(immutable
       ? ['Original extraction, read only']
       : [`Working copy from ${baseLabel}`, `Revision ${deal.workspace?.revision}`])] : [];
@@ -951,12 +956,16 @@ function App() {
           {deal.pending ? <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''}`} aria-label="Deal workspace">
             <div className="workspace-scroll">
               <div className="pending-intro paper-column">
-                <h2>No extraction yet</h2>
-                <p>{canRun ? 'Start one with Extract. ' : ''}When the first run finishes it becomes this deal’s first version and the base of its working copy, and this page opens it.</p>
+                <h2>{pendingLabel}</h2>
+                <p>{deal.workbooks?.length > 0 && 'Earlier workbooks are available below for audit. '}{canRun && 'Choose Extract to start a new reading. '}The first successful reading opens here as an unreviewed working copy.</p>
                 <p className="mono pending-source">{deal.added ? <>{`Added by ${displayName(deal.added.added_by)}`}{deal.added.added_at ? ` · ${friendlyDate(deal.added.added_at)}` : ''}{` · ${deal.added.source_kind === 'seed' ? `seed row ${deal.added.seed_deal}` : 'pasted link'}`}{deal.added.document ? ` · ${deal.added.document}` : ''}
                   {deal.added.index_url && <> · <a href={deal.added.index_url} target="_blank" rel="noreferrer">EDGAR index</a></>}</> : <>Repository filing{deal.filing?.file ? ` · ${deal.filing.file}` : ''}</>}</p>
               </div>
-              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} versions={deal.versions}/>
+              <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
+                showHidden={showHidden} onShowHidden={setShowHidden}/>
+              {(threads?.length > 0 || threadsError) && <div className="discussion paper-column">
+                <Comments trace={{ ...trace, canComment: false }} target={{ kind: 'deal' }} heading="Earlier discussion"/>
+              </div>}
             </div>
           </section> : <section className={`workspace-column ${mobilePane === 'workspace' ? 'mobile-active' : ''} ${showDock ? 'has-dock' : ''}`} aria-label="Deal workspace">
             {news?.slug === slug && <WhatsNew news={news} onMarkRead={() => setSeen('read')} onMarkUnread={() => setSeen('unread')} onOpenItem={openActivityItem}/>}
@@ -987,7 +996,7 @@ function App() {
                 {tab === 'changes' && <ChangesTab data={changesData} loading={auxLoading} compare={compareState} onCompare={setCompare}/>}
                 {tab === 'history' && <HistoryTab data={historyData} loading={auxLoading} editable={editable} onRestore={restore} lastSaved={lastSaved} focus={focusRevision}
                   slug={slug} onCompareRevision={revision => { setCompare({ from: `rev:${revision}`, to: 'working' }); setTab('changes'); }}/>}
-                {tab === 'runs' && <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} versions={deal.versions}
+                {tab === 'runs' && <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
                   hiddenCount={orderedVersions.hiddenCount} showHidden={showHidden} onShowHidden={setShowHidden}/>}
               </>}
             </div>
@@ -1007,26 +1016,29 @@ function App() {
       </>}
     </main>
 
-    {deletePrompt && <div className="modal-backdrop" role="presentation">
-      <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Delete record">
-        <div className="modal-head">
-          <h2>Delete <span className="mono">{deletePrompt.id}</span> · {deletePrompt.label}?</h2>
-          <Button appearance="subtle" className="icon-button" onClick={() => setDeletePrompt(null)} aria-label="Close" icon={<XIcon size={16}/>}/>
-        </div>
+    {deletePrompt && (
+      <Modal
+        dialogRef={modalRef}
+        label="Delete record"
+        title={<>Delete <span className="mono">{deletePrompt.id}</span> · {deletePrompt.label}?</>}
+        onClose={() => setDeletePrompt(null)}
+      >
         <p>This deletion is staged until you save. If other records still reference <span className="mono">{deletePrompt.id}</span>, the server will list them so you can update references first.</p>
         <div className="modal-actions">
           <Button appearance="secondary" onClick={() => setDeletePrompt(null)}>Cancel</Button>
           <Button appearance="secondary" className="danger-outline" onClick={confirmDelete}>Stage deletion</Button>
         </div>
-      </div>
-    </div>}
+      </Modal>
+    )}
 
-    {rebasePrompt && <div className="modal-backdrop" role="presentation">
-      <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Use as working-copy base">
-        <div className="modal-head">
-          <h2>Use {rebasePrompt.version.label || rebasePrompt.version.id} as the working-copy base?</h2>
-          <Button appearance="subtle" className="icon-button" disabled={rebasePrompt.busy} onClick={() => setRebasePrompt(null)} aria-label="Close" icon={<XIcon size={16}/>}/>
-        </div>
+    {rebasePrompt && (
+      <Modal
+        dialogRef={modalRef}
+        label="Use as working-copy base"
+        title={`Use ${rebasePrompt.version.label || rebasePrompt.version.id} as the working-copy base?`}
+        closeDisabled={rebasePrompt.busy}
+        onClose={() => setRebasePrompt(null)}
+      >
         <p>The working copy is replaced by this version in one new revision. Earlier revisions stay in history and can be restored.</p>
         {rebasePrompt.preview ? <ul className="rebase-list">{rebaseLines(rebasePrompt.preview).map((line, i) => <li key={i}>{line}</li>)}</ul>
           : rebasePrompt.previewError ? <p className="run-failure tone-error">What stops applying could not be listed: {rebasePrompt.previewError}</p>
@@ -1039,23 +1051,25 @@ function App() {
           <Button appearance="secondary" disabled={rebasePrompt.busy} onClick={() => setRebasePrompt(null)}>Cancel</Button>
           <Button appearance="primary" disabled={rebasePrompt.busy || !rebasePrompt.reason.trim() || !(rebasePrompt.preview || rebasePrompt.previewError)} onClick={rebase}>{rebasePrompt.busy ? 'Rebasing…' : 'Use as base'}</Button>
         </div>
-      </div>
-    </div>}
+      </Modal>
+    )}
 
-    {hidePrompt && <div className="modal-backdrop" role="presentation">
-      <div className="modal" ref={modalRef} role="dialog" aria-modal="true" aria-label="Hide deal">
-        <div className="modal-head">
-          <h2>Hide {deal?.name || slug} for both of you?</h2>
-          <Button appearance="subtle" className="icon-button" disabled={hidePrompt.busy} onClick={() => setHidePrompt(null)} aria-label="Close" icon={<XIcon size={16}/>}/>
-        </div>
+    {hidePrompt && (
+      <Modal
+        dialogRef={modalRef}
+        label="Hide deal"
+        title={`Hide ${deal?.name || slug} for both of you?`}
+        closeDisabled={hidePrompt.busy}
+        onClose={() => setHidePrompt(null)}
+      >
         <p>It stays in the store and can be shown again.</p>
         {hidePrompt.error && <p className="run-failure tone-error" role="alert">{hidePrompt.error}</p>}
         <div className="modal-actions">
           <Button appearance="secondary" disabled={hidePrompt.busy} onClick={() => setHidePrompt(null)}>Cancel</Button>
           <Button appearance="primary" disabled={hidePrompt.busy} onClick={hideDeal}>{hidePrompt.busy ? 'Hiding…' : 'Hide deal'}</Button>
         </div>
-      </div>
-    </div>}
+      </Modal>
+    )}
 
     {extract && <ExtractDialog user={session.user} account={extract.account} accountError={extract.accountError} instructions={extract.instructions} instructionsError={extract.instructionsError} busy={extract.busy} error={extract.error} dialogRef={modalRef}
       working={deal && !deal.pending ? deal.workspace : null}

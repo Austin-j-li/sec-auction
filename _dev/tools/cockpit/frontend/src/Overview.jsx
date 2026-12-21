@@ -1,8 +1,7 @@
 import { useState } from 'react';
 import { Button, Checkbox, Input, Select } from '@fluentui/react-components';
 import { EyeIcon, PlusIcon, WarningCircleIcon, WarningIcon } from '@phosphor-icons/react';
-import { count } from './api';
-import { REVIEW_STATUSES, hiddenLine, listedDeals, reviewByline, reviewText } from './deals';
+import { count, hiddenLine, listedDeals, REVIEW_STATUSES, reviewByline, reviewText } from './api';
 import { Empty } from './ui';
 import { displayName, tallyText } from './trace';
 import { liveCheckText } from './runs';
@@ -11,16 +10,18 @@ function CheckLine({ check, blocked }) {
   if (!check && !blocked) return null;
   if (check?.status === 'unreadable') return <small className="mono tone-error">Unreadable</small>;
   const errors = check?.errors ?? 0;
-  const warnings = check?.warnings ?? 0;
+  const subWarnings = check?.substantive_warnings ?? check?.warnings ?? 0;
   const blocks = check?.block_flags ?? 0;
   const highs = check?.high_flags ?? 0;
+  const decisions = check?.decisions;
   const isBlocked = Boolean(blocked) || blocks > 0 || Boolean(check?.derive_error);
   return <small className="mono overview-badges" title={check ? liveCheckText(check) : undefined}>
     {isBlocked && <span className="status-badge badge-block"><WarningCircleIcon size={12} aria-hidden="true"/> Blocked{blocks > 0 ? ` (${blocks})` : ''}</span>}
     {errors > 0
       ? <span className="status-badge badge-error"><WarningCircleIcon size={12} aria-hidden="true"/> {count(errors, 'error')}</span>
       : <span>{count(errors, 'error')}</span>}
-    {' · '}{count(warnings, 'warning')}
+    {decisions != null ? ` · ${count(decisions, 'decision')}` : ''}
+    {subWarnings > 0 ? ` · ${count(subWarnings, 'check')}` : ''}
     {highs > 0 && <span className="status-badge badge-high"><WarningIcon size={12} aria-hidden="true"/> {count(highs, 'high flag')}</span>}
   </small>;
 }
@@ -90,7 +91,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
         <option value="blocked">Blocked</option>
         <option value="historical">Historical · read only</option>
         <option value="errors">Has mechanical errors</option>
-        <option value="pending">No extraction yet</option>
+        <option value="pending">No current ledger</option>
       </Select>
       {filtering && <Button appearance="subtle" className="link-button" onClick={() => { setQuery(''); setStatusFilter('all'); }}>Clear</Button>}
     </div>}
@@ -124,8 +125,8 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
               <small>{item.date_filed || ''}</small>
             </td>
             <td>
-              {item.pending ? 'No extraction yet' : item.base_label || item.instruction_version || 'Working'}
-              <small className="mono">{item.pending ? '' : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
+              {item.pending ? (item.workbook_count ? 'Excel archive' : 'No extraction yet') : item.base_label || item.instruction_version || 'Working'}
+              <small className="mono">{item.pending ? (item.workbook_count ? count(item.workbook_count, 'workbook') : '') : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
             </td>
             <td className="number mono">{item.rows ?? '—'}</td>
             <td className="number mono">{item.parties ?? '—'}</td>

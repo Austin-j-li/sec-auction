@@ -20,6 +20,47 @@ def link_parents(origins, process: str, child: str, parents: Collection[str]) ->
             links.update(origins.get((process, next(iter(group))), ()))
 
 
+def link_group_member(
+    origins,
+    process: str,
+    party: str,
+    change: dict[str, Any],
+    prior_origins: dict[str, set[frozenset[str]]] | None = None,
+) -> None:
+    for source in change["from_party_ids"]:
+        link_parents(origins, process, party, (source,))
+    if change["action"] == "split":
+        # Returning partners may reuse pre-merger IDs. Neither speaks for the other
+        # after the split, even when one keeps the bidding group's name.
+        key = (process, party)
+        own = {ancestor for group in (prior_origins or {}).get(party, ()) for ancestor in group}
+        siblings = set(change["to_party_ids"]) - {party}
+        sibling_ancestors = {
+            ancestor
+            for sibling in siblings
+            for group in (prior_origins or {}).get(sibling, ())
+            for ancestor in group
+        }
+        drop = set(change["to_party_ids"]) | (sibling_ancestors - own)
+        origins[key] = {group for group in origins[key] if group.isdisjoint(drop)}
+    elif change["action"] == "member_left" and any(
+        frozenset([party]) in origins.get((process, source), ())
+        for source in change["from_party_ids"]
+    ):
+        key = (process, party)
+        own = (prior_origins or {}).get(party, set())
+        from_set = set(change["from_party_ids"])
+        kept: set[frozenset[str]] = set()
+        for group in origins[key]:
+            if group in own:
+                kept.add(group)
+            elif len(group) == 1:
+                ancestor = next(iter(group))
+                if ancestor in from_set or frozenset([party]) in origins.get((process, ancestor), ()):
+                    kept.add(group)
+        origins[key] = kept
+
+
 def covered(groups: Collection[frozenset[str]], ids: Collection[str]) -> bool:
     return any(group.issubset(ids) for group in groups)
 
@@ -141,18 +182,34 @@ class DeadlineScope:
     response_ids: set[str] = field(default_factory=set)
     late_bid_ids: set[str] = field(default_factory=set)
     added_at: dict[str, int] = field(default_factory=dict)
+    # When a group separates, retain delivery of the earlier joint letter only.
+    split_at: dict[str, int] = field(default_factory=dict)
     # Already counted at a reached cutoff. Satisfy the extension without
     # reclassifying the response as a second bid in the deadline table.
     prior_responses: set[str] = field(default_factory=set)
 
     def includes(
-        self, pid: str, names: Collection[frozenset[str]], start: int, events: list[dict[str, Any]],
-        *, linked: bool = False,
+        self, pid: str, names: Collection[frozenset[str]], starts: dict[tuple[str, str], int],
+        events: list[dict[str, Any]], *, linked: bool = False, before: int | None = None,
     ) -> bool:
+        proc = events[self.start_index]["process_id"]
+        start = starts.get((proc, pid), 0)
         if self.extension_ids and covered(names, self.extension_ids):
             return False
-        if any(start <= sent and covered(names, {party}) for party, sent in self.added_at.items()):
+        limit = len(events) if before is None else before
+        if start <= self.split_at.get(pid, -1) < limit:
             return True
+        if any(start <= sent < limit and covered(names, {party}) for party, sent in self.added_at.items()):
+            return True
+        # An unnamed member of pooled groups received the request if every
+        # possible group received it, even when their letters went out separately.
+        if self.added_at and not (start > self.start_index and events[start]["event_type"] == "re_entered"):
+            for group in names:
+                if len(group) > 1 and not group.isdisjoint(self.added_at) and all(
+                    (proc, member) in starts and self.includes(member, (frozenset([member]),), starts, events, before=before)
+                    for member in group
+                ):
+                    return True
         if self.recipient_ids is None:
             return start <= self.start_index and self.access.admits(pid, names)
         # Direct delivery can precede the first NDA or bid. An old notice
@@ -265,6 +322,7 @@ def request_schedule(
                                     access=scope.access, added_at=dict(scope.added_at) if inherit else {})
                 if inherit:
                     new.extension_ids = previous
+                    new.split_at = scope.split_at.copy()
                 for ref in scope.response_ids | scope.late_bid_ids | scope.prior_responses:
                     if inherit or (recipients and covered(response_names[ref], recipients)):
                         if before_due and ref in scope.response_ids:
@@ -294,11 +352,22 @@ def request_schedule(
                 origins.pop((proc, party), None)
         if et == "bidding_group_changed":
             group = ev["group_change"]
+            if group["action"] == "split":
+                # Preserve the old request's recipients without changing its
+                # reported roster or passing a new letter between former partners.
+                for scope in active:
+                    if events[scope.start_index]["process_id"] != proc:
+                        continue
+                    for source in group["from_party_ids"]:
+                        names = {frozenset([source]), *origins.get((proc, source), ())}
+                        if scope.includes(source, names, starts, events, before=i):
+                            scope.split_at.update(dict.fromkeys(group["to_party_ids"], i))
+                            break
+            prior_origins = {party: set(origins.get((proc, party), ())) for party in group["to_party_ids"]}
             for party in group["to_party_ids"]:
                 if party not in group["from_party_ids"]:
                     origins.pop((proc, party), None)
-                for source in group["from_party_ids"]:
-                    link_parents(origins, proc, party, (source,))
+                link_group_member(origins, proc, party, group, prior_origins)
         if et in {"nda_signed", "stage_admission", "bid", "re_entered"}:
             if et == "re_entered" or ev.get("outside_cohorts"):
                 origins.pop((proc, pid), None)
@@ -311,7 +380,7 @@ def request_schedule(
             # A later delivery changes this request only, from this event on.
             matches = [s for s in active if s.request_id == request and open_for(s, ev)]
             if len(matches) > 1:
-                matches = [s for s in matches if s.includes(pid, names, starts[proc, pid], events)]
+                matches = [s for s in matches if s.includes(pid, names, starts, events)]
             if len(matches) != 1:
                 problem(i, "deadline.admission", "Link the new recipient to one open request in this stage before its deadline.")
             else:
@@ -334,7 +403,7 @@ def request_schedule(
             if ev.get("uninvited") and setting.get("round_id") == ev.get("round_id"):
                 continue
             sent = scope.added_at.get(pid, scope.setting_index)
-            if not scope.includes(pid, names, starts[proc, pid], events, linked=bool(request)):
+            if not scope.includes(pid, names, starts, events, linked=bool(request)):
                 if warn and not unlinked and open_for(scope, ev):
                     unlinked = next((
                         row for row in events[sent + 1:i]
@@ -387,11 +456,3 @@ def request_schedule(
         elif warn and unlinked:
             warn(i, "deadline.unlinked_admission", f"Check whether the later admission at {unlinked['id']} included the bid request. If so, link that admission with request_id.")
     return schedule
-
-
-def deadline_scopes(events: list[dict[str, Any]]) -> dict[str, DeadlineScope]:
-    return {
-        events[s.reached_index]["id"]: s
-        for s in request_schedule(events)
-        if s.reached_index is not None
-    }

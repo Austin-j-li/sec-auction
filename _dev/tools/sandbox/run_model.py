@@ -729,9 +729,7 @@ def prepare(args: argparse.Namespace) -> None:
         actual_report = ledger_validate.validate_file(
             repair_src, filing_path=filing_src, date_filed=date_filed
         ).to_mechanical_errors_dict()
-        if not actual_report["errors"] or parsed_report.keys() != actual_report.keys() or any(
-            parsed_report.get(key) != value for key, value in actual_report.items() if key not in ("input_path", "filing_path")
-        ):
+        if not actual_report["errors"] or parsed_report != actual_report:
             raise SystemExit("the report does not identify this ledger's current mechanical errors")
 
     mode = "repair" if repair_from else "extract"

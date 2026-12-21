@@ -14,13 +14,27 @@ from typing import Any
 
 from cockpit import query_rows
 from cockpit import data
-from ledger import derive, normalize, spec, validate
+from ledger import derive, normalize, spec
 
 SECTIONS = ("processes", "parties", "events", "questions")
 SHEETS = SECTIONS
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 # A past working revision, read only: "rev:0" is the starting base, "rev:N" is saved revision N.
 REV_ID = re.compile(r"rev:(0|[1-9][0-9]*)\Z")
+# Originals can live in the catalog or the runs table. Skip only recognizable
+# workbook snapshots. A broken ledger must still surface as an error.
+WORKBOOK_SNAPSHOT = """CASE WHEN json_valid(snapshot) THEN
+    json_type(snapshot, '$.sheets') IS 'object' AND json_type(snapshot, '$.doc') IS NULL
+    ELSE 0 END"""
+LEDGER_REVISIONS = f"SELECT * FROM revisions WHERE NOT ({WORKBOOK_SNAPSHOT})"
+LEDGER_REBASE_MAX = (
+    f"SELECT MAX(a.revision) FROM activity a JOIN ({LEDGER_REVISIONS}) r "
+    f"ON r.slug=a.slug AND r.revision=a.revision WHERE a.slug=? AND a.kind='rebase'"
+)
+LEDGER_REBASE_ALL = (
+    f"SELECT a.slug, MAX(a.revision) AS rev FROM activity a JOIN ({LEDGER_REVISIONS}) r "
+    f"ON r.slug=a.slug AND r.revision=a.revision WHERE a.kind='rebase' GROUP BY a.slug"
+)
 VERSION_FIELDS = (
     "id",
     "label",
@@ -322,10 +336,16 @@ class Workspace:
             item = {"name": added["name"], "added": added}
         if not isinstance(item, dict):
             raise data.DealNotFound("unknown deal")
-        versions = [*item.get("versions", []), *imported]
+        versions, workbooks = [], []
+        for version in [*item.get("versions", []), *imported]:
+            (workbooks if str(version.get("path")).lower().endswith(".xlsx") else versions).append(version)
+        archived = {book["id"] for book in workbooks}
+        base = item.get("default_base") or first_import
+        if base in archived:
+            base = None
         return {
-            **item, "versions": versions, "pending": not versions,
-            "default_base": item.get("default_base") or first_import or (versions[0]["id"] if versions else None),
+            **item, "versions": versions, "workbooks": workbooks, "pending": not versions,
+            "default_base": base or (versions[0]["id"] if versions else None),
         }
 
     def _path(self, relative: str) -> Path:
@@ -336,8 +356,9 @@ class Workspace:
             raise WorkspaceError("catalog path outside allowed repository")
         return path
 
-    def version(self, item: dict[str, Any], ident: str) -> dict[str, Any]:
-        found = next((v for v in item.get("versions", []) if v.get("id") == ident), None)
+    def version(self, item: dict[str, Any], ident: str, *, workbook: bool = False) -> dict[str, Any]:
+        candidates = item.get("workbooks" if workbook else "versions", [])
+        found = next((v for v in candidates if v.get("id") == ident), None)
         if not isinstance(found, dict):
             raise Missing("unknown version")
         path = self._path(found.get("path"))
@@ -351,6 +372,18 @@ class Workspace:
         if item.get("pending") or not isinstance(ident, str) or not ident:
             raise Conflict("this deal has no extraction yet")
         return self.version(item, ident)
+
+    def pin_first_ledger(self, conn: sqlite3.Connection, slug: str, ident: str) -> None:
+        """Pin the first ledger only when no active JSON ledger exists yet."""
+        item = self.item(slug)
+        archived = {book["id"] for book in item["workbooks"]}
+        current = conn.execute("SELECT version_id FROM deal_bases WHERE slug=?", (slug,)).fetchone()
+        if current and current[0] not in archived:
+            return
+        if any(v.get("id") != ident for v in item["versions"]):
+            return
+        conn.execute("""INSERT INTO deal_bases (slug, version_id) VALUES (?,?)
+                     ON CONFLICT(slug) DO UPDATE SET version_id=excluded.version_id""", (slug, ident))
 
     def _revision_base(self, item: dict[str, Any], row: sqlite3.Row | None) -> dict[str, Any]:
         if row is None:
@@ -394,6 +427,7 @@ class Workspace:
                 for statement in schema:
                     conn.execute(statement)
             add_column(conn, "deal_review", "review_sha256", "TEXT")
+            add_column(conn, "deal_review", "base_id", "TEXT")
             add_column(conn, "activity", "version_id", "TEXT")
             add_column(conn, "threads", "base_id", "TEXT")
             add_column(conn, "jobs", "cancelled_by", "TEXT")
@@ -401,7 +435,7 @@ class Workspace:
             yield conn
 
     def _latest(self, conn: sqlite3.Connection | None, slug: str, revision: int | None = None) -> sqlite3.Row | None:
-        query = "SELECT * FROM revisions WHERE slug=?"
+        query = f"SELECT * FROM ({LEDGER_REVISIONS}) WHERE slug=?"
         if revision is None:
             rows = query_rows(conn, query + " ORDER BY revision DESC LIMIT 1", (slug,))
         else:
@@ -523,6 +557,11 @@ class Workspace:
             }
             for version in item.get("versions", [])
         ]
+        payload["workbooks"] = self.workbook_list(slug, item)
+        revision = payload["workspace"]["revision"]
+        prior = query_rows(conn, f"SELECT revision FROM ({LEDGER_REVISIONS}) WHERE slug=? AND revision<? ORDER BY revision DESC",
+                           (slug, revision)) if revision else []
+        payload["workspace"]["prior_revisions"] = [r["revision"] for r in prior] + ([0] if revision else [])
         payload["row_review"] = state.get("row_review", {})
         if state.get("review_evidence") or payload["derived"]["error"]:
             payload["row_review"] = _display_marks(state, payload["derived"])
@@ -574,6 +613,31 @@ class Workspace:
             self._receipts[key] = value if isinstance(value, dict) else None
         return self._receipts[key]
 
+    def workbook_list(self, slug, item):
+        if not item["workbooks"]:
+            return []
+        with self.read() as conn:
+            rows = query_rows(conn, f"""SELECT base_id, revision FROM revisions
+                              WHERE slug=? AND ({WORKBOOK_SNAPSHOT}) ORDER BY revision DESC""", (slug,))
+        return [
+            {**{key: book.get(key) for key in ("id", "label", "started_at", "hidden")},
+             "revisions": [r["revision"] for r in rows if r["base_id"] == book["id"]]}
+            for book in item["workbooks"]
+        ]
+
+    def workbook_snapshot(self, slug, item, revision):
+        """An audit copy preserves the saved sheets and decisions without interpreting them as ledger facts."""
+        with self.read() as conn:
+            rows = query_rows(conn, f"SELECT * FROM revisions WHERE slug=? AND revision=? AND ({WORKBOOK_SNAPSHOT})",
+                              (slug, revision))
+        if not rows or not any(book["id"] == rows[0]["base_id"] and book.get("sha256") == rows[0]["base_sha256"]
+                               for book in item["workbooks"]):
+            raise Missing("unknown workbook revision")
+        entry = dict(rows[0])
+        for key in ("changes", "snapshot"):
+            entry[key] = json.loads(entry[key])
+        return render_json(entry)
+
     def pending_payload(self, slug: str, item: dict[str, Any]) -> dict[str, Any]:
         """A catalog or added deal before its first run: filing only, nothing editable."""
         added = item.get("added")
@@ -613,6 +677,7 @@ class Workspace:
             "background_block": filing.background_block,
             "pages_reliable": filing.pages_reliable,
             "versions": [],
+            "workbooks": self.workbook_list(slug, item),
             "row_review": {},
             "choices": {},
             "workspace": {
@@ -645,21 +710,6 @@ class Workspace:
                 raise Missing("unknown version")
             return self._payload(slug, item, state, row, base, version, conn, working_row)
 
-    def export(self, slug: str, version: str = "working") -> bytes:
-        """Pure JSON UTF-8 bytes for working, rev:N, or a stored version."""
-        item = self.item(slug)
-        if REV_ID.fullmatch(version or ""):
-            with self.read() as conn:
-                state, base, _ = self._past(slug, item, conn, version)
-            return self._path(base["path"]).read_bytes() if version == "rev:0" else render_json(state["doc"])
-        if version != "working":
-            if not SAFE_ID.fullmatch(version or ""):
-                raise Missing("unknown version")
-            return self._path(self.version(item, version)["path"]).read_bytes()
-        with self.read() as conn:
-            state, row, base = self._state(slug, item, conn)
-            return render_json(state["doc"]) if row else self._path(base["path"]).read_bytes()
-
     def history(self, slug: str) -> dict[str, Any]:
         item = self.item(slug)
         if item.get("pending"):
@@ -680,9 +730,9 @@ class Workspace:
         with self.read() as conn:
             rows = query_rows(
                 conn,
-                """SELECT revision, at, actor, reason, summary, changes, base_id, base_sha256,
+                f"""SELECT revision, at, actor, reason, summary, changes, base_id, base_sha256,
                           json_extract(snapshot, '$.doc.schema_version') AS schema_version
-                   FROM revisions WHERE slug=? ORDER BY revision DESC""",
+                   FROM ({LEDGER_REVISIONS}) WHERE slug=? ORDER BY revision DESC""",
                 (slug,),
             )
             history = [
@@ -1152,10 +1202,11 @@ class Workspace:
                 raise Conflict("The calculations changed. Reload this deal before you save.")
             if request["revision"] != revision or request["base_sha256"] != base["sha256"]:
                 raise Conflict("stale revision or base hash")
+            next_revision = conn.execute("SELECT COALESCE(MAX(revision), 0) + 1 FROM revisions WHERE slug=?", (slug,)).fetchone()[0]
             if request.get("proposal_id") is not None:
                 from cockpit import ask
 
-                ask.record_acceptance(conn, slug, actor, request)
+                ask.record_acceptance(conn, slug, actor, request, next_revision)
             before = copy.deepcopy(current)
             previous_base = base["id"]
             whole = next((op.get("type") for op in ops if op.get("type") in ("restore", "rebase")), None)
@@ -1200,10 +1251,10 @@ class Workspace:
             summary = f"{len(changes)} change{'s' if len(changes) != 1 else ''}"
             conn.execute(
                 "INSERT INTO revisions VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (slug, revision + 1, base["id"], base["sha256"], at, actor, reason.strip(), summary, _dump(changes), _dump(current)),
+                (slug, next_revision, base["id"], base["sha256"], at, actor, reason.strip(), summary, _dump(changes), _dump(current)),
             )
             from cockpit import trace
 
-            trace.record_revision(conn, slug, actor, revision + 1, reason.strip(), kind=whole or "revision", at=at)
+            trace.record_revision(conn, slug, actor, next_revision, reason.strip(), kind=whole or "revision", at=at)
             saved = self._latest(conn, slug)
             return self._payload(slug, item, current, saved, base, "working", conn)

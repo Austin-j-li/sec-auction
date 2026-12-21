@@ -25,9 +25,9 @@ from bs4 import BeautifulSoup
 from . import spec
 from .normalize import normalize
 from .deadlines import request_schedule
-from .derive import standing_offer_terms
+from .participation import synthesize_exits
 
-CHECKER_VERSION = "ledger.validate.v2.3"
+CHECKER_VERSION = "ledger.validate.v2.4"
 
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
@@ -109,10 +109,10 @@ class ValidationReport:
         }
 
     def to_mechanical_errors_dict(self) -> dict[str, Any]:
+        """Only this report reaches the reader. Host paths can reveal the assigned guide."""
         return {
             "schema_version": self.schema_version, "ok": self.ok, "fatal": self.fatal,
             "status": "error" if self.fatal else ("fail" if self.mechanical_errors else "pass"),
-            "input_path": self.input_path, "filing_path": self.filing_path,
             "error_count": self.error_count, "quote_stats": self.quote_stats.to_dict(),
             "errors": [i.to_dict() for i in self.mechanical_errors],
         }
@@ -471,9 +471,12 @@ class LedgerValidator:
         procs_with_final: set[str] = set()
         whole_bids, inferred_openings = 0, False
 
+        missing_party = False
+
         def check_party_fks(
             ids: Any, fpath: str, eid: str | None, *, roles: frozenset[str] = spec.BIDDER_ROLES, code: str = "fk.party_id", ban_partial: bool = False,
         ) -> list[str]:
+            nonlocal missing_party
             if not isinstance(ids, list):
                 return []
             out: list[str] = []
@@ -484,6 +487,7 @@ class LedgerValidator:
                 out.append(r_s)
                 pt = party_by_id.get(r_s)
                 if pt is None:
+                    missing_party = True
                     self.err(code, f"{fpath}[{k}]", f"Unknown party_id {r_s!r}.", event_id=eid)
                 elif _str(pt.get("role")) not in roles:
                     self.err(code, f"{fpath}[{k}]", f"Party {r_s!r} has role {pt.get('role')!r}; expected {sorted(roles)}.", event_id=eid)
@@ -525,6 +529,7 @@ class LedgerValidator:
             is_cohort = role == "cohort"
             if pid and not is_target:
                 if party is None:
+                    missing_party = True
                     self.err("fk.party_id", f"{path}.party_id", f"Unknown party_id {pid!r}.", event_id=eid)
                 else:
                     used_parties.add(pid)
@@ -570,19 +575,35 @@ class LedgerValidator:
                     self.quote_total += 1
                     if quote_in_filing(quote_s, self.filing_texts):
                         self.quote_matched += 1
-                        if (et in {"bid", "merger_agreement_signed"} and ev.get("upfront") and
-                                not _price_near_quote(ev["upfront"], quote_s, self.filing_texts)):
-                            self.warn("bid.price_not_near_quote", f"{path}.upfront",
-                                      "Check the upfront price or its calculation. The quote and the surrounding "
-                                      f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.", event_id=eid)
+                        upfront = ev.get("upfront")
+                        agreed_price = deal.get("agreed_upfront_price")
+                        agreed_match = (
+                            et == "merger_agreement_signed"
+                            and isinstance(upfront, dict)
+                            and upfront.get("kind") == "point"
+                            and _is_num(upfront.get("val"))
+                            and _is_num(agreed_price)
+                            and Decimal(str(upfront["val"])) == Decimal(str(agreed_price))
+                        )
+                        if (
+                            et in {"bid", "merger_agreement_signed"}
+                            and upfront
+                            and not agreed_match
+                            and not _price_near_quote(upfront, quote_s, self.filing_texts)
+                        ):
+                            self.warn(
+                                "bid.price_not_near_quote",
+                                f"{path}.upfront",
+                                "Check the upfront price or its calculation. The quote and the surrounding "
+                                f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.",
+                                event_id=eid,
+                            )
                     else:
                         self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote_s!r}.", event_id=eid)
             note_s = _str(ev.get("note"))
             if note_s:
                 nwc = _words(note_s)
-                if nwc > spec.NOTE_ERROR_WORDS:
-                    self.err("note.too_long", f"{path}.note", f"Note has {nwc} words (> {spec.NOTE_ERROR_WORDS}).", event_id=eid)
-                elif nwc > spec.NOTE_WARN_WORDS:
+                if nwc > spec.NOTE_WARN_WORDS:
                     self.warn("note.word_count", f"{path}.note", f"Note has {nwc} words (target <= {spec.NOTE_WARN_WORDS}).", event_id=eid)
 
             rid, stage = _str(ev.get("round_id")), _str(ev.get("stage"))
@@ -661,6 +682,10 @@ class LedgerValidator:
                         self.err("bid.cohort_only_flag", f"{path}.cvr.cohort_partial", "cvr.cohort_partial is cohort-only.", event_id=eid)
                     if isinstance(ev.get("conditions"), dict) and ev["conditions"].get("cohort_conditions_vary") is True:
                         self.err("bid.cohort_only_flag", f"{path}.conditions.cohort_conditions_vary", "cohort_conditions_vary is cohort-only.", event_id=eid)
+                until = spec.parse_iso_date(ev.get("conditions", {}).get("diligence_until"))
+                if until and d_from and until < d_from:
+                    self.err("bid.diligence_dates", f"{path}.conditions.diligence_until",
+                             "Remaining diligence cannot end before the offer.", event_id=eid)
                 if _str(ev.get("alternative_to")):
                     alt_refs.append((path, eid, ev))
                 if not is_cohort:
@@ -673,6 +698,8 @@ class LedgerValidator:
                     self.err("bid.partial_cvr", f"{path}.cvr.max_value", "Do not assign whole-company per-share contingent value to other scope.", event_id=eid)
                 if proc_id and pid and isinstance(ev.get("conditions"), dict) and _str(ev["conditions"].get("exclusivity")) in {"requested", "required"} and eid:
                     bid_excl_reqs[(proc_id, pid, d_from if d_from == d_to else None)] = eid
+                if et == "merger_agreement_signed" and ev.get("partial_signing") is not True and stage == "pre":
+                    self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
             elif valid_et and et in spec.EXIT_EVENT_TYPES:
                 ib = ev.get("inferred_basis")
                 if ib and spec.INFERRED_BASIS_TO_EVENT_TYPE.get(ib) != et:
@@ -693,8 +720,6 @@ class LedgerValidator:
                     self.err("deadline.last_late_bid_date_forbidden", f"{path}.last_late_bid_date", "last_late_bid_date requires deadline_outcome=='extended_late_bid'.", event_id=eid)
             elif valid_et and et == "exclusivity_changed" and proc_id and pid and _str(ev.get("exclusivity_action")) == "requested":
                 excl_reqs.append((path, proc_id, pid, d_from if d_from == d_to else None, eid))
-            elif valid_et and et == "merger_agreement_signed" and ev.get("partial_signing") is not True and stage == "pre":
-                self.err("round.signing_in_pre", f"{path}.stage", "Whole-company merger_agreement_signed is forbidden in stage 'pre'.", event_id=eid)
 
             if valid_proc and proc_id and valid_et and et is not None:
                 sequence = proc_by_id[proc_id]["process_num"]
@@ -748,9 +773,28 @@ class LedgerValidator:
             if (a and d and a > d) or (b and c and b < c):
                 self.err("bid.alternative_dates", path, "Simultaneous alternatives have disjoint dates.", event_id=eid)
 
-        if any(e.get("reaffirms_prior") or e.get("same_offer_as") or e.get("alternative_to") for e in events):
-            # Invalid references may prevent replay. Still report independent input errors.
-            resolved = spec.resolve_bid_terms(events) if self.errors else standing_offer_terms(self.data)
+        # Reuse the same participation history for departures and standing prices.
+        # Replaying an invalid group size would invent how many bidders left.
+        links = any(e.get("reaffirms_prior") or e.get("same_offer_as") or e.get("alternative_to") for e in events)
+        part = None
+        if (links or any(e["event_type"] in spec.EXIT_EVENT_TYPES for e in events)) and not missing_party and not any(
+            err.code.startswith("count.") or err.code in {"id.duplicate", "fk.process_id", "fk.round_id", "fk.round_process_mismatch"}
+            for err in self.errors
+        ):
+            part = synthesize_exits(self.data, deal.get("slug") or "unknown-deal")
+            for flag in part.audit.flags:
+                if flag["code"] not in {"block.exit_no_entry", "block.duplicate_exit", "block.cohort_overcount", "block.participation_underflow"}:
+                    continue
+                # A group exit may be counted at an earlier cutoff or expanded by name.
+                # Point to the report that supplied the count, never to an inferred row.
+                row = part.events[part.eid_to_row[flag["event_id"]] - 1]
+                eid = row.get("_superseded_event_id") or row.get("_source_event_id") or row["id"]
+                if eid in event_by_id and event_by_id[eid]["event_type"] in spec.EXIT_EVENT_TYPES:
+                    self.err(flag["code"], f"events[{event_idx_by_id[eid]}]", flag["message"], event_id=eid)
+
+        if links:
+            resolved = (spec.resolve_bid_terms(part.events, status_at=part.status_at, deal=deal)
+                        if part else spec.resolve_bid_terms(events))
             for eid, terms in resolved.items():
                 if terms.get("error"):
                     self.err(terms["error"], f"events[{event_idx_by_id[eid]}]", terms["message"], event_id=eid)
@@ -821,7 +865,7 @@ class LedgerValidator:
             self.err("questions.substantive_cap", "questions", f"Found {sub_q} substantive questions (max {spec.SUBSTANTIVE_QUESTION_CAP}).")
         trigger5 = any(r["opening_trigger"] in spec.PROCESS_QUESTION_TRIGGERS for r in round_by_id.values())
         if (len(proc_by_id) > 1 or trigger5 or inferred_openings) and proc_q == 0:
-            self.warn("questions.process_missing", "questions", "Multiple processes, Trigger-5 reopen, or inferred round opening with no kind=='process' question.")
+            self.warn("questions.process_missing", "questions", "Multiple processes, post-exclusivity/pause reopen, or inferred round opening with no kind=='process' question.")
 
 
 # Public validation entry points

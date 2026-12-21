@@ -4,63 +4,83 @@ import { ArrowLeftIcon, ArrowRightIcon } from '@phosphor-icons/react';
 export default function TabScroller({ activeTab, children }) {
   const strip = useRef(null);
   const tabs = useRef(null);
-  const [position, setPosition] = useState({ overflow: false, left: false, right: false });
+  const [pos, setPos] = useState({ overflow: false, left: false, right: false });
 
   const measure = useCallback(() => {
-    const wrapper = strip.current, scroller = tabs.current;
-    if (!wrapper || !scroller) return;
-    const overflow = scroller.scrollWidth > wrapper.clientWidth + 1;
-    const left = overflow && scroller.scrollLeft > 1;
-    const right = overflow && scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 1;
-    setPosition(previous => previous.overflow === overflow && previous.left === left && previous.right === right ? previous : { overflow, left, right });
+    const w = strip.current;
+    const s = tabs.current;
+    if (!w || !s) return;
+    const overflow = s.scrollWidth > w.clientWidth + 1;
+    const left = overflow && s.scrollLeft > 1;
+    const right = overflow && s.scrollLeft + s.clientWidth < s.scrollWidth - 1;
+    setPos(p => (p.overflow === overflow && p.left === left && p.right === right ? p : { overflow, left, right }));
   }, []);
 
-  const keepActiveVisible = useCallback(() => {
-    const scroller = tabs.current, active = scroller?.querySelector('[aria-selected="true"]');
-    if (!scroller || !active) return;
-    const item = active.getBoundingClientRect(), view = scroller.getBoundingClientRect();
-    if (item.left < view.left) scroller.scrollLeft += item.left - view.left - 8;
-    else if (item.right > view.right) scroller.scrollLeft += item.right - view.right + 8;
+  const keepActive = useCallback(() => {
+    const s = tabs.current;
+    const el = s?.querySelector('[aria-selected="true"]');
+    if (!s || !el) return;
+    const a = el.getBoundingClientRect();
+    const v = s.getBoundingClientRect();
+    if (a.left < v.left) s.scrollLeft += a.left - v.left - 8;
+    else if (a.right > v.right) s.scrollLeft += a.right - v.right + 8;
     measure();
   }, [measure]);
 
   useEffect(() => {
-    const wrapper = strip.current, scroller = tabs.current;
-    if (!wrapper || !scroller) return;
-    let mounted = true;
-    const onGeometry = () => { keepActiveVisible(); measure(); };
-    const observer = new ResizeObserver(onGeometry);
-    observer.observe(wrapper);
-    observer.observe(scroller);
-    scroller.addEventListener('scroll', measure, { passive: true });
-    onGeometry();
-    document.fonts?.ready.then(() => { if (mounted) onGeometry(); });
-    return () => { mounted = false; observer.disconnect(); scroller.removeEventListener('scroll', measure); };
-  }, [keepActiveVisible, measure]);
-  useEffect(() => { measure(); }, [children, measure]);
-  useEffect(() => { keepActiveVisible(); }, [activeTab, keepActiveVisible]);
+    const w = strip.current;
+    const s = tabs.current;
+    if (!w || !s) return;
+    let alive = true;
+    const sync = () => {
+      keepActive();
+      measure();
+    };
+    const obs = new ResizeObserver(sync);
+    obs.observe(w);
+    obs.observe(s);
+    s.addEventListener('scroll', measure, { passive: true });
+    sync();
+    document.fonts?.ready.then(() => {
+      if (alive) sync();
+    });
+    return () => {
+      alive = false;
+      obs.disconnect();
+      s.removeEventListener('scroll', measure);
+    };
+  }, [keepActive, measure]);
 
-  function scroll(direction) {
-    const scroller = tabs.current;
-    if (!scroller) return;
-    scroller.scrollBy({ left: direction * Math.max(140, scroller.clientWidth * 0.72), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
-  }
+  useEffect(() => {
+    measure();
+  }, [children, measure]);
+  useEffect(() => {
+    keepActive();
+  }, [activeTab, keepActive]);
 
-  // Arrow-key roving between tabs (automatic activation); inactive tabs are not tab stops.
-  function onKeyDown(event) {
-    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+  const scroll = dir => tabs.current?.scrollBy({
+    left: dir * Math.max(140, tabs.current.clientWidth * 0.72),
+    behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth',
+  });
+
+  function onKeyDown(e) {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
     const items = [...(tabs.current?.querySelectorAll('[role="tab"]') || [])];
-    const current = items.indexOf(document.activeElement);
-    if (current < 0) return;
-    event.preventDefault();
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (current + (event.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length;
+    const cur = items.indexOf(document.activeElement);
+    if (cur < 0) return;
+    e.preventDefault();
+    const next = e.key === 'Home'
+      ? 0
+      : e.key === 'End'
+        ? items.length - 1
+        : (cur + (e.key === 'ArrowRight' ? 1 : -1) + items.length) % items.length;
     items[next].focus();
     items[next].click();
   }
 
-  return <div ref={strip} className={`tab-strip ${position.overflow ? 'has-overflow' : ''}`}>
-    <button type="button" className="tab-scroll-control" aria-label="Scroll workspace tabs left" disabled={!position.left} onClick={() => scroll(-1)}><ArrowLeftIcon size={16}/></button>
+  return <div ref={strip} className={`tab-strip ${pos.overflow ? 'has-overflow' : ''}`}>
+    <button type="button" className="tab-scroll-control" aria-label="Scroll workspace tabs left" disabled={!pos.left} onClick={() => scroll(-1)}><ArrowLeftIcon size={16}/></button>
     <nav ref={tabs} className="tabs" role="tablist" aria-label="Workspace tabs" onKeyDown={onKeyDown}>{children}</nav>
-    <button type="button" className="tab-scroll-control" aria-label="Scroll workspace tabs right" disabled={!position.right} onClick={() => scroll(1)}><ArrowRightIcon size={16}/></button>
+    <button type="button" className="tab-scroll-control" aria-label="Scroll workspace tabs right" disabled={!pos.right} onClick={() => scroll(1)}><ArrowRightIcon size={16}/></button>
   </div>;
 }

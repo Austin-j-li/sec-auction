@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 import fetch_filing
@@ -34,11 +35,18 @@ def download(
         raise WorkspaceError("invalid format; expected 'json' or 'xlsx'")
     workspace = cockpit.workspace
     item = workspace.item(slug)
+    archive = re.fullmatch(r"archive:([1-9]\d*)", version or "")
+    if archive and fmt == "json":
+        number = int(archive.group(1))
+        return workspace.workbook_snapshot(slug, item, number), f"{slug}-workbook-r{number}.json", JSON_MEDIA_TYPE
     past = REV_ID.fullmatch(version or "")
 
     if version != "working" and not past:
         if not SAFE_ID.fullmatch(version or ""):
             raise Missing("unknown version")
+        if fmt == "xlsx" and any(book["id"] == version for book in item["workbooks"]):
+            book = workspace.version(item, version, workbook=True)
+            return workspace._path(book["path"]).read_bytes(), f"{slug}-{version}.xlsx", XLSX_MEDIA_TYPE
         base = workspace.version(item, version)
         raw_bytes = workspace._path(base["path"]).read_bytes()
         if fmt == "json":

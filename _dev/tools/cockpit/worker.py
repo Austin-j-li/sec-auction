@@ -358,14 +358,8 @@ class Worker:
 
     @staticmethod
     def _credentials_for(actor: str, engine: dict[str, Any]) -> tuple[dict[str, str], bool]:
-        if engine["account"] == "claude":
-            credential = runs.token_path(actor)
-            return {**os.environ, "SEC_CLAUDE_OAUTH_TOKEN_FILE": str(credential)}, credential.is_file()
-        if engine["account"] == "antigravity":
-            credential = runs.antigravity_token_path(actor)
-            return {**os.environ, "SEC_AGY_AUTH_FILE": str(credential)}, runs.antigravity_login(credential) is not None
-        credential = runs.codex_home(actor) / "auth.json"
-        return {**os.environ, "SEC_CODEX_AUTH_FILE": str(credential)}, credential.is_file()
+        env_var, credential, ok = runs.credential_for(actor, engine["account"])
+        return {**os.environ, env_var: str(credential)}, ok
 
     def prepare_run(self, job: sqlite3.Row, params: dict[str, Any], filing: Path, instruction: Path,
                     run_dir: Path, **repair: Path) -> subprocess.CompletedProcess[str]:
@@ -379,7 +373,7 @@ class Worker:
         _, engine = engine_of(params)
         environment, has_cred = self._credentials_for(job["actor"], engine)
         if not has_cred:
-            account_name = {"claude": "Claude", "chatgpt": "ChatGPT", "antigravity": "Antigravity"}[engine["account"]]
+            account_name = runs.PROVIDER_LABELS[engine["account"]]
             self.fail(job, "not_connected", f"No {account_name} account is connected for this user.")
             return False
         try:
@@ -714,7 +708,7 @@ class Worker:
                     frozen["id"],
                 ),
             )
-            conn.execute("INSERT OR IGNORE INTO deal_bases (slug, version_id) VALUES (?,?)", (job["slug"], version_id))
+            self.workspace.pin_first_ledger(conn, job["slug"], version_id)
             conn.execute("UPDATE jobs SET state='completed', version_id=?, ended_at=? WHERE id=?", (version_id, _now(), job["id"]))
         return version_id
 

@@ -77,11 +77,6 @@ PRICES: dict[str, dict[str, float]] = {
     "claude-opus-5-5": {"input": 4.0, "output": 20.0, "cache_read": 0.20, "cache_write_1h": 8.0, "cache_write_5m": 5.0},
     "claude-fable-5-2": {"input": 8.0, "output": 40.0, "cache_read": 0.20, "cache_write_1h": 16.0, "cache_write_5m": 10.0},
 }
-# Reconstruct older receipts using the rates under which those jobs were planned.
-HISTORICAL_PRICES = {
-    "claude-opus-5": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_write_1h": 10.0, "cache_write_5m": 6.25},
-    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.20, "cache_write_1h": 4.0, "cache_write_5m": 2.50},
-}
 EFFORT_OUTPUT_MULTIPLIER: dict[str, float] = {
     "low": 0.6,
     "medium": 0.8,
@@ -761,7 +756,7 @@ def assistant_usage(events_path: Path) -> dict[str, int]:
 
 
 def repriced_cost(model: str, tokens: dict[str, Any], write_1h: int, write_5m: int) -> float | None:
-    prices = PRICES.get(model) or HISTORICAL_PRICES.get(model)
+    prices = PRICES.get(model)
     if not prices or not tokens:
         return None
     unsplit = max((tokens.get("cache_creation_input_tokens") or 0) - write_1h - write_5m, 0)

@@ -5,7 +5,6 @@ import { askAstra, askConversation, count } from './api';
 import { Change } from './Review';
 import { shortTime } from './trace';
 import { Message } from './ui';
-import './ask.css';
 
 const pending = turn => ['queued', 'running'].includes(turn.state);
 
@@ -53,11 +52,11 @@ function DraftPreview({ deal, session, operations }) {
     if (!records.length) return;
     let active = true;
     askAstra(deal.slug, session, {
-      action: 'preview', human: true, revision, base_sha256, derive_version: deal.derived.derive_version, operations: records,
+      action: 'preview', human: true, revision, base_sha256, derive_version: deal.derived?.derive_version, operations: records,
     }).then(proposal => { if (active) setDraft({ operations, proposal }); })
       .catch(err => { if (active) setDraft({ operations, error: err.message }); });
     return () => { active = false; };
-  }, [operations, revision, base_sha256, deal.slug, deal.derived.derive_version]);
+  }, [operations, revision, base_sha256, deal.slug, deal.derived?.derive_version]);
   return <section className="paper-column ask-proposal">
     <header className="section-head"><h2>Unsaved edits</h2><span className="head-count">Based on revision {deal.workspace.revision}</span></header>
     <p className="section-note">Astra uses the saved ledger. You can check the effects of your edits here without a model call.</p>
@@ -127,7 +126,7 @@ function WorkbookEvidence({ workbook, eventId, onJumpEvent }) {
 function Answer({ turn, deal, onJumpEvent, onQuote, onSave, onEdit, disabled }) {
   const { params, result } = turn;
   const current = params.revision === deal.workspace.revision && params.base_sha256 === deal.workspace.base_sha256
-    && params.derive_version === deal.derived.derive_version;
+    && params.derive_version === deal.derived?.derive_version;
   const jump = id => current && deal.doc.events.some(e => e.id === id);
   return <article className="ask-turn">
     <div className="comment-meta">
@@ -213,7 +212,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     setBusy(true); setSendError(null); setPollError(null);
     try {
       const data = await askAstra(slug, session, cancel ? { action: 'cancel', job_id: waiting.id } : {
-        action: 'ask', revision: workspace.revision, base_sha256: workspace.base_sha256, derive_version: deal.derived.derive_version,
+        action: 'ask', revision: workspace.revision, base_sha256: workspace.base_sha256, derive_version: deal.derived?.derive_version,
         question, event_id: event?.id || null,
       });
       setChat(data);
