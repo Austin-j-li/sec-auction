@@ -70,7 +70,13 @@ PY
 | --- | --- | --- |
 | `validate` | A JSON ledger and, for quotation checks, its filing via `--filing` | Errors, warnings and quotation checks |
 | `project` | A JSON ledger | An Excel audit workbook |
-| `build-store` | One or more ledgers and their source filings | SQLite database, CSV tables and a build manifest |
+| `build-store` | Ledgers, or folders of them, and the filings under `--filings-root` | SQLite database, CSV tables and a manifest of input hashes |
+
+To extract deals with Claude or Codex, start with a dry run. It checks the inputs and estimates the cost.
+
+```sh
+python3 _dev/tools/batch.py --out _dev/runs/NAME --deals penford stec --dry-run
+```
 
 For a correction, include the filing, page, relevant passage and proposed interpretation. For a change to the calculations, include a regression test alongside the [ledger tests](_dev/tools/test_ledger_engine.py). Target pull requests at `extraction-v2`.
 

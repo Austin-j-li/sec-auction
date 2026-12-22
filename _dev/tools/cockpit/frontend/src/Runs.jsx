@@ -2,13 +2,13 @@ import { useEffect, useState } from 'react';
 import { Button, Checkbox, Field, Input, Select } from '@fluentui/react-components';
 import { StopIcon, WarningIcon } from '@phosphor-icons/react';
 import { count, exportLinks, plainClick } from './api';
-import { defaultInstructionId, instructionOptionLabel, orderInstructions } from './instructions';
+import { defaultInstructionId, instructionOptionLabel, orderInstructions } from './instructions.js';
 import {
   accountLabel, activeRunLabel, CANCELLABLE_STATES, checkerLabel, connectHint, DEFAULT_TIMEOUT,
   effortFor, extractNotice, failureText, formatElapsed, GROUP_LABELS, isActive, jobElapsed,
   jobEngineLabel, jobInstructionLabel, pickEngine, planUsageText, runSummary, STATE_LABELS,
   stateTone, TIMEOUT_RANGE, usageText, validTimeout,
-} from './runs';
+} from './runs.js';
 import { displayName, shortTime } from './trace';
 import { Dot, Empty, Loading, Message, Modal } from './ui';
 
@@ -45,12 +45,12 @@ export function RunsTab({
         {book.revisions.map(n => <a key={n} href={exportLinks(deal.slug, `archive:${n}`).json.href} download>Revision {n} · Saved sheets and review notes · JSON</a>)}
       </div>)}
     </details>}
-    <div className="section-head"><h2>Extraction runs</h2><span className="head-count mono">{jobs ? count(jobs.length, 'run') : ''}</span></div>
-    <p className="section-note">The model gets only the instruction, JSON schema, and this deal’s filing. It can repair mechanical errors once. A successful run creates a read-only original. You decide whether to use it as the base for an existing working copy.</p>
+    <div className="section-head"><h2>Runs</h2><span className="head-count mono">{jobs ? count(jobs.length, 'run') : ''}</span></div>
+    <p className="section-note">The model gets only the guide, the output format and this deal’s filing. It can repair validation errors once. A successful run creates a read-only version. You decide whether to start an existing working copy from it.</p>
     {hidden > 0 && <Checkbox className="hidden-toggle" label={`Show hidden versions (${hidden})`} checked={showHidden} onChange={(_, d) => onShowHidden(Boolean(d.checked))}/>}
     {error && <Message type="error" title="Runs could not be loaded." detail={error}/>}
     {loading && !jobs && <Loading label="Loading runs"/>}
-    {jobs && !jobs.length && !error && !archive.length && <Empty>No extraction runs for this deal yet.</Empty>}
+    {jobs && !jobs.length && !error && !archive.length && <Empty>No runs for this deal yet.</Empty>}
     {jobs?.map(job => {
       const failure = ['failed', 'timed_out', 'cancelled'].includes(job.state) ? failureText(job) : null;
       const res = job.result || {};
@@ -61,17 +61,17 @@ export function RunsTab({
         checkerLabel(chk),
         count(chk.errors ?? 0, 'error'),
         count(chk.warnings ?? 0, 'warning'),
-        chk.block_flags && count(chk.block_flags, 'hard block'),
-        chk.high_flags && count(chk.high_flags, 'high flag'),
+        chk.block_flags && count(chk.block_flags, 'item to fix', 'items to fix'),
+        chk.high_flags && count(chk.high_flags, 'high-priority alert'),
       ].filter(Boolean).join(' · ') : '';
-      const meta = [elapsed && (isActive(job) ? `${elapsed} so far` : elapsed), usageText(res.usage), chkParts].filter(Boolean);
+      const meta = [elapsed && (isActive(job) ? `${elapsed} so far` : elapsed), usageText(res.usage, job.params?.account), chkParts].filter(Boolean);
       return <article className="run-item" key={job.id} data-state={job.state}>
         <div className="run-head">
           <div>
             <strong>
               <Dot tone={stateTone(job.state)}/>{STATE_LABELS[job.state] || job.state}{job.cancel_requested && isActive(job) ? ' · cancelling' : ''}
-              {repaired && <span className="status-badge badge-repaired mono" title={chk?.pass1_errors != null ? `Pass 1 had ${count(chk.pass1_errors, 'mechanical error')}` : undefined}>Auto-repaired</span>}
-              {chk?.block_flags > 0 && <span className="status-badge badge-block mono">{count(chk.block_flags, 'hard block')}</span>}
+              {repaired && <span className="status-badge badge-repaired mono" title={chk?.pass1_errors != null ? `The first attempt had ${count(chk.pass1_errors, 'validation error')}` : undefined}>Auto-repaired</span>}
+              {chk?.block_flags > 0 && <span className="status-badge badge-block mono">{count(chk.block_flags, 'item to fix', 'items to fix')}</span>}
             </strong>
             <span className="mono">{[`${jobEngineLabel(job)} · ${job.params?.effort || '—'}`, jobInstructionLabel(job), displayName(job.actor), shortTime(job.created_at)].join(' · ')}</span>
           </div>
@@ -105,7 +105,7 @@ export function ExtractDialog({
   useEffect(() => {
     if (engine && engine.id !== engineId) {
       setEngineId(engine.id);
-      setEffort(cur => (engineId ? effortFor(engine, cur) : engine.default_effort));
+      setEffort(engine.default_effort);
     }
   }, [engine?.id]);
 
@@ -123,7 +123,7 @@ export function ExtractDialog({
     .join(' ');
   const notice = extractNotice(working, instruction);
   const fastReq = Boolean(engine && (engine.fast_mode === 'always' || (engine.fast_mode === 'optional' && fast)));
-  const groups = ['chatgpt', 'claude', 'antigravity']
+  const groups = ['chatgpt', 'claude']
     .map(k => ({ key: k, label: GROUP_LABELS[k] || k, items: engines.filter(e => e.group === k) }))
     .filter(g => g.items.length);
 
@@ -145,46 +145,42 @@ export function ExtractDialog({
     const next = engines.find(i => i.id === d.value);
     if (next?.connected) {
       setEngineId(d.value);
-      setEffort(cur => effortFor(next, cur));
+      setEffort(next.default_effort);
     }
   }
 
   return <Modal
     dialogRef={dialogRef}
     className="extract-modal"
-    label="Start an extraction"
-    title="Start an extraction"
+    label="Start a run"
+    title="Start a run"
     onClose={onClose}
     closeDisabled={busy}
   >
     {!account && !accountError && <Loading label="Checking your accounts"/>}
     {accountError || (account && !engine) ? <>
       <p className={!accountError ? 'extract-explain' : undefined}>{accountError
-        ? 'Extractions run on the Google AI, Claude, or ChatGPT plan of the person who starts them, and your account status could not be loaded.'
-        : 'The selected engine is unavailable. Reload the page to check the current engines.'}</p>
+        ? 'Runs use the Claude or ChatGPT plan of the person who starts them. Your account status could not be loaded.'
+        : 'The selected model is unavailable. Reload the page to see the current models.'}</p>
       {accountError && <p className="run-error mono">{accountError}</p>}
       <div className="modal-actions">
         <Button appearance="secondary" onClick={onClose}>Close</Button>
         <Button as="a" appearance="primary" href="/settings" onClick={openSettings}>Open settings</Button>
       </div>
     </> : account && <form onSubmit={submit}>
-      <Field label="Engine" hint={missing ? <>{missing} <a className="header-link" href="/settings" onClick={openSettings}>Open settings</a></> : undefined}>
+      <Field label="Model" hint={missing ? <>{missing} <a className="header-link" href="/settings" onClick={openSettings}>Open settings</a></> : undefined}>
         <Select value={engine.id} onChange={handleEngineChange}>
           {groups.map(g => (
             <optgroup key={g.key} label={g.label}>
               {g.items.map(i => (
                 <option key={i.id} value={i.id} disabled={!i.connected}>
-                  {i.label}{i.experimental ? ' (experimental)' : ''}{i.connected ? '' : ` — ${connectHint(i)}`}
+                  {i.label}{i.connected ? '' : ` — ${connectHint(i)}`}
                 </option>
               ))}
             </optgroup>
           ))}
         </Select>
       </Field>
-      {engine.experimental && engine.note && (
-        <p className="extract-warning tone-warning"><WarningIcon size={16} aria-hidden="true"/><span>{engine.note}</span></p>
-      )}
-      {!engine.experimental && engine.note && <p className="extract-info">{engine.note}</p>}
       {engine.fast_mode === 'optional' && (
         <Field label="Service" hint="Fast service uses more of your ChatGPT plan.">
           <Checkbox label="Fast service" checked={fast} onChange={(_, d) => setFast(Boolean(d.checked))}/>
@@ -196,19 +192,19 @@ export function ExtractDialog({
         </Select>
       </Field>
       <Field
-        label="Instruction"
-        hint={instructionsError || (instructions && !instruction?.compatible ? 'Choose an instruction for the current schema.' : instructions?.schema_version)}
+        label="Guide"
+        hint={instructionsError || (instructions && !instruction?.compatible ? 'Choose a guide that matches the current output format.' : instructions?.schema_version && `Output format: ${instructions.schema_version}`)}
       >
         {instructions ? (
           <Select value={instruction?.id || ''} onChange={(_, d) => setInstructionId(d.value)}>
-            {!instruction && <option value="" disabled>Choose an instruction</option>}
+            {!instruction && <option value="" disabled>Choose a guide</option>}
             {items.map(i => (
               <option key={i.id} value={i.id} disabled={!i.compatible}>
-                {instructionOptionLabel(i)}{!i.compatible ? ' · incompatible' : ''}
+                {instructionOptionLabel(i)}{!i.compatible ? ' · does not match the current format' : ''}
               </option>
             ))}
           </Select>
-        ) : !instructionsError && <Loading label="Loading instructions"/>}
+        ) : !instructionsError && <Loading label="Loading guides"/>}
       </Field>
       {notice && <p className="extract-warning tone-warning"><WarningIcon size={16} aria-hidden="true"/><span>{notice}</span></p>}
       <Field
@@ -233,7 +229,7 @@ export function ExtractDialog({
       {error && <p className="run-failure tone-error" role="alert">{error}</p>}
       <div className="modal-actions">
         <Button appearance="secondary" onClick={onClose} disabled={busy}>Cancel</Button>
-        <Button type="submit" appearance="primary" disabled={!ready}>{busy ? 'Starting…' : 'Start extraction'}</Button>
+        <Button type="submit" appearance="primary" disabled={!ready}>{busy ? 'Starting…' : 'Start run'}</Button>
       </div>
     </form>}
   </Modal>;

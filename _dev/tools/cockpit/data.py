@@ -689,6 +689,8 @@ class Cockpit:
         item = self.catalog_deals().get(slug)
         if entry is not None and item is not None:
             return self.catalog_ledger(item) or ledger_path, self.filing_dir / entry["file"], entry
+        if entry is not None and not ledger_path.is_file() and self.workspace.available and self.deals.added(slug):
+            return None, self.filing_dir / entry["file"], entry  # its filing was exported before its ledger
         if entry is None or not ledger_path.is_file():
             raise DealNotFound(f"unknown deal {slug!r}")
         return ledger_path, self.filing_dir / entry["file"], entry

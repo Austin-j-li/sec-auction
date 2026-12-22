@@ -51,7 +51,7 @@ export default function ActivityPage({ deals, onOpenDeal, onOpenInstructions }) 
   return <>
     <div className="overview-title">
       <h1>Activity</h1>
-      <p>Every saved revision, comment action, extraction run and instruction change, newest first</p>
+      <p>Every saved revision, comment, run and guide change, newest first</p>
     </div>
     <div className="activity-filters">
       <Field label="Person">
@@ -83,7 +83,7 @@ export default function ActivityPage({ deals, onOpenDeal, onOpenInstructions }) 
             <td>{displayName(item.actor)}</td>
             <td>{item.slug
               ? <a className="deal-link" href={`/deal/${item.slug}`} onClick={follow(() => onOpenDeal(item.slug))}>{item.name || names.get(item.slug) || item.slug}</a>
-              : INSTRUCTION_KINDS.has(item.kind) ? <a className="deal-link" href={`/instructions${item.instruction_id ? `?id=${encodeURIComponent(item.instruction_id)}` : ''}`} onClick={follow(() => onOpenInstructions(item.instruction_id || null))}>Instructions</a>
+              : INSTRUCTION_KINDS.has(item.kind) ? <a className="deal-link" href={`/instructions${item.instruction_id ? `?id=${encodeURIComponent(item.instruction_id)}` : ''}`} onClick={follow(() => onOpenInstructions(item.instruction_id || null))}>Guide</a>
               : <span className="tone-muted">All deals</span>}</td>
             <td>{KIND_LABELS[item.kind] || item.kind}{item.revision != null && <small className="mono">Revision {item.revision}</small>}</td>
             <td className="activity-detail">

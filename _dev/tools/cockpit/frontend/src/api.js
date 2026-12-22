@@ -1,4 +1,4 @@
-import { dayLabel, displayName } from './trace';
+import { dayLabel, displayName } from './trace.js';
 
 export async function json(path, options = {}) {
   const response = await fetch(path, {
@@ -40,7 +40,7 @@ const dealUrl = (slug, rest) => `/api/deal/${encodeURIComponent(slug)}/${rest}`;
 
 export const saveDeal = (slug, s, body) => post(dealUrl(slug, 'edit'), s, body);
 export const askConversation = slug => json(dealUrl(slug, 'ask'));
-export const askAstra = (slug, s, body) => post(dealUrl(slug, 'ask'), s, body);
+export const sendAsk = (slug, s, body) => post(dealUrl(slug, 'ask'), s, body);
 export const commentAction = (slug, s, body) => post(dealUrl(slug, 'comments'), s, body);
 export const setDealReview = (slug, s, status, { revision, review_sha256 }) =>
   post(dealUrl(slug, 'review'), s, { status, revision, review_sha256 });
@@ -81,10 +81,10 @@ export function exportLinks(slug, version) {
       ? 'Working copy'
       : `Version ${version}`;
   return {
-    json: { href: `${base}&format=json`, title: `${subject} as the original ledger JSON` },
+    json: { href: `${base}&format=json`, title: `${subject} as ledger JSON` },
     xlsx: {
       href: `${base}&format=xlsx`,
-      title: `${subject} as a read-only Excel audit workbook (projected from JSON with EDGAR Source sheet)`,
+      title: `${subject} as an Excel workbook for audit, with the EDGAR source`,
     },
   };
 }
@@ -113,7 +113,7 @@ export const seedAction = row => (row?.in_cockpit ? 'open' : row?.index_url ? 'l
 export function listedDeals(deals, showHidden = false) {
   const all = deals || [];
   const hiddenCount = all.filter(d => d.hidden).length;
-  return { rows: showHidden ? all : all.filter(d => !d.hidden), hiddenCount, visible: all.length - hiddenCount };
+  return { rows: showHidden ? all : all.filter(d => !d.hidden), hiddenCount };
 }
 
 export function hiddenLine(item) {

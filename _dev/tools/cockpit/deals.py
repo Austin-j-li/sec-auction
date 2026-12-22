@@ -4,8 +4,8 @@ The server reads only the seed's identifying columns and never touches the netwo
 a lookup is a job the worker runs (`run_lookup`), which fetches the filing's complete
 submission from EDGAR and caches it. Adding a deal cuts the chosen document from that
 cached submission, byte for byte, into `_dev/cockpit/state/filings/<slug>/` (or into
-`SEC_FILINGS_DIR/<slug>/`, symlinked from `_dev/cockpit/state/filings/<slug>/` so
-backups dereference and preserve the bytes).
+`SEC_FILINGS_DIR/<slug>/`, symlinked from `_dev/cockpit/state/filings/<slug>/`. A backup
+records that link and the filing's hash, and leaves the bytes where they are).
 """
 from __future__ import annotations
 

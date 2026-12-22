@@ -123,6 +123,11 @@ class Instructions:
             conn.execute("INSERT INTO instruction_edits VALUES (?,1,?,'system',?)", (ident, sha, now))
         if not default or default["selected_by"] == "system" or not self._compatible(default["sha256"]):
             conn.execute("INSERT OR REPLACE INTO settings VALUES ('default_instruction', ?, 'system', ?)", (ident, now))
+            if default and default["selected_by"] != "system":
+                from cockpit import trace
+
+                trace._activity(conn, "", actor="system", kind="instruction_default", at=now,
+                                summary=f"Replaced {default['name']} as the default. It does not match {spec.INSTRUCTION_VERSION}")
 
     def default_id(self, conn: sqlite3.Connection) -> str | None:
         row = conn.execute("SELECT value FROM settings WHERE key='default_instruction'").fetchone()

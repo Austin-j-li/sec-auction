@@ -27,7 +27,7 @@ from .normalize import normalize
 from .deadlines import request_schedule
 from .participation import synthesize_exits
 
-CHECKER_VERSION = "ledger.validate.v2.4"
+CHECKER_VERSION = "ledger.validate.v2.5"
 
 _SCHEMA_CACHE: dict[str, Any] | None = None
 _RE_CACHE: dict[str, re.Pattern[str]] = {}
@@ -350,7 +350,9 @@ def _check_schema(
     if "oneOf" in subschema:
         matches = sum(1 for c in subschema["oneOf"] if _check_schema(node, c, defs, path, None, eid))
         if matches != 1:
-            fail("schema.constraint", path, f"Value must match exactly 1 oneOf branch (matched {matches}).")
+            options = [" + ".join(c["required"]) for c in subschema["oneOf"] if c.get("required")]
+            hint = f" Give exactly one of: {'; '.join(options)}." if options else ""
+            fail("schema.constraint", path, f"{'No' if not matches else 'More than one'} allowed form matches.{hint}")
     return ok
 
 
@@ -391,6 +393,11 @@ class LedgerValidator:
             self.err(code, path, msg, event_id=eid)
         if not schema_errs:
             self._check_domain()
+        elif self.filing_texts is not None and isinstance(self.data, dict) and isinstance(self.data.get("events"), list):
+            # There is one repair pass, so report invented quotes together with the schema errors.
+            for idx, ev in enumerate(self.data["events"]):
+                if isinstance(ev, dict) and (quote := _str(ev.get("quote"))):
+                    self._quote_found(quote, f"events[{idx}]", _str(ev.get("id")))
         ok = not self.errors
         return ValidationReport(
             schema_version=spec.SCHEMA_VERSION,
@@ -403,6 +410,14 @@ class LedgerValidator:
             semantic_warnings=self.warnings,
             quote_stats=QuoteStats(self.filing_texts is not None, self.quote_total, self.quote_matched, self.quote_total - self.quote_matched),
         )
+
+    def _quote_found(self, quote: str, path: str, eid: str | None) -> bool:
+        self.quote_total += 1
+        if quote_in_filing(quote, self.filing_texts or ()):
+            self.quote_matched += 1
+            return True
+        self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote!r}.", event_id=eid)
+        return False
 
     def _check_domain(self) -> None:
         deal = self.data.get("deal") if isinstance(self.data.get("deal"), dict) else {}
@@ -572,9 +587,7 @@ class LedgerValidator:
                 if wc < spec.QUOTE_MIN_WORDS or wc > spec.QUOTE_MAX_WORDS:
                     self.err("quote.word_count", f"{path}.quote", f"Quote has {wc} word(s); must be {spec.QUOTE_MIN_WORDS}-{spec.QUOTE_MAX_WORDS}.", event_id=eid)
                 if self.filing_texts is not None:
-                    self.quote_total += 1
-                    if quote_in_filing(quote_s, self.filing_texts):
-                        self.quote_matched += 1
+                    if self._quote_found(quote_s, path, eid):
                         upfront = ev.get("upfront")
                         agreed_price = deal.get("agreed_upfront_price")
                         agreed_match = (
@@ -598,8 +611,6 @@ class LedgerValidator:
                                 f"{_PRICE_CONTEXT} characters on each side do not show all amounts as prices.",
                                 event_id=eid,
                             )
-                    else:
-                        self.err("quote.not_found", f"{path}.quote", f"Quote not found verbatim in filing: {quote_s!r}.", event_id=eid)
             note_s = _str(ev.get("note"))
             if note_s:
                 nwc = _words(note_s)
@@ -777,12 +788,21 @@ class LedgerValidator:
         # Replaying an invalid group size would invent how many bidders left.
         links = any(e.get("reaffirms_prior") or e.get("same_offer_as") or e.get("alternative_to") for e in events)
         part = None
-        if (links or any(e["event_type"] in spec.EXIT_EVENT_TYPES for e in events)) and not missing_party and not any(
+        if (links or any(e["event_type"] in spec.EXIT_EVENT_TYPES | {"re_entered"} for e in events)) and not missing_party and not any(
             err.code.startswith("count.") or err.code in {"id.duplicate", "fk.process_id", "fk.round_id", "fk.round_process_mismatch"}
             for err in self.errors
         ):
             part = synthesize_exits(self.data, deal.get("slug") or "unknown-deal")
             for flag in part.audit.flags:
+                if flag["code"] in {"block.bid_after_exit", "block.reentry_without_exit"}:
+                    # Only a departure the reader recorded is the reader's to repair. The program can infer one wrongly.
+                    row = part.events[part.eid_to_row[flag["event_id"]] - 1]
+                    authored = row["event_type"] == "re_entered" or any(
+                        e["event_type"] in spec.EXIT_EVENT_TYPES and e["party_id"] == row["party_id"]
+                        and e["process_id"] == row["process_id"] for e in events[:event_idx_by_id.get(row["id"], 0)])
+                    if row["id"] in event_by_id and authored:
+                        self.err(flag["code"], f"events[{event_idx_by_id[row['id']]}]", flag["message"], event_id=row["id"])
+                    continue
                 if flag["code"] not in {"block.exit_no_entry", "block.duplicate_exit", "block.cohort_overcount", "block.participation_underflow"}:
                     continue
                 # A group exit may be counted at an earlier cutoff or expanded by name.

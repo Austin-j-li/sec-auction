@@ -2,14 +2,13 @@ import { useEffect, useState } from 'react';
 import { Button, Field, Input } from '@fluentui/react-components';
 import { ArrowSquareOutIcon, CaretRightIcon } from '@phosphor-icons/react';
 import { accountAction, json } from './api';
-import { GROUP_LABELS, planUsageText } from './runs';
+import { GROUP_LABELS, planUsageText } from './runs.js';
 import { dateWithYear, displayName, knownUser, shortTime } from './trace';
 import { Dot, Loading } from './ui';
 
-const PROVIDERS = ['claude', 'chatgpt', 'antigravity'];
+const PROVIDERS = ['claude', 'chatgpt'];
 const REVOKE = {
   chatgpt: 'To revoke the login at OpenAI too, open chatgpt.com → Settings → Security.',
-  antigravity: 'To revoke access at Google too, open myaccount.google.com/permissions.',
 };
 const CONNECT_STEPS = { queued: 'Starting the sign-in…', completing: 'Checking the code…' };
 const connection = (account, provider) => account?.[provider === 'claude' ? 'connect' : provider + '_connect'];
@@ -65,9 +64,9 @@ function AccountSection({ provider, session, account, onAccount }) {
   const info = account[provider] || {};
   const job = connection(account, provider);
   const claude = provider === 'claude', gpt = provider === 'chatgpt';
-  const engines = (account.engines || []).filter(e => e.account === provider && !e.legacy).map(e => e.label);
-  const titles = new Intl.ListFormat('en').format(engines) || (gpt ? 'GPT' : 'Gemini');
-  const expiry = claude ? 'Expires' : gpt ? 'Login expires' : 'Access token';
+  const engines = (account.engines || []).filter(e => e.account === provider).map(e => e.label);
+  const titles = new Intl.ListFormat('en').format(engines);
+  const expiry = claude ? 'Expires' : 'Login expires';
   const revoke = REVOKE[provider] || '';
 
   async function act(action, fields = {}) {
@@ -94,21 +93,18 @@ function AccountSection({ provider, session, account, onAccount }) {
   return <section className="settings-section" aria-labelledby={heading}>
     <div className="section-head"><h2 id={heading}>{name} account</h2></div>
     <p className="section-note">{claude
-      ? 'Your extractions use your Claude plan. The cockpit server stores your token privately and never displays it again.'
-      : <>{titles} runs use your own {gpt ? 'ChatGPT' : 'Google AI'} plan. The cockpit server saves your {name} login for your runs only.</>}</p>
+      ? 'Your Claude runs and your questions in Ask Claude use your Claude plan. The cockpit server stores your token privately and never displays it again.'
+      : <>{titles} runs use your own ChatGPT plan. The cockpit server saves your {name} login for your runs only.</>}</p>
     {!canWrite && <p className="settings-line">Sign in with edit access to connect your {name} account.</p>}
     <dl className="settings-status">
       <div><dt>Status</dt><dd>{info.connected
         ? <><Dot tone="success"/>Connected{info.connected_at && <> since <span className="mono">{shortTime(info.connected_at)}</span></>}</>
         : <><Dot tone="muted"/>Not connected</>}</dd></div>
-      {info.connected && info.email && <div><dt>Account</dt><dd className="mono">{info.email}</dd></div>}
       {info.connected && info.expires_at && <div><dt>{expiry}</dt><dd className="mono">{claude ? dateWithYear(info.expires_at) : shortTime(info.expires_at)}</dd></div>}
       {info.connected && claude && <div><dt>Plan usage</dt><dd className="mono">{planUsageText(info.plan_usage) || 'Recorded after your first run'}</dd></div>}
       {info.connected && gpt && <div><dt>Last refreshed</dt><dd className="mono">{info.last_refresh ? shortTime(info.last_refresh) : 'Not yet'}</dd></div>}
     </dl>
-    {info.connected && !claude && <p className="settings-line">{gpt
-      ? 'The server renews the login automatically when you start a GPT run near expiry. If renewal fails, reconnect here.'
-      : 'The server stores your refresh token so each isolated run can renew access without changing your host login.'}</p>}
+    {info.connected && gpt && <p className="settings-line">The server renews the login automatically when you start a GPT run near expiry. If renewal fails, reconnect here.</p>}
     {canWrite && !active(provider, job) && <div className="settings-actions">
       <Button appearance={info.connected ? 'secondary' : 'primary'} disabled={busy} onClick={() => act('connect')}>
         {info.connected ? 'Reconnect' : 'Connect'} {name} account
@@ -137,7 +133,7 @@ function ConnectFlow({ provider, job, busy, act, canWrite }) {
   if (state === 'failed') return <p className="settings-error tone-error">Connecting failed. {error}</p>;
   if (!active(provider, job)) return null;
 
-  const device = state === 'waiting_for_approval', google = provider === 'antigravity';
+  const device = state === 'waiting_for_approval';
   async function submit(event) {
     event.preventDefault();
     if (code.trim() && await act('code', { job_id, code: code.trim() })) setCode('');
@@ -147,13 +143,13 @@ function ConnectFlow({ provider, job, busy, act, canWrite }) {
     {link && (device || state === 'waiting_for_code') ? <>
       <ol>
         <li>
-          <span>Open this link and sign in with your {google ? 'Google' : GROUP_LABELS[provider]} account</span>
+          <span>Open this link and sign in with your {GROUP_LABELS[provider]} account</span>
           <a className="connect-link mono" href={link} target="_blank" rel="noopener noreferrer">{link}<ArrowSquareOutIcon size={12} aria-hidden="true"/></a>
         </li>
         <li>{device ? <span>Enter this code <strong className="device-code mono">{job.code || '…'}</strong></span> : <>
-          <span>{google ? 'Paste the authorization code or full redirect URL' : 'Paste the code shown'}</span>
+          <span>Paste the code shown</span>
           <form className="settings-inline" onSubmit={submit}>
-            <Field label={google ? 'Code or URL' : 'Code'}><Input className="mono" autoComplete="off" value={code} disabled={busy || !canWrite} onChange={(_, d) => setCode(d.value)}/></Field>
+            <Field label="Code"><Input className="mono" autoComplete="off" value={code} disabled={busy || !canWrite} onChange={(_, d) => setCode(d.value)}/></Field>
             <Button type="submit" appearance="primary" disabled={busy || !canWrite || !code.trim()}>Submit</Button>
           </form>
         </>}</li>

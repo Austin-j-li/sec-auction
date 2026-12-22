@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Field, Select, Textarea } from '@fluentui/react-components';
 import { ArrowUpIcon, CaretRightIcon } from '@phosphor-icons/react';
-import { askAstra, askConversation, count } from './api';
+import { sendAsk, askConversation, count } from './api';
 import { Change } from './Review';
 import { shortTime } from './trace';
 import { Message } from './ui';
@@ -30,7 +30,7 @@ function Preview({ proposal }) {
       {proposal.effects.map((change, i) => <Change key={i} change={change}/>)}
     </details> : <p className="fine-print">No change to the calculated fields shown here.</p>}
     {!!(proposal.remaining_errors || proposal.remaining_blocks) && <p className="tone-warning">
-      After this edit, {count(proposal.remaining_errors, 'validation error')} and {count(proposal.remaining_blocks, 'hard block')} remain.
+      After this edit, {count(proposal.remaining_errors, 'validation error')} and {count(proposal.remaining_blocks, 'other item')} to fix remain.
     </p>}
     {!!proposal.issues?.length && <ul className="tone-warning">
       {proposal.issues.map((issue, i) => <li key={i}>{issue.event_id || issue.path} · {issue.message}</li>)}
@@ -51,7 +51,7 @@ function DraftPreview({ deal, session, operations }) {
   useEffect(() => {
     if (!records.length) return;
     let active = true;
-    askAstra(deal.slug, session, {
+    sendAsk(deal.slug, session, {
       action: 'preview', human: true, revision, base_sha256, derive_version: deal.derived?.derive_version, operations: records,
     }).then(proposal => { if (active) setDraft({ operations, proposal }); })
       .catch(err => { if (active) setDraft({ operations, error: err.message }); });
@@ -59,7 +59,7 @@ function DraftPreview({ deal, session, operations }) {
   }, [operations, revision, base_sha256, deal.slug, deal.derived?.derive_version]);
   return <section className="paper-column ask-proposal">
     <header className="section-head"><h2>Unsaved edits</h2><span className="head-count">Based on revision {deal.workspace.revision}</span></header>
-    <p className="section-note">Astra uses the saved ledger. You can check the effects of your edits here without a model call.</p>
+    <p className="section-note">Claude reads the saved ledger, not these edits. Their effects are calculated here without using your plan.</p>
     {!records.length ? <p>Review marks do not affect the calculations.</p>
       : current?.proposal ? <Preview proposal={current.proposal}/>
       : !current?.error && <p role="status">Calculating effects…</p>}
@@ -74,7 +74,7 @@ function Proposal({ turn, current, disabled, onSave, onEdit }) {
   const saved = savedRevision ?? turn.result.accepted_revision;
   const { revision, base_sha256, derive_version } = turn.params;
   const revisionRequest = { proposal_id: turn.id, revision, base_sha256, derive_version, operations: proposal.operations,
-    reason: `Ask Astra ${turn.id.slice(0, 8)} · ${reason.trim()}` };
+    reason: `Ask Claude ${turn.id.slice(0, 8)} · ${reason.trim()}` };
   async function accept() {
     const result = await onSave(revisionRequest);
     if (result != null) setSaved(result);
@@ -137,7 +137,7 @@ function Answer({ turn, deal, onJumpEvent, onQuote, onSave, onEdit, disabled }) 
     {turn.state === 'cancelled' && <span className="fine-print">Cancelled</span>}
     {turn.error && <p className="tone-error">{turn.error}</p>}
     {result && <>
-      <strong className="ask-name">Astra</strong>
+      <strong className="ask-name">{params.engine_label}</strong>
       <p className="ask-answer">{result.answer.split(/(\be[1-9]\d*\b)/g).map((part, i) => jump(part)
         ? <button type="button" className="ask-event mono" key={i} onClick={() => onJumpEvent(part)}>{part}</button>
         : part)}</p>
@@ -148,7 +148,7 @@ function Answer({ turn, deal, onJumpEvent, onQuote, onSave, onEdit, disabled }) 
   </article>;
 }
 
-export default function AskAstra({ active, deal, selectedId, session, editable, operations, onSave, onEdit, onJumpEvent, onQuote, onSettings, onWorking, onReload }) {
+export default function Ask({ active, deal, selectedId, session, editable, operations, onSave, onEdit, onJumpEvent, onQuote, onSettings, onWorking, onReload }) {
   const { slug, workspace } = deal;
   const dirty = operations.length > 0;
   const [chat, setChat] = useState(null);
@@ -185,9 +185,9 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
   }, [active, dirty, last?.id, last?.state]);
 
   if (!active) return null;
-  if (deal.compatible === false) return <Message title="Select a current ledger to use Ask Astra."/>;
-  if (!session.can_edit) return <Message title="Sign in to use Ask Astra."/>;
-  if (!working) return <Message title="Ask Astra uses the saved working copy.">
+  if (deal.compatible === false) return <Message title="Select a current ledger to use Ask Claude."/>;
+  if (!session.can_edit) return <Message title="Sign in to use Ask Claude."/>;
+  if (!working) return <Message title="Ask Claude uses the saved working copy.">
     <Button appearance="subtle" className="link-button" onClick={onWorking}>Open working copy</Button>
   </Message>;
   const selected = deal.doc?.events?.find(e => e.id === selectedId);
@@ -211,7 +211,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     if (busy || (!cancel && !canSend)) return;
     setBusy(true); setSendError(null); setPollError(null);
     try {
-      const data = await askAstra(slug, session, cancel ? { action: 'cancel', job_id: waiting.id } : {
+      const data = await sendAsk(slug, session, cancel ? { action: 'cancel', job_id: waiting.id } : {
         action: 'ask', revision: workspace.revision, base_sha256: workspace.base_sha256, derive_version: deal.derived?.derive_version,
         question, event_id: event?.id || null,
       });
@@ -221,17 +221,17 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     finally { setBusy(false); }
   }
   const progress = waiting && <div className="ask-actions">
-    <span role="status">{waiting.cancel_requested ? 'Cancellation requested' : waiting.state === 'queued' ? 'Question queued' : 'Astra is reviewing the evidence…'}</span>
+    <span role="status">{waiting.cancel_requested ? 'Cancellation requested' : waiting.state === 'queued' ? 'Question queued' : 'Claude is reading the evidence…'}</span>
     <Button appearance="secondary" disabled={busy || waiting.cancel_requested} onClick={() => send(true)}>Cancel</Button>
   </div>;
   return <div className="ask-view">
     <div className="ask-thread paper-column">
       {dirty && <DraftPreview deal={deal} session={session} operations={operations}/>}
       <header className="section-head">
-        <h2>Ask Astra</h2>
+        <h2>Ask Claude</h2>
         <span className="head-count">Revision {workspace.revision}{chat?.model && ` · ${chat.model}`}</span>
       </header>
-      <p className="section-note">Astra can compare this filing, the saved ledger and the calculations with Alex’s sources and the current decisions. Only you can accept a proposal.</p>
+      <p className="section-note">Claude compares this filing, the saved ledger and the calculations with Alex’s sources and the current decisions. Only you can accept a proposal.</p>
       {!dirty && <WorkbookEvidence key={event?.id || 'deal'} workbook={deal.workbook} eventId={event?.id} onJumpEvent={onJumpEvent}/>}
       {turns.map(turn => <div key={turn.id} ref={turn.id === last?.id ? latest : null}>
         <Answer turn={turn} deal={deal} onJumpEvent={onJumpEvent} onQuote={onQuote} onSave={onSave} onEdit={onEdit} disabled={disabled}/>
@@ -256,7 +256,7 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
     </div>
     {!dirty && <form className="ask-form" onSubmit={e => { e.preventDefault(); send(); }}>
       {deal.hidden ? <p className="tone-warning">Unhide the deal to ask a question.</p>
-        : chat && !chat.connected && <p>Connect your ChatGPT account to ask a question.
+        : chat && !chat.connected && <p>Connect your Claude account to ask a question.
           <Button appearance="subtle" className="link-button" onClick={onSettings} type="button">Open Settings</Button>
         </p>}
       <label className="ask-scope">About
@@ -265,13 +265,13 @@ export default function AskAstra({ active, deal, selectedId, session, editable, 
           <option value="deal">Whole deal</option>
         </Select>
       </label>
-      <Textarea aria-label="Question for Astra" value={question} maxLength={4000} rows={3}
+      <Textarea aria-label="Question for Claude" value={question} maxLength={4000} rows={3}
         placeholder={turns.length ? 'Ask a follow-up…' : 'Ask about the evidence or propose a different reading…'}
         onChange={(_, d) => setQuestion(d.value)} disabled={busy}
         onKeyDown={e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); send(); } }}/>
       <div className="ask-actions">
-        <span className="fine-print">Each question uses your ChatGPT plan. Follow-ups use your last five answers on this base.</span>
-        <Button appearance="primary" type="submit" disabled={!canSend} icon={<ArrowUpIcon size={15}/>}>Ask Astra</Button>
+        <span className="fine-print">Each question uses your Claude plan. Follow-ups include your last five answers on this version of the ledger.</span>
+        <Button appearance="primary" type="submit" disabled={!canSend} icon={<ArrowUpIcon size={15}/>}>Ask Claude</Button>
       </div>
     </form>}
   </div>;

@@ -72,6 +72,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache_control)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
         for name, value in headers.items():
             self.send_header(name.replace("_", "-"), value)
         self.end_headers()
@@ -184,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(ck.deals.seed_search((one("q", "") or "")[:100]))
             if m := INSTRUCTION_RE.fullmatch(path):
                 seq = one("seq")
-                if seq is not None and not seq.isdigit():
+                if seq is not None and not re.fullmatch(r"[0-9]{1,9}", seq):
                     return self._json({"error": "invalid seq"}, 400)
                 return self._json(ck.instructions.detail(m[1], int(seq) if seq else None))
             if m := LOOKUP_RE.fullmatch(path):
@@ -235,7 +236,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(simple[action]())
             if action == "ask":
                 if not can_edit:
-                    return self._json({"error": "Sign in to use Ask Astra."}, 403)
+                    return self._json({"error": "Sign in to use Ask Claude."}, 403)
                 return self._json(ask.conversation(ck, slug, actor))
             if action == "compare":
                 left = one("from", "base")
@@ -367,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("COCKPIT_PUBLIC_ORIGIN") and not Handler.access_verifier.configured:
         print(
             f"warning: COCKPIT_PUBLIC_ORIGIN is set but {access.TEAM_ENV} and {access.AUD_ENV} are not "
-            "(or jwcrypto is missing); nobody can sign in on the public site, so it is read-only",
+            "(or jwcrypto is missing); nobody can sign in on the public site, and it shows no deals",
             file=sys.stderr,
             flush=True,
         )

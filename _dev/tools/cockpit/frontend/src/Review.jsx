@@ -4,39 +4,20 @@ import { ArrowClockwiseIcon, CaretRightIcon, DownloadSimpleIcon, MinusIcon, Plus
 import Comments from './Comments';
 import { count, exportLinks, text } from './api';
 import { Dot, Empty, friendlyDate, Loading, SeverityGlyph } from './ui';
-import { importCheckText, liveCheckText } from './runs';
+import { importCheckText, liveCheckText } from './runs.js';
+import { plain, plainFlagTitle } from './labels.js';
 
 function labelStatus(value) { return text(value).replaceAll('_', ' '); }
 
 const VERDICT_TONE = { pass: 'success', pass_with_warnings: 'warning', fail: 'error', error: 'error' };
 const CHANGE_TYPE = { update: 'Update', insert: 'Insert', delete: 'Delete', move: 'Move', decision: 'Review mark' };
 const EDITORIAL_WARNING_CODES = new Set(['note.word_count', 'exclusivity.duplicate_request']);
-const FLAG_TITLES = {
-  'deadline.verbal_unclosed': 'Unclosed verbal deadline',
-  'commitment.financing_evidence': 'Financing hurdle carried forward',
-  'commitment.diligence_period': 'Two-week diligence hurdle carried forward',
-  'exit.superseded_by_earlier_trigger': 'Earlier exit anchor replaced later exit',
-  'exit.target_without_bid': 'Seller cut with no recorded bid',
-  'scope.partial_only_unclosed': 'Uncertain whole-company vs. partial scope',
-  'participation.open_at_end': 'Process ends with open bidder count',
-  'auction.undetermined': 'Uncertain second entrant (auction screen)',
-};
-
-function plainFlagTitle(code) {
-  const raw = text(code);
-  if (FLAG_TITLES[raw]) return FLAG_TITLES[raw];
-  const tail = raw.includes('.') ? raw.split('.').slice(1).join(' ') : raw;
-  const spaced = tail.replaceAll('_', ' ').trim();
-  return spaced ? spaced[0].toUpperCase() + spaced.slice(1) : 'Review flag';
-}
-
-function fmtPrice(bid) {
+function fmtPrice(bid, currency) {
   const lo = bid.price_low;
   const hi = bid.price_high;
-  const fmt = v => (Number.isInteger(v) ? String(v) : Number(v).toFixed(2).replace(/\.?0+$/, ''));
-  if (lo != null && hi != null) return lo === hi ? `USD ${fmt(lo)}` : `USD ${fmt(lo)}–${fmt(hi)}`;
-  if (lo != null) return `>= USD ${fmt(lo)}`;
-  if (hi != null) return `<= USD ${fmt(hi)}`;
+  if (lo != null && hi != null) return lo === hi ? `${currency} ${lo}` : `${currency} ${lo}–${hi}`;
+  if (lo != null) return `>= ${currency} ${lo}`;
+  if (hi != null) return `<= ${currency} ${hi}`;
   return bid.unpriced_basis ? labelStatus(bid.unpriced_basis) : 'Unpriced';
 }
 
@@ -51,14 +32,14 @@ function HardBlocksPanel({ deal, onJumpEvent }) {
   const deriveError = deal.derived?.error;
   const mechErrors = deal.validation?.mechanical_errors || [];
   if (!deal.blocked && !blockFlags.length && !deriveError && !mechErrors.length) return null;
-  return <section className="hard-blocks-panel" role="alert" aria-label="Hard blocks">
+  return <section className="hard-blocks-panel" role="alert" aria-label="Must fix">
     <div className="hard-blocks-head">
       <XCircleIcon size={18} className="tone-error" aria-hidden="true"/>
-      <h3>Hard blocks — excluded from estimation store</h3>
-      <span className="mono tone-error">{count(blockFlags.length + (deriveError ? 1 : 0) + mechErrors.length, 'blocker')}</span>
+      <h3>Must fix: this deal is excluded from the estimation data</h3>
+      <span className="mono tone-error">{count(blockFlags.length + (deriveError ? 1 : 0) + mechErrors.length, 'item to fix', 'items to fix')}</span>
     </div>
-    <p className="fine-print">{deal.compatible === false ? 'This version uses a historical schema. Its JSON remains available.' : 'Resolve the errors below before sign-off.'}</p>
-    {deriveError && <div className="hard-block-error mono">DeriveError: {deriveError}</div>}
+    <p className="fine-print">{deal.compatible === false ? 'This version uses an earlier format. Its JSON remains available.' : `Fix these before sign-off.${mechErrors.length ? ' Validation errors are listed in section 3.' : ''}`}</p>
+    {deriveError && <div className="hard-block-error">The calculations could not run: {deriveError}</div>}
     {blockFlags.length > 0 && <ul className="flag-list">
       {blockFlags.map((flag, idx) => <li key={flag.flag_id || idx}>
         <strong className="tone-error">{plainFlagTitle(flag.code)}</strong>
@@ -75,6 +56,7 @@ function DecisionsRequiredPanel({ deal, onJumpEvent, onOpenTab }) {
   const decisionFlags = allFlags.filter(flag => flag.priority === 'high' || flag.priority === 'medium');
   const eventsById = new Set((deal.doc?.events || []).map(ev => ev.id));
   const total = questions.length + decisionFlags.length;
+  const unavailable = Boolean(deal.derived?.error);
 
   return <section className="review-tier review-decisions" aria-label="Decisions required">
     <div className="review-tier-head">
@@ -82,9 +64,10 @@ function DecisionsRequiredPanel({ deal, onJumpEvent, onOpenTab }) {
         <h3>1. Decisions required</h3>
         <p className="fine-print">Only items where a dataset number depends on judgment — filing questions and outcome-changing alerts.</p>
       </div>
-      <span className="mono tone-muted">{total ? count(total, 'item') : 'Clear'}</span>
+      <span className="mono tone-muted">{unavailable ? 'Unavailable' : total ? count(total, 'item') : 'Clear'}</span>
     </div>
-    {!total && <p className="review-clear-line"><Dot tone="success"/> No open judgment calls or outcome-changing alerts on this record.</p>}
+    {unavailable && <p className="review-clear-line"><Dot tone="warning"/> Alerts are not available until the calculations run.</p>}
+    {!unavailable && !total && <p className="review-clear-line"><Dot tone="success"/> No open judgment calls or outcome-changing alerts on this record.</p>}
     {questions.length > 0 && <div className="decision-group">
       <div className="decision-group-head">
         <h4 className="block-label">Filing questions ({questions.length})</h4>
@@ -134,6 +117,7 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
   const participation = derived.participation || [];
   const rounds = derived.rounds || [];
   const eventsById = new Set((deal.doc?.events || []).map(ev => ev.id));
+  const currency = deal.doc?.deal?.currency || 'USD';
   if (!dealRow && !parties.length && !bids.length) return null;
 
   const jump = (id, label) => (id && eventsById.has(id) && onJumpEvent
@@ -154,6 +138,9 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
       if (isPost) postEntrants += qty;
       if (!partyEntry.has(row.party_id)) partyEntry.set(row.party_id, row);
     }
+    if (!isPost && /^(re-)?entry/.test(row.change) && partyExit.has(row.party_id)) {
+      partyExit.set(row.party_id, { label: 'Re-entered, no later exit', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
+    }
     if (row.event_type === 'merger_agreement_signed' && !isPost) {
       winners += 1;
       partyExit.set(row.party_id, { label: 'Winner (signed)', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: 'success' });
@@ -161,10 +148,10 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
       const isInferred = Boolean(row.exit_inferred || row.inferred);
       if (row.exit_actor === 'target') {
         sellerCuts += qty;
-        partyExit.set(row.party_id, { label: isInferred ? 'Seller cut (inferred)' : 'Seller cut', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
+        partyExit.set(row.party_id, { label: isInferred ? 'Cut by the seller (inferred)' : 'Cut by the seller', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
       } else if (isInferred) {
         silentDropouts += qty;
-        partyExit.set(row.party_id, { label: 'Silent dropout', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
+        partyExit.set(row.party_id, { label: 'Dropped out without notice', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
       } else {
         reportedWithdrawals += qty;
         partyExit.set(row.party_id, { label: 'Reported withdrawal', date: row.date_from || row.when, id: row.source_event_id || row.event_id, tone: '' });
@@ -184,7 +171,7 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
     <div className="review-tier-head">
       <div>
         <h3>2. Economic sign-off summary</h3>
-        <p className="fine-print">Competitor balance, formal price sequence, and round spine that feed the estimation tables.</p>
+        <p className="fine-print">Bidders, formal offers and rounds used in the estimation tables.</p>
       </div>
       {dealRow?.auction_status && <span className="mono">{dealRow.auction_screen || `Auction: ${dealRow.auction_status}`}</span>}
     </div>
@@ -193,11 +180,11 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
       {processes.map(proc => <div key={proc.process_id} className="signoff-chip">
         <span className="fine-print">Process {proc.process} ({proc.process_outcome || 'open'})</span>
         <strong>{proc.auction_screen || `${fmtBounds(proc.auction_count_lo, proc.auction_count_hi)} entrants`}</strong>
-        <span className="fine-print">{[proc.initiation_excel, proc.merger_signed && `Signed ${proc.merger_signed}`, proc.agreed_upfront_price != null && `USD ${proc.agreed_upfront_price}`].filter(Boolean).join(' · ')}</span>
+        <span className="fine-print">{[proc.initiation_excel, proc.merger_signed && `Signed ${proc.merger_signed}`, proc.agreed_upfront_price != null && `${currency} ${proc.agreed_upfront_price}`].filter(Boolean).join(' · ')}</span>
       </div>)}
       <div className="signoff-chip">
         <span className="fine-print">Pre-signing exit balance</span>
-        <strong>{winners} won · {reportedWithdrawals} withdrew · {silentDropouts} silent · {sellerCuts} seller cut</strong>
+        <strong>{winners} won · {reportedWithdrawals} withdrew · {silentDropouts} dropped out without notice · {sellerCuts} cut by the seller</strong>
         {postEntrants > 0 && <span className="fine-print">Post-signing go-shop entrants: {postEntrants}</span>}
       </div>
     </div>
@@ -230,8 +217,8 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
                 <td><strong>{p.name}</strong>{p.role === 'cohort' ? ' (group)' : ''}{p.is_acquirer ? ' · Buyer' : ''}</td>
                 <td className="fine-print">{p.bidder_type_excel || 'Unknown'}</td>
                 <td>{ent ? <>{jump(ent.source_event_id || ent.event_id, ent.date_from || ent.when || ent.event_id)} <span className="fine-print">{ent.event}</span></> : '—'}</td>
-                <td>{peak ? <>{jump(peak.event_id, fmtPrice(peak))} <span className="fine-print">{peak.T1}{peak.T1 !== peak.T1_alone ? ' (downgraded by hurdle)' : ''}</span></> : <span className="fine-print">No bid</span>}</td>
-                <td>{out ? <><span className={out.tone ? `tone-${out.tone}` : ''}>{out.label}</span> {jump(out.id, out.date || out.id)}</> : <span className="fine-print">Open / absorbed</span>}</td>
+                <td>{peak ? <>{jump(peak.event_id, fmtPrice(peak, currency))} <span className="fine-print">{peak.T1}{peak.T1 !== peak.T1_alone ? ' (downgraded by hurdle)' : ''}</span></> : <span className="fine-print">No bid</span>}</td>
+                <td>{out ? <><span className={out.tone ? `tone-${out.tone}` : ''}>{out.label}</span> {jump(out.id, out.date || out.id)}</> : <span className="fine-print">No exit recorded</span>}</td>
               </tr>;
             })}
           </tbody>
@@ -258,7 +245,7 @@ function EconomicSignOffPanel({ deal, onJumpEvent }) {
               <td className="mono">{b.date_from || b.sort_date || '—'}</td>
               <td>{b.who}</td>
               <td className="mono">{b.round === 'pre' || b.round === 'post' ? b.round : `R${b.round}`}</td>
-              <td className="mono">{fmtPrice(b)}</td>
+              <td className="mono">{fmtPrice(b, currency)}</td>
               <td>{b.T1}{b.T1 !== b.T1_alone ? <span className="fine-print tone-warning"> (informal on carried hurdle)</span> : b.conditions && b.conditions !== 'None' ? <span className="fine-print"> · {b.conditions}</span> : ''}</td>
               <td>{jump(b.event_id, b.event_id)}</td>
             </tr>)}
@@ -324,7 +311,7 @@ function HousekeepingPanel({ deal, onJumpEvent }) {
             {issue.event_id && eventsById.has(issue.event_id) && onJumpEvent
               ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(issue.event_id)}>{issue.event_id}</Button>
               : issue.path && <span className="issue-location">{issue.path} · </span>}
-            {issue.code}
+            <span title={issue.code}>{plainFlagTitle(issue.code)}</span>
           </code>
           <span className="issue-message">{issue.message}</span>
         </li>)}
@@ -335,12 +322,12 @@ function HousekeepingPanel({ deal, onJumpEvent }) {
   return <details className="mechanical-panel" open={errors.length > 0 || undefined}>
     <summary title={liveCheckText(check)}>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
-      <span className="summary-title">3. Editorial &amp; routine log</span>
+      <span className="summary-title">3. Checks and routine notes</span>
       <span className="summary-meta mono">
         <span className={errors.length > 0 ? 'tone-error' : ''}>{count(errors.length, 'error')}</span>
         {substantiveWarnings.length > 0 && ` · ${count(substantiveWarnings.length, 'check')}`}
         {editorialWarnings.length > 0 && ` · ${count(editorialWarnings.length, 'editorial note')}`}
-        {lowFlags.length > 0 && ` · ${count(lowFlags.length, 'auto-exit note')}`}
+        {lowFlags.length > 0 && ` · ${count(lowFlags.length, 'inferred exit')}`}
         {quoteStats.checked && <> · {quoteStats.matched}/{quoteStats.total_events} quotes matched</>}
         {' · '}
         <span className={`verdict tone-${VERDICT_TONE[status] || 'muted'}`}><Dot tone={VERDICT_TONE[status] || 'muted'}/> {labelStatus(status)}</span>
@@ -348,15 +335,15 @@ function HousekeepingPanel({ deal, onJumpEvent }) {
     </summary>
     <div className="mechanical-content">
       <p className="checker-lines mono">{liveCheckText(check)}{original && <><br/>{importCheckText(original.checker)}</>}</p>
-      {quoteStats.checked && <p className="fine-print mono">Verbatim quotes: {quoteStats.matched} matched, {quoteStats.unmatched} unmatched out of {quoteStats.total_events}.</p>}
-      {issueList(errors, 'error', 'Mechanical errors')}
+      {quoteStats.checked && <p className="fine-print mono">Quotes: {quoteStats.matched} matched, {quoteStats.unmatched} unmatched out of {quoteStats.total_events}.</p>}
+      {issueList(errors, 'error', 'Validation errors')}
       {issueList(substantiveWarnings, 'warning', 'Other validation checks')}
       {issueList(editorialWarnings, 'warning', 'Editorial reminders (note length & duplicate requests)')}
       {lowFlags.length > 0 && <>
-        <h4 className="block-label">Routine inferred-exit log ({lowFlags.length})</h4>
+        <h4 className="block-label">Inferred exits ({lowFlags.length})</h4>
         <ul className="flag-list">
           {lowFlags.map((flag, i) => <li key={flag.flag_id || i}>
-            <code className="issue-code">{flag.code}</code>
+            <code className="issue-code" title={flag.code}>{plainFlagTitle(flag.code)}</code>
             {flag.event_id && eventsById.has(flag.event_id) && onJumpEvent
               ? <Button appearance="subtle" className="link-button mono inline-jump" onClick={() => onJumpEvent(flag.event_id)}>{flag.event_id}</Button>
               : flag.event_id && <span className="flag-location mono">{flag.event_id}</span>}
@@ -364,7 +351,7 @@ function HousekeepingPanel({ deal, onJumpEvent }) {
           </li>)}
         </ul>
       </>}
-      {!errors.length && !allWarnings.length && !lowFlags.length && <p>No editorial reminders or routine log entries.</p>}
+      {!deal.derived?.error && !errors.length && !allWarnings.length && !lowFlags.length && <p>No reminders or routine notes.</p>}
     </div>
   </details>;
 }
@@ -437,11 +424,11 @@ function ReviewPriorities({ deal, onJumpEvent, onOpenTab }) {
   return <details className="mechanical-panel">
     <summary>
       <CaretRightIcon size={16} className="caret" aria-hidden="true"/>
-      <span className="summary-title">Deep-reading checklist (optional line-by-line guide)</span>
+      <span className="summary-title">Optional line-by-line checklist</span>
       <span className="summary-meta mono">{count(groups.size, 'category', 'categories')} · {count(uniqueIds.size, 'event')}</span>
     </summary>
     <div className="mechanical-content review-priorities-body">
-      <p className="fine-print">Optional full-ledger audit checklist covering stage boundaries, deadlines, bidder types, exits, bid commitment, and workbook differences.</p>
+      <p className="fine-print">Covers the full ledger: stage boundaries, deadlines, bidder types, exits, bid commitment, and workbook differences.</p>
       {[...groups].map(([title, ids]) => <div className="review-links" key={title}>
         <strong>{title}</strong>
         <span>{[...ids].map(id => {
@@ -483,7 +470,7 @@ function ChangeValue({ value, tone }) {
     const entries = Array.isArray(value) ? value.map((item, i) => [String(i + 1), item]) : Object.entries(value);
     return <dl className={`change-fields ${tone}`}>
       {entries.map(([key, item]) => <div key={key}>
-        <dt className="mono">{key}</dt>
+        <dt>{plain(key)}</dt>
         {item && typeof item === 'object'
           ? <dd className="mono">{JSON.stringify(item)}</dd>
           : text(item) ? <dd>{text(item)}</dd> : <dd className="blank">—</dd>}
@@ -504,11 +491,12 @@ export function Change({ change }) {
   }
   const hasBefore = before != null && before !== '';
   const hasAfter = after != null && after !== '';
-  const section = change.section || change.sheet || 'Record';
+  const section = change.section === 'version' ? 'Starting version' : plain(change.section || change.sheet || 'Record');
+  const label = change.section === 'version' ? '' : change.record_label;
   const ident = change.id || change.uid;
   return <div className="change">
     <div className="change-head">
-      <strong>{section}{change.record_label ? ` · ${change.record_label}` : ident ? ` · ${ident}` : ''}{change.field ? ` · ${change.field}` : ''}</strong>
+      <strong>{section}{label ? ` · ${label}` : ident && change.section !== 'version' ? ` · ${ident}` : ''}{change.field ? ` · ${plain(change.field)}` : ''}</strong>
       <span className="change-type mono">{CHANGE_TYPE[change.type] || text(change.type)}</span>
     </div>
     {(hasBefore || hasAfter) && <div className="change-body">
@@ -526,7 +514,7 @@ export function Change({ change }) {
 
 export function ChangesTab({ data, loading, compare, onCompare }) {
   const custom = compare && !compare.isDefault;
-  const heading = custom ? 'Compare versions' : 'Changes from base';
+  const heading = custom ? 'Compare versions' : 'Changes from the starting version';
   const note = custom
     ? [data?.from_label, data?.to_label].every(Boolean) ? `${data.from_label} → ${data.to_label}` : 'Version comparison'
     : data?.base_label ? `Compared with ${data.base_label}` : 'Working copy comparison';
@@ -542,11 +530,11 @@ export function ChangesTab({ data, loading, compare, onCompare }) {
       <Field label="To"><Select value={compare.to} onChange={(_, value) => onCompare({ from: compare.from, to: value.value })}>
         {compare.options.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
       </Select></Field>
-      {custom && <Button appearance="subtle" className="link-button" onClick={() => onCompare(null)}>Base against working copy</Button>}
+      {custom && <Button appearance="subtle" className="link-button" onClick={() => onCompare(null)}>Starting version against working copy</Button>}
     </div>}
-    {custom && data?.same_instruction === false && <p className="section-note compare-note">These versions were made under different instructions, so some differences may come from the instruction rather than the extraction.</p>}
+    {custom && data?.same_instruction === false && <p className="section-note compare-note">These versions were made with different guides, so some differences may come from the guide rather than the run.</p>}
     {loading && <Loading label="Loading changes"/>}
-    {!loading && !data?.changes?.length && <Empty>{custom ? 'No differences between these versions.' : 'No differences from this working copy’s base.'}</Empty>}
+    {!loading && !data?.changes?.length && <Empty>{custom ? 'No differences between these versions.' : 'No differences from the starting version.'}</Empty>}
     {!loading && data?.changes?.length > 0 && <div className="change-list">
       {data.changes.map((change, index) => <Change key={index} change={change}/>)}
     </div>}

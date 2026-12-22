@@ -107,7 +107,7 @@ def unpack_cvr_and_package(
         return *fields, price_low, price_high, "upfront only (no CVR/earnout)"
     lo = None if price_low is None else round(price_low + value, 6)
     hi = None if price_high is None else round(price_high + value, 6)
-    return *fields, lo, hi, "upfront + CVR/earnout value (the stated per-share amount, the maximum where several; Section 6)"
+    return *fields, lo, hi, "upfront + CVR/earnout value (the stated per-share amount, the maximum where several)"
 
 
 def _condition_assessment(
@@ -502,7 +502,11 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
             prior = set().union(*(price_history[ref][1] for ref in refs)) if refs else None
             formal = dict.fromkeys(FORMALITY_READINGS, "Formal")
             first = _price_observations(formal, usable=price_point is not None, reaffirmed=bool(refs), prior_formal=prior)
-            live_lo, live_hi, live_pt = part.live_at.get(part.events[ev_idx - 1]["id"], (None, None, None))
+            # Count rivals before the signing closed them, whether the reader or the program recorded those exits.
+            before_signing = ev_idx - 1
+            while before_signing > 0 and part.events[before_signing].get("_source_event_id") == eid:
+                before_signing -= 1
+            live_lo, live_hi, live_pt = part.live_at.get(part.events[before_signing]["id"], (None, None, None))
             same = ""
             if len(refs) == 1 and refs[0] in terms["previous_offer_ids"]:
                 if resolved_terms[refs[0]]["stock"] == terms["stock"]:
@@ -595,6 +599,9 @@ def derive_bids(part: ParticipationState, audit: AuditCollector) -> tuple[list[d
         returns_to_older = False
         if usable:
             refs = (same_as,) if same_as else previous
+            # An undisclosed revision is no evidence that the price changed.
+            while refs and not any(ref in price_history for ref in refs):
+                refs = resolved_terms[refs[0]]["previous_offer_ids"]
             prior_prices = [price_history[ref] for ref in refs if ref in price_history]
             matches = [formal for price, formal in prior_prices if price == price_key]
             if matches:

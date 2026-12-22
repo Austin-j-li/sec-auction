@@ -9,24 +9,16 @@ from pathlib import Path
 from typing import Any
 
 from . import spec
-from .bids import (
-    FINAL_ROUND_FINALITIES, FORMALITY_READINGS, NON_SPLIT_PROPAGATE_ACTIONS, T2_FORMAL_PRICE_KINDS,
-    USABLE_PRICE_KINDS, derive_bids, derive_conditions, reading, unpack_cvr_and_package, unpack_stock,
-    unpack_upfront,
-)
+from .bids import FINAL_ROUND_FINALITIES, FORMALITY_READINGS, derive_bids
 from .normalize import normalize
 from .participation import AuditCollector, ParticipationState, synthesize_exits
 from .tables import (
-    AUDIT_FLAG_COLUMNS, BID_COLUMNS, DEADLINE_COLUMNS, DEAL_COLUMNS, EVENT_COLUMNS, INFO_ACCESS_COLUMNS,
-    INITIATION_CODE_TO_EXCEL, OTHER_SCOPE_COLUMNS, PARTICIPATION_COLUMNS, PARTY_COLUMNS,
-    PRICE_UNIT_DISPLAY, PROCESS_COLUMNS, QUESTION_COLUMNS, READINGS_MANIFEST, ROUND_COLUMNS,
-    TABLE_SCHEMAS, build_deadlines_and_rounds, build_events_and_info_access, build_parties,
-    build_processes_questions_and_deal,
+    BID_COLUMNS, DEAL_COLUMNS, PARTICIPATION_COLUMNS, PROCESS_COLUMNS, READINGS_MANIFEST, TABLE_SCHEMAS,
+    build_deadlines_and_rounds, build_events_and_info_access, build_parties, build_processes_questions_and_deal,
 )
 
 
-DERIVE_VERSION = "ledger-derive-v2.7"
-TOOL_VERSION = spec.INSTRUCTION_VERSION
+DERIVE_VERSION = "ledger-derive-v2.8"
 
 
 class DeriveError(ValueError):
@@ -178,15 +170,17 @@ def derive_deal(
     # Use the same reconstructed population as the research tables for lapse warnings.
     previous = {}
     for event in part.events:
-        if not spec.sale_activity(event):
-            continue
         pid, eid = event["process_id"], event["id"]
         before = previous.get(pid)
+        if not spec.sale_activity(event):
+            if before and event.get("_synthetic"):  # an inferred exit changes who is live, not the last contact
+                previous[pid] = (before[0], part.live_at[eid][1])
+            continue
         lo = spec.parse_iso_date(event.get("date") or event.get("date_from"))
         if before and lo and before[0] and before[1] == 0 and (lo - before[0]).days >= 90:
             audit.add("medium", "process.zero_live_gap_90d", "No active bidders across a gap of at least 90 days. Check for a restart.",
                       process_id=pid, process=part.process_num_by_id[pid], event_id=eid, row=part.eid_to_row[eid])
-        end = spec.parse_iso_date(event.get("date") or event.get("date_to"))
+        end = spec.parse_iso_date(event.get("date") or event.get("date_to")) or lo
         if end is not None or before:
             previous[pid] = (end or before[0], part.live_at[eid][1])
 

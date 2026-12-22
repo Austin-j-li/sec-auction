@@ -1867,8 +1867,8 @@ def synthesize_exits(data: dict[str, Any], slug: str) -> ParticipationState:
         if bid["id"] not in scope.response_ids | scope.late_bid_ids | scope.prior_responses:
             return False
         proc = events[i]["process_id"]
-        split_floor = max(scope.split_at.get(pid, 0), last_split.get((proc, pid), 0))
-        start = max(scope.start_index, starts.get((proc, pid), 0), starts.get((proc, bid["party_id"]), 0), split_floor)
+        start = max(scope.start_index, starts.get((proc, pid), 0), starts.get((proc, bid["party_id"]), 0),
+                    last_split.get((proc, pid), 0))
         return j >= start and (_bid_names(bid, pid) or bid["id"] in state.offers[proc].get(pid, {}))
 
     def answered_before(i: int, pid: str, scope: DeadlineScope) -> bool:

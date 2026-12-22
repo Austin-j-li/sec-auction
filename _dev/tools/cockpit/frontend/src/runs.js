@@ -1,5 +1,5 @@
-import { count, text } from './api';
-import { displayName, shortTime } from './trace';
+import { count, text } from './api.js';
+import { displayName, shortTime } from './trace.js';
 
 export const GROUP_LABELS = { antigravity: 'Antigravity', claude: 'Claude', chatgpt: 'ChatGPT' };
 export const { DEFAULT_TIMEOUT, TIMEOUT_RANGE, states: STATE_LABELS } = __COCKPIT__;
@@ -18,16 +18,26 @@ export function jobEngineLabel(job) {
   const base = text(job?.params?.engine_label || job?.params?.model || job?.params?.engine) || 'Model not recorded';
   return `${base}${job?.params?.service_tier === 'priority' ? ' · Fast' : ''}`;
 }
-export const jobInstructionLabel = j => text(j?.params?.instruction?.label) || 'instruction not recorded';
+export const jobInstructionLabel = j => text(j?.params?.instruction?.label) || 'guide not recorded';
 
 const FIXED_FAILURES = {
   model_mismatch: 'The provider used a different model. The run was rejected.',
-  stale_request: 'The extraction settings changed. Start a new run.',
+  stale_request: 'The run settings changed. Start a new run.',
   validation_failed: 'The ledger did not pass validation.',
   isolation_violation: 'Stopped: the run tried to use a disallowed tool',
   timeout: 'Ran past the time limit',
   timed_out: 'Ran past the time limit',
   worker_restart: 'Interrupted by a server restart',
+  json_missing: 'The model finished without saving a ledger.',
+  json_unreadable: 'The saved ledger is not valid JSON.',
+  provider_exit: 'The model service stopped with an error. Try again.',
+  provider_error: 'The model service stopped with an error. Try again.',
+  worker_error: 'The run could not start or finish on the server.',
+  prepare_failed: 'The run could not start or finish on the server.',
+  pre_repair_modified: 'The repair changed the original ledger, so it was rejected.',
+  unknown_deal: 'The deal’s filing is not available.',
+  filing_corrupt: 'The filing or its date differs from the assigned one.',
+  instruction_missing: 'The guide for this run is missing or was altered.',
 };
 
 export function failureText(job) {
@@ -42,16 +52,14 @@ export function failureText(job) {
     return `${name}’s ${planName(acc)} hit its usage limit${resets ? `; it resets ${shortTime(resets)}` : ''}${msg ? `. ${msg}` : ''}`;
   }
   if (reason === 'provider_refusal') {
-    return String(job.params?.engine || '').startsWith('fable')
-      ? 'Blocked by Fable’s safety filter'
-      : 'The model refused';
+    return acc === 'claude' ? 'Stopped by Claude’s safety filter' : 'The model refused';
   }
   if (reason === 'login_expired') {
     return `${name}’s ${accountLabel(acc || 'chatgpt')} login has expired; reconnect in Settings`;
   }
   if (reason === 'not_connected') return acc ? `No ${accountLabel(acc)} account connected` : 'No account connected';
   if (reason === 'cancelled') return `Cancelled by ${displayName(job.cancelled_by || job.actor)}`;
-  return `Failed (${reason})`;
+  return `Failed (${reason.replaceAll('_', ' ')})`;
 }
 
 export function formatElapsed(sec) {
@@ -78,22 +86,24 @@ export function jobElapsed(job, now = Date.now()) {
 export function activeRunLabel(jobs, now = Date.now()) {
   const act = (jobs || []).filter(isActive);
   if (!act.length) return '';
-  if (act.length > 1) return `${act.length} extractions running`;
-  if (act[0].state === 'queued') return 'Extraction queued';
+  if (act.length > 1) return `${act.length} runs in progress`;
+  if (act[0].state === 'queued') return 'Run queued';
   const el = formatElapsed(jobElapsed(act[0], now));
-  return el ? `Extracting · ${el}` : 'Extracting';
+  return el ? `Running · ${el}` : 'Running';
 }
 
-export function usageText(usage) {
+// Codex counts cached input inside input_tokens and reasoning inside output_tokens.
+export function usageText(usage, account) {
   if (!usage || typeof usage !== 'object') return '';
   const raw = usage.tokens || {};
-  const tok = Number.isFinite(raw.total_tokens) ? raw.total_tokens : Object.values(raw).filter(Number.isFinite).reduce((a, b) => a + b, 0);
+  const parts = account === 'chatgpt' ? [raw.input_tokens, raw.output_tokens] : Object.values(raw);
+  const tok = Number.isFinite(raw.total_tokens) ? raw.total_tokens : parts.filter(Number.isFinite).reduce((a, b) => a + b, 0);
   return [
     tok > 0 && (tok >= 1e6 ? `${(tok / 1e6).toFixed(1)} M tokens` : tok >= 1e3 ? `${Math.round(tok / 1e3)} k tokens` : `${tok} tokens`),
     Number.isFinite(usage.cost_usd) && `$${usage.cost_usd.toFixed(2)}`,
   ].filter(Boolean).join(' · ');
 }
-const pct = v => (Number.isFinite(v) ? `${Math.round(v <= 1 ? v * 100 : v)}%` : null);
+const pct = v => (Number.isFinite(v) ? `${Math.round(v * 100)}%` : null); // A share of the limit; can exceed 1
 export function planUsageText(plan, at) {
   if (!plan || typeof plan !== 'object') return '';
   const w = plan.unifiedWindows || plan;
@@ -109,7 +119,7 @@ export function planUsageText(plan, at) {
 export const runSummary = (effort, user, engine, label = '') => [
   engine.label,
   effort,
-  label || 'default instruction',
+  label || 'default guide',
   `on ${displayName(user)}’s ${planName(engine.account)}`,
 ].join(' · ');
 
@@ -148,19 +158,19 @@ export function versionOptionLabel(v) {
   const label = text(v.label || v.id);
   const inst = v.instruction_version && !label.includes(v.instruction_version) ? ` · ${v.instruction_version}` : '';
   const chk = checkerLabel(v.checker);
-  return `${label}${inst}${chk ? ` · ${chk}` : ''}${v.hidden ? ' · hidden' : ''}${v.is_base ? ' · base' : ''}`;
+  return `${label}${inst}${chk ? ` · ${chk}` : ''}${v.hidden ? ' · hidden' : ''}${v.is_base ? ' · starting version' : ''}`;
 }
-export const liveCheckText = c => `${c?.source === 'import' ? 'Import check' : c?.source === 'quick' ? 'Quick check' : 'Live check'}: ${checkerLabel(c) || 'schema version unknown'}`;
+export const liveCheckText = c => `${c?.source === 'import' ? 'Import check' : c?.source === 'quick' ? 'Quick check' : 'Live check'}: ${checkerLabel(c) || 'format unknown'}`;
 export function importCheckText(c) {
   if (!c) return 'At import: not recorded';
-  return `At import: ${[checkerLabel(c) || 'schema version not recorded', count(c.errors ?? 0, 'error'), count(c.warnings ?? 0, 'warning'),
-    c.block_flags && count(c.block_flags, 'hard block'), c.repaired && 'auto-repaired'].filter(Boolean).join(', ')}`;
+  return `At import: ${[checkerLabel(c) || 'format not recorded', count(c.errors ?? 0, 'error'), count(c.warnings ?? 0, 'warning'),
+    c.block_flags && count(c.block_flags, 'item to fix', 'items to fix'), c.repaired && 'auto-repaired'].filter(Boolean).join(', ')}`;
 }
 export function extractNotice(ws, inst) {
   if (!ws || !inst || (inst.sha256 && ws.base_instruction_sha256 === inst.sha256)) return '';
   const rev = ws.revision ? ` (revision ${ws.revision})` : '';
   const src = ws.base_instruction_version ? `The working copy${rev} used a different guide (${ws.base_instruction_version}).` : `The guide for the working copy${rev} is unknown.`;
-  return `${src} This run creates a separate version. If you select it as the base, it replaces the working copy.`;
+  return `${src} This run creates a separate version. If you start the working copy from that version, it replaces the current one.`;
 }
 export function rebaseLines(preview) {
   if (!preview?.stops_applying) return [];
@@ -169,10 +179,10 @@ export function rebaseLines(preview) {
   const s = (n, one, many) => (n === 1 ? one : many);
   return [
     revisions
-      ? `${count(revisions, 'revision')} saved on the current base (${count(edits || 0, 'edit')} to its records) ${s(revisions, 'stops', 'stop')} applying. ${s(revisions, 'It stays', 'They stay')} in History; restoring revision ${rev}, not revision 0, brings ${s(revisions, 'it', 'them')} back.`
-      : 'No revisions have been saved on the current base.',
+      ? `${count(revisions, 'revision')} saved since the working copy last started from a version (${count(edits || 0, 'edit')} to its records) ${s(revisions, 'stops', 'stop')} applying. ${s(revisions, 'It stays', 'They stay')} in History. To bring ${s(revisions, 'it', 'them')} back, restore revision ${rev}.`
+      : 'No revisions have been saved since the working copy last started from a version.',
     m?.total && `${count(m.total, 'record mark')} ${s(m.total, 'stops', 'stop')} applying (${[m.reviewed && `${m.reviewed} reviewed`, m.needs_decision && `${m.needs_decision} needs decision`, m.unreviewed && `${m.unreviewed} unreviewed`].filter(Boolean).join(', ')}).`,
-    t?.total && `${count(t.total, 'record thread')} (${t.open} open) ${s(t.total, 'stays', 'stay')} with the old records and ${s(t.total, 'reads', 'read')} “on an earlier base (revision ${rev})”.`,
-    preview.deal_review?.actor && preview.deal_review.status !== 'unreviewed' && 'The new base needs a fresh review. The previous decision stays in the history.',
+    t?.total && `${count(t.total, 'record thread')} (${t.open} open) ${s(t.total, 'stays', 'stay')} with the old records and ${s(t.total, 'is', 'are')} marked with revision ${rev}.`,
+    preview.deal_review?.actor && preview.deal_review.status !== 'unreviewed' && 'The working copy needs a fresh review. The previous decision stays in the history.',
   ].filter(Boolean);
 }

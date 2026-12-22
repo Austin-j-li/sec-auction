@@ -1,7 +1,7 @@
-import { text } from './api';
-import { displayName, shortTime } from './trace';
+import { text } from './api.js';
+import { displayName, shortTime } from './trace.js';
 
-export const REMINDER = 'A change should be general — the objective, the work process, honesty about uncertainty, a repaired contradiction or a deletion — never a rule justified by one reviewed deal (AGENTS.md).';
+export const REMINDER = 'A change should be general — the objective, the work process, honesty about uncertainty, a repaired contradiction or a deletion — never a rule justified by one reviewed deal.';
 const { NAME_MAX } = __COCKPIT__;
 export const { NOTE_MAX, TEXT_MAX_BYTES } = __COCKPIT__;
 const NAME_RE = /^[A-Za-z0-9._ -]+$/;
@@ -29,11 +29,11 @@ export function instructionByline(item) {
 
 export function nameProblem(name, items = []) {
   const v = text(name).trim();
-  if (!v) return 'Give the version a name.';
+  if (!v) return 'Give the guide a name.';
   if (v.length > NAME_MAX) return `At most ${NAME_MAX} characters.`;
   if (!NAME_RE.test(v)) return 'Use letters, digits, “.”, “-”, “_” and spaces only.';
   return items.some(i => i.name && i.name.toLowerCase() === v.toLowerCase())
-    ? 'Another version already has this name.'
+    ? 'Another guide already has this name.'
     : '';
 }
 

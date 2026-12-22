@@ -1024,7 +1024,6 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .mechanical-content > p.checker-lines { color: var(--ink-2); }
 .block-label { margin-bottom: var(--sp-1); font-size: var(--fs-12); line-height: var(--lh-12); font-weight: var(--fw-medium); color: var(--ink-3); }
 .mechanical-content .block-label { margin-top: var(--sp-3); }
-.flag-group + .flag-group { margin-top: var(--sp-2); }
 .flag-list > li {
   display: flex;
   flex-wrap: wrap;
@@ -1035,8 +1034,6 @@ details[open] > summary .caret { transform: rotate(90deg); }
 }
 .flag-location { color: var(--ink-3); }
 .flag-detail { flex: 1 1 16rem; min-width: 0; color: var(--ink); overflow-wrap: anywhere; }
-.flag-low-wrap { margin-top: var(--sp-3); padding-top: var(--sp-2); border-top: var(--hairline); }
-.flag-low-section { margin-top: var(--sp-2); opacity: 0.82; }
 /* Hard-block non-dismissible top banner & Review panel + Overview status badges. */
 .block-banner {
   display: flex;
@@ -1071,17 +1068,6 @@ details[open] > summary .caret { transform: rotate(90deg); }
 }
 .hard-blocks-head h3 { font-size: var(--fs-14); line-height: var(--lh-14); font-weight: var(--fw-bold); color: var(--error); }
 .hard-block-error { margin: var(--sp-2) 0; padding: var(--sp-2) var(--sp-3); background: var(--paper); border: 1px solid var(--error); border-radius: var(--radius-1); font-size: var(--fs-12); color: var(--error); }
-.review-status-line {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-4);
-  padding: var(--sp-2) 0;
-  border-top: var(--divider);
-  border-bottom: var(--hairline);
-  font-size: var(--fs-13);
-}
 .overview-badges { display: flex !important; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: var(--sp-1); }
 .status-badge {
   display: inline-flex;
@@ -1546,8 +1532,6 @@ details[open] > summary .caret { transform: rotate(90deg); }
 }
 .modal .extract-explain { margin-top: var(--sp-4); }
 
-.review-priorities { padding: 14px 16px; border: 1px solid var(--rule-strong); border-radius: 6px; }
-.review-priorities h3 { margin: 0; }
 .review-tier { margin-bottom: var(--sp-4); padding: 14px 16px; border: 1px solid var(--rule-strong); border-radius: var(--radius-2); background: var(--paper); }
 .review-tier-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-3); margin-bottom: var(--sp-3); }
 .review-tier-head h3 { font-size: var(--fs-14); line-height: var(--lh-14); font-weight: var(--fw-bold); }
@@ -1576,7 +1560,7 @@ details[open] > summary .caret { transform: rotate(90deg); }
 .review-links button.checked { color: #226242; border-color: #b7d9c6; background: #eff8f2; }
 .review-links button:hover { text-decoration: underline; border-color: currentColor; }
 
-/* ── Ask Astra ──────────────────────────────────────────────────────── */
+/* ── Ask ──────────────────────────────────────────────────────── */
 .ask-view { display: flex; flex-direction: column; height: 100%; min-height: 320px; max-width: 880px; }
 .ask-view .ask-thread { flex: 1; overflow: auto; padding-bottom: var(--sp-5); overflow-wrap: anywhere; }
 .ask-view .message { margin: var(--sp-4) 0; }

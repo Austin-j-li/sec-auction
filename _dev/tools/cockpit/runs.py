@@ -1,4 +1,4 @@
-"""Claude, ChatGPT, and Antigravity accounts, extraction jobs and imported versions for the cockpit.
+"""Claude and ChatGPT accounts, extraction jobs and imported versions for the cockpit.
 
 The HTTP server only reads and writes these rows; `worker.py` starts processes, runs
 the isolated extraction, checks and imports the result. Credentials live outside the
@@ -38,9 +38,8 @@ SCHEMA = (
 )
 USERS = ("austin", "alex", "local")
 NAMES = {"austin": "Austin", "alex": "Alex", "local": "Local"}
-PROVIDER_LABELS = {"claude": "Claude", "chatgpt": "ChatGPT", "antigravity": "Antigravity"}
+PROVIDER_LABELS = {"claude": "Claude", "chatgpt": "ChatGPT"}
 EFFORTS = models.EFFORTS
-AGY_EFFORTS = models.AGY_EFFORTS
 ENGINES = models.ENGINES
 DEFAULT_ENGINE = models.DEFAULT_ENGINE
 DEFAULT_EFFORT = models.DEFAULT_EFFORT
@@ -48,7 +47,7 @@ CANCELLABLE = ("queued", "preparing", "running")
 ACTIVE = (*CANCELLABLE, "checking", "importing")
 TERMINAL = models.TERMINAL_STATES
 CODE_STATES = ("queued", "waiting_for_code", "completing")
-CONNECT_ACTIVE = {"claude": CODE_STATES, "antigravity": CODE_STATES, "chatgpt": ("queued", "waiting_for_approval")}
+CONNECT_ACTIVE = {"claude": CODE_STATES, "chatgpt": ("queued", "waiting_for_approval")}
 TOKEN_RE = re.compile(r"sk-ant-oat\d\d-[A-Za-z0-9_-]{20,}")
 
 
@@ -90,39 +89,6 @@ def codex_home(user: str) -> Path:
     return user_folder(user) / "codex"
 
 
-def antigravity_home(user: str) -> Path:
-    return user_folder(user) / "antigravity"
-
-
-def antigravity_token_path(user: str) -> Path:
-    return antigravity_home(user) / "antigravity-oauth-token"
-
-
-def antigravity_login(auth: Path) -> dict[str, Any] | None:
-    """Metadata of a saved Antigravity OAuth token JSON; None if missing or incomplete."""
-    try:
-        document = json.loads(auth.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(document, dict):
-        return None
-    token = document.get("token")
-    if not isinstance(token, dict):
-        return None
-    if not any(isinstance(token.get(k), str) and token[k].strip() for k in ("refresh_token", "access_token")):
-        return None
-    email = document.get("id_token_email")
-    email = email.strip() if isinstance(email, str) and email.strip() else None
-    raw_expiry = token.get("expiry")
-    expires_at = None
-    if isinstance(raw_expiry, str) and raw_expiry.strip():
-        try:
-            expires_at = dt.datetime.fromisoformat(raw_expiry.strip()).isoformat(timespec="seconds")
-        except ValueError:
-            expires_at = raw_expiry.strip()
-    return {"email": email, "expires_at": expires_at, "has_refresh_token": bool(token.get("refresh_token"))}
-
-
 def codex_login(auth: Path) -> dict[str, Any] | None:
     """Expiry, hours left and last refresh of a Codex login; None if there is no readable login."""
     try:
@@ -140,9 +106,6 @@ def credential_for(user: str, account: str) -> tuple[str, Path, bool]:
     if account == "claude":
         path = token_path(user)
         return "SEC_CLAUDE_OAUTH_TOKEN_FILE", path, path.is_file()
-    if account == "antigravity":
-        path = antigravity_token_path(user)
-        return "SEC_AGY_AUTH_FILE", path, antigravity_login(path) is not None
     path = codex_home(user) / "auth.json"
     return "SEC_CODEX_AUTH_FILE", path, path.is_file()
 
@@ -223,10 +186,7 @@ class Runs:
             login = codex_login(codex_home(user) / "auth.json") if user in USERS and "chatgpt" in rows else None
             gpt = {"connected": bool(login), "connected_at": rows["chatgpt"]["connected_at"] if login else None,
                    "expires_at": login["expires_at"] if login else None, "last_refresh": login["last_refresh"] if login else None}
-            agy_login = antigravity_login(antigravity_token_path(user)) if user in USERS and "antigravity" in rows else None
-            agy = {"connected": bool(agy_login), "connected_at": rows["antigravity"]["connected_at"] if agy_login else None,
-                   "expires_at": agy_login["expires_at"] if agy_login else None, "email": agy_login["email"] if agy_login else None}
-            accounts = {"claude": connected, "chatgpt": gpt["connected"], "antigravity": agy["connected"]}
+            accounts = {"claude": connected, "chatgpt": gpt["connected"]}
             engines = [
                 {**{k: v for k, v in engine.items() if k not in ("provider", "model")},
                  "id": ident, "efforts": list(engine["efforts"]), "connected": accounts[engine["account"]]}
@@ -234,7 +194,7 @@ class Runs:
             ]
             return {"user": user, "claude": {"connected": connected, "connected_at": rows["claude"]["connected_at"] if connected else None,
                                               "expires_at": rows["claude"]["expires_at"] if connected else None, "plan_usage": plan}, "connect": connect("claude"),
-                    "chatgpt": gpt, "chatgpt_connect": connect("chatgpt"), "antigravity": agy, "antigravity_connect": connect("antigravity"),
+                    "chatgpt": gpt, "chatgpt_connect": connect("chatgpt"),
                     "engines": engines, "default_engine": DEFAULT_ENGINE, "parallel_limits": dict(CAPS)}
 
     def account_action(self, user: str, request: dict[str, Any], provider: str) -> dict[str, Any]:
@@ -261,8 +221,7 @@ class Runs:
                     code = request.get("code")
                     if job["state"] != "waiting_for_code":
                         raise Conflict("not waiting for a code")
-                    limit = 500 if provider == "claude" else 2000
-                    if not isinstance(code, str) or not code.strip() or len(code) > limit or any(c in code for c in "\r\n\x00"):
+                    if not isinstance(code, str) or not code.strip() or len(code) > 500 or any(c in code for c in "\r\n\x00"):
                         raise WorkspaceError("invalid authorization code")
                     conn.execute("UPDATE jobs SET input=? WHERE id=?", (code.strip(), job["id"]))
             elif action == "token" and provider == "claude":
@@ -277,8 +236,7 @@ class Runs:
                 if provider == "claude":
                     token_path(user).unlink(missing_ok=True)
                 else:
-                    home = codex_home(user) if provider == "chatgpt" else antigravity_home(user)
-                    shutil.rmtree(home, ignore_errors=True)
+                    shutil.rmtree(codex_home(user), ignore_errors=True)
                 conn.execute("DELETE FROM accounts WHERE user=? AND provider=?", (user, provider))
             else:
                 raise WorkspaceError("unknown account action")

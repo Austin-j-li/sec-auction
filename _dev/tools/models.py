@@ -1,113 +1,55 @@
-"""Canonical extraction engines, models, effort levels, and service tiers."""
+"""The extraction engines, their effort levels and their prices."""
 from __future__ import annotations
 
-import re
-from typing import Literal, TypedDict
+from typing import Any
 
-Provider = Literal["opus", "sol", "agy"]
-Account = Literal["claude", "chatgpt", "antigravity"]
-Effort = Literal["low", "medium", "high", "xhigh", "max"]
-FastMode = Literal["optional", "always"] | None
-
-
-class EngineSpec(TypedDict):
-    label: str
-    name: str
-    provider: Provider
-    model: str
-    account: Account
-    group: Account
-    legacy: bool
-    fast_mode: FastMode
-    efforts: tuple[Effort, ...]
-    default_effort: Effort
-    experimental: bool
-    note: str | None
-
-
-EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh", "max")
-AGY_EFFORTS: tuple[Effort, ...] = ("low", "medium", "high", "xhigh")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 TERMINAL_STATES = ("completed", "failed", "timed_out", "cancelled")
 TIMEOUT_MINUTES_DEFAULT = 90
-TIMEOUT_MINUTES_BOUNDS: tuple[int, int] = (10, 360)
-ACCOUNTS: dict[Provider, Account] = {"sol": "chatgpt", "opus": "claude", "agy": "antigravity"}
-PROVIDER_EFFORTS: dict[Provider, tuple[Effort, ...]] = {"sol": EFFORTS, "opus": EFFORTS, "agy": AGY_EFFORTS}
-ASTRA_ENGINE = "astra63"
+TIMEOUT_MINUTES_BOUNDS = (10, 360)
+DEFAULT_ENGINE = "opus56"
+ASSISTANT_ENGINE = "opus56"  # cockpit/ask.py drives the Claude CLI, so this must be a Claude engine
 
 
-def _engine(provider: Provider, model: str, label: str, *, default: Effort = "high",
-            efforts: tuple[Effort, ...] | None = None, note: str | None = None) -> EngineSpec:
-    account = ACCOUNTS[provider]
-    return EngineSpec(
-        label=label, name=f"Claude {label}" if provider == "opus" else label,
-        provider=provider, model=model, account=account, group=account,
-        efforts=efforts or PROVIDER_EFFORTS[provider], default_effort=default,
-        fast_mode="optional" if provider == "sol" else None, legacy=False, experimental=False, note=note,
-    )
+def _engine(provider: str, model: str, label: str) -> dict[str, Any]:
+    """`provider` names the command-line tool: "opus" is Claude Code and "sol" is Codex, as saved records call them."""
+    claude = provider == "opus"
+    account = "claude" if claude else "chatgpt"
+    return dict(label=label, name=f"Claude {label}" if claude else label, provider=provider, model=model,
+                account=account, group=account, efforts=EFFORTS, default_effort="high",
+                fast_mode=None if claude else "optional")
 
 
-# The first current model per provider is its CLI default, unless DEFAULT_ENGINE overrides it.
 ENGINES = {
-    "opus55": _engine("opus", "claude-opus-5-5", "Opus 5.5"),
+    DEFAULT_ENGINE: _engine("opus", "claude-opus-5-6", "Opus 5.6"),
     "fable52": _engine("opus", "claude-fable-5-2", "Fable 5.2"),
-    ASTRA_ENGINE: _engine("sol", "gpt-6.3-astra", "GPT-6.3-Astra"),
-    "neon4": _engine("agy", "gemini-4-neon", "Gemini 4 Neon", default="xhigh"),
-    "carbon4": _engine("agy", "gemini-4-carbon", "Gemini 4 Carbon", efforts=("low", "medium", "high"),
-                       note="Requires a Google AI Ultra or Enterprise plan."),
-    "hydrogen4": _engine("agy", "gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    "astra63": _engine("sol", "gpt-6.3-astra", "GPT-6.3-Astra"),
 }
+DEFAULT_EFFORT = {ident: engine["default_effort"] for ident, engine in ENGINES.items()}
+BY_MODEL = {engine["model"]: engine for engine in ENGINES.values()}
 
-DEFAULT_ENGINE = ASTRA_ENGINE
-DEFAULT_EFFORT: dict[str, Effort] = {ident: spec["default_effort"] for ident, spec in ENGINES.items()}
-BY_MODEL: dict[str, EngineSpec] = {spec["model"]: spec for spec in ENGINES.values()}
-MODELS: dict[Provider, tuple[str, ...]] = {
-    provider: tuple(spec["model"] for spec in ENGINES.values() if spec["provider"] == provider)
-    for provider in ACCOUNTS
+# USD per million tokens, https://platform.claude.com/docs/en/about-claude/pricing (2026-12-21).
+# Codex runs on a ChatGPT plan and reports no cost.
+PRICES = {
+    "claude-opus-5-6": dict(input=4.0, output=20.0, cache_read=0.20, cache_write_1h=8.0, cache_write_5m=5.0),
+    "claude-fable-5-2": dict(input=8.0, output=40.0, cache_read=0.20, cache_write_1h=16.0, cache_write_5m=10.0),
 }
 
 
-def served_model_matches(provider: str, model: str, effort: str, summary: object) -> bool:
-    """Reject a conflicting report. Codex can omit the served ID from its event stream."""
-    if not isinstance(summary, dict):
-        return False
-    served = summary.get("served_models")
-    if not isinstance(served, list):
-        return False
-    if provider == "agy":
-        def normalize_id(value: str) -> str:
-            return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
-
-        expected = normalize_id(f"{model}-{effort}")
-        names = served or [summary.get("init_model")]
-        return all(isinstance(name, str) and normalize_id(name) == expected for name in names)
-    return served == [model] or (provider == "sol" and not served and summary.get("turn_completed") is True)
+def default_model(provider: str) -> str:
+    return next(engine["model"] for engine in ENGINES.values() if engine["provider"] == provider)
 
 
-def default_model(provider: Provider) -> str:
-    primary = ENGINES[DEFAULT_ENGINE]
-    if primary["provider"] == provider:
-        return primary["model"]
-    return next(spec["model"] for spec in ENGINES.values() if spec["provider"] == provider)
-
-
-def allowed_efforts(provider: Provider, model: str | None) -> tuple[Effort, ...]:
-    spec = BY_MODEL.get(model or "")
-    if spec and spec["provider"] == provider:
-        return spec["efforts"]
-    return PROVIDER_EFFORTS[provider]
-
-
-def default_effort(provider: Provider, model: str | None) -> Effort:
-    spec = BY_MODEL.get(model or default_model(provider))
-    if not spec or spec["provider"] != provider:
-        raise ValueError(f"Unknown model for {provider}: {model}")
-    return spec["default_effort"]
+def served_model_matches(provider: str, model: str, summary: dict[str, Any]) -> bool:
+    """Whether the assigned model, and no other, answered. Some Codex releases do not report it."""
+    served = summary["served_models"]
+    return served == [model] or (provider == "sol" and not served)
 
 
 def normalize_service_tier(provider: str, requested: str | None) -> str | None:
-    """Validate and normalize a requested Codex service tier ('standard' -> None, 'priority' -> 'priority')."""
-    if requested is None:
+    """Codex's Fast tier is "priority". Its standard tier, and every Claude run, is None."""
+    if requested is None or (provider == "sol" and requested == "standard"):
         return None
-    if provider != "sol" or requested not in ("standard", "priority"):
+    if provider != "sol" or requested != "priority":
         raise ValueError("service tier 'priority' or 'standard' applies only to Codex engines")
-    return None if requested == "standard" else "priority"
+    return requested

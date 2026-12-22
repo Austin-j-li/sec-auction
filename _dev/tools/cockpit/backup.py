@@ -2,7 +2,7 @@
 """Backups of the cockpit's state, restores and the restore rehearsal.
 
     python3 _dev/tools/cockpit/backup.py create [--repo-root R] [--dest D] [--keep-days 14]
-    python3 _dev/tools/cockpit/backup.py restore <backup-dir> --state <dir> [--replace]
+    python3 _dev/tools/cockpit/backup.py restore <backup-dir> --state <dir> [--replace] [--allow-missing-filings]
     python3 _dev/tools/cockpit/backup.py rehearse [--repo-root R] [--dest D]
 
 A backup is `<dest>/<YYYYMMDD-HHMMSS>Z/`, by default under `~/work/backups/ledger-live/`: the
@@ -11,11 +11,15 @@ never interrupted), the file store (`filings/`, `instructions/`, `versions/`, `j
 `manifest.json` with every file's hash, the code on disk (git HEAD, checker version, hash of
 the frontend's index) and a summary of the working copies and comments. Immutable filing
 symlinks backed by `SEC_FILINGS_DIR` / RDSS (or SHA-256-tracked via `added_deals` / `MANIFEST.csv`)
-are verified and recorded by target path and hash rather than re-copied into every daily snapshot;
-non-RDSS local filings and all mutable state are copied in full. EDGAR lookup caches, the worker lock and credentials (kept outside the
-state directory) are not backed up; after a restore, users reconnect their accounts. The
-rehearsal restores a fresh backup into a temporary repository root and compares it with the
-backup through the same data layer the server uses.
+are checked by hash and recorded by target path and hash rather than re-copied into every daily
+snapshot; non-RDSS local filings and all mutable state are copied in full. A missing or changed
+external filing is recorded as a `problem` in the manifest: `create` still writes the whole backup,
+then names the filing and exits non-zero, and skips pruning because an older backup may hold a copy.
+`restore` refuses such a filing unless `--allow-missing-filings` is given. A restore over the live
+state marks unfinished jobs as failed, so the worker does not run them again. EDGAR lookup caches,
+the worker lock and credentials (kept outside the state directory) are not backed up; after a
+restore, users reconnect their accounts. The rehearsal restores a fresh backup into a temporary
+repository root and compares it with the backup through the same data layer the server uses.
 """
 from __future__ import annotations
 
@@ -234,10 +238,9 @@ def _external_filing_roots() -> list[Path]:
     override = os.environ.get("SEC_FILINGS_DIR")
     if override:
         roots.append(Path(override).expanduser().resolve())
-    if RDSS_FILINGS_DIR.exists():
-        resolved = RDSS_FILINGS_DIR.resolve()
-        if resolved not in roots:
-            roots.append(resolved)
+    resolved = RDSS_FILINGS_DIR.resolve()
+    if resolved not in roots:
+        roots.append(resolved)
     return roots
 
 
@@ -256,30 +259,43 @@ def _manifest_lookup(target: Path, cache: dict[Path, dict[str, tuple[int, str]]]
         manifest_path = folder / "MANIFEST.csv"
         if manifest_path not in cache:
             entries: dict[str, tuple[int, str]] = {}
-            if manifest_path.is_file():
-                try:
-                    with manifest_path.open(newline="", encoding="utf-8") as handle:
-                        for row in csv.DictReader(handle):
-                            name = (row.get("file") or "").strip()
-                            sha = (row.get("sha256") or "").strip()
-                            size = (row.get("bytes") or "").strip()
-                            if name and sha and size.isdigit():
-                                entries[name] = (int(size), sha)
-                except OSError:
-                    pass
+            try:
+                with manifest_path.open(newline="", encoding="utf-8") as handle:
+                    for row in csv.DictReader(handle):
+                        name = (row.get("file") or "").strip()
+                        sha = (row.get("sha256") or "").strip()
+                        size = (row.get("bytes") or "").strip()
+                        if name and sha and size.isdigit():
+                            entries[name] = (int(size), sha)
+            except OSError:
+                pass
             cache[manifest_path] = entries
         if target.name in cache[manifest_path]:
             return cache[manifest_path][target.name]
     return None
 
 
+def _fingerprint(path: Path) -> tuple[int, str] | None:
+    """(bytes, sha256) of a filing, or None when it is missing or unreadable."""
+    try:
+        return (path.stat().st_size, _sha(path)) if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _filing_problem(entry: dict[str, Any], found: tuple[int, str] | None) -> str | None:
+    if found is None:
+        return "missing or unreadable"
+    return None if found == (entry["bytes"], entry["sha256"]) else "does not match its recorded size and hash"
+
+
 def _store_files(state: Path, db: Path | None = None) -> tuple[list[Path], list[dict[str, Any]]]:
     """Return (files_to_copy, external_filings) for the store.
 
     Filing symlinks backed by SEC_FILINGS_DIR / RDSS (or external targets tracked in
-    added_deals / MANIFEST.csv) are verified on disk and recorded in external_filings
-    instead of being re-copied on every snapshot; all mutable state and non-RDSS local
-    filings are copied in full.
+    added_deals / MANIFEST.csv) are checked by hash and recorded in external_filings
+    instead of being re-copied on every snapshot, with a `problem` when missing or changed;
+    all mutable state and non-RDSS local filings are copied in full.
     """
     state_resolved = state.resolve()
     external_roots = _external_filing_roots()
@@ -300,19 +316,17 @@ def _store_files(state: Path, db: Path | None = None) -> tuple[list[Path], list[
                 if path.is_symlink():
                     if name != "filings":
                         continue
-                    if not path.is_file():
-                        raise BackupError(f"filing symlink does not resolve to a regular file: {path}")
-                    resolved = path.resolve()
+                    resolved = Path(os.path.realpath(path))
                     slug = rel.parts[1] if len(rel.parts) >= 3 else ""
                     tracked = added_index.get((slug, entry)) or _manifest_lookup(resolved, manifest_cache)
                     in_external_root = any(root == resolved or root in resolved.parents for root in external_roots)
                     outside_state = state_resolved not in resolved.parents
-                    if in_external_root or (outside_state and tracked is not None):
-                        size = resolved.stat().st_size
-                        if tracked is not None and size != tracked[0]:
-                            raise BackupError(f"external filing {rel.as_posix()} size {size} differs from tracked size {tracked[0]}")
-                        sha = tracked[1] if tracked is not None else _sha(resolved)
-                        external_filings.append({"path": rel.as_posix(), "target": str(resolved), "bytes": size, "sha256": sha})
+                    found = _fingerprint(resolved)
+                    if found is None or in_external_root or (outside_state and tracked is not None):
+                        size, sha = tracked or found or (None, None)
+                        filing = {"path": rel.as_posix(), "target": str(resolved), "bytes": size, "sha256": sha}
+                        problem = _filing_problem(filing, found)
+                        external_filings.append({**filing, "problem": problem} if problem else filing)
                         continue
                 if path.is_file() and not entry.endswith(("-wal", "-shm")):
                     files.append(rel)
@@ -415,7 +429,7 @@ def create(repo_root: Path = REPO, dest: Path = DEFAULT_DEST, keep_days: int | N
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
-    if keep_days is not None:
+    if keep_days is not None and not any(entry.get("problem") for entry in external_filings):
         prune(dest, keep_days, now)
     return final
 
@@ -423,8 +437,10 @@ def create(repo_root: Path = REPO, dest: Path = DEFAULT_DEST, keep_days: int | N
 # ---- restore ---------------------------------------------------------------------------
 
 
-def verify(backup: Path) -> dict[str, Any]:
-    """The manifest, after checking every listed file against its size and hash."""
+def verify(backup: Path, allow_missing_filings: bool = False) -> dict[str, Any]:
+    """The manifest, after checking every listed file against its size and hash.
+
+    With allow_missing_filings, a missing or changed external filing is a warning."""
     try:
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
         entries = [manifest["database"], *manifest["files"]]
@@ -438,13 +454,19 @@ def verify(backup: Path) -> dict[str, Any]:
         path = backup / relative
         if not path.is_file() or path.is_symlink() or path.stat().st_size != entry["bytes"] or _sha(path) != entry["sha256"]:
             raise BackupError(f"{entry['path']} does not match the manifest; nothing was restored")
+    bad = []
     for entry in external:
         relative = Path(entry["path"])
         target = Path(entry["target"])
-        if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[0] != "filings":
+        if relative.is_absolute() or ".." in relative.parts or not relative.parts or relative.parts[0] != "filings" or not target.is_absolute():
             raise BackupError(f"manifest lists an unsafe external filing path {entry['path']!r}")
-        if not target.is_absolute() or not target.is_file() or target.stat().st_size != entry["bytes"] or _sha(target) != entry["sha256"]:
-            raise BackupError(f"external filing {entry['path']} -> {target} is missing or does not match the manifest; nothing was restored")
+        problem = _filing_problem(entry, _fingerprint(target))
+        if problem:
+            bad.append(f"external filing {entry['path']} -> {target}: {problem}")
+    if bad and not allow_missing_filings:
+        raise BackupError(f"{'; '.join(bad)}; nothing was restored (--allow-missing-filings restores the rest)")
+    for line in bad:
+        print(f"backup.py: warning: {line}", file=sys.stderr)
     return manifest
 
 
@@ -457,11 +479,20 @@ def services_active() -> list[str]:
     return [name for name, status in zip(SERVICES, states) if status in ("active", "activating", "reloading", "deactivating")]
 
 
-def restore(backup: Path, target: Path, replace: bool = False, repo_root: Path = REPO) -> Path:
+def _fail_unfinished_jobs(db: Path) -> None:
+    """Keep the worker from running, and paying for, a restored job a second time."""
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(f"""UPDATE jobs SET state='failed', failure_reason=NULL, error='Restored from a backup. Queue a new run.',
+                         pid=NULL, input=NULL, ended_at=? WHERE state NOT IN ({','.join('?' * len(runs.TERMINAL))})""",
+                     (dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), *runs.TERMINAL))
+
+
+def restore(backup: Path, target: Path, replace: bool = False, repo_root: Path = REPO, allow_missing_filings: bool = False) -> Path:
     backup, target = Path(backup).resolve(), Path(target).absolute()
-    manifest = verify(backup)
+    manifest = verify(backup, allow_missing_filings)
     live = {(Path(repo_root) / STATE).resolve(), Path(manifest.get("state") or "/nonexistent").resolve()}
-    if target.resolve() in live:
+    over_live = target.resolve() in live
+    if over_live:
         running = services_active()
         if running:
             raise BackupError(f"{target} is the live state and {', '.join(running)} {'is' if len(running) == 1 else 'are'} running; stop them first")
@@ -484,6 +515,8 @@ def restore(backup: Path, target: Path, replace: bool = False, repo_root: Path =
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.symlink_to(Path(entry["target"]))
         (building / "lookups").mkdir()
+        if over_live:
+            _fail_unfinished_jobs(building / DB)
         if occupied:
             aside = target.with_name(f"{target.name}.before-restore-{stamp}")
             if aside.exists():
@@ -555,6 +588,7 @@ def main(argv: list[str] | None = None) -> int:
     back.add_argument("backup", type=Path)
     back.add_argument("--state", type=Path, required=True)
     back.add_argument("--replace", action="store_true", help="move a non-empty target aside first")
+    back.add_argument("--allow-missing-filings", action="store_true", help="restore even if an external filing is missing or changed")
     back.add_argument("--repo-root", type=Path, default=REPO)
     check = commands.add_parser("rehearse", help="back up, restore into a temporary root and compare")
     check.add_argument("--repo-root", type=Path, default=REPO)
@@ -562,9 +596,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "create":
-            print(create(args.repo_root, args.dest, args.keep_days))
+            made = create(args.repo_root, args.dest, args.keep_days)
+            print(made)
+            bad = [entry for entry in json.loads((made / "manifest.json").read_text(encoding="utf-8"))["external_filings"] if entry.get("problem")]
+            for entry in bad:
+                print(f"backup.py create: external filing {entry['path']} -> {entry['target']}: {entry['problem']}; everything else was backed up", file=sys.stderr)
+            return 1 if bad else 0
         elif args.command == "restore":
-            print(restore(args.backup, args.state, args.replace, args.repo_root))
+            print(restore(args.backup, args.state, args.replace, args.repo_root, args.allow_missing_filings))
         else:
             report = rehearse(args.repo_root, args.dest)
             print(json.dumps(report, indent=2, ensure_ascii=False))

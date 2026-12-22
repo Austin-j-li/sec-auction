@@ -20,7 +20,7 @@ SECTIONS = ("processes", "parties", "events", "questions")
 SHEETS = SECTIONS
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 # A past working revision, read only: "rev:0" is the starting base, "rev:N" is saved revision N.
-REV_ID = re.compile(r"rev:(0|[1-9][0-9]*)\Z")
+REV_ID = re.compile(r"rev:(0|[1-9][0-9]{0,8})\Z")
 # Originals can live in the catalog or the runs table. Skip only recognizable
 # workbook snapshots. A broken ledger must still surface as an error.
 WORKBOOK_SNAPSHOT = """CASE WHEN json_valid(snapshot) THEN

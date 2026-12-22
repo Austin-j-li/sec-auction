@@ -13,7 +13,9 @@ const COMMENT_KINDS = new Set(__COCKPIT__.commentKinds);
 export const KIND_LABELS = {
   ...__COCKPIT__.activity, resolve: 'Resolved', reopen: 'Reopened', comment_edit: 'Comment edited',
   comment_delete: 'Comment deleted', hide: 'Version hidden', unhide: 'Version unhidden', hide_deal: 'Deal hidden',
-  unhide_deal: 'Deal unhidden', deal_review: 'Review status', instruction_default: 'Default instruction',
+  unhide_deal: 'Deal unhidden', deal_review: 'Review status', rebase: 'Working copy replaced',
+  extraction: 'Run', extraction_failed: 'Run failed', instruction_draft: 'Guide draft',
+  instruction_published: 'Guide published', instruction_default: 'Default guide',
 };
 
 export function displayName(a) {

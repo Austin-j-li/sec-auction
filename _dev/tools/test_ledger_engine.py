@@ -13,7 +13,7 @@ import pytest
 
 from ledger import derive, project, spec, store, validate
 
-EXPECTED_SCHEMA_SHA256 = "0fbb5bdd97cd0d8a6d044efea639c2041e1ad6e9fdcc3768c1553421af67a885"
+EXPECTED_SCHEMA_SHA256 = "8e1126df2417386c7b36e283e953b4e0ecc8e11722b7de34dc59da17fbe35c06"
 
 
 def day(n):
@@ -127,7 +127,7 @@ def test_schema_sha256_is_byte_identical_and_all_enums_described():
     ]
     assert not missing
     guide = (spec.REPO_ROOT / "SEC_Deal_Ledger_Extraction_Instruction.md").read_text(encoding="utf-8")
-    assert spec.INSTRUCTION_VERSION == "v2.3" and spec.instruction_compatible(guide)
+    assert spec.INSTRUCTION_VERSION == "v2.4" and spec.instruction_compatible(guide)
 
 
 @pytest.mark.parametrize("bad", [
@@ -223,6 +223,35 @@ def test_validator_catches_structural_errors_and_timing_warnings():
     assert any(e.code == "round.signing_in_pre" for e in validate.validate_ledger(doc_pre).mechanical_errors)
     doc_partial = ledger(nda(), sign(t=3, r="pre", partial_signing=True))
     assert not any(e.code == "round.signing_in_pre" for e in validate.validate_ledger(doc_partial).mechanical_errors)
+
+
+def test_reader_is_told_about_activity_after_its_own_recorded_departure():
+    def codes(*events):
+        return {e.code for e in validate.validate_ledger(ledger(*events)).mechanical_errors}
+
+    left = [opening(), nda(), event("withdrew", "b1", 3)]
+    assert "block.bid_after_exit" in codes(*left, bid(t=4))
+    assert not codes(*left, event("re_entered", "b1", 4), bid(t=5))
+    assert "block.reentry_without_exit" in codes(opening(), nda(), event("re_entered", "b1", 3), bid(t=4))
+    # The program inferred this departure, so the reader has nothing to repair.
+    inferred = [opening(), nda(), nda("b2"), request(3, 5), bid("b2", 5), reached(5), bid("b1", 7)]
+    assert "block.bid_after_exit" in {f["code"] for f in derive.derive_deal(ledger(*inferred)).blockers}
+    assert "block.bid_after_exit" not in codes(*inferred)
+
+
+def test_schema_error_names_the_choices_and_does_not_hide_an_invented_quote():
+    doc = ledger(opening(), nda(), bid())
+    del doc["events"][1]["date"]
+    doc["events"][2]["quote"] = "words the filing never used"
+    errors = validate.validate_ledger(doc, filing_texts=("The parties discussed an offer.",)).mechanical_errors
+    assert {e.code for e in errors} == {"schema.constraint", "quote.not_found"}
+    assert any("Give exactly one of" in e.message and "date" in e.message for e in errors)
+
+
+def test_invisible_characters_do_not_break_quotes_or_the_excel_export():
+    assert validate.quote_in_filing("The parties discussed", (spec.normalize_contiguous("The\u200b parties\ufeff discussed"),))
+    doc = ledger(opening(), nda(note="A form\x0cfeed"), bid(), sign(r=1))
+    assert project.project_xlsx_bytes(doc)
 
 
 # ── 2. Participation, Silent Exits & Consortium Mechanics (Bugs A, B, C) ─────
@@ -512,8 +541,8 @@ def test_store_verifies_filing_and_populates_sqlite_views_and_csv(tmp_path):
     out = tmp_path / "output"
     manifest = store.build_store([src], out, filings_roots=[root])
     assert not manifest["blocked_deals"]
-    with sqlite3.connect(manifest["sqlite_path"]) as db:
-        assert db.execute("SELECT filing_sha256 FROM ingest_manifest").fetchall() == [(digest,)]
+    assert [row["filing_sha256"] for row in manifest["inputs"]] == [digest]
+    with sqlite3.connect(out / "deals.sqlite") as db:
         for view in store.ESTIMATION_VIEWS:
             ids = db.execute(f"SELECT event_id FROM {view} ORDER BY event_id").fetchall()
             assert ids == ([("e4",), ("e5",), ("e7",)] if "bids" in view else [("e6",)])
@@ -536,15 +565,12 @@ def test_store_verifies_filing_and_populates_sqlite_views_and_csv(tmp_path):
         f"deal,file,document,date_filed,sha256\nexample,example_2020-12-01_DEFM14A.htm,submission.txt,2020-12-01,{digest}\n",
         encoding="utf-8",
     )
-    resolved_path, resolved_sha, _ = store._assigned_filing(
-        "example", src, hashlib.sha256(src.read_bytes()).hexdigest(),
-        filing_map=None, roots=[txt_root], plan=None, plan_cache={},
-    )
-    assert resolved_path == txt_filing.resolve() and resolved_sha == digest
+    used, = store.build_store([src], tmp_path / "txt", filings_roots=[txt_root])["inputs"]
+    assert used["filing"] == str(txt_filing) and used["filing_sha256"] == digest
 
     filing.write_bytes(filing.read_bytes() + b"<!-- tampered -->")
     blocked = store.build_store([src], tmp_path / "blocked", filings_roots=[root])
-    assert blocked["blocked_deals"][0]["reason"] == "unverified_source" and blocked["sqlite_tables"]["ingest_manifest"] == 0
+    assert blocked["blocked_deals"][0]["reason"] == "unverified_source" and blocked["row_counts"]["deals"] == 0
 
 
 # ── 5. December 20 Rulings & Pre-Merge Regressions ───────────────────────────
@@ -643,3 +669,39 @@ def test_bug_1_bug_2_and_decision_4_exits_standing_offers_and_verbal_deadlines()
         event("withdrew", "b2", 6, 2), bid("b1", 10, 2), sign("b1", 144, 2),
     )
     assert not [f for f in r_quiet.audit_flags if f["code"] == "deadline.verbal_unclosed"]
+
+
+# ── Calculation regressions ──────────────────────────────────────────────────
+
+
+def test_later_split_does_not_erase_an_answer_to_an_earlier_deadline():
+    def regroup(action, before, after, t):
+        return event("bidding_group_changed", after[0], t,
+                     group_change=dict(action=action, from_party_ids=before, to_party_ids=after))
+
+    result = checked(opening(), nda(), nda("b2"), nda("b3"), regroup("merge", ["b1", "b2"], ["b1"], 3), request(3, 6),
+                     bid(t=5), bid("b3", 5), reached(6), regroup("split", ["b1"], ["b1", "b2"], 7), bid(t=8), sign("b3", 10, 1))
+    assert not any(e["inferred_basis"] == "missed_deadline" for e in exits(result, "b1"))
+
+
+def test_rivals_at_signing_do_not_depend_on_who_recorded_their_exits():
+    start = [opening(), nda(), nda("b2"), nda("b3"), bid(), bid("b2"), bid("b3")]
+    price = dict(upfront=dict(kind="point", val=12), stock=dict(kind="exact", pct=0))
+    inferred = checked(*start, sign(t=9, r=1, **price))
+    recorded = checked(*start, sign(t=9, r=1, **price), event("not_selected_at_signing", "b2", 9),
+                       event("not_selected_at_signing", "b3", 9))
+    rows = [next(r for r in x.bids if r["event_type"] == "merger_agreement_signed") for x in (inferred, recorded)]
+    assert [(r["live_lo"], r["live_hi"]) for r in rows] == [(3, 3), (3, 3)]
+
+
+def test_undisclosed_revision_does_not_repeat_a_price_observation():
+    result = checked(opening(), nda(), bid(t=3), bid(t=4, unpriced_basis="undisclosed", stock=dict(kind="not_stated")), bid(t=5))
+    assert [b["price_obs_terms__T1"] for b in result.bids if b["event_type"] == "bid"] == [1, 0, 0]
+
+
+def test_lapse_warning_follows_inferred_exits_and_open_ended_dates():
+    def flagged(*events):
+        return "process.zero_live_gap_90d" in {f["code"] for f in derive.derive_deal(ledger(*events)).audit_flags}
+
+    assert flagged(opening(), nda(), request(3, 5), reached(5), nda("b2", 150))
+    assert not flagged(opening(), nda(), event("withdrew", "b1", 5), event("contact", "b2", (85, None)), nda("b2", 100))

@@ -402,7 +402,7 @@ def _compare_rows(deal, rows, bids, all_rows, finality):
         rec = base_row(row, code)
         if code == "NA" and id(row) not in labelled_idx:
             rec.update(expected="(no event: an unlabelled row)", status="not compared")
-        elif (i := labelled_idx.get(id(row))) is not None:
+        elif code != "Executed" and (i := labelled_idx.get(id(row))) is not None:
             bid = aligned.get(i, (None,))[0]
             events = WHOLE_BIDS if code == "NA" else (code_mapping(code) or (set(),))[0]
             rec.update(expected=" or ".join(sorted(events)) or "(no code in the map)",

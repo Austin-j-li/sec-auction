@@ -36,7 +36,7 @@ def ensure_safe_output_path(path: Path | str, *, option: str = "--out", repo_roo
 
 
 # Keep length-changing cleanup separate from 1-to-1 punctuation folding so cockpit/data.py preserves highlight offsets.
-_SPACE_AND_INVISIBLE_TRANS = str.maketrans({"\u00a0": " ", "\u00ad": ""})
+_SPACE_AND_INVISIBLE_TRANS = str.maketrans({"\u00a0": " "} | dict.fromkeys("\u00ad\u200b\u200c\u200d\u200e\u200f\u2060\ufeff", ""))
 _PUNCT_TRANS = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-"})
 
 def strip_invisible(value: str) -> str:
@@ -64,8 +64,8 @@ def unit_key(who: Any) -> str:
 
 
 SCHEMA_VERSION = "ledger-json-v2"
-INSTRUCTION_VERSION = "v2.3"
-REPOSITORY_GUIDE_SHA256 = "e8341d071f9f9aff9c3ecb8127c72b9c3605ea62b7e48a2cc1b30b81f4803194"
+INSTRUCTION_VERSION = "v2.4"
+REPOSITORY_GUIDE_SHA256 = "35aa99a50bb9302f9d3a25a7886426ddef10061f57ca844bc55d1114e20d10ab"
 JSON_SCHEMA_DRAFT = "https://json-schema.org/draft/2020-12/schema"
 SCHEMA_ID = f"https://sec-auction.local/schemas/{SCHEMA_VERSION}.schema.json"
 
@@ -866,9 +866,9 @@ def build_json_schema() -> dict[str, Any]:
                 {"required": ["unquantified"], **_not_required("max_value")},
             ], desc="Contingent CVR/earnout/milestone payment separate from upfront price."),
             "conditions": _object(list(CONDITION_ENUM_FIELDS), {
-                "due_diligence": _choice(DUE_DILIGENCE_VALUES, "Use not_stated on a silent offer even after a stated need."),
+                "due_diligence": _choice(DUE_DILIGENCE_VALUES, "'not_begun'; 'incomplete' (substantive work remains); 'confirmatory' (only confirmatory or limited work remains); 'complete'; 'not_stated' (this communication is silent); or 'varies'."),
                 "diligence_until": _iso_date_ref("Last day of a stated diligence period, only when fixed by the filing. Never assume a two-week end date."),
-                "financing": _choice(FINANCING_VALUES, "Use not_stated on a silent offer even after an earlier shortfall."),
+                "financing": _choice(FINANCING_VALUES, "'not_needed' (cash on hand, existing facilities or all stock); 'committed' (signed commitments, a parent or a sponsor cover it, or the offer has no financing condition); 'contingent' (not arranged); 'not_stated' (this communication is silent); or 'varies'."),
                 "regulatory": _choice(REGULATORY_VALUES, "Regulatory or antitrust hurdle: 'no_concern', 'concern', 'not_stated', or 'varies'."),
                 "exclusivity": _choice(EXCLUSIVITY_VALUES, "Exclusivity demand with the offer: 'required' (condition of bid), 'requested', 'not_stated', or 'varies'."),
                 "antitrust": _true_flag("Set true only when regulatory=='concern' involves antitrust/HSR/DOJ/FTC."),
@@ -915,8 +915,8 @@ def build_json_schema() -> dict[str, Any]:
                 "date_from": _iso_date_ref("Lower calendar bound for imprecise/ranged event."),
                 "date_to": _iso_date_ref("Upper calendar bound for imprecise/ranged event."),
                 "party_id": _pattern(EVENT_PARTY_ID_PATTERN, "FK to parties.id or reserved literal 'target'."),
-                "event_type": _choice(EVENT_TYPES, "Event category (see guide Sections 3-8 for initiation, entry, round, deadline, offer and exit boundaries)."),
-                "inferred": _true_flag("Use only for exact-arithmetic residual withdrawals, inferred round openings, and inferred restarts."),
+                "event_type": _choice(EVENT_TYPES, "Event category. The guide sets the boundaries."),
+                "inferred": _true_flag("The filing does not report this event, but its own facts require it: an exact-arithmetic residual exit, a round opening or a restart."),
                 "quote": _nonempty_str("Exact contiguous verbatim substring from filing (1-30 words)."),
                 "page": _nonempty_str("Printed page number/reference for quote."),
                 "also_pages": _str_array("Secondary supporting printed pages."),
@@ -941,17 +941,15 @@ def build_json_schema() -> dict[str, Any]:
                 ),
                 "alternative_to": _pattern(EVENT_ID_PATTERN, "FK to simultaneous alternative bid event."),
                 "upfront": {"$ref": "#/$defs/upfront"},
-                "unpriced_basis": _choice(UNPRICED_BASES, "Why per-share upfront price is absent: 'undisclosed', 'imprecise_words', 'aggregate_value', 'exchange_ratio', 'unsplittable_package', or 'condition_only'."),
+                "unpriced_basis": _choice(UNPRICED_BASES, "Why per-share upfront price is absent: 'undisclosed', 'imprecise_words', 'aggregate_value', 'exchange_ratio', 'unsplittable_package', or 'condition_only' (stock is then 'not_stated' unless the mix is restated)."),
                 "other_scope": {"$ref": "#/$defs/otherScope"},
                 "stock": {"$ref": "#/$defs/stock"},
                 "cvr": {"$ref": "#/$defs/cvr"},
                 "has_agreement_markup": _true_flag(
-                    "Agreement draft or markup delivered with the bid, in response to a joint request, "
-                    "or as a qualifying document confirmation under Section 6."
+                    "This communication delivers the bidder's draft or marked-up agreement, with an offer or as confirmation of its standing offer."
                 ),
                 "uninvited": _true_flag(
-                    "No invitation to the open round, or unsolicited outside a round. A considered late response keeps its original request_id. "
-                    "For a returning final-round bidder, a request for a best offer renews admission only if the board requires one specific price."
+                    "Nobody asked this bidder for the offer. A late answer to a request is not uninvited. Give its request_id."
                 ),
                 "markup_withdrawn": _true_flag("Bidder withdrew/rescinded prior agreement markup."),
                 "mixed_cohort_formality": _true_flag("Cohort only. Members differ in the commitment cues that establish formality."),
@@ -969,8 +967,8 @@ def build_json_schema() -> dict[str, Any]:
                 "last_late_bid_date": _iso_date_ref("deadline only when deadline_outcome=='extended_late_bid'."),
                 "exit_reason": _choice(
                     EXIT_REASONS,
-                    "Compare a departing bidder’s valuation with its own earlier offer. "
-                    "A refusal to raise a standing bid alone does not establish departure.",
+                    "The reason the filing gives, else 'not_stated'. The two earlier_offer values compare the departing bidder's valuation with its own earlier offer. "
+                    "'would_not_improve' is a bidder the target excluded after it declined to raise.",
                 ),
                 "inferred_basis": _choice(INFERRED_BASES, "Basis for an inferred exit."),
                 "scope_pivot_partial": _true_flag("withdrew only: whole-company entrant pivoted to partial offer."),

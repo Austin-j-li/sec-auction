@@ -119,7 +119,7 @@ export default function AddDealDialog({ session, dialogRef, onClose, onOpen, onA
   return <Modal dialogRef={dialogRef} className="add-deal-modal" label="Add a deal" title="Add a deal" closeDisabled={busy} onClose={onClose}>
     {!lookup && <>
       <div className="segmented" role="tablist" aria-label="Source">
-        {[['seed', 'Search the seed'], ['link', 'Paste a link']].map(([k, l]) => (
+        {[['seed', 'Search the deal list'], ['link', 'Paste a link']].map(([k, l]) => (
           <button
             key={k}
             type="button"
@@ -138,8 +138,8 @@ export default function AddDealDialog({ session, dialogRef, onClose, onOpen, onA
       {tab === 'seed' ? <div className="seed-search">
         <Field label="Deal name"><Input data-autofocus value={query} contentBefore={<MagnifyingGlassIcon size={16} aria-hidden="true"/>} placeholder="Type part of a target name" onChange={(_, d) => setQuery(d.value)}/></Field>
         {searchError && <p className="run-error mono">{searchError}</p>}
-        {results && !results.length && <Empty>No seed rows match.</Empty>}
-        {results?.length > 0 && <ul className="seed-results" aria-label="Seed rows">
+        {results && !results.length && <Empty>No deals match.</Empty>}
+        {results?.length > 0 && <ul className="seed-results" aria-label="Matching deals">
           {results.map(row => {
             const rev = seedReview(row.status);
             const act = seedAction(row);
@@ -153,7 +153,7 @@ export default function AddDealDialog({ session, dialogRef, onClose, onOpen, onA
         e.preventDefault();
         if (url.trim()) startLookup(url.trim(), seedRow);
       }}>
-        {seedRow && <p>The seed has no usable link for <strong>{seedRow.target_name}</strong> ({seedReview(seedRow.status)}). Paste the filing's EDGAR link.</p>}
+        {seedRow && <p>The deal list has no usable link for <strong>{seedRow.target_name}</strong> ({seedReview(seedRow.status)}). Paste the filing's EDGAR link.</p>}
         <Field label="EDGAR link" hint="A filing index (…-index.htm), a complete submission (.txt) or a document under www.sec.gov/Archives/edgar/data/">
           <Input data-autofocus className="mono" value={url} onChange={(_, d) => setUrl(d.value)} placeholder="https://www.sec.gov/Archives/edgar/data/…"/>
         </Field>
@@ -172,7 +172,7 @@ export default function AddDealDialog({ session, dialogRef, onClose, onOpen, onA
       <p className="mono lookup-head">{[result.form_type, result.date_filed && `filed ${result.date_filed}`, result.header?.subject_company || result.header?.filer].filter(Boolean).join(' · ')}</p>
       {result.warnings?.map(w => <Message key={w} type="warning" title={w}/>)}
       <fieldset className="document-choice">
-        <legend>Document to extract from</legend>
+        <legend>Document to read</legend>
         {result.documents.map(doc => <label key={doc.filename} className={doc.html ? '' : 'disabled'}>
           <input type="radio" name="document" value={doc.filename} checked={choice.document === doc.filename} disabled={!doc.html} onChange={() => setChoice(c => ({ ...c, document: doc.filename }))}/>
           <span><span className="mono">{doc.type}</span> {doc.description && doc.description !== doc.type ? doc.description : ''}
@@ -186,12 +186,12 @@ export default function AddDealDialog({ session, dialogRef, onClose, onOpen, onA
       <Field label="Short name" hint="Used in links and file names; cannot be changed later" validationState={validSlug(choice.slug.trim()) ? 'none' : 'error'} validationMessage={validSlug(choice.slug.trim()) ? undefined : 'Lower-case letters, digits and hyphens'}>
         <Input className="mono" value={choice.slug} onChange={(_, d) => setChoice(c => ({ ...c, slug: d.value }))}/>
       </Field>
-      {result.seed && <p className="lookup-source">From the seed row <span className="mono">{result.seed.deal}</span>.</p>}
+      {result.seed && <p className="lookup-source">From deal list row <span className="mono">{result.seed.deal}</span>.</p>}
       {error && <p className="run-failure tone-error" role="alert">{error}</p>}
       <div className="modal-actions">
         <Button appearance="secondary" icon={<ArrowLeftIcon size={16}/>} disabled={busy} onClick={back}>Back</Button>
         <Button type="submit" appearance="secondary" disabled={busy || !ready}>{busy ? 'Adding…' : 'Add'}</Button>
-        <Button appearance="primary" disabled={busy || !ready} onClick={() => add(true)}>Add and extract</Button>
+        <Button appearance="primary" disabled={busy || !ready} onClick={() => add(true)}>Add and start a run</Button>
       </div>
     </form>}
     {!result && error && <p className="run-failure tone-error" role="alert">{error}</p>}

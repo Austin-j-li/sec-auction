@@ -6,7 +6,7 @@ import {
   defaultInstructionId, foldRows, inlineChange, instructionByline, isDraft, lineDiff,
   nameProblem, NOTE_MAX, noteProblem, orderInstructions, REMINDER, sha7, sideBySide,
   TEXT_MAX_BYTES, textBytes,
-} from './instructions';
+} from './instructions.js';
 import { displayName, knownUser, shortTime } from './trace';
 import { Dot, Empty, Loading, Message, Modal } from './ui';
 
@@ -35,14 +35,16 @@ export default function InstructionsPage({ session, onDirtyChange }) {
   const canWrite = Boolean(session.can_edit && knownUser(session.user));
   const item = detail?.item?.id === selectedId ? detail.item : null;
   const draft = isDraft(item);
-  const dirty = Boolean(draft && seq == null && detail && draftText !== text(detail.text));
+  // The draft survives while an old edit is on screen, so it stays unsaved there too.
+  const dirty = Boolean(draft && detail && draftText !== text(detail.text));
+  const showDraft = draft && seq == null;
 
   useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty]);
   useEffect(() => () => onDirtyChange?.(false), []);
   useEffect(() => {
-    document.title = 'Instructions · Ledger cockpit';
+    document.title = 'Guide · Ledger cockpit';
   }, []);
 
   const loadList = useCallback(async () => {
@@ -110,15 +112,13 @@ export default function InstructionsPage({ session, onDirtyChange }) {
   }, [selectedId, seq]);
 
   function select(id) {
-    if (id === selectedId && seq == null) return;
-    if (dirty && !window.confirm('This draft has unsaved changes. Discard them and open another version?')) return;
+    if (id === selectedId) return setSeq(null);
+    if (dirty && !window.confirm('This draft has unsaved changes. Discard them and open another guide?')) return;
     setActionError('');
     setSeq(null);
-    if (id !== selectedId) {
-      setDetail(null);
-      setSelectedId(id);
-      setView('text');
-    }
+    setDetail(null);
+    setSelectedId(id);
+    setView('text');
   }
 
   function applyDetail(d) {
@@ -182,12 +182,12 @@ export default function InstructionsPage({ session, onDirtyChange }) {
   const entry = seq != null ? edits.find(e => e.seq === seq) : null;
 
   return <>
-    <div className="overview-title"><h1>Instructions</h1><p>Each run gets exactly one instruction text, frozen when the run is requested. Published versions never change.</p></div>
-    {listError && <Message type="error" title="The instructions could not be loaded." detail={listError}/>}
-    {!list && !listError && <Loading label="Loading instructions"/>}
+    <div className="overview-title"><h1>Guide</h1><p>Each run gets exactly one guide, frozen when the run is requested. Published guides never change.</p></div>
+    {listError && <Message type="error" title="The guides could not be loaded." detail={listError}/>}
+    {!list && !listError && <Loading label="Loading guides"/>}
     {list && <div className="instructions-layout">
-      <nav className="instruction-list" aria-label="Instruction versions">
-        {!items.length && <Empty>No instruction versions yet.</Empty>}
+      <nav className="instruction-list" aria-label="Guides">
+        {!items.length && <Empty>No guides yet.</Empty>}
         <ul>{items.map(e => <li key={e.id}>
           <button type="button" className={`instruction-entry ${e.id === selectedId ? 'selected' : ''}`} aria-current={e.id === selectedId ? 'true' : undefined} onClick={() => select(e.id)}>
             <strong>{e.label || e.name || e.id}{e.is_default && <span className="default-mark"><StarIcon size={12} weight="fill" aria-hidden="true"/>default</span>}</strong>
@@ -197,8 +197,8 @@ export default function InstructionsPage({ session, onDirtyChange }) {
         </li>)}</ul>
       </nav>
       <section className="instruction-detail" aria-live="polite">
-        {detailError && <Message type="error" title="This version could not be loaded." detail={detailError}/>}
-        {!item && !detailError && selectedId && <Loading label="Loading the version"/>}
+        {detailError && <Message type="error" title="This guide could not be loaded." detail={detailError}/>}
+        {!item && !detailError && selectedId && <Loading label="Loading the guide"/>}
         {item && <>
           <div className="section-head instruction-head">
             <h2>{item.label || item.name}</h2>
@@ -211,7 +211,7 @@ export default function InstructionsPage({ session, onDirtyChange }) {
                   disabled={busy || !item.compatible}
                   onClick={() => {
                     const label = item.label || item.name;
-                    const msg = `Make ${label} the default instruction? New extractions will preselect it; runs already started keep theirs.`;
+                    const msg = `Make ${label} the default guide? New runs will preselect it. Runs already started keep theirs.`;
                     if (!window.confirm(msg)) return;
                     act({ action: 'default', id: item.id }, d => {
                       if (d?.items) setList(d);
@@ -244,27 +244,27 @@ export default function InstructionsPage({ session, onDirtyChange }) {
             <div><dt>{draft ? 'Started' : 'Created'}</dt><dd><span>{displayName(item.created_by)} · <span className="mono">{shortTime(item.created_at)}</span></span></dd></div>
             {draft && item.updated_at && <div><dt>Last saved</dt><dd><span>{displayName(item.updated_by)} · <span className="mono">{shortTime(item.updated_at)}</span></span></dd></div>}
             {!draft && item.published_at && <div><dt>Published</dt><dd><span>{displayName(item.published_by)} · <span className="mono">{shortTime(item.published_at)}</span></span></dd></div>}
-            {item.parent_id && <div><dt>Parent</dt><dd><button type="button" className="text-link" onClick={() => select(item.parent_id)}>{parentLabel}</button></dd></div>}
+            {item.parent_id && <div><dt>Started from</dt><dd><button type="button" className="text-link" onClick={() => select(item.parent_id)}>{parentLabel}</button></dd></div>}
             <div><dt>SHA-256</dt><dd className="mono sha">{item.sha256}</dd></div>
             {edits.length > 0 && <div><dt>Edits</dt><dd>{count(edits.length, 'saved text')}</dd></div>}
           </dl>
           {item.note && <div className="instruction-note"><h3>Change note</h3><p>{item.note}</p></div>}
-          {!item.compatible && <p className="section-note">This text cannot run with {list.schema_version}. Start a draft from the current default to update it.</p>}
+          {!item.compatible && <p className="section-note">This guide does not match the current output format ({list.schema_version}). Start a draft from the current default to update it.</p>}
           {actionError && <p className="settings-error tone-error" role="alert">{actionError}</p>}
           {seq != null && <div className="history-view-line">
             <span>{entry ? <>Edit {entry.seq} by {displayName(entry.author)} · <span className="mono">{shortTime(entry.at)} · {sha7(entry.sha256)}</span></> : `Edit ${seq}`} · read only</span>
             <Button appearance="subtle" className="link-button" onClick={() => setSeq(null)}>{draft ? 'Back to the draft' : 'Back to the current text'}</Button>
           </div>}
-          {draft && seq == null && canWrite && <p className="section-note reminder">{REMINDER}</p>}
+          {showDraft && canWrite && <p className="section-note reminder">{REMINDER}</p>}
           <div className="instruction-view-bar">
             {hasParent ? <div className="segmented" role="group" aria-label="View">
-              <button type="button" className={view === 'text' ? 'active' : ''} aria-pressed={view === 'text'} onClick={() => setView('text')}>{draft && seq == null && canWrite ? 'Edit' : 'Text'}</button>
+              <button type="button" className={view === 'text' ? 'active' : ''} aria-pressed={view === 'text'} onClick={() => setView('text')}>{showDraft && canWrite ? 'Edit' : 'Text'}</button>
               <button type="button" className={view === 'diff' ? 'active' : ''} aria-pressed={view === 'diff'} onClick={() => setView('diff')}>Changes from {parentLabel}</button>
-            </div> : <span className="section-note">{item.parent_id ? 'The parent text is not available.' : 'No parent version to compare with.'}</span>}
-            {draft && seq == null && <span className={`work-state ${dirty ? 'unsaved' : ''}`}>
+            </div> : <span className="section-note">{item.parent_id ? 'The earlier guide’s text is not available.' : 'No earlier guide to compare with.'}</span>}
+            {showDraft && <span className={`work-state ${dirty ? 'unsaved' : ''}`}>
               <Dot tone={dirty ? 'warning' : saveState === 'saved' ? 'success' : 'muted'}/>{saveState === 'saving' ? 'Saving…' : dirty ? 'Unsaved changes' : saveState === 'saved' ? 'Saved' : 'No unsaved changes'}
             </span>}
-            {draft && seq == null && canWrite && <Button appearance="primary" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || saveState === 'saving' || conflict || tooLarge} onClick={save}>Save draft</Button>}
+            {showDraft && canWrite && <Button appearance="primary" icon={<FloppyDiskIcon size={16}/>} disabled={!dirty || saveState === 'saving' || conflict || tooLarge} onClick={save}>Save draft</Button>}
           </div>
           {conflict && (
             <Message type="warning" title="Someone saved this draft since you opened it.">
@@ -284,14 +284,14 @@ export default function InstructionsPage({ session, onDirtyChange }) {
               </div>
             </Message>
           )}
-          {tooLarge && <p className="settings-error tone-error">The text is {formatBytes(bytes)}; an instruction can be at most {formatBytes(TEXT_MAX_BYTES)}.</p>}
+          {tooLarge && <p className="settings-error tone-error">The text is {formatBytes(bytes)}; a guide can be at most {formatBytes(TEXT_MAX_BYTES)}.</p>}
           {seq != null && seqView?.error ? <Message type="error" title="This edit could not be loaded." detail={seqView.error}/>
             : seq != null && !seqView ? <Loading label={`Loading edit ${seq}`}/>
             : view === 'diff' && hasParent ? <DiffView before={shownParent} after={shownText} beforeLabel={parentLabel} afterLabel={seq != null ? `Edit ${seq}` : draft ? 'This draft' : item.label}/>
-            : draft && seq == null && canWrite ? (
+            : showDraft && canWrite ? (
               <Textarea
                 className="instruction-editor"
-                aria-label="Instruction text"
+                aria-label="Guide text"
                 value={draftText}
                 resize="vertical"
                 readOnly={saveState === 'saving'}
@@ -314,7 +314,7 @@ export default function InstructionsPage({ session, onDirtyChange }) {
               <span><strong>Edit {e.seq}</strong>{e.seq === 1 ? ' · started' : ''}{i === 0 ? ' · current text' : ''}</span>
               <span>{displayName(e.author)} · <span className="mono">{shortTime(e.at)} · {sha7(e.sha256)}</span></span>
               {e.seq === seq ? <span className="tone-muted">Shown above</span>
-                : <Button appearance="subtle" className="link-button" onClick={() => (!dirty || window.confirm('Your unsaved text stays in the editor while you look. View this edit?')) && setSeq(e.seq)}>View</Button>}
+                : <Button appearance="subtle" className="link-button" onClick={() => (!dirty || seq != null || window.confirm('Your unsaved text stays in the editor while you look. View this edit?')) && setSeq(e.seq)}>View</Button>}
             </li>)}</ol>
           </div>}
         </>}
@@ -364,7 +364,7 @@ function DiffView({ before, after, beforeLabel, afterLabel }) {
     : <><td className="diff-n"/><td className="diff-line diff-empty"/></>);
   return <div className="diff-view">
     <div className="diff-summary">
-      <span className="mono">{changed ? `${count(diff.removed, 'line')} removed · ${count(diff.added, 'line')} added` : 'No changes from the parent'}</span>
+      <span className="mono">{changed ? `${count(diff.removed, 'line')} removed · ${count(diff.added, 'line')} added` : 'No changes from the earlier guide'}</span>
       {!diff.exact && <span className="tone-warning">Too many changes to match line by line; the changed stretch is shown as one block.</span>}
       {changed && <Checkbox label="Show all lines" checked={all} onChange={(_, d) => setAll(Boolean(d.checked))}/>}
     </div>

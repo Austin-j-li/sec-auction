@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cockpit worker for sign-ins, filing lookups, blind extraction and Ask Astra.
+"""Cockpit worker for sign-ins, filing lookups, blind extraction and Ask Claude.
 
 Runs as `ledger-worker.service`. It polls the jobs table in the workspace database,
 fetches filings from EDGAR for "add deal" lookups (one at a time, at SEC's pace),
@@ -7,7 +7,7 @@ starts `run_model.py` for queued extractions with the
 chosen engine, the frozen instruction text and the starting user's own credential, validates
 each finished JSON ledger outside the sandbox (running at most one automatic mechanical repair
 pass when validation reports errors), derives audit flags, and imports it as an immutable version.
-Ask Astra gets a separate review folder. Its proposed edits require a human decision.
+Ask Claude gets a separate review folder. Its proposed edits require a human decision.
 Review and extraction jobs share the concurrency limits in runs.CAPS.
 Claude connect jobs drive `claude setup-token` in a pseudo-terminal. ChatGPT connect jobs drive
 `codex login --device-auth`, and the worker refreshes a login when a queued run needs it.
@@ -56,16 +56,13 @@ import models  # noqa: E402
 from cockpit import query_rows
 from cockpit import ask, data, runs, trace  # noqa: E402
 from cockpit.workspace import _now  # noqa: E402
-from ledger import derive, normalize, spec, store, validate  # noqa: E402
+from ledger import derive, normalize, spec, validate  # noqa: E402
 from sandbox import run_model  # noqa: E402
 
 REPO = HERE.parents[2]
-RUNNER = Path(os.environ.get("COCKPIT_RUNNER") or HERE.parent / "sandbox/run_model.py")
 CLAUDE = os.environ.get("COCKPIT_CLAUDE_BIN") or shutil.which("claude") or "claude"
 CODEX = os.environ.get("COCKPIT_CODEX_BIN") or shutil.which("codex") or "codex"
-AGY = os.environ.get("COCKPIT_AGY_BIN") or shutil.which("agy") or "agy"
 LINK_RE = re.compile(r"https://claude\.com/cai/oauth/authorize\S+")
-AGY_LINK_RE = re.compile(r"https://accounts\.google\.com/o/oauth2/auth\S+")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[()][A-Za-z0-9]|\x1b[=>]")
 CONNECT_TIMEOUT = 10 * 60
 CHATGPT_CONNECT_TIMEOUT = 15 * 60
@@ -95,23 +92,6 @@ def engine_of(params: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             or params.get("effort") not in engine["efforts"]):
         raise ValueError("The requested engine or effort changed. Select an engine and queue a new run.")
     return ident, engine
-
-
-def verify_request(slug: str, params: dict[str, Any], folder: Path, *, repair: bool, completed: bool = False) -> dict:
-    """Use the same dispatch contract for both passes and for jobs that survived a restart."""
-    _, engine = engine_of(params)
-    guide = params["instruction"]
-    metadata = run_model.verify_pass(folder, {
-        "provider": engine["provider"], "model": engine["model"], "effort": params["effort"],
-        "service_tier": params.get("service_tier"), "timeout_seconds": params["timeout_minutes"] * 60,
-        "deal": slug, "filing_sha256": params["filing_sha256"], "mode": "repair" if repair else "extract",
-        "date_filed": params.get("date_filed"),
-        "instruction_version": guide["version"], "instruction_sha256": guide["sha256"],
-        "schema_version": params["schema_version"], "schema_sha256": params["schema_sha256"],
-    }, completed=completed)
-    if completed and any(run_model.audit_events(folder / "events.jsonl").values()):
-        raise ValueError("The provider log contains an external lookup or delegation. Inspect the run before use.")
-    return metadata
 
 
 def _merge_usage(u1: Any, u2: Any) -> dict[str, Any] | None:
@@ -204,9 +184,20 @@ class Worker:
         # Usage-limit cooldowns, per (actor, account): epoch seconds until next eligible launch, and strike count.
         self.cooldowns: dict[tuple[str, str], float] = {}
         self.limit_strikes: dict[tuple[str, str], int] = {}
+        self.cooled_at: dict[tuple[str, str], str] = {}
 
     def in_cooldown(self, actor: str, account: str, now: float | None = None) -> bool:
-        return (time.time() if now is None else now) < self.cooldowns.get((actor, account), 0.0)
+        """A limit belongs to the login that hit it. Connecting an account again clears it."""
+        key = (actor, account)
+        if (time.time() if now is None else now) >= self.cooldowns.get(key, 0.0):
+            return False
+        with self.workspace.read() as conn:
+            rows = query_rows(conn, "SELECT connected_at FROM accounts WHERE user=? AND provider=?", key)
+        if rows and rows[0]["connected_at"] > self.cooled_at.get(key, ""):
+            for known in (self.cooldowns, self.limit_strikes, self.cooled_at):
+                known.pop(key, None)
+            return False
+        return True
 
     def note_usage_limit(self, actor: str, account: str, resets_at: str | None, now: float | None = None) -> float:
         """Record a cooldown for (actor, account): honor explicit resets_at or use exponential fallback backoff."""
@@ -228,6 +219,7 @@ class Worker:
             wait = min(USAGE_LIMIT_MAX_BACKOFF, USAGE_LIMIT_BACKOFF_SECONDS * (2 ** (strikes - 1)))
             until = current + wait
         self.cooldowns[(actor, account)] = max(self.cooldowns.get((actor, account), 0.0), until)
+        self.cooled_at[(actor, account)] = _now()
         return self.cooldowns[(actor, account)]
 
     def update(self, job_id: str, **fields: Any) -> None:
@@ -259,7 +251,8 @@ class Worker:
         for job in self.jobs("kind='lookup' AND (state='running' OR (state='queued' AND started_at IS NOT NULL))"):
             self.update(job["id"], state="failed", error="Interrupted by a server restart; look the filing up again.", ended_at=_now())
         for job in self.jobs("kind='extract' AND state='queued' AND result IS NOT NULL"):
-            requeued = (json.loads(job["result"]) or {}).get("requeued_until")
+            saved = json.loads(job["result"]) or {}
+            requeued = saved.get("requeued_until")
             if isinstance(requeued, str):
                 try:
                     until = dt.datetime.fromisoformat(requeued.replace("Z", "+00:00")).timestamp()
@@ -269,6 +262,7 @@ class Worker:
                     account = runs.job_account(json.loads(job["params"]))
                     key = (job["actor"], account)
                     self.cooldowns[key] = max(self.cooldowns.get(key, 0.0), until)
+                    self.cooled_at[key] = max(self.cooled_at.get(key, ""), saved.get("requeued_at") or _now())
 
     def guarded(self, job: sqlite3.Row, step) -> Any:
         """Run one job's step; an unexpected error fails that job instead of stopping every later job."""
@@ -279,7 +273,8 @@ class Worker:
             current = self.job(job["id"])
             if current["state"] in runs.TERMINAL:
                 return False
-            self.keep_receipts(current, Path(current["run_dir"]) if current["run_dir"] else None)
+            # The run may be finished and paid for. Keep its folder so that it can be recovered.
+            self.keep_receipts(current, Path(current["run_dir"]) if current["run_dir"] else None, remove=False)
             self.fail(current, "worker_error", f"{type(exc).__name__}: {exc}"[:500])
             return False
 
@@ -309,7 +304,7 @@ class Worker:
                 if (params.get("schema_version") != spec.SCHEMA_VERSION or params.get("schema_sha256") != schema_sha
                         or (params.get("instruction") or {}).get("version") != spec.INSTRUCTION_VERSION
                         or not params.get("filing_sha256") or not spec.parse_iso_date(params.get("date_filed"))):
-                    raise ValueError("These inputs predate the current schema. Queue a new run.")
+                    raise ValueError("The guide or schema changed after this run was queued. Queue a new run.")
             except ValueError as exc:
                 self.fail(job, "stale_request", str(exc))
                 continue
@@ -361,13 +356,6 @@ class Worker:
         env_var, credential, ok = runs.credential_for(actor, engine["account"])
         return {**os.environ, env_var: str(credential)}, ok
 
-    def prepare_run(self, job: sqlite3.Row, params: dict[str, Any], filing: Path, instruction: Path,
-                    run_dir: Path, **repair: Path) -> subprocess.CompletedProcess[str]:
-        cell = {**params, "deal": job["slug"], "filing": filing.name, "filing_dir": filing.parent,
-                "instruction_path": instruction}
-        argv = run_model.prepare_argv(cell, run_dir, **repair)
-        return subprocess.run([sys.executable, str(RUNNER), *argv], cwd=self.repo, capture_output=True, text=True)
-
     def start(self, job: sqlite3.Row) -> bool:
         params = json.loads(job["params"])
         _, engine = engine_of(params)
@@ -404,9 +392,12 @@ class Worker:
             ).rowcount
         if not claimed:
             return False
-        prepare = self.prepare_run(job, params, filing, instruction, run_dir)
-        if prepare.returncode != 0:
-            self.fail(self.job(job["id"]), "prepare_failed", (prepare.stderr or prepare.stdout).strip()[-500:])
+        try:
+            run_model.prepare(run_dir, deal=job["slug"], filing=filing, guide=instruction, model=engine["model"],
+                              effort=params["effort"], date_filed=params["date_filed"],
+                              service_tier=params.get("service_tier"), timeout_minutes=params["timeout_minutes"])
+        except (ValueError, OSError) as exc:
+            self.fail(self.job(job["id"]), "prepare_failed", str(exc)[-500:])
             return False
         return self._launch_prepared(job["id"], environment)
 
@@ -417,11 +408,9 @@ class Worker:
             self.finish(job)
             return False
         run_dir = Path(job["run_dir"])
-        params = json.loads(job["params"])
-        metadata = verify_request(job["slug"], params, run_dir, repair=bool(params.get("repaired")))
         with (run_dir / "cockpit-worker.log").open("ab") as output:
             child = subprocess.Popen(
-                [sys.executable, str(RUNNER), "worker", "--provider", metadata["provider"], "--run-dir", str(run_dir)],
+                [sys.executable, run_model.__file__, str(run_dir)],
                 cwd=self.repo,
                 env=environment,
                 stdin=subprocess.DEVNULL,
@@ -432,7 +421,7 @@ class Worker:
             )
         self.children[job["id"]] = child
         self.update(job["id"], state="running", pid=child.pid)
-        log(f"started {metadata['mode']} {job_id} for {job['slug']} by {job['actor']} (pid {child.pid})")
+        log(f"started {run_dir.name} for {job['slug']} by {job['actor']} (pid {child.pid})")
         return True
 
     def _start_repair(
@@ -440,31 +429,19 @@ class Worker:
         job: sqlite3.Row,
         params: dict[str, Any],
         pass1_dir: Path,
-        ledger_json: Path,
-        mech_errors_path: Path,
         pass1_result: dict[str, Any],
         pass1_status: dict[str, Any],
         pass1_errors: int,
     ) -> bool:
-        """Launch one bounded mechanical repair pass (--repair-from) when Pass 1 has validation errors."""
+        """Launch one bounded mechanical repair pass when Pass 1 has validation errors."""
         _, engine = engine_of(params)
         environment, has_cred = self._credentials_for(job["actor"], engine)
         if not has_cred:
             return False
-        _, filing, entry = self.cockpit.resolve(job["slug"])
-        if (entry.get("sha256") != params["filing_sha256"]
-                or validate.assigned_filing_date(filing, entry.get("date_filed"), deal=job["slug"]) != params.get("date_filed")):
-            raise ValueError("The manifest changed after the first pass.")
-        instruction = self.cockpit.instructions.path(params["instruction"]["sha256"])
         repair_dir = self.repo / "_dev/runs" / f"cockpit-{job['id']}-repair"
         if repair_dir.exists():
             raise ValueError("A repair already exists for this job. Its files were kept for review.")
-        prepare = self.prepare_run(job, params, filing, instruction, repair_dir,
-                                   repair_from=ledger_json, report_path=mech_errors_path)
-        if prepare.returncode != 0:
-            log(f"extraction {job['id']}: repair prepare failed: {(prepare.stderr or prepare.stdout).strip()[-300:]}")
-            shutil.rmtree(repair_dir, ignore_errors=True)
-            return False
+        run_model.prepare_repair(repair_dir, pass1_dir)
         next_params = {
             **params,
             "repaired": True,
@@ -504,7 +481,7 @@ class Worker:
                 result["usage"] = merged_usage
             result["continuations"] = int(pass1.get("continuations") or 0) + int(result.get("continuations") or 0)
         state = status.get("state")
-        if state != "completed" or job["cancel_requested"] or params.get("repair_failed"):
+        if state != "completed" or job["cancel_requested"]:
             reason = status.get("failure_reason") or ("worker_restart" if state in (None, "running") else state)
             if state in (None, "running"):
                 error = "The run stopped without recording an outcome."
@@ -512,8 +489,6 @@ class Worker:
                 error = status.get("error")
             final = "cancelled" if job["cancel_requested"] else state if state in ("timed_out", "cancelled") else "failed"
             reason = "cancelled" if final == "cancelled" else reason
-            if params.get("repair_failed"):
-                reason = "repair_failed"
             self.keep_receipts(job, run_dir)
             if final == "failed" and reason == "usage_limit":
                 account = engine_of(params)[1]["account"]
@@ -522,7 +497,7 @@ class Worker:
                 if not repaired and retries < USAGE_LIMIT_MAX_RETRIES:
                     until_iso = dt.datetime.fromtimestamp(until, dt.timezone.utc).isoformat(timespec="seconds")
                     params["usage_limit_retries"] = retries + 1
-                    result["requeued_until"] = until_iso
+                    result.update(requeued_until=until_iso, requeued_at=_now())
                     self.update(
                         job["id"], state="queued", params=json.dumps(params), pid=None, run_dir=None,
                         started_at=None, ended_at=None, failure_reason="usage_limit",
@@ -542,26 +517,10 @@ class Worker:
         ledger_json = run_dir / "extraction" / f"{job['slug']}.json"
         if not self._is_regular_inside(run_dir, ledger_json):
             raise ValueError("The JSON ledger output is missing or is a symbolic link.")
-        metadata = verify_request(job["slug"], params, run_dir, repair=repaired, completed=True)
-        if repaired:
-            if not pass1_dir:
-                raise ValueError("The repair has no recorded first pass.")
-            verify_request(job["slug"], params, pass1_dir, repair=False, completed=True)
-            if run_model.sha256(pass1_dir / "extraction" / ledger_json.name) != metadata["repaired_from_sha256"]:
-                raise ValueError("The repair did not start from the recorded first pass.")
-        frozen_filing = run_dir / "input" / "raw_filing" / metadata["filing_name"]
-
-        report_path = run_dir / "validation_report.json"
-        mech_errors_path = run_dir / "mechanical_errors.json"
-        report = validate.validate_file(
-            ledger_json,
-            filing_path=frozen_filing,
-            date_filed=metadata.get("date_filed"),
-            report_path=report_path,
-            mechanical_errors_path=mech_errors_path,
-        )
+        metadata = run_model.read_json(run_dir / "metadata.json")
+        report = run_model.check(run_dir)
         if report.error_count:
-            if not repaired and self._start_repair(job, params, run_dir, ledger_json, mech_errors_path, result, status, report.error_count):
+            if not repaired and self._start_repair(job, params, run_dir, result, status, report.error_count):
                 return
             self.keep_receipts(job, run_dir)
             self.update(job["id"], result=json.dumps(result))
@@ -671,13 +630,10 @@ class Worker:
             staging.mkdir()
             try:
                 self._copy_receipts(job, run_dir, staging)
-                checker["evidence_sha256"] = store.evidence_hashes(staging, repaired=checker["repaired"])
-                original = json.loads((staging / "validation.json").read_text(encoding="utf-8"))
-                if run_model.sha256(staging / ledger_json.name) != digest or original.get("sha256") != digest:
-                    raise ValueError("The ledger changed during import.")
+                checker["evidence_sha256"] = run_model.evidence_hashes(staging, repaired=checker["repaired"])
                 if destination.exists():
                     if (run_model.sha256(destination / ledger_json.name) != digest
-                            or store.evidence_hashes(destination, repaired=checker["repaired"]) != checker["evidence_sha256"]):
+                            or run_model.evidence_hashes(destination, repaired=checker["repaired"]) != checker["evidence_sha256"]):
                         raise ValueError(f"An unrecorded version has different contents: {version_id}")
                 else:
                     staging.rename(destination)
@@ -729,18 +685,14 @@ class Worker:
         destination.mkdir(parents=True, exist_ok=True)
         files = (
             "metadata.json",
-            "command.json",
             "status.json",
-            "validation.json",
             "validation_report.json",
             "input/schema.json",
             "mechanical_errors.json",
-            "provider-results.json",
             "network.jsonl",
             "check.json",
             "prompt.txt",
             f"extraction/{job['slug']}.json",
-            f"extraction/{job['slug']}.pre_repair.json",
         )
         if failed:
             files += ("stderr.log", "cockpit-worker.log")
@@ -751,7 +703,7 @@ class Worker:
         for root, target in folders:
             target.mkdir(parents=True, exist_ok=True)
             events = root / "events.jsonl"
-            if not failed and self._is_regular_inside(root, events):
+            if self._is_regular_inside(root, events):
                 with events.open("rb") as source, gzip.GzipFile(target / "events.jsonl.gz", "wb", mtime=0) as log:
                     shutil.copyfileobj(source, log)
             for name in files:
@@ -759,13 +711,15 @@ class Worker:
                 if self._is_regular_inside(root, source):
                     shutil.copy2(source, target / source.name)
 
-    def keep_receipts(self, job: sqlite3.Row, run_dir: Path | None) -> None:
+    def keep_receipts(self, job: sqlite3.Row, run_dir: Path | None, *, remove: bool = True) -> None:
         if not run_dir or not run_dir.is_dir():
             return
         params = json.loads(job["params"])
         attempt = int(params.get("usage_limit_retries") or 0) + 1
         destination = self.repo / "_dev/cockpit/state/jobs" / job["id"] / f"attempt-{attempt}"
         self._copy_receipts(job, run_dir, destination, failed=True)
+        if not remove:
+            return
         shutil.rmtree(run_dir, ignore_errors=True)
         first = (params.get("repair_pass1") or {}).get("run_dir")
         if first:
@@ -809,6 +763,9 @@ class Worker:
             self.update(job_id, state="failed", input=None, error=str(exc) or type(exc).__name__, ended_at=_now())
 
     def install_login(self, job_id: str, user: str, provider: str, staging: Path, token: str | None) -> None:
+        # A refresh still writing the old login would replace the new one.
+        if provider == "chatgpt" and (refresh := self.refreshing.get(user)):
+            refresh.join()
         # The account action and this final claim take the same write lock. A late cancellation wins.
         with self.workspace.write() as conn:
             claimed = conn.execute(
@@ -820,13 +777,6 @@ class Worker:
             expires = None
             if token is not None:
                 runs.save_private(runs.token_path(user), (token + "\n").encode())
-            elif provider == "antigravity":
-                path = staging / ".gemini/antigravity-cli/antigravity-oauth-token"
-                login = runs.antigravity_login(path)
-                if not login:
-                    raise RuntimeError("Antigravity did not save a valid login.")
-                expires = login["expires_at"]
-                runs.save_private(runs.antigravity_token_path(user), path.read_bytes())
             elif provider == "chatgpt":
                 auth = staging / "auth.json"
                 login = runs.codex_login(auth)
@@ -870,16 +820,9 @@ class Worker:
             if process.wait(timeout=30):
                 raise RuntimeError("ChatGPT sign-in did not complete. Connect again.")
 
-    def code_login(self, job_id: str, staging: Path, provider: str) -> str | None:
+    def code_login(self, job_id: str, staging: Path, provider: str) -> str:
         env = {"HOME": str(staging), "TERM": "xterm-256color", "BROWSER": "/bin/false"}
-        if provider == "claude":
-            command, link_re = [CLAUDE, "setup-token"], LINK_RE
-        elif provider == "antigravity":
-            command, link_re = [AGY, "acp", "--login"], AGY_LINK_RE
-            env.update(NO_COLOR="1", SSH_CONNECTION="1 2 3 4", ANTIGRAVITY_REMOTE_OOB_AUTH="1")
-        else:
-            raise ValueError("Unknown sign-in provider")
-        with login_process(command, staging, env, terminal=True) as (process, fd):
+        with login_process([CLAUDE, "setup-token"], staging, env, terminal=True) as (_, fd):
             output = ""
 
             def read(seconds: float) -> bool:
@@ -905,9 +848,8 @@ class Worker:
                     break
                 if not read(0.5):
                     raise RuntimeError(f"{provider.capitalize()} exited before receiving the code.")
-                if job["state"] == "queued" and (link := link_re.search(output)):
-                    ready = "Paste" in output[link.end():] if provider == "claude" else "paste the authorization code" in output.lower()
-                    if ready:
+                if job["state"] == "queued" and (link := LINK_RE.search(output)):
+                    if "Paste" in output[link.end():]:
                         self.update(job_id, state="waiting_for_code", result=json.dumps({"link": link.group()}))
             self.update(job_id, state="completing", input=None)
             output = ""
@@ -916,16 +858,15 @@ class Worker:
             read(0.5)
             os.write(fd, b"\r")
             finish = time.monotonic() + 90
-            while time.monotonic() < finish and read(0.5):
-                if provider == "claude":
-                    if token := runs.TOKEN_RE.search(output):
-                        return token.group()
-                    if "Press Enter to retry" in output:
-                        break
-                elif process.poll() is not None:
+            more = True
+            while time.monotonic() < finish and more:
+                more = read(0.5)
+                # The terminal can deliver a token in pieces. Whitespace or the end of output closes it.
+                token = runs.TOKEN_RE.search(output)
+                if token and (not more or output[token.end():token.end() + 1].isspace()):
+                    return token.group()
+                if "Press Enter to retry" in output:
                     break
-            if provider == "antigravity" and process.wait(timeout=5) == 0:
-                return None
             raise RuntimeError(f"{provider.capitalize()} refused the code. Connect again and paste a fresh code.")
 
     def gpt_running(self, user: str) -> bool:

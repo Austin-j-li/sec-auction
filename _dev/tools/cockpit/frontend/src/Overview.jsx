@@ -1,10 +1,10 @@
 import { useState } from 'react';
 import { Button, Checkbox, Input, Select } from '@fluentui/react-components';
 import { EyeIcon, PlusIcon, WarningCircleIcon, WarningIcon } from '@phosphor-icons/react';
-import { count, hiddenLine, listedDeals, REVIEW_STATUSES, reviewByline, reviewText } from './api';
+import { count, hiddenLine, listedDeals, plainClick, REVIEW_STATUSES, reviewByline, reviewText } from './api';
 import { Empty } from './ui';
 import { displayName, tallyText } from './trace';
-import { liveCheckText } from './runs';
+import { liveCheckText } from './runs.js';
 
 function CheckLine({ check, blocked }) {
   if (!check && !blocked) return null;
@@ -16,13 +16,13 @@ function CheckLine({ check, blocked }) {
   const decisions = check?.decisions;
   const isBlocked = Boolean(blocked) || blocks > 0 || Boolean(check?.derive_error);
   return <small className="mono overview-badges" title={check ? liveCheckText(check) : undefined}>
-    {isBlocked && <span className="status-badge badge-block"><WarningCircleIcon size={12} aria-hidden="true"/> Blocked{blocks > 0 ? ` (${blocks})` : ''}</span>}
+    {isBlocked && <span className="status-badge badge-block"><WarningCircleIcon size={12} aria-hidden="true"/> Must fix{blocks > 0 ? ` (${blocks})` : ''}</span>}
     {errors > 0
       ? <span className="status-badge badge-error"><WarningCircleIcon size={12} aria-hidden="true"/> {count(errors, 'error')}</span>
       : <span>{count(errors, 'error')}</span>}
     {decisions != null ? ` · ${count(decisions, 'decision')}` : ''}
     {subWarnings > 0 ? ` · ${count(subWarnings, 'check')}` : ''}
-    {highs > 0 && <span className="status-badge badge-high"><WarningIcon size={12} aria-hidden="true"/> {count(highs, 'high flag')}</span>}
+    {highs > 0 && <span className="status-badge badge-high"><WarningIcon size={12} aria-hidden="true"/> {count(highs, 'high-priority alert')}</span>}
   </small>;
 }
 
@@ -41,7 +41,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [unhiding, setUnhiding] = useState(null);
-  const { rows, hiddenCount, visible } = listedDeals(deals, showHidden);
+  const { rows, hiddenCount } = listedDeals(deals, showHidden);
   const needle = query.trim().toLowerCase();
   const filtered = rows.filter(item => {
     if (needle) {
@@ -62,9 +62,9 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   const filtering = Boolean(needle) || statusFilter !== 'all';
 
   function onLinkClick(event, slug) {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) { event.stopPropagation(); return; }
-    event.preventDefault();
     event.stopPropagation();
+    if (!plainClick(event)) return;
+    event.preventDefault();
     onOpen(slug);
   }
   function onRowKey(event, slug) {
@@ -80,17 +80,17 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
   return <>
     <div className="overview-title">
       <h1>Deal ledgers</h1>
-      <p><span className="mono">{filtering ? `${filtered.length} of ${count(visible, 'deal')}` : count(visible, 'deal')}</span> · open one to inspect the filing and edit its JSON working copy</p>
+      <p><span className="mono">{filtering ? `${filtered.length} of ${count(rows.length, 'deal')}` : count(rows.length, 'deal')}</span> · open one to inspect the filing and edit its working copy</p>
       {onAdd && <Button appearance="secondary" className="add-deal-button" icon={<PlusIcon size={16}/>} onClick={onAdd}>Add deal</Button>}
     </div>
     {rows.length > 0 && <div className="overview-filters" role="search">
-      <Input type="search" aria-label="Search deals" placeholder="Filter by deal, slug, or form…" value={query} onChange={(_, d) => setQuery(d.value)}/>
+      <Input type="search" aria-label="Search deals" placeholder="Filter by deal, short name or form…" value={query} onChange={(_, d) => setQuery(d.value)}/>
       <Select aria-label="Filter by status" value={statusFilter} onChange={(_, d) => setStatusFilter(d.value)}>
         <option value="all">All statuses</option>
         {REVIEW_STATUSES.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
-        <option value="blocked">Blocked</option>
+        <option value="blocked">Must fix</option>
         <option value="historical">Historical · read only</option>
-        <option value="errors">Has mechanical errors</option>
+        <option value="errors">Has validation errors</option>
         <option value="pending">No current ledger</option>
       </Select>
       {filtering && <Button appearance="subtle" className="link-button" onClick={() => { setQuery(''); setStatusFilter('all'); }}>Clear</Button>}
@@ -106,7 +106,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
             <th className="number">Parties</th>
             <th className="number">Rounds</th>
             <th className="number">Questions</th>
-            <th>Validation &amp; flags</th>
+            <th>Validation &amp; alerts</th>
             <th>Review state</th>
           </tr>
         </thead>
@@ -115,7 +115,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
             <td>
               <a className="deal-link" href={`/deal/${item.slug}`} tabIndex={-1} onClick={event => onLinkClick(event, item.slug)}>{item.name || item.target || item.slug}</a>
               <small className="mono">{item.slug}</small>
-              {item.active_jobs > 0 && <small className="running-line">Extraction running</small>}
+              {item.active_jobs > 0 && <small className="running-line">Run in progress</small>}
               {item.hidden ? <small className="hidden-line"><span className="hidden-mark" title={hiddenLine(item)}>Hidden</span>
                 {onUnhide && <Button appearance="subtle" className="link-button" icon={<EyeIcon size={14}/>} disabled={unhiding === item.slug} onClick={event => unhide(event, item.slug)}>Unhide</Button>}
               </small> : <UnseenLine unseen={item.unseen}/>}
@@ -125,7 +125,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
               <small>{item.date_filed || ''}</small>
             </td>
             <td>
-              {item.pending ? (item.workbook_count ? 'Excel archive' : 'No extraction yet') : item.base_label || item.instruction_version || 'Working'}
+              {item.pending ? (item.workbook_count ? 'Excel archive' : 'No run yet') : item.base_label || item.instruction_version || 'Working'}
               <small className="mono">{item.pending ? (item.workbook_count ? count(item.workbook_count, 'workbook') : '') : item.working_revision != null ? `Revision ${item.working_revision}` : ''}</small>
             </td>
             <td className="number mono">{item.rows ?? '—'}</td>
@@ -137,7 +137,8 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
               <CheckLine check={item.check} blocked={item.blocked}/>
             </td>
             <td>
-              <span className={`status-text${item.deal_review?.edited_since ? ' tone-warning' : ''}`}>{item.compatible === false ? 'Historical · read only' : item.deal_review ? reviewText(item.deal_review) : item.review_status || 'unreviewed'}</span>
+              <span className={`status-text${item.deal_review?.edited_since ? ' tone-warning' : ''}`}>{item.compatible === false ? 'Historical · read only'
+                : item.pending ? (item.workbook_count ? 'No current ledger' : 'No run yet') : item.deal_review ? reviewText(item.deal_review) : item.review_status || 'unreviewed'}</span>
               {reviewByline(item.deal_review) && <small>{reviewByline(item.deal_review)}</small>}
               {item.error && <small className="tone-error">{item.error}</small>}
             </td>
@@ -146,7 +147,7 @@ export default function Overview({ deals, onOpen, onAdd, onUnhide }) {
       </table>
     </div>
     {hiddenCount > 0 && <Checkbox className="hidden-toggle deal-hidden-toggle" label={`Show hidden (${hiddenCount})`} checked={showHidden} onChange={(_, data) => setShowHidden(Boolean(data.checked))}/>}
-    {filtered.length > 0 && <p className="table-footnote">Quote location is a location aid, not validation.</p>}
+    {filtered.length > 0 && <p className="table-footnote">A located quote was found in the filing. That does not show the coding is right.</p>}
     {!deals.length && <Empty>No deal ledgers are available yet.</Empty>}
     {deals.length > 0 && !rows.length && <Empty>Every deal is hidden.</Empty>}
     {rows.length > 0 && !filtered.length && <Empty>No deals match the current filter.</Empty>}

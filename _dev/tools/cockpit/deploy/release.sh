@@ -68,6 +68,11 @@ PY
   fi
 }
 
+# The interpreter and user site that both services use.
+live_python() {
+  PYTHONUSERBASE="$HOME/work/.local" PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$@"
+}
+
 PREV_SHA="$(git -C "$LIVE_DIR" rev-parse HEAD)"
 SHORT_TARGET="${TARGET_SHA:0:7}"
 SHORT_PREV="${PREV_SHA:0:7}"
@@ -85,7 +90,7 @@ if [[ -n "$STATUS_OUT" ]]; then
   exit 1
 fi
 
-# Verify target commit exists (fetch read-only if absent on dry-run; always fetch on real run).
+# Verify the target commit exists. A dry run does not fetch.
 if [[ "$DRY_RUN" -eq 0 ]]; then
   git -C "$LIVE_DIR" fetch --quiet origin
 fi
@@ -97,7 +102,7 @@ fi
 # Check the target revision with the interpreter and user site used by both services.
 # A release never changes the live Python environment behind an active worker.
 REQUIREMENTS="$(git -C "$LIVE_DIR" show "$TARGET_SHA:_dev/tools/requirements.txt")"
-PYTHONUSERBASE="$HOME/work/.local" PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 - "$REQUIREMENTS" <<'PY'
+live_python - "$REQUIREMENTS" <<'PY'
 import importlib
 import importlib.metadata
 import sys
@@ -141,11 +146,27 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+# From here a failure must not leave the site down: return to the previous commit and restart
+# whatever was running before.
+restore() {
+  local code=$?
+  trap - EXIT
+  echo "ERROR: release failed. Restoring $SHORT_PREV and its services." >&2
+  systemctl --user stop "$COCKPIT_UNIT" || true
+  if [[ "$(git -C "$LIVE_DIR" rev-parse HEAD)" != "$PREV_SHA" ]]; then
+    git -C "$LIVE_DIR" checkout --detach "$PREV_SHA" || echo "ERROR: could not return to $PREV_SHA" >&2
+  fi
+  if [[ "$COCKPIT_WAS_ACTIVE" == "active" ]]; then systemctl --user start "$COCKPIT_UNIT" || true; fi
+  if [[ "$WORKER_WAS_ACTIVE" == "active" ]]; then systemctl --user start "$WORKER_UNIT" || true; fi
+  if [[ "$TIMER_WAS_ACTIVE" == "active" ]]; then systemctl --user start "$BACKUP_TIMER" || true; fi
+  exit "$code"
+}
+trap restore EXIT
+
 # Stop cockpit first to block new submissions, then recheck queue.
 systemctl --user stop "$COCKPIT_UNIT"
 if ! check_queue; then
-  echo "ERROR: job became active while stopping cockpit; restoring cockpit and aborting." >&2
-  [[ "$COCKPIT_WAS_ACTIVE" == "active" ]] && systemctl --user start "$COCKPIT_UNIT"
+  echo "ERROR: job became active while stopping cockpit." >&2
   exit 1
 fi
 
@@ -158,7 +179,7 @@ done
 
 # Pre-release backup (outside nightly retention directory).
 BACKUP_DEST="$BACKUP_ROOT/${STAMP}-before-${SHORT_TARGET}"
-BACKUP_OUT="$(python3 "$LIVE_DIR/_dev/tools/cockpit/backup.py" create --repo-root "$LIVE_DIR" --dest "$BACKUP_DEST")"
+BACKUP_OUT="$(live_python "$LIVE_DIR/_dev/tools/cockpit/backup.py" create --repo-root "$LIVE_DIR" --dest "$BACKUP_DEST")"
 echo "Backup created: $BACKUP_OUT"
 
 # Move detached worktree to exact target SHA (never git clean or force).
@@ -195,6 +216,7 @@ PY
 # Restore worker and backup timer to prior active state.
 [[ "$WORKER_WAS_ACTIVE" == "active" ]] && systemctl --user start "$WORKER_UNIT"
 [[ "$TIMER_WAS_ACTIVE" == "active" ]] && systemctl --user start "$BACKUP_TIMER"
+trap - EXIT
 
 # Write release receipt outside the live checkout.
 RECEIPT_DIR="$RECEIPT_ROOT/${STAMP}-${SHORT_TARGET}"

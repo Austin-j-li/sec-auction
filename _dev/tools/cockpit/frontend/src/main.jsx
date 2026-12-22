@@ -4,7 +4,7 @@ import { Button, Field, FluentProvider, Input, Menu, MenuItem, MenuList, MenuPop
 import { ArrowLeftIcon, ArrowsClockwiseIcon, DotsThreeIcon, DownloadSimpleIcon, EyeIcon, EyeSlashIcon, FloppyDiskIcon, LockSimpleIcon, PlayIcon, XCircleIcon } from '@phosphor-icons/react';
 import Filing from './Filing';
 import Comments from './Comments';
-import AskAstra from './AskAstra';
+import Ask from './Ask';
 import SplitPane from './SplitPane';
 import TabScroller from './TabScroller';
 import Overview from './Overview';
@@ -17,10 +17,11 @@ import AddDealDialog from './AddDeal';
 import { DealTab, EventsTab, PartiesTab, QuestionsTab, RoundsTab } from './Records';
 import { ChangesTab, HistoryTab, ReviewTab } from './Review';
 import { compact, Dot, friendlyDate, Loading, Message, Modal } from './ui';
+import { plainFlagTitle } from './labels.js';
 import { cockpitTheme } from './theme';
 import {
-  askAstra, commentAction, compareQuery, count, dealVisibility, exportLinks, hiddenLine,
-  jobAction, json, markSeen, markSeenOnLeave, REVIEW_STATUSES, reviewByline, saveDeal,
+  sendAsk, commentAction, compareQuery, count, dealVisibility, exportLinks, hiddenLine,
+  jobAction, json, markSeen, markSeenOnLeave, plainClick, REVIEW_STATUSES, reviewByline, saveDeal,
   sectionItems, setDealReview, text, versionAction,
 } from './api';
 import { countThreads, DEAL_KINDS, displayName, EDIT_KINDS, INSTRUCTION_KINDS, knownUser, RUN_KINDS, VERSION_KINDS } from './trace';
@@ -29,7 +30,7 @@ import './style.css';
 
 const TABS = [
   ['events', 'Events'],
-  ['ask', 'Ask Astra'],
+  ['ask', 'Ask Claude'],
   ['parties', 'Parties'],
   ['rounds', 'Rounds'],
   ['questions', 'Questions'],
@@ -142,7 +143,7 @@ function App() {
   const unsaved = dirty || pageDirty;
   const editable = Boolean(session.can_edit && deal?.workspace?.editable && saveState !== 'saving' && saveState !== 'staging' && !versionLoading);
   const slug = route.slug;
-  const hasDeal = Boolean(deal);
+  const canStepEvents = tab === 'events' && Boolean(deal?.doc?.events?.length);
   const modalOpen = Boolean(deletePrompt || rebasePrompt || extract || addDeal || hidePrompt);
   pendingRef.current = Boolean(deal?.pending);
   sessionRef.current = session;
@@ -164,7 +165,7 @@ function App() {
     return () => window.removeEventListener('popstate', listener);
   }, [unsaved, slug, saveState, route.page, version, selectedEventId]);
   useEffect(() => {
-    if (!hasDeal || modalOpen) return;
+    if (!canStepEvents || modalOpen) return;
     const listener = event => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.target?.closest?.('[role="separator"]') || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
       if (event.key === 'j' || event.key === 'ArrowDown') { event.preventDefault(); stepEventRef.current?.(1); }
@@ -172,7 +173,7 @@ function App() {
     };
     window.addEventListener('keydown', listener);
     return () => window.removeEventListener('keydown', listener);
-  }, [hasDeal, modalOpen]);
+  }, [canStepEvents, modalOpen]);
   useEffect(() => {
     if (!modalOpen) return;
     modalReturnFocus.current = document.activeElement;
@@ -373,16 +374,20 @@ function App() {
   stepEventRef.current = stepEvent;
   function switchVersion(id) { navigate(dealPath(slug, id, location.hash)); }
 
+  // A slow reply for one deal must not change the deal now on screen.
+  const onDeal = requested => slugRef.current === requested;
+
   async function setSeen(status) {
     if (!news) return;
     leaveMark.current = null;
     setNews(current => ({ ...current, busy: true, error: '' }));
     try {
       const result = await markSeen(slug, session, status === 'read' ? news.newest : news.previous);
+      if (!onDeal(slug)) return;
       if (result?.seen !== undefined) setDeal(current => current && ({ ...current, seen: result.seen }));
-      setNews(current => ({ ...current, status, busy: false }));
+      setNews(current => current && ({ ...current, status, busy: false }));
     } catch (err) {
-      setNews(current => ({ ...current, busy: false, error: `${status === 'read' ? 'Marking as read' : 'Marking unread'} failed: ${err.message}` }));
+      if (onDeal(slug)) setNews(current => current && ({ ...current, busy: false, error: `${status === 'read' ? 'Marking as read' : 'Marking unread'} failed: ${err.message}` }));
     }
   }
   function openRevision(revision) {
@@ -417,7 +422,7 @@ function App() {
   }
   async function postComment(action) {
     const data = await commentAction(slug, session, action);
-    setThreads(data?.threads || []);
+    if (onDeal(slug)) setThreads(data?.threads || []);
   }
 
   async function openExtract() {
@@ -436,19 +441,20 @@ function App() {
     setExtract(current => ({ ...current, busy: true, error: '' }));
     try {
       const data = await jobAction(slug, session, { action: 'extract', ...params });
+      if (!onDeal(slug)) return;
       applyJobs(slug, Array.isArray(data?.jobs) ? data.jobs : []);
       setExtract(null); openRuns();
     } catch (err) {
-      setExtract(current => current && { ...current, busy: false, error: `The extraction could not be started: ${err.message}` });
+      if (onDeal(slug)) setExtract(current => current && { ...current, busy: false, error: `The run could not be started: ${err.message}` });
     }
   }
   async function cancelJob(job) {
-    if (!window.confirm('Cancel this extraction run? Its receipts are kept, but no version is made.')) return;
+    if (!window.confirm('Cancel this run? Its files are kept, but no version is made.')) return;
     try {
       const data = await jobAction(slug, session, { action: 'cancel', job_id: job.id });
-      applyJobs(slug, Array.isArray(data?.jobs) ? data.jobs : []);
+      if (onDeal(slug)) applyJobs(slug, Array.isArray(data?.jobs) ? data.jobs : []);
     } catch (err) {
-      setError(failure('The run could not be cancelled.', err));
+      if (onDeal(slug)) setError(failure('The run could not be cancelled.', err));
     }
   }
   async function setVersionHidden(item, hide) {
@@ -457,7 +463,7 @@ function App() {
       await versionAction(slug, session, { action: hide ? 'hide' : 'unhide', version_id: item.id });
       await refreshVersions(slug);
     } catch (err) {
-      setError(failure(hide ? 'The version could not be hidden.' : 'The version could not be unhidden.', err));
+      if (onDeal(slug)) setError(failure(hide ? 'The version could not be hidden.' : 'The version could not be unhidden.', err));
     } finally {
       setVersionBusy(false);
     }
@@ -467,19 +473,20 @@ function App() {
     setHidePrompt(current => ({ ...current, busy: true, error: '' }));
     try {
       const result = await dealVisibility(slug, session, 'hide');
+      if (!onDeal(slug)) return;
       setDeal(current => current && { ...current, ...result });
       setHidePrompt(null);
     } catch (err) {
-      setHidePrompt(current => current && { ...current, busy: false, error: `The deal could not be hidden: ${err.message}` });
+      if (onDeal(slug)) setHidePrompt(current => current && { ...current, busy: false, error: `The deal could not be hidden: ${err.message}` });
     }
   }
   async function unhideDeal() {
     setDealBusy(true); setError(null);
     try {
       const result = await dealVisibility(slug, session, 'unhide');
-      setDeal(current => current && { ...current, ...result });
+      if (onDeal(slug)) setDeal(current => current && { ...current, ...result });
     } catch (err) {
-      setError(failure('The deal could not be unhidden.', err));
+      if (onDeal(slug)) setError(failure('The deal could not be unhidden.', err));
     } finally {
       setDealBusy(false);
     }
@@ -488,9 +495,9 @@ function App() {
     setReviewBusy(true); setError(null);
     try {
       const result = await setDealReview(slug, session, status, deal.workspace);
-      setDeal(current => current && { ...current, deal_review: result.deal_review });
+      if (onDeal(slug)) setDeal(current => current && { ...current, deal_review: result.deal_review });
     } catch (err) {
-      setError(failure('The review status could not be saved.', err));
+      if (onDeal(slug)) setError(failure('The review status could not be saved.', err));
     } finally {
       setReviewBusy(false);
     }
@@ -507,8 +514,8 @@ function App() {
   function openRebase(item) {
     setRebasePrompt({ version: item, reason: '', busy: false, error: '', preview: null, previewError: '' });
     json(`/api/deal/${encodeURIComponent(slug)}/rebase?to=${encodeURIComponent(item.id)}`)
-      .then(preview => setRebasePrompt(current => current?.version.id === item.id ? { ...current, preview } : current))
-      .catch(err => setRebasePrompt(current => current?.version.id === item.id ? { ...current, previewError: err.message } : current));
+      .then(preview => setRebasePrompt(current => current?.version === item ? { ...current, preview } : current))
+      .catch(err => setRebasePrompt(current => current?.version === item ? { ...current, previewError: err.message } : current));
   }
   async function rebase() {
     const reasonText = rebasePrompt?.reason.trim();
@@ -516,12 +523,13 @@ function App() {
     setRebasePrompt(current => ({ ...current, busy: true, error: '' }));
     try {
       await saveDeal(slug, session, { revision: deal.workspace.revision, base_sha256: deal.workspace.base_sha256, reason: reasonText, operations: [{ type: 'rebase', target_version: rebasePrompt.version.id }] });
+      if (!onDeal(slug)) return;
       setRebasePrompt(null);
       switchVersion('working');
       refreshThreads();
     } catch (err) {
-      const detail = err.status === 409 ? `Another editor saved a newer revision, or this version cannot be the base (${err.message}).` : err.message;
-      setRebasePrompt(current => current && { ...current, busy: false, error: detail });
+      const detail = err.status === 409 ? `Another editor saved a newer revision, or the working copy cannot start from this version (${err.message}).` : err.message;
+      if (onDeal(slug)) setRebasePrompt(current => current && { ...current, busy: false, error: detail });
     }
   }
 
@@ -698,7 +706,7 @@ function App() {
     const operations = proposal.operations.map(op => op.type === 'insert' && !op.client_id ? { ...op, client_id: unsavedId() } : op);
     setSaveState('staging'); setError(null);
     try {
-      const draft = await askAstra(slug, session, { ...proposal, operations, action: 'preview', draft: true });
+      const draft = await sendAsk(slug, session, { ...proposal, operations, action: 'preview', draft: true });
       if (token !== routeSerial.current) return;
       setDeal(current => ({ ...current, doc: draft.doc, row_review: draft.row_review }));
       setOps(operations); setReason(proposal.reason);
@@ -810,7 +818,7 @@ function App() {
     </>;
   }
 
-  const baseLabel = deal?.versions?.find(item => item.id === deal.workspace?.base_version)?.label || deal?.workspace?.base_version || 'base';
+  const baseLabel = deal?.versions?.find(item => item.id === deal.workspace?.base_version)?.label || deal?.workspace?.base_version || 'an earlier version';
   const orderedVersions = orderVersions(deal?.versions, { baseId, showHidden, selected: version });
   const allVersions = orderVersions(deal?.versions, { baseId, showHidden: true });
   const compareState = deal && {
@@ -835,10 +843,10 @@ function App() {
   const lastSaved = deal?.workspace?.updated_by ? `Last saved by ${deal.workspace.updated_by}${deal.workspace.updated_at ? ` · ${friendlyDate(deal.workspace.updated_at)}` : ''}` : '';
   const immutable = deal?.workspace?.selected_version !== 'working';
   const versionActions = Boolean(canRun && immutable && shownVersion && !shownVersion.is_base && !versionLoading);
-  const pendingLabel = deal?.workbooks?.length ? 'Excel archive' : 'No extraction yet';
+  const pendingLabel = deal?.workbooks?.length ? 'Excel archive' : 'No run yet';
   const sublineParts = deal?.pending ? [deal.filing?.form_type, deal.filing?.date_filed, pendingLabel]
     : deal ? [deal.filing?.form_type, deal.filing?.date_filed, ...(immutable
-      ? ['Original extraction, read only']
+      ? ['Read-only version']
       : [`Working copy from ${baseLabel}`, `Revision ${deal.workspace?.revision}`])] : [];
   const showDock = dirty && session.can_edit && deal?.workspace?.editable;
   const staged = ops.length;
@@ -855,7 +863,7 @@ function App() {
     authors: deal.field_authors || {}, seenRevision: deal.seen?.revision,
   };
   const blockFlags = (deal?.derived?.audit_flags || []).filter(flag => text(flag.code).startsWith('block.'));
-  const blockCodes = [...new Set(blockFlags.map(f => f.code))];
+  const blockTitles = [...new Set(blockFlags.map(f => plainFlagTitle(f.code)))];
 
   return <>
     <Header onNavigate={navigate} session={session} page={route.page}/>
@@ -864,7 +872,7 @@ function App() {
       {error && <Message type={conflict ? 'warning' : 'error'} title={error.title} detail={error.detail}>
         {conflict && !dirty && <Button appearance="secondary" onClick={() => load(slug)}>Load latest revision</Button>}
         {conflict && dirty && <span className="message-actions">
-          <Button appearance="secondary" onClick={downloadDraft}>Download staged edits</Button>
+          <Button appearance="secondary" onClick={downloadDraft}>Download my unsaved edits</Button>
           <Button appearance="secondary" onClick={discardAndReload}>Discard edits and load latest</Button>
         </span>}
         {!deal && !loading && <span className="message-actions">
@@ -883,7 +891,7 @@ function App() {
           <div className="toolbar-actions">
             {deal.pending ? <>
               <RunBadge jobs={jobs} onOpen={openRuns}/>
-              {canRun && !deal.hidden && <Button appearance="primary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
+              {canRun && !deal.hidden && <Button appearance="primary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>New run</Button>}
               {dealMenu}
             </> : <>
               <label className="version-control">
@@ -891,7 +899,7 @@ function App() {
                 {immutable && <LockSimpleIcon size={14} className="tone-muted" aria-hidden="true"/>}
                 <Select aria-label="Version" title={immutable ? 'Read only version' : undefined} value={version} onChange={(_, data) => switchVersion(data.value)} disabled={saveState === 'saving'}>
                   {orderedVersions.working.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
-                  {orderedVersions.originals.length > 0 && <optgroup label="Originals · read only">
+                  {orderedVersions.originals.length > 0 && <optgroup label="Versions · read only">
                     {orderedVersions.originals.map(item => <option value={item.id} key={item.id}>{versionOptionLabel(item)}</option>)}
                   </optgroup>}
                 </Select>
@@ -904,10 +912,10 @@ function App() {
                 </Select>
                 {deal.deal_review.edited_since && <span className="tone-warning">Changed since review</span>}
               </label>}
-              {versionActions && deal.compatible !== false && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Use as working-copy base…</Button>}
+              {versionActions && deal.compatible !== false && !shownVersion.hidden && <Button appearance="secondary" icon={<ArrowsClockwiseIcon size={16}/>} disabled={versionBusy} onClick={() => openRebase(shownVersion)}>Start the working copy from this version…</Button>}
               {versionActions && isImported(shownVersion) && <Button appearance="secondary" icon={shownVersion.hidden ? <EyeIcon size={16}/> : <EyeSlashIcon size={16}/>} disabled={versionBusy} onClick={() => setVersionHidden(shownVersion, !shownVersion.hidden)}>{shownVersion.hidden ? 'Unhide' : 'Hide'}</Button>}
               <RunBadge jobs={jobs} onOpen={openRuns}/>
-              {canRun && !deal.hidden && <Button appearance="secondary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>Extract</Button>}
+              {canRun && !deal.hidden && <Button appearance="secondary" className="extract-button" icon={<PlayIcon size={16}/>} onClick={openExtract}>New run</Button>}
               <span className="export-group">
                 <Button as="a" appearance="secondary" className="export-button" href={exportLink.json.href} title={exportLink.json.title} download icon={<DownloadSimpleIcon size={16}/>}>Download JSON</Button>
                 {deal.compatible !== false && !deal.derived?.error && <Button as="a" appearance="secondary" className="export-button" href={exportLink.xlsx.href} title={exportLink.xlsx.title} download icon={<DownloadSimpleIcon size={16}/>}>Download Excel</Button>}
@@ -924,21 +932,21 @@ function App() {
 
         {!deal.pending && deal.compatible === false && <Message type="info"
           title="Read-only version"
-          detail="This version’s original guide or schema could not be matched to the current format. Download the original JSON or select a compatible version."/>}
+          detail="The guide or format behind this version could not be matched to the current one. Download its JSON or select a version in the current format."/>}
         {deal.blocked && !deal.pending && <div className="block-banner" role="alert">
           <XCircleIcon size={18} aria-hidden="true"/>
           <span className="block-banner-text">
-            <strong>Excluded from the research store.</strong>{' '}
+            <strong>Must fix: this deal is excluded from the estimation data.</strong>{' '}
             {deal.derived?.error
-              ? <span className="mono">{deal.derived.error}</span>
-              : <span className="mono">{[deal.check?.errors && count(deal.check.errors, 'validation error'), ...blockCodes].filter(Boolean).join(' · ') || 'Check the source quotes.'}</span>}
+              ? <span>The calculations could not run: {deal.derived.error}</span>
+              : <span>{[deal.check?.errors && count(deal.check.errors, 'validation error'), ...blockTitles].filter(Boolean).join(' · ') || 'Check the source quotes.'}</span>}
           </span>
-          <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>Inspect blockers</Button>
+          <Button appearance="secondary" onClick={() => { setTab('review'); setMobilePane('workspace'); }}>See what to fix</Button>
         </div>}
 
         {deal.workspace?.provenance_warning && <Message type="warning"
-          title="This version uses an earlier guide or schema."
-          detail="You can draft edits in a working copy. Approval and release require the current guide and schema."/>}
+          title="This version uses an earlier guide or format."
+          detail="You can draft edits in a working copy. Approval and release require the current guide and format."/>}
         {!immutable && deal.deal_review?.outdated && <Message type="warning"
           title="This deal needs another review."
           detail="The earlier approval could not be verified against the current evidence and calculations."/>}
@@ -957,9 +965,9 @@ function App() {
             <div className="workspace-scroll">
               <div className="pending-intro paper-column">
                 <h2>{pendingLabel}</h2>
-                <p>{deal.workbooks?.length > 0 && 'Earlier workbooks are available below for audit. '}{canRun && 'Choose Extract to start a new reading. '}The first successful reading opens here as an unreviewed working copy.</p>
-                <p className="mono pending-source">{deal.added ? <>{`Added by ${displayName(deal.added.added_by)}`}{deal.added.added_at ? ` · ${friendlyDate(deal.added.added_at)}` : ''}{` · ${deal.added.source_kind === 'seed' ? `seed row ${deal.added.seed_deal}` : 'pasted link'}`}{deal.added.document ? ` · ${deal.added.document}` : ''}
-                  {deal.added.index_url && <> · <a href={deal.added.index_url} target="_blank" rel="noreferrer">EDGAR index</a></>}</> : <>Repository filing{deal.filing?.file ? ` · ${deal.filing.file}` : ''}</>}</p>
+                <p>{deal.workbooks?.length > 0 && 'Earlier workbooks are available below for audit. '}{canRun && 'Choose New run to start. '}The first successful run opens here as an unreviewed working copy.</p>
+                <p className="mono pending-source">{deal.added ? <>{`Added by ${displayName(deal.added.added_by)}`}{deal.added.added_at ? ` · ${friendlyDate(deal.added.added_at)}` : ''}{` · ${deal.added.source_kind === 'seed' ? `deal list row ${deal.added.seed_deal}` : 'pasted link'}`}{deal.added.document ? ` · ${deal.added.document}` : ''}
+                  {deal.added.index_url && <> · <a href={deal.added.index_url} target="_blank" rel="noreferrer">EDGAR index</a></>}</> : <>Filing from the project files{deal.filing?.file ? ` · ${deal.filing.file}` : ''}</>}</p>
               </div>
               <RunsTab jobs={jobs} error={jobsError} loading={!jobs && !jobsError} canCancel={canRun} onCancel={cancelJob} onOpenVersion={switchVersion} deal={deal}
                 showHidden={showHidden} onShowHidden={setShowHidden}/>
@@ -983,7 +991,7 @@ function App() {
             <div id="workspace-panel" className={`workspace-scroll ${['events', 'parties', 'rounds', 'questions'].includes(tab) ? 'editor-scroll' : ''}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
               {versionLoading && <Loading label="Loading version"/>}
               {!versionLoading && <>
-                <AskAstra key={slug} active={tab === 'ask'} deal={deal} selectedId={selectedEventId} session={session}
+                <Ask key={slug} active={tab === 'ask'} deal={deal} selectedId={selectedEventId} session={session}
                   editable={editable && !conflict} operations={ops} onSave={save} onEdit={editProposal} onJumpEvent={selectEvent}
                   onQuote={quote => { setFilingSearch(quote); setMobilePane('filing'); }}
                   onSettings={() => navigate('/settings')} onWorking={() => switchVersion('working')} onReload={() => load(slug)}/>
@@ -1023,10 +1031,10 @@ function App() {
         title={<>Delete <span className="mono">{deletePrompt.id}</span> · {deletePrompt.label}?</>}
         onClose={() => setDeletePrompt(null)}
       >
-        <p>This deletion is staged until you save. If other records still reference <span className="mono">{deletePrompt.id}</span>, the server will list them so you can update references first.</p>
+        <p>The record is deleted when you save. If other records refer to it, you will be asked to update them first.</p>
         <div className="modal-actions">
           <Button appearance="secondary" onClick={() => setDeletePrompt(null)}>Cancel</Button>
-          <Button appearance="secondary" className="danger-outline" onClick={confirmDelete}>Stage deletion</Button>
+          <Button appearance="secondary" className="danger-outline" onClick={confirmDelete}>Delete on save</Button>
         </div>
       </Modal>
     )}
@@ -1034,8 +1042,8 @@ function App() {
     {rebasePrompt && (
       <Modal
         dialogRef={modalRef}
-        label="Use as working-copy base"
-        title={`Use ${rebasePrompt.version.label || rebasePrompt.version.id} as the working-copy base?`}
+        label="Start the working copy from this version"
+        title={`Start the working copy from ${rebasePrompt.version.label || rebasePrompt.version.id}?`}
         closeDisabled={rebasePrompt.busy}
         onClose={() => setRebasePrompt(null)}
       >
@@ -1049,7 +1057,7 @@ function App() {
         {rebasePrompt.error && <p className="run-failure tone-error" role="alert">{rebasePrompt.error}</p>}
         <div className="modal-actions">
           <Button appearance="secondary" disabled={rebasePrompt.busy} onClick={() => setRebasePrompt(null)}>Cancel</Button>
-          <Button appearance="primary" disabled={rebasePrompt.busy || !rebasePrompt.reason.trim() || !(rebasePrompt.preview || rebasePrompt.previewError)} onClick={rebase}>{rebasePrompt.busy ? 'Rebasing…' : 'Use as base'}</Button>
+          <Button appearance="primary" disabled={rebasePrompt.busy || !rebasePrompt.reason.trim() || !(rebasePrompt.preview || rebasePrompt.previewError)} onClick={rebase}>{rebasePrompt.busy ? 'Replacing…' : 'Replace working copy'}</Button>
         </div>
       </Modal>
     )}
@@ -1058,11 +1066,11 @@ function App() {
       <Modal
         dialogRef={modalRef}
         label="Hide deal"
-        title={`Hide ${deal?.name || slug} for both of you?`}
+        title={`Hide ${deal?.name || slug} for everyone?`}
         closeDisabled={hidePrompt.busy}
         onClose={() => setHidePrompt(null)}
       >
-        <p>It stays in the store and can be shown again.</p>
+        <p>Nothing is deleted. You can show it again later.</p>
         {hidePrompt.error && <p className="run-failure tone-error" role="alert">{hidePrompt.error}</p>}
         <div className="modal-actions">
           <Button appearance="secondary" disabled={hidePrompt.busy} onClick={() => setHidePrompt(null)}>Cancel</Button>
@@ -1080,14 +1088,14 @@ function App() {
 function Header({ onNavigate, session, page }) {
   const access = !session.user ? { tone: 'warning', label: 'Loading session' } : session.can_edit ? { tone: 'success', label: 'Edit access' } : { tone: 'muted', label: 'Read only' };
   const follow = path => event => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (!plainClick(event)) return;
     event.preventDefault(); onNavigate(path);
   };
   return <header className="global-header">
     <Button appearance="subtle" className="wordmark" onClick={() => onNavigate('/')}>Ledger cockpit</Button>
-    <span className="header-context">{{ deal: 'Deal workspace', activity: 'Activity', settings: 'Settings', instructions: 'Instructions' }[page] || 'Deal ledgers'}</span>
+    <span className="header-context">{{ deal: 'Deal workspace', activity: 'Activity', settings: 'Settings', instructions: 'Guide' }[page] || 'Deal ledgers'}</span>
     <div className="header-user">
-      {page !== 'instructions' && <a className="header-link" href="/instructions" onClick={follow('/instructions')}>Instructions</a>}
+      {page !== 'instructions' && <a className="header-link" href="/instructions" onClick={follow('/instructions')}>Guide</a>}
       {page !== 'activity' && <a className="header-link" href="/activity" onClick={follow('/activity')}>Activity</a>}
       {session.user && (knownUser(session.user)
         ? <a className="header-link header-name" href="/settings" title="Settings" aria-current={page === 'settings' ? 'page' : undefined} onClick={follow('/settings')}>{displayName(session.user)}</a>

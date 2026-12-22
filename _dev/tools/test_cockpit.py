@@ -1,4 +1,4 @@
-"""Focused end-to-end tests for cockpit workspaces, v1 SQLite/.xlsx upgrade, Ask Astra, instructions, worker, and HTTP API."""
+"""Focused end-to-end tests for cockpit workspaces, v1 SQLite/.xlsx upgrade, Ask Claude, instructions, worker, and HTTP API."""
 
 import hashlib
 import io
@@ -19,6 +19,7 @@ from cockpit import access, ask, backup, data, export_repo, provenance, runs, se
 from cockpit.instructions import REPOSITORY_INSTRUCTION
 from cockpit.workspace import Conflict, WorkspaceError, _now, render_json
 from ledger import spec
+from sandbox import run_model
 from test_ledger_engine import bid, ledger, nda, opening, sign
 
 QUOTE = "The parties discussed an offer."
@@ -225,10 +226,10 @@ def test_signoff_binding_provenance_and_excel_review_metadata(tmp_path):
     assert not p2["workspace"]["editable"] and not p2["compatible"] and not p2["blocked"]
 
 
-# ── 3. Ask Astra, Instructions & Export Repo ─────────────────────────────────
+# ── 3. Ask Claude, Instructions & Export Repo ─────────────────────────────────
 
 
-def test_ask_astra_preview_assess_sandbox_and_acceptance(tmp_path):
+def test_ask_preview_assess_sandbox_and_acceptance(tmp_path):
     app = setup_cockpit(tmp_path)
     deal = app.deal("example")
     _, path, _ = app.resolve("example")
@@ -250,24 +251,48 @@ def test_ask_astra_preview_assess_sandbox_and_acceptance(tmp_path):
     human = ask.request(app, "example", "local", dict(action="preview", human=True, operations=[bad_ins], **deal["workspace"]))
     assert human["remaining_errors"] == 1 and app.deal("example")["workspace"]["revision"] == 0
 
-    # Sandboxed review command mounts packet & auth read-only; _read_answer rejects unverified activity and triggers cooldown.
-    auth = tmp_path / "actor/auth.json"
-    write(auth.parent / "models_cache.json", b"{}")
-    folder = tmp_path / "review"
-    folder.mkdir()
-    cmd = ask._review_command(tmp_path, folder, auth)
-    assert cmd[0] == "bwrap" and "--unshare-all" in cmd and "--ro-bind" in cmd and "--output-schema" in cmd
+    # The packet is mounted read-only and the reader gets no write or web tools.
+    (tmp_path / "review").mkdir()
+    cmd = ask._review_command(tmp_path, tmp_path / "review")
+    mount = cmd.index(str(tmp_path / "review"))
+    assert cmd[0] == "bwrap" and "--unshare-all" in cmd and cmd[mount - 1] == "--ro-bind"
+    argv = run_model.provider_command({"provider": ask.PROVIDER, "model": ask.MODEL, "effort": ask.EFFORT}, ask.PROMPT,
+                                      output_schema=json.dumps(ask.REPLY_SCHEMA))
+    assert argv[argv.index("--tools") + 1] == "Bash,Read" and argv[argv.index("--model") + 1] == ask.MODEL
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == ask.REPLY_SCHEMA
+
+    # Only a finished answer from the requested model is used.
     svc = worker.Worker(tmp_path)
-    finished = {"type": "turn.completed", "model": ask.MODEL}
-    msg = {"type": "item.completed", "item": {"type": "agent_message", "text": '{"answer":"OK"}'}}
-    write(tmp_path / "events.jsonl", (json.dumps(msg) + "\n" + json.dumps(finished) + "\n").encode())
-    write(tmp_path / "stderr.log", b"")
-    assert ask._read_answer(tmp_path, 0, svc, "local") == {"answer": "OK"}
-    write(tmp_path / "events.jsonl", (json.dumps(msg) + "\n" + json.dumps({"type": "turn.failed"}) + "\n").encode())
-    write(tmp_path / "stderr.log", b"You hit your usage limit.")
+
+    def answered(*events, code=0, **result):
+        done = dict(type="result", subtype="success", is_error=False, stop_reason="tool_use",
+                    modelUsage={ask.MODEL: {}}, structured_output={"answer": "OK"}) | result
+        write(tmp_path / "events.jsonl", "".join(json.dumps(e) + "\n" for e in (*events, done)).encode())
+        return ask._read_answer(tmp_path, code, svc, "local")
+
+    assert answered() == {"answer": "OK"}
+    web = {"message": {"content": [{"type": "tool_use", "name": "WebFetch"}]}}
+    for match, events, result in [
+        ("safety filter", (), dict(stop_reason="refusal")),
+        ("different model", (), dict(modelUsage={"claude-other": {}})),
+        ("outside the supplied evidence", (web,), {}),
+        ("usable answer", (), dict(structured_output=None)),
+        ("did not finish", (), dict(subtype="error_max_structured_output_retries", is_error=True)),
+    ]:
+        with pytest.raises(WorkspaceError, match=match):
+            answered(*events, **result)
+    limit = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 4102444800}}
+    assert not svc.in_cooldown("local", "claude")
     with pytest.raises(WorkspaceError, match="usage limit"):
-        ask._read_answer(tmp_path, 1, svc, "local")
-    assert svc.in_cooldown("local", "chatgpt")
+        answered(limit, code=1, subtype="error_during_execution", is_error=True)
+    assert svc.in_cooldown("local", "claude") and not svc.in_cooldown("local", "chatgpt")
+
+    # A question queued for an earlier review model is closed. It never runs on another account.
+    with app.workspace.write() as db:
+        db.execute("INSERT INTO jobs(id,kind,slug,actor,created_at,state,params) VALUES ('old','ask','example','local',?,'queued',?)",
+                   (_now(), json.dumps(dict(engine="astra63", model="gpt-6.3-astra", account="chatgpt"))))
+    ask.dispatch(svc, [])
+    assert svc.job("old")["state"] == "failed" and "Ask again" in svc.job("old")["error"]
 
     # Proposal acceptance binds actor and exact operations.
     params = dict(revision=0, base_sha256=deal["workspace"]["base_sha256"], derive_version=deal["derived"]["derive_version"])
@@ -279,7 +304,7 @@ def test_ask_astra_preview_assess_sandbox_and_acceptance(tmp_path):
     with pytest.raises(WorkspaceError):
         app.workspace.edit("example", req, "alex")
     app.workspace.edit("example", req, "local")
-    assert app.runs.ask_turns("example", "local")[0]["result"]["accepted_revision"] == 1
+    assert app.runs.ask_turns("example", "local")[-1]["result"]["accepted_revision"] == 1
 
 
 def test_instructions_publish_and_export_repo_plan(tmp_path):
@@ -325,6 +350,73 @@ def test_cancelled_sign_in_cannot_replace_token(tmp_path, monkeypatch, action):
     svc.sign_in(svc.job(job_id))
     assert svc.job(job_id)["state"] == "cancelled"
     assert (not tok.exists()) if action == "disconnect" else (tok.read_bytes() == b"original")
+
+
+def test_token_split_across_terminal_reads_is_saved_whole(tmp_path, monkeypatch):
+    monkeypatch.setenv("COCKPIT_TOKEN_ROOT", str(tmp_path / "accounts"))
+    app = setup_cockpit(tmp_path)
+    token = "sk-ant-oat01-" + "a" * 95
+    cli = tmp_path / "claude"
+    cli.write_text(f"""#!{sys.executable}
+import sys, time
+print("https://claude.com/cai/oauth/authorize?x=1 Paste code", flush=True)
+sys.stdin.readline()
+print("{token[:60]}", end="", flush=True); time.sleep(0.8); print("{token[60:]}", flush=True); time.sleep(2)
+""")
+    cli.chmod(0o700)
+    monkeypatch.setattr(worker, "CLAUDE", str(cli))
+    svc = worker.Worker(tmp_path)
+    job_id = app.runs.account_action("local", {"action": "connect"}, "claude")["connect"]["job_id"]
+    svc.update(job_id, input="code", state="waiting_for_code")
+    svc.sign_in(svc.job(job_id))
+    assert svc.job(job_id)["state"] == "completed" and runs.token_path("local").read_text().strip() == token
+
+
+def test_new_login_clears_an_old_usage_limit(tmp_path):
+    app = setup_cockpit(tmp_path)
+    svc = worker.Worker(tmp_path)
+
+    def connect(at):
+        with app.workspace.write() as db:
+            db.execute("INSERT OR REPLACE INTO accounts VALUES ('local','claude',?,NULL)", (at,))
+
+    connect("2020-01-01T00:00:00+00:00")
+    svc.note_usage_limit("local", "claude", "2099-01-01T00:00:00Z")
+    assert svc.in_cooldown("local", "claude")
+    connect("2098-01-01T00:00:00+00:00")
+    assert not svc.in_cooldown("local", "claude")
+
+
+def test_unexpected_import_error_keeps_the_finished_run(tmp_path):
+    app = setup_cockpit(tmp_path)
+    run_dir = tmp_path / "_dev/runs/cockpit-j9"
+    write(run_dir / "events.jsonl", b'{"type":"result"}\n')
+    write(run_dir / "extraction/example.json", b"{}")
+    with app.workspace.write() as db:
+        db.execute("INSERT INTO jobs(id,kind,slug,actor,created_at,state,params,run_dir) VALUES ('j9','extract','example','local',?,'importing','{}',?)",
+                   (_now(), str(run_dir)))
+    svc = worker.Worker(tmp_path)
+
+    def broken(job):
+        raise sqlite3.OperationalError("database is locked")
+
+    svc.guarded(svc.job("j9"), broken)
+    kept = tmp_path / "_dev/cockpit/state/jobs/j9/attempt-1"
+    assert svc.job("j9")["state"] == "failed" and (run_dir / "extraction/example.json").is_file()
+    assert (kept / "events.jsonl.gz").is_file() and (kept / "example.json").is_file()
+
+
+def test_ledger_from_an_earlier_guide_can_be_read_but_not_signed_off(tmp_path, monkeypatch):
+    app = setup_cockpit(tmp_path)
+    monkeypatch.setattr(spec, "INSTRUCTION_VERSION", "v9.9")
+    deal = app.deal("example")
+    assert deal["workspace"]["base_instruction_version"] != "v9.9"
+    (tmp_path / "packet").mkdir()
+    _, path, _ = app.resolve("example")
+    params = dict(question="Why?", event_id=None, revision=0, base_sha256=deal["workspace"]["base_sha256"])
+    assert ask.review_files(app, tmp_path / "packet", deal, app.filing(path), params, [])["guide.md"]
+    with pytest.raises(Conflict, match="earlier guide"):
+        app.trace.set_deal_review("example", dict(status="reviewed", revision=0, review_sha256=None), "local")
 
 
 def test_add_deal_rolls_back_on_error_retries_and_survives_backup_rehearsal(tmp_path, monkeypatch):
@@ -440,7 +532,7 @@ def test_repo_hygiene_and_release_dependency_check(tmp_path, monkeypatch):
 
     tools = Path(__file__).parent
     script = (tools / "cockpit/deploy/release.sh").read_text()
-    start = script.index('/usr/bin/python3 - "$REQUIREMENTS"')
+    start = script.index('live_python - "$REQUIREMENTS"')
     assert start < script.index("systemctl --user stop")
     code = compile(script[start:].split("\n", 1)[1].split("\nPY\n", 1)[0], "release.sh", "exec")
     pins = (tools / "requirements.txt").read_text()
@@ -508,15 +600,13 @@ def test_worker_import_version_end_to_end(tmp_path):
     run_dir = tmp_path / "_dev/runs/import-test"
     ledger_src = run_dir / "extraction/example.json"
     ledger_bytes = (tmp_path / fresh["path"]).read_bytes()
-    ledger_sha = write(ledger_src, ledger_bytes)
+    write(ledger_src, ledger_bytes)
     prompt_sha = write(run_dir / "prompt.txt", b"blind prompt")
     write(run_dir / "metadata.json", render_json(dict(
         provider="sol", model="gpt-6.3-astra", effort="high",
         instruction_version=spec.INSTRUCTION_VERSION, instruction_sha256=fresh["instruction_sha256"],
         filing_sha256=fresh["filing_sha256"], prompt_sha256=prompt_sha,
     )))
-    write(run_dir / "command.json", render_json({"cmd": ["codex"]}))
-    write(run_dir / "validation.json", render_json({"valid_json": True, "sha256": ledger_sha}))
     write(run_dir / "status.json", render_json({"provider": {"served_models": ["gpt-6.3-astra"]}, "usage": {"cost_usd": 0.1}}))
     write(run_dir / "events.jsonl", b'{"type":"turn.completed"}\n')
     job_params = dict(engine="astra63", provider="sol", model="gpt-6.3-astra", account="chatgpt", effort="high",
@@ -535,3 +625,76 @@ def test_worker_import_version_end_to_end(tmp_path):
     with ws.read() as db:
         row = db.execute("SELECT state, version_id FROM jobs WHERE id='j1'").fetchone()
         assert (row["state"], row["version_id"]) == ("completed", vid)
+
+
+def test_backup_completes_with_bad_external_filings_and_restore_needs_the_flag(tmp_path, monkeypatch, capsys):
+    ext, dest, state = tmp_path / "ext", tmp_path / "backups", tmp_path / "_dev/cockpit/state"
+    monkeypatch.setenv("SEC_FILINGS_DIR", str(ext))
+    with setup_cockpit(tmp_path).workspace.write():
+        pass  # creates the database
+    lines = ["file,bytes,sha256"]
+    for slug in ("gone", "good", "swapped", "unlisted"):
+        sha = write(ext / slug / f"{slug}.htm", b"original")
+        if slug != "unlisted":
+            lines.append(f"{slug}.htm,8,{sha}")
+        (state / "filings" / slug).mkdir(parents=True)
+        (state / "filings" / slug / f"{slug}.htm").symlink_to(ext / slug / f"{slug}.htm")
+    write(ext / "MANIFEST.csv", "\n".join(lines).encode())
+    write(state / "versions/example/v2/example.json", b"local")
+
+    def run(*args):
+        code = backup.main([*map(str, args), "--repo-root", str(tmp_path)])
+        return (code, *capsys.readouterr())
+
+    code, out, err = run("create", "--dest", dest)
+    good = Path(out.strip())
+    assert (code, err) == (0, "")
+    old = good.rename(dest / "20200101-000000Z")
+
+    (ext / "gone/gone.htm").unlink()
+    (ext / "unlisted/unlisted.htm").unlink()
+    write(ext / "swapped/swapped.htm", b"tampered")
+    code, out, err = run("create", "--dest", dest)
+    made = Path(out.strip())
+    assert code == 1 and all(f"filings/{slug}/{slug}.htm" in err for slug in ("gone", "swapped", "unlisted")) and "good.htm" not in err
+    manifest = json.loads((made / "manifest.json").read_text())
+    assert {Path(e["path"]).stem for e in manifest["external_filings"] if e.get("problem")} == {"gone", "swapped", "unlisted"}
+    assert (made / backup.DB).is_file() and (made / "versions/example/v2/example.json").read_bytes() == b"local"
+    assert old.is_dir()  # an expired backup may hold the last copy of a missing filing
+
+    for number, source in enumerate((old, made)):
+        target = tmp_path / f"restored-{number}"
+        code, _, err = run("restore", source, "--state", target)
+        assert code == 1 and "gone.htm" in err and "swapped.htm" in err and not target.exists()
+        code, _, err = run("restore", source, "--state", target, "--allow-missing-filings")
+        assert code == 0 and "gone.htm" in err and "swapped.htm" in err
+        assert (target / "versions/example/v2/example.json").read_bytes() == b"local"
+        assert (target / "filings/good/good.htm").read_bytes() == b"original" and (target / "filings/gone/gone.htm").is_symlink()
+
+    for slug in ("gone", "swapped", "unlisted"):
+        write(ext / slug / f"{slug}.htm", b"original")
+    assert run("restore", old, "--state", tmp_path / "repaired")[0] == 0
+
+
+def test_live_restore_fails_unfinished_jobs_and_other_restores_keep_them(tmp_path, monkeypatch):
+    app = setup_cockpit(tmp_path)
+    monkeypatch.setattr(backup, "services_active", lambda: [])
+    unfinished = ("queued", "preparing", "running", "checking", "importing", "waiting_for_code")
+    with app.workspace.write() as db:
+        for state in (*unfinished, *runs.TERMINAL):
+            db.execute("""INSERT INTO jobs (id,kind,slug,actor,state,params,created_at,pid,input,failure_reason,error)
+                          VALUES (?,'extract','example','local',?,'{}',?,7,'code','usage_limit','earlier')""", (state, state, _now()))
+    made = backup.create(tmp_path, tmp_path / "backups")
+
+    aside = backup.restore(made, tmp_path / "aside", repo_root=tmp_path)
+    assert not backup.compare_tables(made / backup.DB, aside / backup.DB)
+    assert not backup.rehearse(tmp_path, tmp_path / "backups")["differences"]
+
+    backup.restore(made, tmp_path / backup.STATE, replace=True, repo_root=tmp_path)
+    rows = {row["id"]: row for row in worker.Worker(tmp_path).jobs("1")}
+    for state in unfinished:
+        row = rows[state]
+        assert (row["state"], row["pid"], row["input"], row["failure_reason"]) == ("failed", None, None, None)
+        assert row["error"].startswith("Restored from a backup.") and row["ended_at"]
+    for state in runs.TERMINAL:
+        assert (rows[state]["state"], rows[state]["error"], rows[state]["ended_at"]) == (state, "earlier", None)

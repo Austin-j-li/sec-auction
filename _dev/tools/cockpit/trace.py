@@ -295,11 +295,6 @@ class Trace:
     def unseen_all(self, user: str) -> dict[str, dict[str, Any]]:
         return self._unseen(user)
 
-    def unseen(self, slug: str, user: str) -> dict[str, Any] | None:
-        if user == "unknown":
-            return None
-        return self._unseen(user, slug).get(slug, {"since": None, "by": {}, "latest_activity_id": 0})
-
     def deal_review(self, slug: str) -> dict[str, Any]:
         with self.workspace.read() as conn:
             return _deal_review(conn, slug, self.workspace)
@@ -389,7 +384,8 @@ class Trace:
         account: bool = False,
     ) -> dict[str, Any]:
         """A deal's feed, or with account=True the account-wide feed, newest first."""
-        catalog = self.workspace.catalog()["deals"]
+        added = {row["slug"]: row for row in self.workspace.cockpit.deals.added()}
+        names = {ident: deal.get("name") or ident for ident, deal in (added | self.workspace.catalog()["deals"]).items()}
         if slug is not None:
             self.workspace.item(slug)
         with self.workspace.read() as conn:
@@ -399,9 +395,8 @@ class Trace:
                     clauses.append(f"{column}=?")
                     params.append(value)
             if not slug:
-                listed = [*catalog, *(row["slug"] for row in self.workspace.cockpit.deals.added())]
-                clauses.append(f"(a.slug='' OR a.slug IN ({','.join('?' * len(listed))}))")
-                params.extend(listed)
+                clauses.append(f"(a.slug='' OR a.slug IN ({','.join('?' * len(names))}))")
+                params.extend(names)
             if before is not None:
                 clauses.append("a.id<?")
                 params.append(before)
@@ -438,7 +433,7 @@ class Trace:
                     entry["target"] = self._target(row)
                 if account:
                     entry["slug"] = row["slug"]
-                    entry["name"] = catalog.get(row["slug"], {}).get("name", row["slug"])
+                    entry["name"] = names.get(row["slug"], row["slug"])
                     if (row["slug"], entry["version_id"]) in archived:
                         entry["workbook"] = True
                 items.append(entry)
@@ -561,7 +556,9 @@ class Trace:
                 if payload["blocked"]:
                     raise Conflict("Resolve the ledger errors and verify the quotes before sign-off.")
                 review_sha = payload["workspace"].get("review_sha256")
-                if not review_sha or request.get("review_sha256") != review_sha:
+                if not review_sha:
+                    raise Conflict("This ledger follows an earlier guide or schema, so it cannot be signed off. Extract the deal again.")
+                if request.get("review_sha256") != review_sha:
                     raise Conflict("The evidence or calculations changed. Reload before sign-off.")
             if before["actor"] and before["status"] == status and before["revision"] == revision:
                 raise WorkspaceError("no change to save")
@@ -585,7 +582,7 @@ class Trace:
             if activity_id and not conn.execute("SELECT 1 FROM activity WHERE id=? AND slug=?", (activity_id, slug)).fetchone():
                 raise Missing("unknown activity id")
             conn.execute(
-                "INSERT INTO seen VALUES (?,?,?,?) ON CONFLICT(user, slug) DO UPDATE SET activity_id=excluded.activity_id, at=excluded.at",
+                "INSERT INTO seen VALUES (?,?,?,?) ON CONFLICT(user, slug) DO UPDATE SET activity_id=MAX(activity_id, excluded.activity_id), at=excluded.at",
                 (user, slug, activity_id, _now()),
             )
             seen = self._seen(conn, user, slug)

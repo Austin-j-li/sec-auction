@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
@@ -112,7 +113,7 @@ def _set_safe_cell(cell_obj: Any, value: Any) -> None:
     if value is None:
         cell_obj.value = ""
         return
-    cell_obj.value = value
+    cell_obj.value = ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
     if isinstance(value, str) and value.startswith("="):
         cell_obj.data_type = "s"
 
@@ -384,7 +385,7 @@ def _write_deal_facts_sheet(wb: openpyxl.Workbook, derived: DerivedDeal) -> None
         ("Initiation", d.get("initiation_excel", "")),
         ("Auction screen", d.get("auction_screen", "")),
         ("Whole-company bids", d.get("whole_company_bids", "")),
-        ("Any process eligible", "Yes" if d.get("estimation_sample") else "No"),
+        ("Any process eligible", "Yes" if d.get("any_process_auction_met") else "No"),
         *((f"Process {p['process']}", " / ".join(filter(None, [
             p["process_outcome"], p["acquirer"], p["merger_signed"],
             f"Auction {p['auction_status'].lower()}", "Included" if p["estimation_sample"] else "Excluded",
