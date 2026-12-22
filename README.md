@@ -38,6 +38,7 @@ The filing sentence should be followed by `First-round bidders 10` and `Advanced
 2. **Check.** The [checks](_dev/tools/auction/check.py) find each quotation in the filing and look for contradictions, such as a bidder that leaves without having entered. A matching quotation still needs a person to judge what it shows.
 3. **Work out what follows.** The [calculations](_dev/tools/auction/derive.py) count who was in at each moment, decide which offers the seller could have signed and give a range for each loser's value.
 4. **Build the tables.** The [data build](_dev/tools/auction/store.py) writes one SQLite database and its CSV files.
+5. **Audit.** On the [site](_dev/tools/cockpit/server.py), a person reads the filing with the ledger in its margin, fixes what is wrong and signs off. Every version is kept.
 
 The [answer key](_dev/alignment_sprint/answer_key.csv) has ten questions on each of 16 deals, answered from the filings. Use it only after a reading. The [decisions log](_dev/alignment_sprint/DECISIONS.md) explains how the rules came out in each deal.
 
@@ -55,6 +56,15 @@ The dry run checks the inputs and estimates the cost. Replace `--dry-run` with `
 ```sh
 PYTHONPATH=_dev/tools python3 -m auction.store _dev/runs/first/ledgers/r1 data
 ```
+
+To audit those ledgers on your own machine, bring them in and open the address it prints:
+
+```sh
+PYTHONPATH=_dev/tools python3 -m cockpit.ledgers audit.sqlite import _dev/runs/first/ledgers/r1/*.json
+python3 _dev/tools/cockpit/server.py --database audit.sqlite --as austin
+```
+
+`python3 -m cockpit.ledgers audit.sqlite export FOLDER` writes out the ledgers that are signed off.
 
 The [manifest](raw_filing/MANIFEST.csv) lists the eight filings included here. `_dev/tools/fetch_filing.py` gets others from the SEC. No finished ledgers are included. Please open pull requests against `extraction-v2`.
 
