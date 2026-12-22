@@ -8,7 +8,6 @@
 A tender offer (SC TO-T) saves its offer-to-purchase exhibit instead of the cover form.
 """
 import argparse
-import contextlib
 import csv
 import fcntl
 import gzip

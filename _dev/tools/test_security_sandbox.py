@@ -15,20 +15,17 @@ import pytest
 import batch
 import fetch_filing
 import models
-from cockpit import runs, worker
-from ledger import spec
+from auction import format as fmt
 from sandbox import run_model
-from test_cockpit import setup_cockpit
-from test_ledger_engine import bid, ledger, nda, opening, sign
+from test_auction import TEXT as QUOTE, ledger, nda, offer, sign
 
 OPUS, CODEX = models.default_model("opus"), models.default_model("sol")
-GUIDE = spec.REPO_ROOT / run_model.GUIDE_NAME
-QUOTE = "The parties discussed an offer."
+GUIDE = fmt.GUIDE
 
 
 def good_ledger():
-    doc = ledger(opening(), nda(), nda("b2"), bid(), bid("b2"), sign(t=6, r=1))
-    doc["deal"]["slug"] = "example"
+    doc = ledger(nda(["b1", "b2"]), offer("b2", 9), offer("b1", 12, 4, contract=True), sign())
+    doc["deal"] |= {"slug": "example", "filing_date": "2020-12-01"}
     return doc
 
 
@@ -44,8 +41,8 @@ def filings(tmp_path):
 
 
 def prepare(folder, filings, **changes):
-    filing = next(filings.glob("*.htm"))
-    return run_model.prepare(folder, **{**dict(deal="example", filing=filing, guide=GUIDE, model=OPUS, effort="high"), **changes})
+    filing, row = fetch_filing.filings([filings])["example"]
+    return run_model.prepare(folder, **{**dict(filing=filing, row=row, guide=GUIDE, model=OPUS, effort="high"), **changes})
 
 
 def write_log(folder, *events):
@@ -127,16 +124,16 @@ def test_a_run_holds_one_filing_and_a_repair_adds_only_its_first_pass_and_errors
     first, repair = tmp_path / "first", tmp_path / "repair"
     request = prepare(first, filings)
     blind = [run_model.GUIDE_NAME, "raw_filing/example_2020-12-01_DEFM14A.htm", "schema.json"]
-    assert visible(first) == blind and request["instruction_sha256"] == spec.REPOSITORY_GUIDE_SHA256
-    assert request["schema_sha256"] == spec.schema_sha256() and request["date_filed"] == "2020-12-01"
+    assert visible(first) == blind and request["instruction_sha256"] == fmt.GUIDE_SHA256
+    assert request["schema_sha256"] == fmt.schema_sha256() and request["date_filed"] == "2020-12-01"
     assert run_model.blind_mounts(first) == [
         "--ro-bind", str(first / "input"), str(run_model.WORK),
         "--bind", str(first / "extraction"), str(run_model.WORK / "extraction"), "--chdir", str(run_model.WORK)]
 
     doc = good_ledger()
-    doc["events"][3]["party_id"] = "nobody"
+    doc["events"][1]["who"] = ["b7"]
     run_model.write_json(first / "extraction/example.json", doc)
-    assert run_model.check(first).error_count
+    assert not run_model.check(first).ok
     with pytest.raises(FileNotFoundError):
         run_model.prepare_repair(repair, first)  # the first pass has not finished
     run_model.write_json(first / "status.json", {"state": "completed"})
@@ -149,15 +146,13 @@ def test_a_run_holds_one_filing_and_a_repair_adds_only_its_first_pass_and_errors
 
 
 def test_a_wrong_filing_or_guide_is_refused(tmp_path, filings):
-    with pytest.raises(ValueError, match="assigned deal"):
-        prepare(tmp_path / "a", filings, deal="other")
     old = tmp_path / "old.md"
     old.write_text("**Instruction v1.0**")
     with pytest.raises(ValueError, match="must declare"):
         prepare(tmp_path / "b", filings, guide=old)
     filing = next(filings.glob("*.htm"))
     filing.write_bytes(b"changed")
-    with pytest.raises(ValueError, match="hash"):
+    with pytest.raises(ValueError, match="differ from the manifest"):
         prepare(tmp_path / "c", filings)
 
 
@@ -291,7 +286,7 @@ def passes(tmp_path):
 
 def test_a_batch_repairs_once_and_continues_where_it_stopped(tmp_path, run_batch):
     bad = good_ledger()
-    bad["events"][3]["party_id"] = "nobody"
+    bad["events"][1]["who"] = ["b7"]
     final = tmp_path / "out/ledgers/r1/example.json"
     code, out = run_batch(dict(mode="extract", state="failed", reason="usage_limit"))
     assert code == 1 and "usage limit was reached" in out and passes(tmp_path) == ["extract-1"]
@@ -304,7 +299,7 @@ def test_a_batch_repairs_once_and_continues_where_it_stopped(tmp_path, run_batch
 
 def test_a_repair_that_leaves_errors_is_final_and_never_delivered(tmp_path, run_batch):
     bad = good_ledger()
-    bad["events"][3]["party_id"] = "nobody"
+    bad["events"][1]["who"] = ["b7"]
     code, out = run_batch(dict(mode="extract", state="completed", doc=bad), dict(mode="repair", state="completed", doc=bad))
     assert code == 1 and "errors remain" in out and not (tmp_path / "out/ledgers").exists()
     assert run_batch()[0] == 1
@@ -330,40 +325,6 @@ def test_paid_runs_need_approval_and_a_cap_and_cannot_mix_guides(tmp_path, filin
     other.write_bytes(GUIDE.read_bytes() + b"\nOne more sentence.\n")
     with pytest.raises(SystemExit, match="another instruction"):
         run_batch(options=["--guide", str(other)])
-
-
-def test_the_cockpit_runs_repairs_and_imports_through_the_same_code(tmp_path, monkeypatch):
-    app = setup_cockpit(tmp_path)
-    monkeypatch.setenv("COCKPIT_TOKEN_ROOT", str(tmp_path / "accounts"))
-    runs.save_private(runs.token_path("local"), b"token")
-    with app.workspace.write() as db:
-        runs.connected(db, "local", "claude")
-    runner = tmp_path / "runner.py"
-    runner.write_text(FAKE_RUNNER)
-    monkeypatch.setattr(run_model, "__file__", str(runner))
-    bad = good_ledger()
-    bad["events"][3]["party_id"] = "nobody"
-    runner.with_suffix(".json").write_text(json.dumps([
-        dict(mode="extract", state="completed", doc=bad), dict(mode="repair", state="completed", doc=good_ledger())]))
-
-    guide = app.instructions.resolve(None)
-    app.runs.job_action("example", "local", dict(action="extract", instruction_id=guide["id"], instruction_sha256=guide["sha256"],
-                                                 schema_sha256=spec.schema_sha256()))
-    service = worker.Worker(tmp_path)
-    for _ in range(200):
-        service.tick()
-        job, = service.jobs("kind='extract'")
-        if job["state"] in runs.TERMINAL:
-            break
-        time.sleep(0.05)
-    assert (job["state"], job["error"]) == ("completed", None)
-    result = json.loads(job["result"])
-    assert result["checker"]["repaired"] and result["checker"]["pass1_errors"] == 2 and result["checker"]["errors"] == 0
-    saved = tmp_path / "_dev/cockpit/state/versions/example" / job["version_id"]
-    assert json.loads((saved / "example.json").read_text()) == good_ledger()
-    assert json.loads((saved / "pass1/example.json").read_text()) == bad
-    version = runs.imported_versions(app.workspace, "example")[-1]
-    assert run_model.evidence_hashes(saved, repaired=True) == version["checker"]["evidence_sha256"]
 
 
 # ── Filings and prices ───────────────────────────────────────────────────────

@@ -10,14 +10,14 @@ He is a financial economist. Report in plain language: what is settled, what nee
 
 ## Method
 
-[Current decisions](_dev/alignment_sprint/DECISIONS.md#current-decisions) govern. Record a new ruling there with its source and delete the wording it replaces. The code can lag a recent ruling, so check both before you describe what the program does.
+The [guide](SEC_Deal_Ledger_Extraction_Instruction.md) holds the rules and the [decisions log](_dev/alignment_sprint/DECISIONS.md) holds what they mean in real deals. When a ruling changes, change the rule itself and delete the old wording. If the guide, the log and the code disagree, stop and say so.
 
-Keep the guide general, with no deal named in it. A guide edit also changes its version and hash in `_dev/tools/ledger/spec.py`. Excel files are for audits only.
+Keep the guide short, general and free of deal names. A guide edit also changes its hash in `_dev/tools/auction/format.py`. Each rule in it has a test in `_dev/tools/test_auction.py`.
 
 ## Work
 
+- Prefer deleting to adding. A new field, flag or check needs a real deal that requires it.
 - Do what was asked. List other work worth doing at the end and leave it alone.
 - Treat another agent's finding as a claim to check.
-- Run the tests for what you changed once, with `python3 -m pytest -q _dev/tools`. Run `python3 _dev/tools/repo_check.py --check-dist` once at the end. Check further only for a risky change, such as a new count or a data migration.
-- Try a changed calculation on a real ledger and a cockpit change in a browser. After a frontend change, run `npm run build` in `_dev/tools/cockpit/frontend`.
+- Run `python3 -m pytest -q _dev/tools` and `python3 _dev/tools/repo_check.py` once at the end. Try a changed calculation on a real ledger, and a change to the site in a browser.
 - Open PRs into `extraction-v2`. Never commit secrets or `_dev/runs/`.

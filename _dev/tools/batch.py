@@ -8,7 +8,7 @@ Run the same command again to continue. Finished passes are kept and the rest ar
 
     NAME/penford-r1/extract-1/    one pass; see sandbox/run_model.py for what it records
     NAME/penford-r1/repair-1/     its repair; a retry after a failure becomes extract-2 or repair-2
-    NAME/ledgers/r1/penford.json  the ledger, once it has no errors: the input for `ledger/cli.py build-store`
+    NAME/ledgers/r1/penford.json  the ledger, once it has no errors: the input for `auction/store.py`
     NAME/summary.csv
 """
 from __future__ import annotations
@@ -25,8 +25,8 @@ import sys
 import threading
 
 import fetch_filing
+from auction import format as fmt
 import models
-from ledger import spec
 from sandbox import run_model
 
 # Mean cost of the 32 Opus 5.5 runs at high effort recorded by December 2026, at USD 20 per million
@@ -78,7 +78,7 @@ class Batch:
     def refuse_mixture(self) -> None:
         """A batch compares like with like, so passes made from other inputs cannot be continued."""
         wanted = {"model": self.model, "effort": self.args.effort, "instruction_sha256": run_model.sha256(self.args.guide),
-                  "schema_sha256": spec.schema_sha256()}
+                  "schema_sha256": fmt.schema_sha256()}
         for cell, (_, _, row, _) in self.cells.items():
             for request in cell.glob("extract-*/metadata.json"):
                 found = run_model.read_json(request)
@@ -128,8 +128,7 @@ class Batch:
         if status.get("state") != "completed":
             final = following(cell, "extract")
             if self.start(final, lambda folder: run_model.prepare(
-                    folder, deal=deal, filing=filing, guide=self.args.guide, model=self.model, effort=self.args.effort,
-                    date_filed=row["date_filed"])) != "completed":
+                    folder, filing=filing, row=row, guide=self.args.guide, model=self.model, effort=self.args.effort)) != "completed":
                 return
         report = run_model.check(final)
         if not report.ok:
@@ -203,8 +202,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     which.add_argument("--all", action="store_true", help="every deal in the filing manifests")
     parser.add_argument("--filings", action="append", help="folder with filings and their MANIFEST.csv (repeatable, default raw_filing)")
     parser.add_argument("--engine", choices=models.ENGINES, default=models.DEFAULT_ENGINE)
-    parser.add_argument("--effort", choices=models.EFFORTS, help="default: the engine's own")
-    parser.add_argument("--guide", type=Path, default=spec.REPO_ROOT / run_model.GUIDE_NAME, help="another version of the guide to test")
+    parser.add_argument("--effort", choices=models.EFFORTS, default=models.DEFAULT_EFFORT)
+    parser.add_argument("--guide", type=Path, default=fmt.GUIDE, help="another version of the guide to test")
     parser.add_argument("--replicates", type=int, default=1, help="independent readings of each deal")
     parser.add_argument("--concurrency", type=int, default=3)
     parser.add_argument("--max-cost-usd", type=float, help="start no pass that could take the batch past this")
@@ -212,7 +211,6 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     go.add_argument("--dry-run", action="store_true", help="check the inputs and estimate the cost")
     go.add_argument("--approve-paid", action="store_true", help="Austin has approved this paid batch")
     args = parser.parse_args(argv)
-    args.effort = args.effort or models.DEFAULT_EFFORT[args.engine]
     priced = models.ENGINES[args.engine]["model"] in models.PRICES
     if args.approve_paid and priced and not args.max_cost_usd:
         parser.error("a paid batch needs --max-cost-usd")
@@ -223,15 +221,15 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse(argv)
-    args.out = spec.ensure_safe_output_path(args.out).resolve()
+    args.out = args.out.resolve()
     filings = fetch_filing.filings(args.filings or [fetch_filing.RAW])
     deals = list(filings) if args.all else list(dict.fromkeys(args.deals))
     if unknown := [deal for deal in deals if deal not in filings]:
         raise SystemExit(f"no manifest lists {', '.join(unknown)}")
     if bad := [trouble for deal in deals if (trouble := fetch_filing.problem(*filings[deal]))]:
         raise SystemExit("\n".join(bad))
-    if not spec.instruction_compatible(args.guide.read_text(encoding="utf-8")):
-        raise SystemExit(f"{args.guide} is not guide {spec.INSTRUCTION_VERSION} for {spec.SCHEMA_VERSION}")
+    if not fmt.guide_matches(args.guide.read_text(encoding="utf-8")):
+        raise SystemExit(f"{args.guide} is not guide {fmt.GUIDE_VERSION} for {fmt.FORMAT}")
     cells = {args.out / f"{deal}-r{replicate}": (deal, *filings[deal], replicate)
              for replicate in range(1, args.replicates + 1) for deal in deals}
     if args.approve_paid:

@@ -1,161 +1,161 @@
-deal,name,group,row,item,fresh_reader,legacy_workbook,ai_system,key,basis,why,system_matches
-datalink,Datalink,development,1,Entered before signing,23,23,23,23,sources agree,The proxy reports that 23 of 27 parties signed confidentiality agreements (p. 36).,yes
-datalink,Datalink,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-datalink,Datalink,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-datalink,Datalink,development,4,First-round bidders,10,9,10,10,Austin's ruling,The July 27 review covered Party A's standing March offer and nine new indications (pp. 27-29).,yes
-datalink,Datalink,development,5,Advanced,5,5 (implied),5,5,sources agree,,yes
-datalink,Datalink,development,6,Final-round bidders,3,3,3,3,sources agree,"The August 16 final request drew proposals from Insight, B and C. October contacts revisited earlier proposals without a new final call (pp. 29-33).",yes
-datalink,Datalink,development,7,Formal bids,"6: B 12.00; Insight 11.75; C 11.25; Insight 12.00, 11.00, 11.25",7: adds C 11.00 on 30 Aug,"5 [Party B 12.00 (30 Aug), Party C 11.25 (31 Aug to 1 Sep), Insight 12.00 (1 Sep), Insight 11.00 (1 Nov), Insight 11.25 (2 Nov)]","5: B 12.00 (30 Aug); Insight 11.75 (31 Aug), 12.00 (1 Sept), 11.00 (1 Nov), 11.25 (2 Nov). Party C's two offers are informal",adjudicated,Insight delivered a markup on August 31. Employee retention was outside its control. Party C was still seeking financing (pp. 29-31).,no
-datalink,Datalink,development,8,Exits before signing,"3 left, 6 cut, 13 silent","22 drops, no split","3 left, 5 cut, 14 silent","3 left, 6 cut, 13 silent",Austin's ruling,"Of 23 entrants, 13 submitted nothing. The board cut five of ten at its July review and later passed over Party C (pp. 27-33).",no
-datalink,Datalink,development,9,Winner and price,"Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25","Insight Enterprises, USD 11.25",sources agree,,yes
-datalink,Datalink,development,10,Signing date,2016-11-06,2016-11-01,2016-11-06,2016-11-06,sources agree,The parties executed the agreement on November 6 (p. 35).,yes
-kraton,Kraton,development,1,Entered before signing,11,11,11,11,sources agree,Ten parties had signed by late June. One more signed after the July 6 press report (pp. 34-35).,yes
-kraton,Kraton,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-kraton,Kraton,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-kraton,Kraton,development,4,First-round bidders,5,5,5,5,Austin's ruling,Party J submitted its first indication in July alongside the four updated proposals (pp. 35-36).,yes
-kraton,Kraton,development,5,Advanced,3,3 (implied),3,3,sources agree,"On July 6 the board requested improvements before deciding whom to advance. It selected Parent, A and H on July 20 (pp. 35-36).",yes
-kraton,Kraton,development,6,Final-round bidders,2,2,2,2,sources agree,,yes
-kraton,Kraton,development,7,Formal bids,"5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00",1: signing price only,"5 [Parent 46.00 (15 Sep), Party A 40.50 (17 Sep), Parent 46.50 (20 Sep), Party A 42.00 (21 Sep), Party A 44.00 (24 Sep)]","5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00",sources agree,"Parent and Party A submitted and revised their offers on September 15, 17, 20, 21 and 24 (pp. 39-40).",yes
-kraton,Kraton,development,8,Exits before signing,"3 left, 3 cut, 4 silent","9 drops, no split","3 left, 3 cut, 4 silent","3 left, 3 cut, 4 silent",sources agree,,yes
-kraton,Kraton,development,9,Winner and price,"DL Chemical, USD 46.50","DL Chemical, USD 46.50","DL Chemical, USD 46.50","DL Chemical, USD 46.50",sources agree,,yes
-kraton,Kraton,development,10,Signing date,2021-09-27,2021-09-27,2021-09-27,2021-09-27,sources agree,,yes
-mac-gray,Mac-Gray,development,1,Entered before signing,20,20,20,20,sources agree,,yes
-mac-gray,Mac-Gray,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-mac-gray,Mac-Gray,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-mac-gray,Mac-Gray,development,4,First-round bidders,4,4,4,4,rule applied,"The July review considered Party A's June proposal alongside proposals from CSC, B and C (pp. 32-33).",yes
-mac-gray,Mac-Gray,development,5,Advanced,4,4 (implied),4,4,sources agree,,yes
-mac-gray,Mac-Gray,development,6,Final-round bidders,3,3,3,3,sources agree,,yes
-mac-gray,Mac-Gray,development,7,Formal bids,"2: CSC 20.75, 21.25",4: adds A 18-19 and B 21.50,"2 [CSC 20.75 (18 Sep), CSC 21.25 (21 Sep)]",2: CSC 20.75 (18 Sept); CSC 21.25 (21 Sept),adjudicated,A and B lacked firm financing commitments on September 10. Their September 18 submissions left that need unresolved (pp. 35-37).,yes
-mac-gray,Mac-Gray,development,8,Exits before signing,"1 left, 2 cut, 16 silent","18 drops, 2 by seller","1 left, 2 cut, 16 silent","1 left, 2 cut, 16 silent",sources agree,,yes
-mac-gray,Mac-Gray,development,9,Winner and price,"CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25","CSC ServiceWorks (Pamplona), USD 21.25",sources agree,,yes
-mac-gray,Mac-Gray,development,10,Signing date,2013-10-14,2013-10-14,2013-10-14,2013-10-14,sources agree,,yes
-petsmart,PetSmart,development,1,Entered before signing,15,15,15,15,sources agree,,yes
-petsmart,PetSmart,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-petsmart,PetSmart,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-petsmart,PetSmart,development,4,First-round bidders,6,6,6,6,sources agree,,yes
-petsmart,PetSmart,development,5,Advanced,4,4 (implied),4,4,sources agree,,yes
-petsmart,PetSmart,development,6,Final-round bidders,2,"2 formal, Bidder 3 informal",3,2,Austin's ruling,Bidder 3 gave its valuation as it declined to submit. Only the buyer group and Bidder 2 made final offers (p. 25).,no
-petsmart,PetSmart,development,7,Formal bids,5,5,"5 [Buyer Group 80.70 (10 Dec), Bidder 2 80.35 (10 Dec), Bidder 2 81.50 (12 Dec), Buyer Group 82.50 (12 Dec), Buyer Group 83.00 (12 Dec)]","5: Buyer Group 80.70 and Bidder 2 80.35 (10 Dec); Bidder 2 81.50, Buyer Group 82.50 and 83.00 (12 Dec)",Austin's ruling,Bidder 3's valuation on departure adds no price observation. The two remaining bidders made five offers on December 10 and 12 (pp. 25-26).,yes
-petsmart,PetSmart,development,8,Exits before signing,"11 left, 3 cut, 0 silent",12 drops plus 2 by seller,"10 left, 3 cut, 0 silent, 1 absorbed","10 left, 3 cut, 0 silent, 1 absorbed into Bidder 3",Austin's ruling,Two entrants combined as Bidder 3. The combination absorbed one entrant and the group later left once (pp. 24-25).,yes
-petsmart,PetSmart,development,9,Winner and price,"BC Partners group, USD 83.00","BC Partners group, USD 83.00","BC Partners group, USD 83.00","BC Partners group, USD 83.00",sources agree,,yes
-petsmart,PetSmart,development,10,Signing date,2014-12-14,2014-12-14,2014-12-14,2014-12-14,sources agree,,yes
-stec,sTec,development,1,Entered before signing,6,6,6,6,sources agree,,yes
-stec,sTec,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-stec,sTec,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-stec,sTec,development,4,First-round bidders,3,3,2,3,rule applied,"The proxy identifies WDC, H and D as the three parties that submitted written indications for the whole company (p. 27).",no
-stec,sTec,development,5,Advanced,2,2,2,2,sources agree,,yes
-stec,sTec,development,6,Final-round bidders,1,1,1,1,sources agree,,yes
-stec,sTec,development,7,Formal bids,2: WDC 9.15 on 28 May; 6.85 on 14 June,2: same,"2 [WDC 9.15 (28 May), WDC 6.85 (20 Jun)]",2: WDC 9.15 (28 May); 6.85 (14 June),Austin's ruling,The board rejected a range and demanded one best price on June 11. That renewed WDC's invitation. The June 20 draft confirmed the June 14 offer (pp. 32-33).,prices only
-stec,sTec,development,8,Exits before signing,"4 left, 1 cut, 0 silent","3 drops plus 2 by seller (E, F)","4 left, 1 cut, 0 silent","4 left, 1 cut, 0 silent",sources agree,Companies E and F left when they limited their interest to selected assets (p. 28).,yes
-stec,sTec,development,9,Winner and price,"Western Digital, USD 6.85","Western Digital, USD 6.85","Western Digital, USD 6.85","Western Digital, USD 6.85",sources agree,,yes
-stec,sTec,development,10,Signing date,2013-06-23,2013-06-23,2013-06-23,2013-06-23,sources agree,,yes
-synacor,Synacor,development,1,Entered before signing,14 to 15,"14, or 15 with Company E",14,14,Austin's ruling,"The filing counts 14 signed NDAs in the sale process, which also allowed interest in part of the business (pp. 32-34).",yes
-synacor,Synacor,development,2,Entered after signing,0,0,0,0,sources agree,,yes
-synacor,Synacor,development,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-synacor,Synacor,development,4,First-round bidders,2,2,2,2,sources agree,,yes
-synacor,Synacor,development,5,Advanced,2,not recorded,1,1,adjudicated,On September 23 Synacor signed Company E's letter of intent and ended other active discussions (p. 34).,yes
-synacor,Synacor,development,6,Final-round bidders,1,1,1,1,sources agree,,yes
-synacor,Synacor,development,7,Formal bids,1: CLP 2.20 at signing,1: CLP 2.20 at signing,"2 [Centre Lane 2.00 (27 Jan to 10 Feb), Centre Lane 2.20 (10 Feb)]",2: Centre Lane 2.00 (21 Jan); 2.20 (10 Feb),adjudicated,"Centre Lane's counsel delivered the first draft agreement on January 21, confirming USD 2.00. Centre Lane raised its offer to USD 2.20 on February 10 (pp. 37-38).",prices only
-synacor,Synacor,development,8,Exits before signing,"2 left, 0 cut, 11 to 12 silent","18 drops, no split","13 left, 0 cut, 0 silent","2 left, 0 cut, 11 silent",adjudicated,Company E declined a full acquisition and H did not submit. The filing gives no individual reason for the other 11 non-submissions (pp. 32-36).,no
-synacor,Synacor,development,9,Winner and price,"Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20","Centre Lane Partners, USD 2.20",sources agree,,yes
-synacor,Synacor,development,10,Signing date,2021-02-10,2021-02-10,2021-02-10,2021-02-10,sources agree,,yes
-apollo-education-group,Apollo Education,unseen,1,Entered before signing,18 to 19,14,16 or more,18 to 19,adjudicated,Fifteen received confidential memoranda and two additional parties signed. The overlap between later signers and those totals leaves 18 to 19 entrants (pp. 34-37).,no
-apollo-education-group,Apollo Education,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-apollo-education-group,Apollo Education,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-apollo-education-group,Apollo Education,unseen,4,First-round bidders,5,6,5,5,sources agree,The finance committee reviewed five preliminary indications on September 23 (p. 36).,yes
-apollo-education-group,Apollo Education,unseen,5,Advanced,3,not recorded,4,3,adjudicated,"The committee chose three groups on September 23. Bidder A returned in November, after that decision (pp. 36-37, 41).",no
-apollo-education-group,Apollo Education,unseen,6,Final-round bidders,2,2,2,2,sources agree,,yes
-apollo-education-group,Apollo Education,unseen,7,Formal bids,"3: 9.00, 9.25, 9.50",8: every bid from 2 Nov on,"4 [Consortium C 10.00 to 11.00 (2 Nov 2015), Buyer group 9.00 (26 Jan 2016), Buyer group 9.25 (2 Feb 2016), Buyer group 9.50 (7 Feb 2016)]","4: Consortium C 10-11 (2 Nov); buyer group 9.00 (26 Jan), 9.25 (2 Feb), 9.50 (5 Feb)",adjudicated,The buyer retained a credit-line condition through December and took that risk on January 26. It agreed to USD 9.50 on February 5 and signed on February 7 (pp. 38-50).,prices only
-apollo-education-group,Apollo Education,unseen,8,Exits before signing,"6 to 7 left, 2 cut, 7 to 8 silent","16 drops, no split","5 or more left, 4 cut, 8 or more silent, 1 absorbed","2 cut (the fifth September bidder and Consortium C), 4 absorbed into groups, and 11 to 12 who left or went silent in unknown proportion",adjudicated,Bidder A returned and withdrew on November 25. Consortium C remained conditional until rival exclusivity. The filing does not separate all other withdrawals from silence (pp. 36-44).,no
-apollo-education-group,Apollo Education,unseen,9,Winner and price,"Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50","Apollo Global and Vistria, USD 9.50",sources agree,,yes
-apollo-education-group,Apollo Education,unseen,10,Signing date,2016-02-07,2016-02-05,2016-02-07,2016-02-07,sources agree,The parties executed the agreement on February 7 after agreeing on price on February 5 (pp. 49-50).,yes
-cafepress,CafePress,unseen,1,Entered before signing,9 to 18,9 to 19,7,"7 to 18, likely 9",Austin's ruling,"Seven received bid letters. Nine had met management or reviewed materials, and nine more were possible entrants. The filing leaves access uncertain (p. 25).",floor only
-cafepress,CafePress,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-cafepress,CafePress,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-cafepress,CafePress,unseen,4,First-round bidders,3,3,3,3,sources agree,,yes
-cafepress,CafePress,unseen,5,Advanced,1,not recorded,1,1,sources agree,,yes
-cafepress,CafePress,unseen,6,Final-round bidders,1,1,1,1,sources agree,,yes
-cafepress,CafePress,unseen,7,Formal bids,"4: 1.50, 1.30, 1.45; 1.48 at signing on 28 Sept",1: 1.48 at signing,"4 [Snapfish 1.50 (14 Sep), Snapfish 1.30 (24 Sep), Snapfish 1.45 (25 Sep), Snapfish 1.48 (26 Sep)]",4: 1.50 (14 Sept); 1.30 (24 Sept); 1.45 (25 Sept); 1.48 (26 Sept),adjudicated,"Snapfish revised its price three times after September 14, reaching USD 1.48 on September 26 with contract terms still open (p. 27).",yes
-cafepress,CafePress,unseen,8,Exits before signing,"2 left, 0 cut, 6 or more silent","8 drops, no split","0 left, 2 cut, 4 silent","2 cut, 4 silent among the six rivals who received bid letters; up to 11 more silent if more than seven entered",adjudicated,Three of seven letter recipients bid and one advanced. Two were cut and four went silent. Up to 11 additional entrants may also have gone silent (pp. 25-26).,floor only
-cafepress,CafePress,unseen,9,Winner and price,"Snapfish, USD 1.48","Snapfish, USD 1.48","Snapfish, USD 1.48","Snapfish, USD 1.48",sources agree,,yes
-cafepress,CafePress,unseen,10,Signing date,2018-09-28,2018-09-27,2018-09-28,2018-09-28,sources agree,The parties executed the agreement after the board meeting on September 28 (p. 28).,yes
-esterline-technologies,Esterline,unseen,1,Entered before signing,12,12,12,12,sources agree,,yes
-esterline-technologies,Esterline,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-esterline-technologies,Esterline,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-esterline-technologies,Esterline,unseen,4,First-round bidders,8,9,9,9,adjudicated,"Seven whole-company indications on August 16, J's unpriced email and I's August 17 indication count. H proposed buying divisions (p. 35).",yes
-esterline-technologies,Esterline,unseen,5,Advanced,5,5,5,5,sources agree,,yes
-esterline-technologies,Esterline,unseen,6,Final-round bidders,2,2,3,2,Austin's ruling,Party B described what it might have offered and declined to submit. Only TransDigm and A submitted final proposals (pp. 36-37).,no
-esterline-technologies,Esterline,unseen,7,Formal bids,6,6,"7 [Party B 98.00 to 103.00 (28 Sep to 4 Oct), TransDigm 114.50 (5 Oct), Party A 110.00 (5 Oct), TransDigm 120.50 (8 Oct), Party A 118.00 (8 Oct), Party A 120.00 (9 Oct), TransDigm 122.50 (9 Oct)]",6: TransDigm 114.50 and Party A 110.00 (5 Oct); 120.50 and 118.00 (8 Oct); Party A 120.00 and TransDigm 122.50 (9 Oct),Austin's ruling,TransDigm and A submitted and revised six prices. B's hypothetical range on departure adds no offer (pp. 36-39).,no
-esterline-technologies,Esterline,unseen,8,Exits before signing,"4 left, 4 cut, 3 silent","12 drops, no split","3 left, 4 cut, 4 silent","4 left, 4 cut, 3 silent",Austin's ruling,Party I never answered the final request. The filing reports no decision by I to withdraw or by the seller to cut it (pp. 36-37).,no
-esterline-technologies,Esterline,unseen,9,Winner and price,"TransDigm, USD 122.50","TransDigm, USD 122.50","TransDigm, USD 122.50","TransDigm, USD 122.50",sources agree,,yes
-esterline-technologies,Esterline,unseen,10,Signing date,2018-10-09,2018-10-09,2018-10-09,2018-10-09,sources agree,,yes
-hms-holdings,HMS Holdings,unseen,1,Entered before signing,17 to 18,18,18,"17, with 18 as the alternative",Austin's ruling,Veritas and two portfolio companies form one bidder. B and Firm D evaluated jointly from the outset. These two adjustments reduce 20 signatures to 17 bidders (pp. 42-44).,no
-hms-holdings,HMS Holdings,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-hms-holdings,HMS Holdings,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-hms-holdings,HMS Holdings,unseen,4,First-round bidders,4,4,4,4,sources agree,,yes
-hms-holdings,HMS Holdings,unseen,5,Advanced,4,not recorded,4,4,sources agree,,yes
-hms-holdings,HMS Holdings,unseen,6,Final-round bidders,1,1,2,1,adjudicated,Gainwell submitted a final proposal on December 17. Firm C said it was unprepared to submit by the deadline (p. 45).,no
-hms-holdings,HMS Holdings,unseen,7,Formal bids,"2: Gainwell 36.50, 37.00",1: signing price only,"2 [Gainwell 36.50 (17 Dec), Gainwell 37.00 (18 Dec)]","2: Gainwell 36.50, 37.00",sources agree,Gainwell submitted USD 36.50 on December 17 and raised it to USD 37.00 on December 18 (pp. 45-46).,yes
-hms-holdings,HMS Holdings,unseen,8,Exits before signing,"10 left, 0 cut, 6 silent","17 drops, no split","9 left, 0 cut, 7 silent, 1 absorbed","10 left, 0 cut, 6 silent",Austin's ruling,"Firm C reported it could not bid by the deadline, so its departure was voluntary. Six entrants left without a reported decision (pp. 42-45).",no
-hms-holdings,HMS Holdings,unseen,9,Winner and price,"Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00","Gainwell (Veritas), USD 37.00",sources agree,,yes
-hms-holdings,HMS Holdings,unseen,10,Signing date,2020-12-20,2020-12-21,2020-12-20,2020-12-20,sources agree,HMS and Gainwell executed the agreement on December 20 (p. 47).,yes
-informatica,Informatica,unseen,1,Entered before signing,8 to 9,12 across both attempts,9,8,Austin's ruling,Sponsors 2 and 6 had joined forces before the restart and entered the signed process together (pp. 41-47).,no
-informatica,Informatica,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-informatica,Informatica,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-informatica,Informatica,unseen,4,First-round bidders,3,3,3,3,rule applied,Sponsor 10's March 16-18 indication answered the preliminary request due March 13. It joins the two earlier indications (pp. 43-44).,yes
-informatica,Informatica,unseen,5,Advanced,"4 to 6, unknown",not recorded,6,"unknown, 4 to 6",filing evidence,The March 11 final request names no recipients. Later activity supports four to six possible admittees (pp. 43-46).,ceiling only
-informatica,Informatica,unseen,6,Final-round bidders,3,3,3,3,rule applied,"The April 2 submissions came from Permira/CPPIB, Sponsor 1 and the joint team of Sponsors 2 and 6 (pp. 46, 49).",yes
-informatica,Informatica,unseen,7,Formal bids,5,5,"6 [Permira 47.50 (2 Apr), Sponsor 1 46.55 (2 Apr), Sponsors 2 and 6 44.50 (2 Apr), Permira 48.00 (4 Apr), Sponsor 1 48.25 (6 Apr), Permira 48.75 (6 Apr)]",5: Permira 47.50 and Sponsor 1 46.55 (2 Apr); Permira 48.00 (4 Apr); Sponsor 1 48.25 and Permira 48.75 (6 Apr). The joint 44.50 is informal,adjudicated,Only Permira/CPPIB and Sponsor 1 supplied commitment letters. The joint team's USD 44.50 lacked them. Permira's USD 48.00 counts once on April 4 (pp. 46-49).,no
-informatica,Informatica,unseen,8,Exits before signing,"5 left, 2 cut, 0 silent",18 drops across both attempts,"6 left, 1 cut, 0 silent, 1 absorbed","5 left, 2 cut, 0 silent",Austin's ruling,"Sponsors 2 and 6 submitted a joint offer and asked for another week. The target refused, ending their participation (pp. 46-47).",no
-informatica,Informatica,unseen,9,Winner and price,"Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75","Permira and CPPIB, USD 48.75",sources agree,,yes
-informatica,Informatica,unseen,10,Signing date,2015-04-06,2015-04-06,2015-04-06,2015-04-06,sources agree,,yes
-knology,Knology,unseen,1,Entered before signing,21,21,21,21,sources agree,,yes
-knology,Knology,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-knology,Knology,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-knology,Knology,unseen,4,First-round bidders,5,5,5,5,rule applied,Bidder D submitted its first indication on March 23 after the other four. It answered the initial solicitation (pp. 27-28).,yes
-knology,Knology,unseen,5,Advanced,5,not recorded,5,5,sources agree,,yes
-knology,Knology,unseen,6,Final-round bidders,1,1,1,1,rule applied,WOW submitted the only final offer on April 16. Bidder C said it could not submit for at least two more weeks (pp. 30-31).,yes
-knology,Knology,unseen,7,Formal bids,"2: WOW 19.25, 19.75",2: same,"2 [WOW 19.25 (16 Apr), WOW 19.75 (17 Apr)]","2: WOW 19.25, 19.75",sources agree,WOW offered USD 19.25 on April 16 and raised its offer to USD 19.75 on April 17 (pp. 30-31).,yes
-knology,Knology,unseen,8,Exits before signing,"5 left, 0 cut, 15 silent","21 drops, no split","4 left, 1 cut, 15 silent","5 left, 0 cut, 15 silent",Austin's ruling,Bidder C told the advisers it would miss the April 16 deadline. This is a reported bidder departure (pp. 30-31).,no
-knology,Knology,unseen,9,Winner and price,"WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75","WideOpenWest (Avista), USD 19.75",sources agree,,yes
-knology,Knology,unseen,10,Signing date,2012-04-18,2012-04-17,2012-04-18,2012-04-18,sources agree,The parties executed the agreement after the April 18 meeting (p. 33).,yes
-nutraceutical-international,Nutraceutical,unseen,1,Entered before signing,1,1,1,1,sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,2,Entered after signing,8,8,8,8,sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,3,Auction,no,yes (legacy flag),no,no,sources agree,HGGC was the sole bidder before signing. The go-shop began afterward (pp. 33-40).,yes
-nutraceutical-international,Nutraceutical,unseen,4,First-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,5,Advanced,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,6,Final-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,7,Formal bids,"4: 41.29, 40.78, 41.41, 41.80",1: 41.80 at signing,"3 [HGGC 40.78 (3 May), HGGC 41.41 (7 May), HGGC 41.80 (8 May)]",3: 40.78 (3 May); 41.41 (7 May); 41.80 (8 May),adjudicated,HGGC's USD 41.63 ceiling was an informal indication. The target refused it and HGGC raised its offer to USD 41.80 (p. 36).,yes
-nutraceutical-international,Nutraceutical,unseen,8,Exits before signing,0,not applicable,0 before signing,0,sources agree,The eight go-shop entrants joined after signing (p. 40).,yes
-nutraceutical-international,Nutraceutical,unseen,9,Winner and price,"HGGC, USD 41.80","HGGC, USD 41.80","HGGC, USD 41.80","HGGC, USD 41.80",sources agree,,yes
-nutraceutical-international,Nutraceutical,unseen,10,Signing date,2017-05-21,2017-05-21,2017-05-21,2017-05-21,sources agree,,yes
-pharmerica,PharMerica,unseen,1,Entered before signing,9,10 signatures,11,9,Austin's ruling,Walgreens signed solely to invest alongside KKR. Its signature brings the total to ten for nine independent bidders (pp. 23-26).,no
-pharmerica,PharMerica,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-pharmerica,PharMerica,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-pharmerica,PharMerica,unseen,4,First-round bidders,1,1,4,4,adjudicated,Four financial buyers gave verbal preliminary indications in November 2015. KKR alone sent a written indication in April 2016 (pp. 24-26).,yes
-pharmerica,PharMerica,unseen,5,Advanced,1,not recorded,1,1,sources agree,The March meetings and April letters sought preliminary interest. On April 26 only KKR advanced to the final proposal stage (pp. 25-26).,yes
-pharmerica,PharMerica,unseen,6,Final-round bidders,1,1,1,1,sources agree,,yes
-pharmerica,PharMerica,unseen,7,Formal bids,"2: 28.75, 29.25",1: 29.25 at signing,"2 [KKR with Walgreens 28.75 (14 Sep 2016), KKR with Walgreens 29.25 (19 Sep 2016)]","2: 28.75, 29.25",sources agree,"KKR and Walgreens offered USD 28.75 on September 14 and USD 29.25 on September 19, 2016 (p. 28).",yes
-pharmerica,PharMerica,unseen,8,Exits before signing,"8 left, 0 cut, 0 silent","12 drops, 4 of them from the 2015 phase","9 left, 0 cut, 0 silent, 1 absorbed","8 left, 0 cut, 0 silent",Austin's ruling,The three strategic buyers and five financial rivals declined or withdrew. Walgreens joined KKR as a minority investor (pp. 23-26).,no
-pharmerica,PharMerica,unseen,9,Winner and price,"KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25","KKR with Walgreens, USD 29.25",sources agree,,yes
-pharmerica,PharMerica,unseen,10,Signing date,2017-08-01,2017-08-01,2017-08-01,2017-08-01,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,1,Entered before signing,1,1,1,1,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,2,Entered after signing,3,3,3,3,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,3,Auction,no,yes (legacy flag),no,no,sources agree,Siris was the sole bidder in the signed process before the go-shop (pp. 35-39).,yes
-premiere-global-services,Premiere Global,unseen,4,First-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,5,Advanced,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,6,Final-round bidders,not applicable,not applicable,not applicable,not applicable,sources agree,,yes
-premiere-global-services,Premiere Global,unseen,7,Formal bids,1: 14.00 at signing on 10 Sept,1: 14.00 dated 30 Aug,1 [Siris 14.00 (10 Sep)],1: 14.00 (30 Aug),adjudicated,Siris informally accepted the target's USD 14.00 counteroffer on August 12. Its counsel delivered the first revised agreement confirming that price on August 30 (pp. 37-38).,prices only
-premiere-global-services,Premiere Global,unseen,8,Exits before signing,0,not applicable,0 before signing,0,sources agree,The three go-shop entrants joined after signing (p. 39).,yes
-premiere-global-services,Premiere Global,unseen,9,Winner and price,"Siris Capital, USD 14.00","Siris Capital, USD 14.00","Siris Capital, USD 14.00","Siris Capital, USD 14.00",sources agree,,yes
-premiere-global-services,Premiere Global,unseen,10,Signing date,2015-09-10,2015-08-30,2015-09-10,2015-09-10,sources agree,The parties executed the agreement after the market closed on September 10 (p. 39).,yes
-union-drilling,Union Drilling,unseen,1,Entered before signing,6,"5, no NDA row for Avista",6,6,sources agree,Avista made a whole-company offer before signing a confidentiality agreement (pp. 26-27).,yes
-union-drilling,Union Drilling,unseen,2,Entered after signing,0,0,0,0,sources agree,,yes
-union-drilling,Union Drilling,unseen,3,Auction,yes,yes (legacy flag),yes,yes,sources agree,,yes
-union-drilling,Union Drilling,unseen,4,First-round bidders,3,"4, adds Bidder E's April range",3,3,sources agree,"Bidder E approached alone in April. The May competition drew proposals from A, B and Avista (pp. 25-27).",yes
-union-drilling,Union Drilling,unseen,5,Advanced,2,not recorded,2,2,sources agree,On May 23 the board sought improved terms from Bidder B and Avista before granting exclusivity (p. 27).,yes
-union-drilling,Union Drilling,unseen,6,Final-round bidders,2,2,2,2,sources agree,B and Avista submitted in June. Later negotiations involved Avista alone (pp. 27-29).,yes
-union-drilling,Union Drilling,unseen,7,Formal bids,2: Bidder B 6.50 on 18 June; Avista 6.50 at signing,3: A in 2010; B 6.50; Avista 6.50 on 30 July,"4 [Bidder A 5.82 (4 May), Avista 6.50 (2 Jun), Bidder B 6.50 (6 Jun), Avista 6.50 (24 Sep)]",2: Bidder B 6.50 (18 June); Avista 6.50 at signing (24 Sept),adjudicated,"B delivered its draft on June 18. Avista was still arranging financing in July. Its USD 6.50 offer became binding at signing on September 24 (pp. 28, 30, 32).",no
-union-drilling,Union Drilling,unseen,8,Exits before signing,"4 left, 1 cut, 0 silent","7 drops, no split","4 left, 1 cut, 0 silent","4 left, 1 cut, 0 silent",sources agree,,yes
-union-drilling,Union Drilling,unseen,9,Winner and price,"Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50","Sidewinder (Avista), USD 6.50",sources agree,,yes
-union-drilling,Union Drilling,unseen,10,Signing date,2012-09-24,2012-07-30,2012-09-24,2012-09-24,sources agree,The parties executed the merger agreement and related documents on September 24 (p. 32).,yes
+deal,name,item,key,why
+datalink,Datalink,Entered before signing,23,The proxy reports that 23 of 27 parties signed confidentiality agreements (p. 36).
+datalink,Datalink,Entered after signing,0,
+datalink,Datalink,Auction,yes,
+datalink,Datalink,First-round bidders,10,The July 27 review covered Party A's standing March offer and nine new indications (pp. 27-29).
+datalink,Datalink,Advanced,5,
+datalink,Datalink,Final-round bidders,3,"The August 16 final request drew proposals from Insight, B and C. October contacts revisited earlier proposals without a new final call (pp. 29-33)."
+datalink,Datalink,Firm prices,"5: B 12.00 (30 Aug); Insight 11.75 (31 Aug), 12.00 (1 Sept), 11.00 (1 Nov), 11.25 (2 Nov)",Insight delivered a markup on August 31. Employee retention was outside its control. Party C was still seeking financing (pp. 29-31).
+datalink,Datalink,Exits before signing,"3 left, 6 cut, 13 silent","Of 23 entrants, 13 submitted nothing. The board cut five of ten at its July review and later passed over Party C (pp. 27-33)."
+datalink,Datalink,Winner and price,"Insight Enterprises, USD 11.25",
+datalink,Datalink,Signing date,2016-11-06,The parties executed the agreement on November 6 (p. 35).
+kraton,Kraton,Entered before signing,11,Ten parties had signed by late June. One more signed after the July 6 press report (pp. 34-35).
+kraton,Kraton,Entered after signing,0,
+kraton,Kraton,Auction,yes,
+kraton,Kraton,First-round bidders,5,Party J submitted its first indication in July alongside the four updated proposals (pp. 35-36).
+kraton,Kraton,Advanced,3,"On July 6 the board requested improvements before deciding whom to advance. It selected Parent, A and H on July 20 (pp. 35-36)."
+kraton,Kraton,Final-round bidders,2,
+kraton,Kraton,Firm prices,"5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00","Parent and Party A submitted and revised their offers on September 15, 17, 20, 21 and 24 (pp. 39-40)."
+kraton,Kraton,Exits before signing,"3 left, 3 cut, 4 silent",
+kraton,Kraton,Winner and price,"DL Chemical, USD 46.50",
+kraton,Kraton,Signing date,2021-09-27,
+mac-gray,Mac-Gray,Entered before signing,20,
+mac-gray,Mac-Gray,Entered after signing,0,
+mac-gray,Mac-Gray,Auction,yes,
+mac-gray,Mac-Gray,First-round bidders,4,"The July review considered Party A's June proposal alongside proposals from CSC, B and C (pp. 32-33)."
+mac-gray,Mac-Gray,Advanced,4,
+mac-gray,Mac-Gray,Final-round bidders,3,
+mac-gray,Mac-Gray,Firm prices,2: CSC 20.75 (18 Sept); CSC 21.25 (21 Sept),A and B lacked firm financing commitments on September 10. Their September 18 submissions left that need unresolved (pp. 35-37).
+mac-gray,Mac-Gray,Exits before signing,"1 left, 2 cut, 16 silent",
+mac-gray,Mac-Gray,Winner and price,"CSC ServiceWorks (Pamplona), USD 21.25",
+mac-gray,Mac-Gray,Signing date,2013-10-14,
+petsmart,PetSmart,Entered before signing,15,
+petsmart,PetSmart,Entered after signing,0,
+petsmart,PetSmart,Auction,yes,
+petsmart,PetSmart,First-round bidders,6,
+petsmart,PetSmart,Advanced,4,
+petsmart,PetSmart,Final-round bidders,2,Bidder 3 gave its valuation as it declined to submit. Only the buyer group and Bidder 2 made final offers (p. 25).
+petsmart,PetSmart,Firm prices,"5: Buyer Group 80.70 and Bidder 2 80.35 (10 Dec); Bidder 2 81.50, Buyer Group 82.50 and 83.00 (12 Dec)",Bidder 3's valuation on departure adds no price observation. The two remaining bidders made five offers on December 10 and 12 (pp. 25-26).
+petsmart,PetSmart,Exits before signing,"10 left, 3 cut, 0 silent, 1 absorbed into Bidder 3",Two entrants combined as Bidder 3. The combination absorbed one entrant and the group later left once (pp. 24-25).
+petsmart,PetSmart,Winner and price,"BC Partners group, USD 83.00",
+petsmart,PetSmart,Signing date,2014-12-14,
+stec,sTec,Entered before signing,6,
+stec,sTec,Entered after signing,0,
+stec,sTec,Auction,yes,
+stec,sTec,First-round bidders,3,"The proxy identifies WDC, H and D as the three parties that submitted written indications for the whole company (p. 27)."
+stec,sTec,Advanced,2,
+stec,sTec,Final-round bidders,1,
+stec,sTec,Firm prices,2: WDC 9.15 (28 May); 6.85 (14 June),The board rejected a range and demanded one best price on June 11. That renewed WDC's invitation. The June 20 draft confirmed the June 14 offer (pp. 32-33).
+stec,sTec,Exits before signing,"4 left, 1 cut, 0 silent",Companies E and F left when they limited their interest to selected assets (p. 28).
+stec,sTec,Winner and price,"Western Digital, USD 6.85",
+stec,sTec,Signing date,2013-06-23,
+synacor,Synacor,Entered before signing,14,"The filing counts 14 signed NDAs in the sale process, which also allowed interest in part of the business (pp. 32-34)."
+synacor,Synacor,Entered after signing,0,
+synacor,Synacor,Auction,yes,
+synacor,Synacor,First-round bidders,2,
+synacor,Synacor,Advanced,1,On September 23 Synacor signed Company E's letter of intent and ended other active discussions (p. 34).
+synacor,Synacor,Final-round bidders,1,
+synacor,Synacor,Firm prices,2: Centre Lane 2.00 (21 Jan); 2.20 (10 Feb),"Centre Lane's counsel delivered the first draft agreement on January 21, confirming USD 2.00. Centre Lane raised its offer to USD 2.20 on February 10 (pp. 37-38)."
+synacor,Synacor,Exits before signing,"2 left, 0 cut, 11 silent",Company E declined a full acquisition and H did not submit. The filing gives no individual reason for the other 11 non-submissions (pp. 32-36).
+synacor,Synacor,Winner and price,"Centre Lane Partners, USD 2.20",
+synacor,Synacor,Signing date,2021-02-10,
+apollo-education-group,Apollo Education,Entered before signing,18 to 19,Fifteen received confidential memoranda and two additional parties signed. The overlap between later signers and those totals leaves 18 to 19 entrants (pp. 34-37).
+apollo-education-group,Apollo Education,Entered after signing,0,
+apollo-education-group,Apollo Education,Auction,yes,
+apollo-education-group,Apollo Education,First-round bidders,5,The finance committee reviewed five preliminary indications on September 23 (p. 36).
+apollo-education-group,Apollo Education,Advanced,3,"The committee chose three groups on September 23. Bidder A returned in November, after that decision (pp. 36-37, 41)."
+apollo-education-group,Apollo Education,Final-round bidders,2,
+apollo-education-group,Apollo Education,Firm prices,"3: buyer group 9.00 (26 Jan), 9.25 (2 Feb), 9.50 (5 Feb)",The buyer kept a credit-line condition through December and took that risk on January 26. It agreed to USD 9.50 on February 5 and signed on February 7. Consortium C named only a range (pp. 38-50).
+apollo-education-group,Apollo Education,Exits before signing,"2 cut (the fifth September bidder and Consortium C), 4 absorbed into groups, and 11 to 12 who left or went silent in unknown proportion",Bidder A returned and withdrew on November 25. Consortium C remained conditional until rival exclusivity. The filing does not separate all other withdrawals from silence (pp. 36-44).
+apollo-education-group,Apollo Education,Winner and price,"Apollo Global and Vistria, USD 9.50",
+apollo-education-group,Apollo Education,Signing date,2016-02-07,The parties executed the agreement on February 7 after agreeing on price on February 5 (pp. 49-50).
+cafepress,CafePress,Entered before signing,"7 to 18, likely 9","Seven received bid letters. Nine had met management or reviewed materials, and nine more were possible entrants. The filing leaves access uncertain (p. 25)."
+cafepress,CafePress,Entered after signing,0,
+cafepress,CafePress,Auction,yes,
+cafepress,CafePress,First-round bidders,3,
+cafepress,CafePress,Advanced,1,
+cafepress,CafePress,Final-round bidders,1,
+cafepress,CafePress,Firm prices,4: 1.50 (14 Sept); 1.30 (24 Sept); 1.45 (25 Sept); 1.48 (26 Sept),"Snapfish revised its price three times after September 14, reaching USD 1.48 on September 26 with contract terms still open (p. 27)."
+cafepress,CafePress,Exits before signing,"2 cut, 4 silent among the six rivals who received bid letters; up to 11 more silent if more than seven entered",Three of seven letter recipients bid and one advanced. Two were cut and four went silent. Up to 11 additional entrants may also have gone silent (pp. 25-26).
+cafepress,CafePress,Winner and price,"Snapfish, USD 1.48",
+cafepress,CafePress,Signing date,2018-09-28,The parties executed the agreement after the board meeting on September 28 (p. 28).
+esterline-technologies,Esterline,Entered before signing,12,
+esterline-technologies,Esterline,Entered after signing,0,
+esterline-technologies,Esterline,Auction,yes,
+esterline-technologies,Esterline,First-round bidders,9,"Seven whole-company indications on August 16, J's unpriced email and I's August 17 indication count. H proposed buying divisions (p. 35)."
+esterline-technologies,Esterline,Advanced,5,
+esterline-technologies,Esterline,Final-round bidders,2,Party B described what it might have offered and declined to submit. Only TransDigm and A submitted final proposals (pp. 36-37).
+esterline-technologies,Esterline,Firm prices,6: TransDigm 114.50 and Party A 110.00 (5 Oct); 120.50 and 118.00 (8 Oct); Party A 120.00 and TransDigm 122.50 (9 Oct),TransDigm and A submitted and revised six prices. B's hypothetical range on departure adds no offer (pp. 36-39).
+esterline-technologies,Esterline,Exits before signing,"4 left, 4 cut, 3 silent",Party I never answered the final request. The filing reports no decision by I to withdraw or by the seller to cut it (pp. 36-37).
+esterline-technologies,Esterline,Winner and price,"TransDigm, USD 122.50",
+esterline-technologies,Esterline,Signing date,2018-10-09,
+hms-holdings,HMS Holdings,Entered before signing,"17, with 18 as the alternative",Veritas and two portfolio companies form one bidder. B and Firm D evaluated jointly from the outset. These two adjustments reduce 20 signatures to 17 bidders (pp. 42-44).
+hms-holdings,HMS Holdings,Entered after signing,0,
+hms-holdings,HMS Holdings,Auction,yes,
+hms-holdings,HMS Holdings,First-round bidders,4,
+hms-holdings,HMS Holdings,Advanced,4,
+hms-holdings,HMS Holdings,Final-round bidders,1,Gainwell submitted a final proposal on December 17. Firm C said it was unprepared to submit by the deadline (p. 45).
+hms-holdings,HMS Holdings,Firm prices,"2: Gainwell 36.50, 37.00",Gainwell submitted USD 36.50 on December 17 and raised it to USD 37.00 on December 18 (pp. 45-46).
+hms-holdings,HMS Holdings,Exits before signing,"9 left, 1 cut, 6 silent","Firm C missed the deadline, but the seller encouraged it to bid and the board heard it had not yet done so. Signing ended it. Six entrants left without a reported decision (pp. 42-45)."
+hms-holdings,HMS Holdings,Winner and price,"Gainwell (Veritas), USD 37.00",
+hms-holdings,HMS Holdings,Signing date,2020-12-20,HMS and Gainwell executed the agreement on December 20 (p. 47).
+informatica,Informatica,Entered before signing,8,Sponsors 2 and 6 had joined forces before the restart and entered the signed process together (pp. 41-47).
+informatica,Informatica,Entered after signing,0,
+informatica,Informatica,Auction,yes,
+informatica,Informatica,First-round bidders,3,Sponsor 10's March 16-18 indication answered the preliminary request due March 13. It joins the two earlier indications (pp. 43-44).
+informatica,Informatica,Advanced,"unknown, 4 to 6",The March 11 final request names no recipients. Later activity supports four to six possible admittees (pp. 43-46).
+informatica,Informatica,Final-round bidders,3,"The April 2 submissions came from Permira/CPPIB, Sponsor 1 and the joint team of Sponsors 2 and 6 (pp. 46, 49)."
+informatica,Informatica,Firm prices,5: Permira 47.50 and Sponsor 1 46.55 (2 Apr); Permira 48.00 (4 Apr); Sponsor 1 48.25 and Permira 48.75 (6 Apr),Only Permira/CPPIB and Sponsor 1 supplied commitment letters. The joint team's USD 44.50 lacked them. Permira's USD 48.00 counts once on April 4 (pp. 46-49).
+informatica,Informatica,Exits before signing,"5 left, 2 cut, 0 silent","Sponsors 2 and 6 submitted a joint offer and asked for another week. The target refused, ending their participation (pp. 46-47)."
+informatica,Informatica,Winner and price,"Permira and CPPIB, USD 48.75",
+informatica,Informatica,Signing date,2015-04-06,
+knology,Knology,Entered before signing,21,
+knology,Knology,Entered after signing,0,
+knology,Knology,Auction,yes,
+knology,Knology,First-round bidders,5,Bidder D submitted its first indication on March 23 after the other four. It answered the initial solicitation (pp. 27-28).
+knology,Knology,Advanced,5,
+knology,Knology,Final-round bidders,1,WOW submitted the only final offer on April 16. Bidder C said it could not submit for at least two more weeks (pp. 30-31).
+knology,Knology,Firm prices,"2: WOW 19.25, 19.75",WOW offered USD 19.25 on April 16 and raised its offer to USD 19.75 on April 17 (pp. 30-31).
+knology,Knology,Exits before signing,"4 left, 1 cut, 15 silent",The committee decided not to exclude Bidder C after it missed the April 16 deadline. Signing on April 18 ended it (pp. 30-31).
+knology,Knology,Winner and price,"WideOpenWest (Avista), USD 19.75",
+knology,Knology,Signing date,2012-04-18,The parties executed the agreement after the April 18 meeting (p. 33).
+nutraceutical-international,Nutraceutical,Entered before signing,1,
+nutraceutical-international,Nutraceutical,Entered after signing,8,
+nutraceutical-international,Nutraceutical,Auction,no,HGGC was the sole bidder before signing. The go-shop began afterward (pp. 33-40).
+nutraceutical-international,Nutraceutical,First-round bidders,not applicable,
+nutraceutical-international,Nutraceutical,Advanced,not applicable,
+nutraceutical-international,Nutraceutical,Final-round bidders,not applicable,
+nutraceutical-international,Nutraceutical,Firm prices,3: 40.78 (3 May); 41.41 (7 May); 41.80 (8 May),HGGC's USD 41.63 ceiling was an informal indication. The target refused it and HGGC raised its offer to USD 41.80 (p. 36).
+nutraceutical-international,Nutraceutical,Exits before signing,0,The eight go-shop entrants joined after signing (p. 40).
+nutraceutical-international,Nutraceutical,Winner and price,"HGGC, USD 41.80",
+nutraceutical-international,Nutraceutical,Signing date,2017-05-21,
+pharmerica,PharMerica,Entered before signing,9,Walgreens signed solely to invest alongside KKR. Its signature brings the total to ten for nine independent bidders (pp. 23-26).
+pharmerica,PharMerica,Entered after signing,0,
+pharmerica,PharMerica,Auction,yes,
+pharmerica,PharMerica,First-round bidders,4,Four financial buyers gave verbal preliminary indications in November 2015. KKR alone sent a written indication in April 2016 (pp. 24-26).
+pharmerica,PharMerica,Advanced,1,The March meetings and April letters sought preliminary interest. On April 26 only KKR advanced to the final proposal stage (pp. 25-26).
+pharmerica,PharMerica,Final-round bidders,1,
+pharmerica,PharMerica,Firm prices,"2: 28.75, 29.25","KKR and Walgreens offered USD 28.75 on September 14 and USD 29.25 on September 19, 2016 (p. 28)."
+pharmerica,PharMerica,Exits before signing,"8 left, 0 cut, 0 silent",The three strategic buyers and five financial rivals declined or withdrew. Walgreens joined KKR as a minority investor (pp. 23-26).
+pharmerica,PharMerica,Winner and price,"KKR with Walgreens, USD 29.25",
+pharmerica,PharMerica,Signing date,2017-08-01,
+premiere-global-services,Premiere Global,Entered before signing,1,
+premiere-global-services,Premiere Global,Entered after signing,3,
+premiere-global-services,Premiere Global,Auction,no,Siris was the sole bidder in the signed process before the go-shop (pp. 35-39).
+premiere-global-services,Premiere Global,First-round bidders,not applicable,
+premiere-global-services,Premiere Global,Advanced,not applicable,
+premiere-global-services,Premiere Global,Final-round bidders,not applicable,
+premiere-global-services,Premiere Global,Firm prices,1: 14.00 at signing (10 Sept),"Siris had said it needed to obtain financing commitments. They are dated September 10, the day of signing (pp. 35-39)."
+premiere-global-services,Premiere Global,Exits before signing,0,The three go-shop entrants joined after signing (p. 39).
+premiere-global-services,Premiere Global,Winner and price,"Siris Capital, USD 14.00",
+premiere-global-services,Premiere Global,Signing date,2015-09-10,The parties executed the agreement after the market closed on September 10 (p. 39).
+union-drilling,Union Drilling,Entered before signing,6,Avista made a whole-company offer before signing a confidentiality agreement (pp. 26-27).
+union-drilling,Union Drilling,Entered after signing,0,
+union-drilling,Union Drilling,Auction,yes,
+union-drilling,Union Drilling,First-round bidders,3,"Bidder E approached alone in April. The May competition drew proposals from A, B and Avista (pp. 25-27)."
+union-drilling,Union Drilling,Advanced,2,On May 23 the board sought improved terms from Bidder B and Avista before granting exclusivity (p. 27).
+union-drilling,Union Drilling,Final-round bidders,2,B and Avista submitted in June. Later negotiations involved Avista alone (pp. 27-29).
+union-drilling,Union Drilling,Firm prices,2: Bidder B 6.50 (18 June); Avista 6.50 at signing (24 Sept),"B delivered its draft on June 18. Avista was still arranging financing in July. Its USD 6.50 offer became binding at signing on September 24 (pp. 28, 30, 32)."
+union-drilling,Union Drilling,Exits before signing,"4 left, 1 cut, 0 silent",
+union-drilling,Union Drilling,Winner and price,"Sidewinder (Avista), USD 6.50",
+union-drilling,Union Drilling,Signing date,2012-09-24,The parties executed the merger agreement and related documents on September 24 (p. 32).

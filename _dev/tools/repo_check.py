@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """Checks for mistakes the tests and the build cannot see: a guide that changed without its version, a deal named
-in the guide, a changed filing, a private file in Git, a broken link, an engine without a price, a stale frontend."""
+in the guide, a changed filing, a private file in Git, a broken link, an engine without a price."""
 from __future__ import annotations
 
-import argparse
 import hashlib
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 from urllib.parse import unquote
 
 import fetch_filing
 import models
-from ledger import spec
+from auction import format as fmt
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDE = "SEC_Deal_Ledger_Extraction_Instruction.md"
@@ -39,8 +36,8 @@ def guide_examples(root: Path, text: str) -> list[str]:
 
 def _check_guide(root: Path, errors: list[str]) -> None:
     text = (root / GUIDE).read_text(encoding="utf-8")
-    if not spec.instruction_compatible(text) or _sha256(root / GUIDE) != spec.REPOSITORY_GUIDE_SHA256:
-        errors.append(f"guide: its version or bytes differ from ledger/spec.py ({_sha256(root / GUIDE)})")
+    if not fmt.guide_matches(text) or _sha256(root / GUIDE) != fmt.GUIDE_SHA256:
+        errors.append(f"guide: its version or bytes differ from auction/format.py ({_sha256(root / GUIDE)})")
     if named := guide_examples(root, text):
         errors.append(f"guide: it names deals {named}")
 
@@ -82,33 +79,12 @@ def _check_hygiene(root: Path, errors: list[str]) -> None:
                 errors.append(f"link: {document.relative_to(root)} -> {target}")
 
 
-def _check_dist(root: Path, errors: list[str]) -> None:
-    """The site serves the committed dist/, so it must be what the source builds."""
-    frontend, dist = root / "_dev/tools/cockpit/frontend", root / "_dev/tools/cockpit/dist"
-
-    def hashes(folder):
-        return {str(path.relative_to(folder)): _sha256(path) for path in folder.rglob("*") if path.is_file()}
-
-    with tempfile.TemporaryDirectory() as folder:
-        build = subprocess.run(["npx", "--no-install", "vite", "build", "--outDir", folder, "--emptyOutDir"], cwd=frontend,
-                               env={**os.environ, "PYTHON": sys.executable}, capture_output=True, text=True)
-        if build.returncode:
-            errors.append(f"dist: the build failed (run npm ci in {frontend}): {build.stderr.strip()}")
-        elif differing := {name for name, _ in hashes(Path(folder)).items() ^ hashes(dist).items()}:
-            errors.append(f"dist: run npm run build; these files differ from the source {sorted(differing)}")
-
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check-dist", action="store_true", help="also compare dist/ with a fresh frontend build")
-    args = parser.parse_args()
     errors: list[str] = []
     _check_guide(ROOT, errors)
     _check_filings(ROOT, errors)
     _check_prices(errors)
     _check_hygiene(ROOT, errors)
-    if args.check_dist:
-        _check_dist(ROOT, errors)
     print("\n".join(errors) or "repo_check: OK")
     return 1 if errors else 0
 

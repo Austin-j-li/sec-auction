@@ -37,8 +37,9 @@ TOOLS = Path(__file__).resolve().parents[1]
 if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
+import fetch_filing  # noqa: E402
 import models  # noqa: E402
-from ledger import spec, validate  # noqa: E402
+from auction import check as checks, format as fmt  # noqa: E402
 from sandbox import netbridge  # noqa: E402
 
 GUIDE_NAME = "SEC_Deal_Ledger_Extraction_Instruction.md"
@@ -112,26 +113,25 @@ def write_json(path: Path, value: object) -> None:
 # ── The run folder ───────────────────────────────────────────────────────────
 
 
-def prepare(run_dir: Path, *, deal: str, filing: Path, guide: Path, model: str, effort: str,
-            date_filed: str | None = None, service_tier: str | None = None,
-            timeout_minutes: int = models.TIMEOUT_MINUTES_DEFAULT) -> dict:
+def prepare(run_dir: Path, *, filing: Path, row: dict, guide: Path, model: str, effort: str,
+            timeout_minutes: int = models.TIMEOUT_MINUTES) -> dict:
     """Copy the guide, the schema and one filing into a new run folder and record what they are."""
-    if not spec.instruction_compatible(guide.read_text(encoding="utf-8")):
-        raise ValueError(f"{guide} must declare Instruction {spec.INSTRUCTION_VERSION} and {spec.SCHEMA_VERSION}")
-    # Blindness starts with the right filing: its deal, bytes and date must match the manifest.
-    digest = sha256(filing)
-    date_filed = validate.assigned_filing_date(filing, date_filed, deal=deal, sha256=digest)
+    if not fmt.guide_matches(guide.read_text(encoding="utf-8")):
+        raise ValueError(f"{guide} must declare Instruction {fmt.GUIDE_VERSION} and {fmt.FORMAT}")
+    if trouble := fetch_filing.problem(filing, row):  # a blind reading of the wrong filing would look sound
+        raise ValueError(trouble)
+    deal = row["deal"]
     source = run_dir / "input"
     (source / "raw_filing").mkdir(parents=True)
     shutil.copyfile(filing, source / "raw_filing" / filing.name)
     shutil.copyfile(guide, source / GUIDE_NAME)
-    spec.write_schema_file(source / SCHEMA_NAME)
+    (source / SCHEMA_NAME).write_text(fmt.schema_text(), encoding="utf-8")
     return _write_request(run_dir, {
-        "mode": "extract", "deal": deal, "filing_name": filing.name, "filing_sha256": digest, "date_filed": date_filed,
-        "provider": models.BY_MODEL[model]["provider"], "model": model, "effort": effort, "service_tier": service_tier,
+        "mode": "extract", "deal": deal, "filing_name": filing.name, "filing_sha256": sha256(filing), "date_filed": row["date_filed"],
+        "provider": models.BY_MODEL[model]["provider"], "model": model, "effort": effort,
         "timeout_seconds": timeout_minutes * 60,
-        "instruction_version": spec.INSTRUCTION_VERSION, "instruction_sha256": sha256(source / GUIDE_NAME),
-        "schema_version": spec.SCHEMA_VERSION, "schema_sha256": sha256(source / SCHEMA_NAME),
+        "instruction_version": fmt.GUIDE_VERSION, "instruction_sha256": sha256(source / GUIDE_NAME),
+        "schema_version": fmt.FORMAT, "schema_sha256": sha256(source / SCHEMA_NAME),
     }, f"Read {GUIDE_NAME} and {SCHEMA_NAME} in this folder. Following them, extract the deal whose filing "
        f"is in raw_filing/ and save the finished JSON ledger as extraction/{deal}.json. "
        f"Work only from these three files. Nobody will answer questions while you work.")
@@ -169,20 +169,14 @@ def ledger_path(run_dir: Path) -> Path:
     return run_dir / "extraction" / f"{read_json(run_dir / 'metadata.json')['deal']}.json"
 
 
-def check(run_dir: Path) -> validate.ValidationReport:
-    """Validate a finished run's ledger outside the sandbox and save the error list a repair would see."""
+def check(run_dir: Path) -> checks.Report:
+    """Check a finished run's ledger outside the sandbox and save the error list a repair would see."""
     request = read_json(run_dir / "metadata.json")
-    return validate.validate_file(
-        ledger_path(run_dir), filing_path=run_dir / "input/raw_filing" / request["filing_name"],
-        date_filed=request["date_filed"], report_path=run_dir / "validation_report.json",
-        mechanical_errors_path=run_dir / ERRORS_NAME)
-
-
-def evidence_hashes(folder: Path, *, repaired: bool) -> dict[str, str]:
-    """Hashes that tie an imported ledger to the records of its run or runs. Older runs have more files."""
-    names = ("metadata.json", "command.json", "prompt.txt", "status.json", "validation.json", "events.jsonl.gz")
-    return {prefix + name: sha256(folder / prefix / name) for prefix in (("", "pass1/") if repaired else ("",))
-            for name in names if (folder / prefix / name).is_file()}
+    report = checks.check_file(ledger_path(run_dir), filing=run_dir / "input/raw_filing" / request["filing_name"],
+                               filing_date=request["date_filed"])
+    write_json(run_dir / "validation_report.json", report.as_dict())
+    write_json(run_dir / ERRORS_NAME, {"error_count": len(report.errors), "errors": report.errors})
+    return report
 
 
 # ── What the provider's log says ─────────────────────────────────────────────
@@ -424,12 +418,10 @@ def provider_command(request: dict, prompt: str, *, resume: str | None = None, o
     """The provider's command line. With `output_schema`, Claude returns one JSON answer and cannot write files."""
     model, effort = request["model"], request["effort"]
     if request["provider"] == "sol":
-        tier = request.get("service_tier")
         return [
             f"{CODEX_SANDBOX}/bin/codex", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
             "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--json", "--color", "never",
             "--model", model, "-c", f'model_reasoning_effort="{effort}"', "-c", 'web_search="disabled"',
-            *(["-c", f'service_tier="{tier}"', "--enable", "fast_mode"] if tier else []),
             *(part for feature in CODEX_DISABLED_FEATURES for part in ("--disable", feature)),
             "-C", str(WORK), prompt,
         ]
