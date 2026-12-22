@@ -1,14 +1,12 @@
-#!/usr/bin/env python3
-"""The extraction sandbox's one route out. run_model.py starts it inside the sandbox, in front of the provider CLI.
-
-The sandbox has no network of its own. This listens on the sandbox's loopback and passes each
-connection through a Unix socket to the runner's allowlist proxy outside the sandbox. Then it runs
-the provider command, whose HTTPS_PROXY points here, and exits with that command's exit code.
+"""The sandbox's one route out. It runs inside the sandbox, in front of the provider's command-line tool.
 
     python3 -I -S netbridge.py SOCKET PORT COMMAND...
 
-Standard library only: the sandbox's own Python runs it with no site packages.
+The sandbox has no network. This listens on its loopback, passes each connection through a Unix
+socket to the allowlist proxy in run_model.py, runs the command and exits with its exit code.
+Standard library only: the sandbox runs it without site packages.
 """
+import contextlib
 import signal
 import socket
 import subprocess
@@ -18,45 +16,40 @@ import threading
 
 def relay(source, sink):
     """Copy bytes one way until the source closes, then pass the close on."""
-    try:
-        while True:
-            data = source.recv(65536)
-            if not data:
-                break
+    with contextlib.suppress(OSError):
+        while data := source.recv(65536):
             sink.sendall(data)
-    except OSError:
-        pass
-    try:
+    with contextlib.suppress(OSError):
         sink.shutdown(socket.SHUT_WR)
-    except OSError:
-        pass
+
+
+def join(client, upstream):
+    """Copy bytes both ways until both sides close."""
+    back = threading.Thread(target=relay, args=(upstream, client), daemon=True)
+    back.start()
+    relay(client, upstream)
+    back.join()
 
 
 def bridge(client, path):
-    with client:
-        upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        with upstream:
-            try:
-                upstream.connect(path)
-            except OSError:
-                return
-            back = threading.Thread(target=relay, args=(upstream, client), daemon=True)
-            back.start()
-            relay(client, upstream)
-            back.join()
+    with client, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as upstream:
+        upstream.connect(path)
+        join(client, upstream)
 
 
-def serve(server, path):
-    while True:
-        client, _ = server.accept()
-        threading.Thread(target=bridge, args=(client, path), daemon=True).start()
+def serve(server, handle, *args):
+    """Handle each connection in its own thread until the server closes."""
+    with contextlib.suppress(OSError):
+        while True:
+            client, _ = server.accept()
+            threading.Thread(target=handle, args=(client, *args), daemon=True).start()
 
 
 def main():
     path, port, command = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
     server = socket.create_server(("127.0.0.1", port))
-    threading.Thread(target=serve, args=(server, path), daemon=True).start()
-    # close_fds=False keeps the descriptor that carries the Claude token; the listening socket is not inheritable.
+    threading.Thread(target=serve, args=(server, bridge, path), daemon=True).start()
+    # close_fds=False passes on the descriptor that carries the Claude token.
     child = subprocess.Popen(command, close_fds=False)
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(signum, lambda received, frame: child.send_signal(received))

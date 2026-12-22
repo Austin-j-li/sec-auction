@@ -1,537 +1,193 @@
-"""Focused end-to-end tests for cockpit workspaces, v1 SQLite/.xlsx upgrade, Ask Astra, instructions, worker, and HTTP API."""
-
+"""The audit site: finding a passage, changing a ledger, who may do it and what a sign-off means."""
 import hashlib
-import io
 import json
-import os
-import sqlite3
-import sys
 import threading
-import urllib.error
-import urllib.request
-from pathlib import Path
+import time
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-import openpyxl
 import pytest
 
-import repo_check
-from cockpit import access, ask, backup, data, export_repo, provenance, runs, server, trace, worker
-from cockpit.instructions import REPOSITORY_INSTRUCTION
-from cockpit.workspace import Conflict, WorkspaceError, _now, render_json
-from ledger import spec
-from test_ledger_engine import bid, ledger, nda, opening, sign
+from auction import derive
+from cockpit import access, answers, ledgers
+from cockpit.filing import Filing
+from cockpit.ledgers import Ledgers, Refused
+from cockpit.server import make_server
+from test_auction import day, ev, ledger, nda, offer, sign
 
-QUOTE = "The parties discussed an offer."
-
-
-def write(path, content):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(content)
-    return hashlib.sha256(content).hexdigest()
+PAGES = """<html><body><h2>Background of the Merger</h2>
+<p>On January 2, 2020 Bidder b1 and Bidder b2 signed agreements.</p><p>- 1 -</p>
+<div>On January 4, 2020 Bidder b1 offered <b>$1</b>2.00 per share.</div><p>Bidder b2 said its \u201cbest\u201d offer was&nbsp;$11.00.</p>
+<table><tr><td>Fee</td><td>$5</td></tr></table><p>2</p><p>1987</p><p>The parties signed.</p><p>3</p></body></html>"""
 
 
-def setup_cockpit(root, doc=None):
-    doc = doc or ledger(opening(), nda(), nda("b2"), bid(), bid("b2"), sign(t=6, r=1))
-    filing = root / "raw_filing/example_2020-12-01_DEFM14A.htm"
-    digest = write(filing, f"<html><body><p>{QUOTE}</p></body></html>".encode())
-    entry = dict(file=filing.name, deal="example", form_type="DEFM14A", date_filed="2020-12-01", sha256=digest)
-    write(filing.parent / "MANIFEST.csv", (",".join(entry) + "\n" + ",".join(entry.values()) + "\n").encode())
-    guide = write(root / REPOSITORY_INSTRUCTION, (spec.REPO_ROOT / REPOSITORY_INSTRUCTION).read_bytes())
-    rel = "_dev/cockpit/versions/example.json"
-    sha = write(root / rel, render_json(doc))
-    base = dict(id="v1", kind="import", label="Original", path=rel, sha256=sha,
-                instruction_version=spec.INSTRUCTION_VERSION, instruction_sha256=guide, filing_sha256=digest,
-                schema_version=spec.SCHEMA_VERSION, schema_sha256=spec.schema_sha256())
-    record = dict(name="Example", versions=[base], filing=entry, default_base="v1")
-    write(root / "_dev/cockpit/catalog.json", render_json(dict(schema_version=1, deals={"example": record})))
-    return data.Cockpit(root)
+def quoted(event, quote, page):
+    return {**event, "quote": quote, "page": page}
 
 
-def edit(app, *ops):
-    ws = app.deal("example")["workspace"]
-    return app.workspace.edit("example", dict(revision=ws["revision"], base_sha256=ws["base_sha256"],
-                                              reason="Review update", operations=list(ops)), "editor")
+@pytest.fixture
+def site(tmp_path):
+    """One deal, read by a model: two bidders sign, both offer and b1 wins."""
+    doc = ledger(quoted(nda(["b1", "b2"], 1), "Bidder b1 and Bidder b2 signed agreements", "1"),
+                 quoted(offer("b1", 12, 3), "Bidder b1 offered $12.00 per share", "2"), quoted(offer("b2", 11, 3), 'its "best" offer was $11.00', "2"),
+                 quoted(sign(t=20), "The parties signed.", "3"))
+    doc["deal"]["background_pages"] = "1-3"
+    filing = tmp_path / "demo.htm"
+    filing.write_text(PAGES, encoding="utf-8")
+    row = {"file": filing.name, "date_filed": "2021-01-01", "form_type": "DEFM14A", "source_url": "https://www.sec.gov/demo",
+           "sha256": hashlib.sha256(filing.read_bytes()).hexdigest()}
+    (tmp_path / "demo.json").write_text(json.dumps(doc), encoding="utf-8")
+    found = Ledgers(tmp_path / "site.sqlite", {"demo": (filing, row)})
+    assert found.add(tmp_path / "demo.json") == "imported"
+    return found
 
 
-def update(eid, **values):
-    return dict(type="update", section="events", id=eid, values=values)
+def value(shown, key):
+    return next(n["value"] for n in shown["numbers"] if n["key"] == key)
 
 
-def approve(app):
-    ws = app.deal("example")["workspace"]
-    return app.trace.set_deal_review("example", dict(revision=ws["revision"], review_sha256=ws.get("review_sha256"),
-                                                     status="reviewed"), "reviewer")["deal_review"]
+def test_a_quotation_is_found_on_its_page_however_the_tags_split_it():
+    filing = Filing(PAGES.encode())
+    first, start, last, end = filing.find("Bidder b1 offered $12.00 per share", "2")
+    assert first == last and filing.texts[first][start:end] == "Bidder b1 offered $12.00 per share" and filing.pages[first] == "2"
+    assert filing.find('its "best" offer was $11.00') and filing.find("Fee $5") and not filing.find("offered $13.00")
+    shown = [p["text"] for p in filing.paragraphs()]
+    assert "Fee | $5" in shown and "1987" not in filing.pages and filing.pages[filing.find("The parties signed.")[0]] == "3"
+    assert filing.texts[filing.background("1-3")[0]] == "Background of the Merger" and filing.background("40-50") == [0, len(filing.texts) - 1]
 
 
-# ── 1. End-to-end v1 SQLite + .xlsx Archive Upgrade (ledger-live shape) ──────
+def test_a_change_moves_the_numbers_and_undo_brings_them_back(site):
+    before = site.deal("demo")
+    assert (value(before, "exits"), before["worth"][0]["value"]) == ("0 left, 1 cut, 0 silent", "11.00 or more")
+    leaves = {"type": "leaves", "who": ["b2"], "by": "bidder", "limit": 11.5, "date": day(3), "quote": 'Bidder b2 said its "best" offer was $11.00', "page": "2"}
+    change = {"do": "event", "event": leaves}
+    assert value(site.preview("demo", change), "exits") == "1 left, 0 cut, 0 silent" and site.deal("demo")["n"] == 0
+    site.save("demo", "austin", 0, change, "It named a limit")
+    after = site.deal("demo")
+    assert [e["type"] for e in after["doc"]["events"]] == ["enters", "offer", "offer", "leaves", "signed"]  # after the offer quoted in the same passage
+    assert after["worth"][0]["value"] == "11.00 to 11.50" and after["checks"] == {"e5": "austin"} and after["trail"][0]["why"] == "It named a limit"
+    site.save("demo", "alex", 1, {"do": "delete", "id": "e5"})
+    site.undo("demo", "alex", 2)
+    assert value(site.deal("demo"), "exits") == "1 left, 0 cut, 0 silent" and len(site.deal("demo")["trail"]) == 1
+    site.undo("demo", "alex", 3)
+    again = site.deal("demo")
+    assert again["doc"] == before["doc"] and not again["trail"] and not again["checks"]
+    with pytest.raises(Refused, match="no change to undo"):
+        site.undo("demo", "alex", 4)
 
 
-def test_v1_sqlite_and_xlsx_archive_upgrade_end_to_end(tmp_path, capsys):
-    app = setup_cockpit(tmp_path)
-    ws = app.workspace
-    catalog = ws.catalog()
-    fresh = catalog["deals"]["example"]["versions"].pop()
-    del catalog["deals"]["example"]["default_base"]
-    write(ws.catalog_path, render_json(catalog))
-
-    # Recreate live ledger-live v1 SQLite shape: missing deal_review.review_sha256/base_id and threads.base_id,
-    # holding an .xlsx version, deal_base, human-edited revision 1, pre-migration deal_review, thread, and activity.
-    xlsx_rel = "_dev/cockpit/state/versions/example/old/example.xlsx"
-    xlsx_sha = write(tmp_path / xlsx_rel, b"original workbook bytes")
-    with ws.write() as db:
-        db.execute("ALTER TABLE deal_review DROP COLUMN review_sha256")
-        db.execute("ALTER TABLE deal_review DROP COLUMN base_id")
-        db.execute("ALTER TABLE threads DROP COLUMN base_id")
-        db.execute("""INSERT INTO versions (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,
-                      instruction_sha256,filing_sha256,started_by,started_at,finished_at,receipts,checker)
-                      VALUES ('example','old','Earlier Excel',?,?,'raw','A','A','high','v1.3','abc',?,
-                              'austin','2026-10-10','2026-10-10','','{}')""", (xlsx_rel, xlsx_sha, fresh["filing_sha256"]))
-        db.execute("INSERT INTO deal_bases VALUES ('example', 'old')")
-        db.execute("""INSERT INTO revisions VALUES ('example',1,'old',?,'2026-10-11','austin','Excel edit',
-                      '1 change','[]','{"sheets":{},"row_review":{"e1":"reviewed"}}')""", (xlsx_sha,))
-        db.execute("INSERT INTO deal_review VALUES ('example','reviewed',1,'austin','2026-10-12')")
-        db.execute("INSERT INTO threads VALUES ('t1','example','row','Events','e1','Old event','austin','2026-10-11',NULL,NULL)")
-        db.execute("INSERT INTO comments VALUES ('m1','t1',NULL,'austin','2026-10-11','Check date.',NULL,NULL,NULL)")
-        trace._activity(db, "example", "austin", "extraction", summary="Earlier run", version_id="old")
-        before_rev1 = tuple(db.execute("SELECT * FROM revisions WHERE revision=1").fetchone())
-
-    # Before any JSON reading exists: pending, non-blocked, read-only .xlsx & archive:1 downloadable, excluded from --all-pending.
-    listed, = app.list_deals("local")
-    assert listed["pending"] and listed["workbook_count"] == 1 and not listed["blocked"]
-    payload = app.deal("example")
-    book, = payload["workbooks"]
-    assert payload["pending"] and not payload["workspace"]["editable"] and book["revisions"] == [1] and "path" not in book
-    assert provenance.download(app, "example", "old", "xlsx") == (b"original workbook bytes", "example-old.xlsx", provenance.XLSX_MEDIA_TYPE)
-    raw_arch, arch_name, _ = provenance.download(app, "example", "archive:1", "json")
-    assert arch_name == "example-workbook-r1.json" and json.loads(raw_arch)["reason"] == "Excel edit"
-    with pytest.raises(WorkspaceError):
-        provenance.download(app, "example", "old", "json")
-    with pytest.raises(WorkspaceError, match="read-only"):
-        app.runs.version_action("example", "local", dict(action="hide", version_id="old"))
-    assert app.trace.activity("local", account=True)["items"][0]["workbook"]
-    assert app.trace.comments("example")["threads"][0]["target_missing"]
-    assert backup.snapshot(app)["summary"]["example"]["comments"] == 1
-
-    flags = ["enqueue", "--repo-root", str(tmp_path), "--user", "local", "--dry-run"]
-    assert runs.main([*flags, "--all-pending"]) == 0 and json.loads(capsys.readouterr().out)["enqueued"] == []
-    assert runs.main([*flags, "--deals", "example"]) == 0 and json.loads(capsys.readouterr().out)["enqueued"] == ["example"]
-
-    # First JSON reading arrives (even if a second finishes out of order): pins first JSON base, isolates old .xlsx review & revision 1.
-    checker = json.dumps(dict(schema_version=spec.SCHEMA_VERSION, schema_sha256=spec.schema_sha256()))
-    for ident, started in (("fast", "10:05"), ("slow", "10:00")):
-        with ws.write() as db:
-            db.execute("""INSERT INTO versions (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,
-                          instruction_sha256,filing_sha256,started_by,started_at,finished_at,receipts,checker)
-                          VALUES ('example',?,?,?,?,'raw','A','A','high',?,?,?,'local',?,'2026-12-19T10:20','',?)""",
-                       (ident, ident, fresh["path"], fresh["sha256"], fresh["instruction_version"],
-                        fresh["instruction_sha256"], fresh["filing_sha256"], f"2026-12-19T{started}", checker))
-            ws.pin_first_ledger(db, "example", ident)
-    cur = app.deal("example")
-    assert cur["workspace"]["base_version"] == "fast" and cur["workspace"]["revision"] == 0 and cur["workspace"]["editable"]
-    assert cur["deal_review"]["status"] == "unreviewed" and not cur["deal_review"]["actor"]
-    with pytest.raises(WorkspaceError):
-        ws.rebase_preview("example", "old")
-    with pytest.raises(WorkspaceError):
-        edit(app, {"type": "restore", "target_revision": 1})
-
-    # Re-opening upgrades missing v1 columns on write; JSON edits start at rev 2 while archived rev 1 stays untouched.
-    assert approve(app)["status"] == "reviewed"
-    edited = edit(app, update("e4", note="JSON edit."))
-    assert edited["workspace"]["revision"] == 2 and [r["revision"] for r in ws.history("example")["history"]] == [2, 0]
-    with ws.read() as db:
-        assert tuple(db.execute("SELECT * FROM revisions WHERE revision=1").fetchone()) == before_rev1
-        cols = {r[1] for r in db.execute("PRAGMA table_info(deal_review)")}
-        assert {"review_sha256", "base_id"} <= cols
-    (tmp_path / xlsx_rel).write_bytes(b"tampered")
-    with pytest.raises(WorkspaceError, match="hash"):
-        provenance.download(app, "example", "old", "xlsx")
+def test_a_new_date_moves_an_event_and_a_broken_ledger_is_never_saved(site):
+    late = {**site.deal("demo")["doc"]["events"][1], "date": day(5)}
+    site.save("demo", "austin", 0, {"do": "event", "event": late})
+    assert [e["id"] for e in site.deal("demo")["doc"]["events"]] == ["e1", "e3", "e2", "e4"]
+    for broken in ({**late, "quote": "Words the filing lacks"}, {k: v for k, v in late.items() if k != "price"}, {k: v for k, v in late.items() if k != "date"}):
+        assert site.preview("demo", {"do": "event", "event": broken})["errors"]
+        with pytest.raises(Refused):
+            site.save("demo", "austin", 1, {"do": "event", "event": broken})
+    assert site.deal("demo")["n"] == 1
 
 
-# ── 2. Workspace Editing, Filing Integrity & Sign-off Binding ────────────────
+def test_a_sign_off_covers_one_version_and_only_signed_ledgers_leave(site, tmp_path):
+    with pytest.raises(Refused, match="Austin changed this deal"):
+        site.save("demo", "austin", 0, {"do": "bidder", "bidder": {"id": "b2", "name": "Bidder b2", "type": "strategic"}})
+        site.sign("demo", "alex", 0)
+    site.tick("demo", "alex", 1, "e1", True)
+    site.sign("demo", "alex", 1)
+    signed = site.deal("demo")["signed"]
+    assert (signed["who"], signed["checked"], signed["events"]) == ("alex", 1, 4) and site.export(tmp_path / "out") == ["demo"]
+    assert site.add(tmp_path / "demo.json") == "kept the ledger people have worked on"
+    site.save("demo", "austin", 1, {"do": "move", "id": "e2", "later": True})
+    assert site.deal("demo")["signed"] is None and site.export(tmp_path / "later") == []
+    copy = site.backup(tmp_path / "copies", keep=2)
+    assert Ledgers(copy, site.filings).deal("demo")["doc"] == site.deal("demo")["doc"]
 
 
-def test_filing_tamper_and_missing_quotes_block_even_with_warm_cache(tmp_path):
-    app = setup_cockpit(tmp_path)
-    assert app.list_deals()[0]["check"]["quotes_verified"] and not app.deal("example")["blocked"]
-    _, filing, _ = app.resolve("example")
-    st = filing.stat()
-    filing.write_bytes(filing.read_bytes().replace(b"<p>", b"<b>"))
-    os.utime(filing, ns=(st.st_atime_ns, st.st_mtime_ns))
-    for view in (app.deal("example"), *app.list_deals(), *data.Cockpit(tmp_path).list_deals()):
-        assert view["blocked"] and view["check"]["errors"]
-
-    doc = app.deal("example")["doc"]
-    doc["events"][3]["quote"] = "Not present in filing."
-    app2 = setup_cockpit(tmp_path / "missing", doc)
-    assert app2.list_deals()[0]["blocked"] and app2.list_deals()[0]["check"]["quotes_verified"] is False
+def test_open_questions_block_a_sign_off(site, tmp_path):
+    doc = site.deal("demo")["doc"]
+    doc["questions"] = [{"question": "Who left?", "recommendation": "b2", "changes": "Exits", "events": ["e3"]}]
+    (tmp_path / "demo.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert site.add(tmp_path / "demo.json") == "imported"  # nobody had worked on the first reading
+    with pytest.raises(Refused, match="questions"):
+        site.sign("demo", "austin", 1)
+    site.tick("demo", "austin", 1, "q0", True)
+    site.sign("demo", "austin", 1)
 
 
-def test_batch_edits_reference_guards_and_row_review_lifecycle(tmp_path):
-    doc = ledger(opening(), nda(), bid(), bid(t=4, price=12), bid(t=5, reaffirms_prior=True))
-    app = setup_cockpit(tmp_path, doc)
-    with pytest.raises(WorkspaceError, match="still referenced"):
-        edit(app, dict(type="delete", section="events", id="e1"))
-    with pytest.raises(WorkspaceError, match="e5"):
-        edit(app, dict(type="delete", section="events", id="e4"))
-    edit(app, dict(type="delete", section="events", id="e4"), update("e5", same_offer_as="e3"))
-
-    # Explicit review survives its batch; interrupted calculation marks review pending until restored.
-    saved = edit(app, update("e3", note="Updated."), dict(type="review", id="e3", status="reviewed"))
-    assert saved["row_review"]["e3"]["status"] == "reviewed"
-    broken = edit(app, dict(type="update_deal", values={"slug": "other"}))
-    assert broken["derived"]["error"] and broken["row_review"]["e3"]["pending"] is True
-    fixed = edit(data.Cockpit(tmp_path), dict(type="update_deal", values={"slug": "example"}))
-    assert fixed["row_review"]["e3"]["status"] == "reviewed"
+def test_going_straight_to_one_bidder_counts_as_one_advanced():
+    start = [nda(["b1", "b2"]), ev("round", ["b1", "b2"], 2), offer("b1", 10), offer("b2", 9)]
+    shown = [answers.view(ledger(*start, *more, sign())) for more in (
+        [ev("exclusivity", "b1", 5, now="granted")], [ev("round", ["b1", "b2"], 5), ev("exclusivity", "b1", 7, now="granted")])]
+    assert [value(numbers, "advanced") for numbers in shown] == ["1", "2"]
 
 
-def test_signoff_binding_provenance_and_excel_review_metadata(tmp_path):
-    app = setup_cockpit(tmp_path)
-    old = approve(app)
-    assert old["status"] == "reviewed" and export_repo.deal_plan(app, "example", "working")[0][0] == "extraction/example.json"
-
-    # Tampered review hash invalidates approval and blocks export_repo.
-    with sqlite3.connect(app.workspace.db_path) as db:
-        db.execute("UPDATE deal_review SET review_sha256='stale'")
-    assert app.trace.deal_review("example")["outdated"]
-    with pytest.raises(export_repo.Refused, match="human review"):
-        export_repo.deal_plan(app, "example", "working")
-
-    # Re-approve, then edit -> Excel Source sheet preserves last approval metadata.
-    old = approve(app)
-    edit(app, update("e4", note="Revised note."))
-    raw, _, _ = provenance.download(app, "example", fmt="xlsx")
-    book = openpyxl.load_workbook(io.BytesIO(raw), read_only=True)
-    rows = {r[0]: r[1] for r in book["Source"].values if len(r) > 1}
-    book.close()
-    assert rows["Review set by"] == "reviewer" and "edited since" in rows["Review status"]
-
-    # Verified wording-only schema change stays draft-editable with provenance_warning, unapprovable; structural change locks read-only.
-    ws = app.workspace
-    cat = ws.catalog()
-    ver = cat["deals"]["example"]["versions"][0]
-    ver["receipts"] = "_dev/cockpit/versions"
-    schema = spec.build_json_schema()
-    schema["description"] = "Wording tweak."
-    ver["schema_sha256"] = write(tmp_path / ver["receipts"] / "schema.json", render_json(schema))
-    write(ws.catalog_path, render_json(cat))
-    p = ws.deal("example")
-    assert p["workspace"]["editable"] and p["workspace"]["provenance_warning"]
-    with pytest.raises(Conflict):
-        approve(app)
-    schema["required"].append("invented")
-    ver["schema_sha256"] = write(tmp_path / ver["receipts"] / "schema.json", render_json(schema))
-    write(ws.catalog_path, render_json(cat))
-    p2 = ws.deal("example")
-    assert not p2["workspace"]["editable"] and not p2["compatible"] and not p2["blocked"]
+def test_the_ten_numbers_use_the_sale_that_was_signed():
+    doc = ledger(nda("b1"), offer("b1", 9, 2), {"type": "decision", "decides": "stop", "date": day(3), "quote": "x", "page": "1"},
+                 nda(["b1", "b2"], 5), offer("b1", 12, 6), sign(t=9))
+    shown = answers.view(doc)
+    assert (value(shown, "entered"), value(shown, "winner"), value(shown, "firm")) == ("2", "Bidder b1, 12.00", "1")
+    assert set(next(n["events"] for n in shown["numbers"] if n["key"] == "entered")) == {"e4"}
+    assert derive.tables(doc)[0]["sales"][0]["outcome"] == "ended without a deal"
 
 
-# ── 3. Ask Astra, Instructions & Export Repo ─────────────────────────────────
-
-
-def test_ask_astra_preview_assess_sandbox_and_acceptance(tmp_path):
-    app = setup_cockpit(tmp_path)
-    deal = app.deal("example")
-    _, path, _ = app.resolve("example")
-    filing = app.filing(path)
-    cite = dict(source="filing.txt", line=1, quote=QUOTE)
-    op = dict(type="update", section="events", id="e4", values=[dict(field="upfront", value=dict(kind="point", val=12, hi=None, lo=None))])
-    reply = dict(answer="Update price.", reason="Check amount", evidence=[cite], operations=[op])
-    assessed = ask.assess_reply(app, deal, "local", reply, {"filing.txt": [QUOTE]}, filing)
-    assert assessed["proposal"]["operations"] == [update("e4", upfront=dict(kind="point", val=12))]
-    assert "proposal" not in ask.assess_reply(app, deal, "local", dict(reply, evidence=[]), {"filing.txt": [QUOTE]}, filing)
-
-    # Preview human draft with errors stays separate and does not mutate saved revision.
-    bad_ins = dict(type="insert", section="events", after_id="e1", client_id="new-1",
-                   values=dict(deal["doc"]["events"][1], event_type="other_material_event", party_id="target",
-                               material_kind="other", quote="Missing quote"))
-    bad_ins["values"].pop("id")
-    with pytest.raises(WorkspaceError, match="quote.not_found"):
-        ask.preview(app, deal, "local", [bad_ins])
-    human = ask.request(app, "example", "local", dict(action="preview", human=True, operations=[bad_ins], **deal["workspace"]))
-    assert human["remaining_errors"] == 1 and app.deal("example")["workspace"]["revision"] == 0
-
-    # Sandboxed review command mounts packet & auth read-only; _read_answer rejects unverified activity and triggers cooldown.
-    auth = tmp_path / "actor/auth.json"
-    write(auth.parent / "models_cache.json", b"{}")
-    folder = tmp_path / "review"
-    folder.mkdir()
-    cmd = ask._review_command(tmp_path, folder, auth)
-    assert cmd[0] == "bwrap" and "--unshare-all" in cmd and "--ro-bind" in cmd and "--output-schema" in cmd
-    svc = worker.Worker(tmp_path)
-    finished = {"type": "turn.completed", "model": ask.MODEL}
-    msg = {"type": "item.completed", "item": {"type": "agent_message", "text": '{"answer":"OK"}'}}
-    write(tmp_path / "events.jsonl", (json.dumps(msg) + "\n" + json.dumps(finished) + "\n").encode())
-    write(tmp_path / "stderr.log", b"")
-    assert ask._read_answer(tmp_path, 0, svc, "local") == {"answer": "OK"}
-    write(tmp_path / "events.jsonl", (json.dumps(msg) + "\n" + json.dumps({"type": "turn.failed"}) + "\n").encode())
-    write(tmp_path / "stderr.log", b"You hit your usage limit.")
-    with pytest.raises(WorkspaceError, match="usage limit"):
-        ask._read_answer(tmp_path, 1, svc, "local")
-    assert svc.in_cooldown("local", "chatgpt")
-
-    # Proposal acceptance binds actor and exact operations.
-    params = dict(revision=0, base_sha256=deal["workspace"]["base_sha256"], derive_version=deal["derived"]["derive_version"])
-    accept_op = update("e4", note="Accepted note.")
-    with app.workspace.write() as db:
-        db.execute("INSERT INTO jobs(id,kind,slug,actor,created_at,state,params,result) VALUES ('j1','ask','example','local','2026-10-15','completed',?,?)",
-                   (json.dumps(params), json.dumps(dict(proposal=dict(operations=[accept_op], reason="Agreed.")))))
-    req = dict(params, proposal_id="j1", operations=[accept_op], reason="Agreed.")
-    with pytest.raises(WorkspaceError):
-        app.workspace.edit("example", req, "alex")
-    app.workspace.edit("example", req, "local")
-    assert app.runs.ask_turns("example", "local")[0]["result"]["accepted_revision"] == 1
-
-
-def test_instructions_publish_and_export_repo_plan(tmp_path):
-    app = setup_cockpit(tmp_path / "src")
-    dst = tmp_path / "dst"
-    cur_guide = (spec.REPO_ROOT / REPOSITORY_INSTRUCTION).read_bytes()
-    write(dst / REPOSITORY_INSTRUCTION, cur_guide)
-    write(dst / "_dev/tools/ledger/spec.py", Path(spec.__file__).read_bytes())
-
-    inst = app.instructions
-    draft = inst.request("local", {"action": "draft", "from": inst.list()["default_id"]})
-    item = draft["item"]
-    updated = draft["text"] + "\nUse the assigned filing.\n"
-    saved = inst.request("local", dict(action="save", id=item["id"], base_sha256=item["sha256"], text=updated))
-    with pytest.raises(export_repo.Refused, match="draft"):
-        export_repo.instruction_plan(app, item["id"], dst)
-    sha = saved["item"]["sha256"]
-    inst.request("local", dict(action="publish", id=item["id"], base_sha256=sha, name="Revised", note="Clarify."))
-    plan = export_repo.instruction_plan(app, "Revised", dst)
-    assert "dry run" in export_repo.run(app, plan, False, dst)[-1] and (dst / REPOSITORY_INSTRUCTION).read_bytes() == cur_guide
-    export_repo.run(app, plan, True, dst)
-    assert (dst / REPOSITORY_INSTRUCTION).read_bytes() == updated.encode() and sha in (dst / "_dev/tools/ledger/spec.py").read_text()
-
-
-# ── 4. Worker Sign-in Safety, Add-Deal Rollback, HTTP API & Repo Checks ──────
-
-
-@pytest.mark.parametrize("action", ["cancel", "disconnect", "connect"])
-def test_cancelled_sign_in_cannot_replace_token(tmp_path, monkeypatch, action):
-    monkeypatch.setenv("COCKPIT_TOKEN_ROOT", str(tmp_path / "accounts"))
-    app = setup_cockpit(tmp_path)
-    svc = worker.Worker(tmp_path)
-    tok = runs.token_path("local")
-    write(tok, b"original")
-    job_id = app.runs.account_action("local", {"action": "connect"}, "claude")["connect"]["job_id"]
-
-    def race(jid, staging, prov):
-        svc.update(jid, state="completing")
-        app.runs.account_action("local", dict(action=action, job_id=jid), prov)
-        return "replacement"
-
-    monkeypatch.setattr(svc, "code_login", race)
-    svc.sign_in(svc.job(job_id))
-    assert svc.job(job_id)["state"] == "cancelled"
-    assert (not tok.exists()) if action == "disconnect" else (tok.read_bytes() == b"original")
-
-
-def test_add_deal_rolls_back_on_error_retries_and_survives_backup_rehearsal(tmp_path, monkeypatch):
-    ext = tmp_path / "filings"
-    monkeypatch.setenv("SEC_FILINGS_DIR", str(ext))
-    app = setup_cockpit(tmp_path)
-    raw = b"<DOCUMENT>\n<TYPE>DEFM14A\n<FILENAME>offer.htm\n<TEXT>Sale</TEXT>\n</DOCUMENT>\n"
-    sha = write(app.deals.lookup_path("found"), raw)
-    res = dict(sha256=sha, documents=[dict(filename="offer.htm", html=True)], form_type="DEFM14A",
-               date_filed="2020-12-01", index_url="index", source_url="source")
-    with app.workspace.write() as db:
-        db.execute("INSERT INTO jobs(id,kind,actor,created_at,ended_at,state,params,result) VALUES ('found','lookup','local',?,?,'completed','{}',?)",
-                   (_now(), _now(), json.dumps(res)))
-    req = dict(lookup_id="found", document="offer.htm", slug="sample", name="Sample")
-    manifest = ext / "MANIFEST.csv"
-    manifest.mkdir()
-    with pytest.raises(OSError):
-        app.deals.add("local", req)
-    assert not app.deals.added("sample") and not (ext / "sample").exists()
-    manifest.rmdir()
-    assert app.deals.add("local", req) == {"slug": "sample"}
-    assert not backup.rehearse(tmp_path, tmp_path / "backups", None)["differences"]
-
-
-def test_http_server_routes_and_csrf_guard(tmp_path):
-    app = setup_cockpit(tmp_path)
-    httpd = server.make_server(0, app)
-    port = httpd.server_address[1]
-    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-    t.start()
+def request(server, path, body=None, **headers):
+    port = server.server_port
+    headers = {"Host": f"localhost:{port}", "Origin": f"http://localhost:{port}", "Content-Type": "application/json", **{k.replace("_", "-"): v for k, v in headers.items()}}
     try:
-        base = f"http://127.0.0.1:{port}"
-        sess = json.loads(urllib.request.urlopen(f"{base}/api/session").read())
-        assert sess["can_edit"] and sess["csrf_token"]
-        deals = json.loads(urllib.request.urlopen(f"{base}/api/deals").read())
-        assert len(deals) == 1 and deals[0]["slug"] == "example"
-        deal = json.loads(urllib.request.urlopen(f"{base}/api/deal/example").read())
-        assert deal["workspace"]["editable"]
-        assert "engines" in json.loads(urllib.request.urlopen(f"{base}/api/account").read())
-        assert "items" in json.loads(urllib.request.urlopen(f"{base}/api/instructions").read())
-        assert "items" in json.loads(urllib.request.urlopen(f"{base}/api/activity").read())
-        assert "history" in json.loads(urllib.request.urlopen(f"{base}/api/deal/example/history").read())
-        assert "changes" in json.loads(urllib.request.urlopen(f"{base}/api/deal/example/changes").read())
-        assert "changes" in json.loads(urllib.request.urlopen(f"{base}/api/deal/example/compare").read())
-        assert "turns" in json.loads(urllib.request.urlopen(f"{base}/api/deal/example/ask").read())
-        exported = json.loads(urllib.request.urlopen(f"{base}/api/deal/example/export?format=json").read())
-        assert exported["deal"]["slug"] == "example"
-        assert urllib.request.urlopen(f"{base}/api/deal/example/export?format=xlsx").read()[:2] == b"PK"
-        # Method guards and missing CSRF token are rejected cleanly.
-        with pytest.raises(urllib.error.HTTPError) as get_edit:
-            urllib.request.urlopen(f"{base}/api/deal/example/edit")
-        assert get_edit.value.code == 405
-        post_hist = urllib.request.Request(f"{base}/api/deal/example/history", data=b"{}", method="POST")
-        with pytest.raises(urllib.error.HTTPError) as bad_post:
-            urllib.request.urlopen(post_hist)
-        assert bad_post.value.code == 405
-        req = urllib.request.Request(f"{base}/api/deal/example/edit", data=b"{}",
-                                     headers={"Content-Type": "application/json"}, method="POST")
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(req)
-        assert exc.value.code == 403
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
+        with urlopen(Request(f"http://127.0.0.1:{port}{path}", json.dumps(body).encode() if body else None, headers)) as reply:
+            return reply.status, reply.read()
+    except HTTPError as error:
+        return error.code, error.read()
 
 
-def test_cloudflare_access_jwt_verification(monkeypatch):
-    monkeypatch.delenv(access.TEAM_ENV, raising=False)
-    monkeypatch.delenv(access.AUD_ENV, raising=False)
-    assert access.settings() is None and access.Verifier().email("not-a-jwt") is None
+@pytest.fixture
+def serve(site):
+    running = []
 
-    monkeypatch.setenv(access.TEAM_ENV, "team.cloudflareaccess.com")
-    monkeypatch.setenv(access.AUD_ENV, "aud-tag")
-    assert access.settings() == ("https://team.cloudflareaccess.com", "aud-tag")
-    if access.jwt is None:
-        assert not access.Verifier().configured and access.Verifier().email("not-a-jwt") is None
-        return
-
-    jwk, jwt = access.jwk, access.jwt
-    key = jwk.JWK.generate(kty="RSA", size=2048, kid="k1", use="sig", alg="RS256")
-    jwks = json.dumps({"keys": [json.loads(key.export_public())]})
-    monkeypatch.setattr(access, "fetch_keys", lambda url: jwks)
-    v = access.Verifier()
-    now = int(access.wall_clock())
-
-    def sign_tok(**claims):
-        tok = jwt.JWT(header={"alg": "RS256", "kid": "k1"}, claims=claims)
-        tok.make_signed_token(key)
-        return tok.serialize()
-
-    assert v.email(sign_tok(iss="https://team.cloudflareaccess.com", aud=["aud-tag"], exp=now + 300, email="Alice@Example.com")) == "alice@example.com"
-    assert v.email(sign_tok(iss="https://team.cloudflareaccess.com", aud=["wrong"], exp=now + 300, email="a@b.com")) is None
-    assert v.email(sign_tok(iss="https://team.cloudflareaccess.com", aud=["aud-tag"], exp=now - 300, email="a@b.com")) is None
-    assert v.email(sign_tok(iss="https://team.cloudflareaccess.com", aud=["aud-tag"], exp=now + 300, nbf=now + 300, email="a@b.com")) is None
-    assert v.email("not-a-jwt") is None
+    def start(**options):
+        server = make_server(site, 0, **options)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        running.append(server)
+        return server
+    yield start
+    for server in running:
+        server.shutdown()
+        server.server_close()
 
 
-def test_repo_hygiene_and_release_dependency_check(tmp_path, monkeypatch):
-    dec = "_dev/alignment_sprint/DECISIONS.md"
-    write(tmp_path / dec, b"# Current decisions\n[Source](../../missing.md)\n")
-    write(tmp_path / "AGENTS.md", f"[Rules]({dec}#bad-heading)\n".encode())
-    write(tmp_path / "_dev/runs/packet/draft.md", b"[Tmp](absent.md)")
-    errs = []
-    repo_check._check_hygiene(tmp_path, errs)
-    assert len(errs) == 2 and any("bad-heading" in e for e in errs) and any("missing.md" in e for e in errs)
-
-    write(tmp_path / "raw_filing/MANIFEST.csv", b"deal\nprovidence-worcester\npetsmart\n")
-    write(tmp_path / "ref/seed.csv", b"deal,target_name\nanswers,ANSWERS CORP\n")
-    assert not repo_check.guide_examples(tmp_path, "Record answers to the questions.")
-    assert repo_check.guide_examples(tmp_path, "Providence & Worcester, PETSMART and Answers Corp.") == [
-        "answers corp", "petsmart", "providence worcester",
-    ]
-
-    tools = Path(__file__).parent
-    script = (tools / "cockpit/deploy/release.sh").read_text()
-    start = script.index('/usr/bin/python3 - "$REQUIREMENTS"')
-    assert start < script.index("systemctl --user stop")
-    code = compile(script[start:].split("\n", 1)[1].split("\nPY\n", 1)[0], "release.sh", "exec")
-    pins = (tools / "requirements.txt").read_text()
-    monkeypatch.setattr(sys, "argv", ["release.sh", pins])
-    exec(code, {})
-    monkeypatch.setattr(sys, "argv", ["release.sh", pins + "\npypdf==0.0.0"])
-    with pytest.raises(SystemExit, match="pypdf"):
-        exec(code, {})
+def test_on_this_machine_only_the_page_itself_can_change_a_ledger(serve, site):
+    server = serve(local_user="austin")
+    delete = {"n": 0, "change": {"do": "delete", "id": "e3"}}
+    assert request(server, "/")[0] == request(server, "/page/app.js")[0] == request(server, "/api/deals")[0] == 200
+    assert request(server, "/page/../server.py")[0] == request(server, "/page/%2e%2e/server.py")[0] == 404
+    assert request(server, "/api/save/demo", delete, Origin="https://elsewhere.example")[0] == 403
+    assert request(server, "/api/save/demo", delete, Content_Type="text/plain")[0] == 403
+    assert request(server, "/api/deals", Host="elsewhere.example")[0] == 401
+    assert site.deal("demo")["n"] == 0
+    assert request(server, "/api/save/demo", delete)[0] == 200 and request(server, "/api/save/demo", delete)[0] == 409
+    assert request(server, "/api/save/demo", {"n": 1})[0] == 400
 
 
-def test_workbook_rebase_does_not_suppress_edited_since_and_pin_preserves_catalog_base(tmp_path):
-    # Bug 3: live workbook-era rebase rows must not hide edited_since on first JSON ledger rev-0 sign-off.
-    app = setup_cockpit(tmp_path)
-    ws = app.workspace
-    catalog = ws.catalog()
-    fresh = catalog["deals"]["example"]["versions"].pop()
-    del catalog["deals"]["example"]["default_base"]
-    write(ws.catalog_path, render_json(catalog))
-    xlsx_rel = "_dev/cockpit/state/versions/example/old/example.xlsx"
-    xlsx_sha = write(tmp_path / xlsx_rel, b"workbook bytes")
-    with ws.write() as db:
-        db.execute("""INSERT INTO versions (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,
-                      instruction_sha256,filing_sha256,started_by,started_at,finished_at,receipts,checker)
-                      VALUES ('example','old','Excel',?,?,'raw','A','A','high','v1.3','abc',?,'austin','2026-10-10','2026-10-10','','{}')""",
-                   (xlsx_rel, xlsx_sha, fresh["filing_sha256"]))
-        db.execute("INSERT INTO deal_bases VALUES ('example', 'old')")
-        db.execute("""INSERT INTO revisions VALUES ('example',1,'old',?,'2026-10-11','austin','Rebase',
-                      '1 change','[]','{"sheets":{}}')""", (xlsx_sha,))
-        db.execute("""INSERT INTO revisions VALUES ('example',2,'old',?,'2026-10-12','austin','Rebase 2',
-                      '1 change','[]','{"sheets":{}}')""", (xlsx_sha,))
-        trace._activity(db, "example", "austin", "rebase", summary="Old workbook rebase", revision=2)
-        checker = json.dumps(dict(schema_version=spec.SCHEMA_VERSION, schema_sha256=spec.schema_sha256()))
-        db.execute("""INSERT INTO versions (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,
-                      instruction_sha256,filing_sha256,started_by,started_at,finished_at,receipts,checker)
-                      VALUES ('example','v1','First JSON',?,?,'raw','A','A','high',?,?,?,'local','2026-12-20T10:00','2026-12-20T10:05','',?)""",
-                   (fresh["path"], fresh["sha256"], fresh["instruction_version"], fresh["instruction_sha256"], fresh["filing_sha256"], checker))
-        ws.pin_first_ledger(db, "example", "v1")
-    assert approve(app)["status"] == "reviewed"
-    edit(app, update("e4", note="Post-review edit."))
-    assert app.trace.deal_review("example")["edited_since"] is True
-    assert app.list_deals("local")[0]["deal_review"]["edited_since"] is True
+def test_the_public_site_knows_people_only_by_a_verified_token(serve, monkeypatch):
+    jwk, jwt = pytest.importorskip("jwcrypto.jwk"), pytest.importorskip("jwcrypto.jwt")
+    monkeypatch.setenv(access.TEAM_ENV, "https://team.cloudflareaccess.com")
+    monkeypatch.setenv(access.AUD_ENV, "site")
+    good, bad = (jwk.JWK.generate(kty="RSA", size=2048, kid="k1") for _ in range(2))
+    monkeypatch.setattr(access, "fetch_keys", lambda url: json.dumps({"keys": [good.export_public(as_dict=True)]}))
+    server = serve(origin="https://deals.example")
 
-    # Unified pin_first_ledger: an existing catalog JSON base must not be displaced when deal_bases holds a workbook.
-    app2 = setup_cockpit(tmp_path / "hybrid")
-    ws2 = app2.workspace
-    with ws2.write() as db:
-        db.execute("""INSERT INTO versions (slug,id,label,path,sha256,kind,engine,model,effort,instruction_version,
-                      instruction_sha256,filing_sha256,started_by,started_at,finished_at,receipts,checker)
-                      VALUES ('example','old','Excel',?,?,'raw','A','A','high','v1.3','abc',?,'austin','2026-10-10','2026-10-10','','{}')""",
-                   (xlsx_rel, xlsx_sha, fresh["filing_sha256"]))
-        db.execute("INSERT INTO deal_bases VALUES ('example', 'old')")
-        ws2.pin_first_ledger(db, "example", "v2")
-    assert app2.deal("example")["workspace"]["base_version"] == "v1"
+    def ask(key=good, **claims):
+        token = jwt.JWT(header={"alg": "RS256", "kid": "k1"}, claims={"iss": "https://team.cloudflareaccess.com", "aud": ["site"], "exp": int(time.time()) + 600,
+                                                                      "email": "a.gorbenko@ucl.ac.uk", **claims})
+        token.make_signed_token(key)
+        return request(server, "/api/setup", Host="deals.example", Cf_Access_Jwt_Assertion=token.serialize())
+    status, body = ask()
+    assert status == 200 and json.loads(body)["who"] == "alex"
+    assert {ask(key=bad)[0], ask(aud=["other"])[0], ask(exp=int(time.time()) - 600)[0], ask(email="stranger@ucl.ac.uk")[0]} == {401}
+    assert request(server, "/api/deals", Host="deals.example", Cf_Access_Authenticated_User_Email="a.gorbenko@ucl.ac.uk")[0] == 401
 
 
-def test_worker_import_version_end_to_end(tmp_path):
-    # Exercises Worker.import_version (receipt copy, versions insert, pin_first_ledger, job completion).
-    app = setup_cockpit(tmp_path)
-    ws = app.workspace
-    catalog = ws.catalog()
-    fresh = catalog["deals"]["example"]["versions"].pop()
-    del catalog["deals"]["example"]["default_base"]
-    write(ws.catalog_path, render_json(catalog))
-
-    run_dir = tmp_path / "_dev/runs/import-test"
-    ledger_src = run_dir / "extraction/example.json"
-    ledger_bytes = (tmp_path / fresh["path"]).read_bytes()
-    ledger_sha = write(ledger_src, ledger_bytes)
-    prompt_sha = write(run_dir / "prompt.txt", b"blind prompt")
-    write(run_dir / "metadata.json", render_json(dict(
-        provider="sol", model="gpt-6.3-astra", effort="high",
-        instruction_version=spec.INSTRUCTION_VERSION, instruction_sha256=fresh["instruction_sha256"],
-        filing_sha256=fresh["filing_sha256"], prompt_sha256=prompt_sha,
-    )))
-    write(run_dir / "command.json", render_json({"cmd": ["codex"]}))
-    write(run_dir / "validation.json", render_json({"valid_json": True, "sha256": ledger_sha}))
-    write(run_dir / "status.json", render_json({"provider": {"served_models": ["gpt-6.3-astra"]}, "usage": {"cost_usd": 0.1}}))
-    write(run_dir / "events.jsonl", b'{"type":"turn.completed"}\n')
-    job_params = dict(engine="astra63", provider="sol", model="gpt-6.3-astra", account="chatgpt", effort="high",
-                      instruction=dict(id="repo", label=spec.INSTRUCTION_VERSION, sha256=fresh["instruction_sha256"]))
-    with ws.write() as db:
-        db.execute("""INSERT INTO jobs (id,kind,slug,actor,state,params,created_at,started_at)
-                      VALUES ('j1','extract','example','local','running',?,?,?)""",
-                   (json.dumps(job_params), _now(), "2026-12-20T12:00:00+00:00"))
-        job = db.execute("SELECT * FROM jobs WHERE id='j1'").fetchone()
-
-    w = worker.Worker(tmp_path)
-    checker = dict(repaired=False, schema_version=spec.SCHEMA_VERSION, schema_sha256=spec.schema_sha256())
-    vid = w.import_version(job, run_dir, ledger_src, {"started_at": "2026-12-20T12:00:00+00:00", "ended_at": _now()}, checker)
-    assert app.deal("example")["workspace"]["base_version"] == vid
-    assert (tmp_path / "_dev/cockpit/state/versions/example" / vid / "example.json").read_bytes() == ledger_bytes
-    with ws.read() as db:
-        row = db.execute("SELECT state, version_id FROM jobs WHERE id='j1'").fetchone()
-        assert (row["state"], row["version_id"]) == ("completed", vid)
+def test_every_kind_of_event_has_its_words_on_the_page():
+    from cockpit.server import PAGE, setup
+    words, given = (PAGE / "words.js").read_text(encoding="utf-8"), setup()
+    assert all(f"{kind}:" in words and given["guide"][shown["section"]] for kind, shown in given["kinds"].items())
+    assert ledgers.BACKGROUND <= given["kinds"].keys()

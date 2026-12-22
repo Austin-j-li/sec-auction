@@ -5,13 +5,12 @@ through to the app. The server takes a reader's email only from a token that ver
 the team's published key set, issued by the team domain, for this app's audience tag and not expired. The plain
 `Cf-Access-Authenticated-User-Email` header is never trusted, because any local process can send it.
 
-Configuration, in the environment of ledger-cockpit.service (see
-deploy/ledger-cockpit.service.d/30-access.conf.example):
+Configuration, in the environment:
 
     COCKPIT_ACCESS_TEAM_DOMAIN  the Zero Trust team domain, https://<team>.cloudflareaccess.com
     COCKPIT_ACCESS_AUD          the Access application's Application Audience (AUD) tag
 
-Without both, no public request is signed in: the site stays readable through Access, and nobody can edit.
+Without both, no public request is signed in, and the API returns no deals.
 Both are read once, when the verifier is made (at server start). jwcrypto checks the signature and the iss, aud,
 exp and nbf claims, with a minute of clock skew allowed. The key set is fetched from
 `<team domain>/cdn-cgi/access/certs` on first use and kept; a token whose key id the cached set lacks (as after

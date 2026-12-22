@@ -1,38 +1,24 @@
-name: Repository and distribution checks
+name: Checks
 
 on:
   pull_request:
     branches: [extraction-v2]
+  push:
+    branches: [extraction-v2]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-          cache-dependency-path: _dev/tools/cockpit/frontend/package-lock.json
-
-      - name: Install Python dependencies
-        run: python3 -m pip install -r _dev/tools/requirements.txt pytest==9.0.2 duckdb==1.5.1
-
-      - name: Check ledger and review behavior offline
-        run: python3 -m pytest -q _dev/tools
-
-      - name: Install frontend dependencies
-        working-directory: _dev/tools/cockpit/frontend
-        run: npm ci
-
-      - name: Verify release script syntax
-        run: bash -n _dev/tools/cockpit/deploy/release.sh
-
-      - name: Lint repository and compare all frontend files with a fresh build
-        run: python3 _dev/tools/repo_check.py --check-dist
+      - run: python3 -m pip install -r _dev/tools/requirements.txt pytest==9.0.2
+      - run: python3 -m pytest -q _dev/tools
+      - run: python3 _dev/tools/repo_check.py
