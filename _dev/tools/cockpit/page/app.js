@@ -56,6 +56,7 @@ async function save(change, why, then = {}) {
   const added = D.doc.events.find(e => !before.includes(e.id));
   Object.assign(S, { editing: false, adding: null, bidder: null, picked: added?.id ?? S.picked }, then);
   draw();
+  keepInView();
   return true;
 }
 
@@ -76,17 +77,38 @@ async function effect(change) {
 }
 
 // ── The page ────────────────────────────────────────────────────────────────
-function pick(id, scroll = true, hold = null) {
+// What was clicked (`held`) stays under the mouse, and the text slides to it.
+function pick(id, scroll = true, held = '') {
+  const top = () => { const node = held && document.querySelector(held); return node?.offsetParent ? node.getBoundingClientRect().top : NaN; };
+  const at = id && D.at[id], y = scrollY, was = top(), sameText = !S.map && (!at || shown(at[0]));
   Object.assign(S, { picked: id, editing: false, adding: null, bidder: null, map: false });
-  const at = id && D.at[id];
   if (at && !shown(at[0])) S.whole = true;
   draw();
   const passage = scroll && at && document.querySelector(`[data-p="${at[0]}"]`);
   if (passage) (passage.querySelector('mark.on') || passage).scrollIntoView({ block: 'center' });
-  const moved = hold === null ? 0 : (buttonTop() ?? hold) - hold;
-  if (Math.abs(moved) < 80) scrollBy(0, moved);  // the button stays under the mouse
+  const moved = top() - was;
+  if (Math.abs(moved) < (scroll ? 80 : Infinity)) scrollBy(0, moved);
+  if (sameText) slide(scrollY - y, held && document.querySelector(held));
 }
-const buttonTop = () => document.querySelector('.card.open .primary')?.getBoundingClientRect().top;
+function slide(by, held) {
+  if (Math.abs(by) < 2 || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  for (const node of document.querySelectorAll('.text, .card:not(.open)')) {
+    if (node !== held) node.animate([{ transform: `translateY(${by}px)` }, { transform: 'none' }], { duration: 300 + Math.min(400, Math.abs(by) / 10), easing: 'ease-out' });
+  }
+}
+// A tall form can leave its sentence above the screen once it closes.
+function keepInView() {
+  const at = document.querySelector('mark.on')?.getBoundingClientRect();
+  if (at && (at.top < 120 || at.bottom > innerHeight)) document.querySelector('mark.on').scrollIntoView({ block: 'center' });
+}
+// The whole filing or its Background section, without losing the reader's place.
+function toggleWhole() {
+  const line = [...document.querySelectorAll('[data-p]')].find(p => p.getBoundingClientRect().bottom > 120), top = line.getBoundingClientRect().top;
+  S.whole = !S.whole;
+  draw();
+  const now = document.querySelector(`[data-p="${line.dataset.p}"]`);
+  scrollBy(0, now ? now.getBoundingClientRect().top - top : -scrollY);
+}
 const shown = i => S.whole || (i >= D.background[0] && i <= D.background[1]);
 const checkedCount = () => keys().filter(e => D.checks[e.id]).length;
 
@@ -99,6 +121,7 @@ function draw() {
   const top = el('header', 'top', home, el('h1', '', short()), source, el('span', 'grow'),
     el('span', '', D.signed ? `Signed off by ${person(D.signed.who)}` : `${checkedCount()} of ${keys().length} events checked`),
     D.trail.length > 0 && button('', 'Undo last change', async () => { if (await act('undo', {})) { S = { ...fresh(), whole: S.whole, map: S.map }; draw(); } }),
+    !S.map && button('', S.whole ? 'Background section only' : 'Whole filing', toggleWhole),
     button('', S.map ? 'Back to the filing' : 'Bidder map', () => { if (!S.map) S.y = scrollY; S.map = !S.map; S.bidder = null; draw(); scrollTo(0, S.map ? 0 : S.y); }), el('span', 'me', person(SETUP.who)));
   const strip = el('div', 'strip', D.numbers.map(n => {
     const b = button(n.events.includes(S.picked) ? 'lit' : '', [el('small', '', n.label), el('b', '', shownValue(n))], () => { const i = n.events.indexOf(S.picked); if (n.events.length) pick(n.events[(i + 1) % n.events.length]); });
@@ -128,7 +151,7 @@ function filing() {
     if (at) for (let p = at[0]; p <= at[2]; p++) marks.set(p, [...(marks.get(p) || []), { e, from: p === at[0] ? at[1] : 0, to: p === at[2] ? at[3] : Infinity }]);
   }
   const article = el('article', 'text');
-  article.append(button('link', S.whole ? 'Show only the Background section' : 'Show the whole filing', () => { S.whole = !S.whole; draw(); }));
+  article.append(el('p', 'key-note', el('mark', 'key', 'Yellow'), ' sentences feed the ten numbers. ', el('mark', '', 'Underlined'), ' ones are context: open one to see it. “Next” passes over them.'));
   let page = null;
   for (const { i, page: number, text } of FILING.filter(p => shown(p.i))) {
     if (number !== page) article.append(el('div', 'page', (page = number) ? `Page ${number}` : ''));
@@ -155,8 +178,7 @@ function paragraph(i, text, marks) {
 // Each card sits beside its passage. The open one keeps its place and the others make room.
 function place(cards, text, margin) {
   if (!margin.isConnected) return;
-  const top = margin.getBoundingClientRect().top;
-  const list = cards.map(c => ({ node: c.node, top: ((c.id !== 'new' && text.querySelector(`[data-e~="${c.id}"]`)) || text.querySelector(`[data-p="${c.at[0]}"]`)).getBoundingClientRect().top - top }))
+  const list = cards.map(c => ({ node: c.node, top: ((c.id !== 'new' && text.querySelector(`[data-e~="${c.id}"]`)) || text.querySelector(`[data-p="${c.at[0]}"]`)).offsetTop }))
     .sort((a, b) => a.top - b.top);
   const open = Math.max(0, list.findIndex(c => c.node.classList.contains('open')));
   for (let i = open - 1; i >= 0; i--) list[i].top = Math.min(list[i].top, list[i + 1].top - list[i].node.offsetHeight - 5);
@@ -168,18 +190,19 @@ function place(cards, text, margin) {
 // ── One event ───────────────────────────────────────────────────────────────
 function card(e) {
   const open = S.picked === e.id && !S.adding, asks = [...troubles(e.id), ...questionsOn(e.id).map(q => q.question)];
-  const head = button('head', [el('span', 'date', when(e)), el('b', '', title(e)), D.checks[e.id] && el('span', 'ok', '✓')], () => pick(open ? null : e.id, false));
+  const head = button('head', [el('span', 'date', when(e)), el('b', '', title(e)), D.checks[e.id] && el('span', 'ok', '✓')], () => pick(open ? null : e.id, false, `[data-card="${e.id}"]`));
   const node = el('div', `card${open ? ' open' : ''}${D.checks[e.id] ? ' done' : ''}${asks.length ? ' asks' : ''}`, head);
+  node.dataset.card = e.id;
   if (!open) { if (asks.length) node.append(el('p', 'warn one', asks[0])); return node; }
   node.append(S.editing ? editEvent(e) : el('div', 'body', el('div', 'row acts',
-    button('primary', D.checks[e.id] ? 'Next' : 'Right, next', () => next(e)), button('', 'Fix', () => { S.editing = true; draw(); })), about(e)));
+    button('primary', D.checks[e.id] ? 'Next' : 'Right, next', x => x.detail < 2 && next(e)), button('', 'Fix', () => { S.editing = true; draw(); })), about(e)));
   return node;
 }
+// A double click counts once, so that nobody ticks an event unseen.
 async function next(e) {
-  const hold = buttonTop();
   if (!D.checks[e.id] && !await act('check', { item: e.id, on: true })) return;
   const left = unchecked(), after = left.find(x => below(x, e) >= 0 && x.id !== e.id) || left[0];
-  if (after) return pick(after.id, true, hold);
+  if (after) return pick(after.id, true, '.card.open .primary');
   pick(null);
   document.querySelector('footer').scrollIntoView();
 }
@@ -187,7 +210,7 @@ function about(e) {
   const parts = [];
   for (const row of offerRows(e.id)) {
     const [head, why] = standing(row);
-    const need = row.formal && !row.firm && row.still_needs.split('; ').find(n => n !== 'can_reprice' && !e[n]);
+    const need = row.formal === 1 && !row.firm && row.still_needs.split('; ').find(n => n !== 'can_reprice' && !e[n]);
     const from = need && D.doc.events.slice(0, D.doc.events.indexOf(event(e.id))).reverse().find(x => x.who?.includes(row.bidder) && x[need] === 'needed');
     parts.push(el('p', '', el('b', '', head), ' ', why, from && [' ', button('link', `Carried from its ${when(from)} offer`, () => pick(from.id))]));
   }
@@ -218,7 +241,7 @@ const KINDS = () => Object.keys(SETUP.kinds).map(k => [k, KIND[k]]);
 const editEvent = e => form({
   value: e, kinds: KINDS(), fieldsOf, bidders: D.doc.bidders, saveLabel: 'Save fix',
   preview: record => effect({ do: 'event', event: record }), send: (record, why) => save({ do: 'event', event: record }, why),
-  cancel: () => { S.editing = false; draw(); },
+  cancel: () => { S.editing = false; draw(); keepInView(); },
   extra: el('div', 'row small', 'Same-day order:', button('', 'Earlier', () => save({ do: 'move', id: e.id, later: false }, '')), button('', 'Later', () => save({ do: 'move', id: e.id, later: true }, ''))),
   remove: async () => {
     const { node } = await effect({ do: 'delete', id: e.id });

@@ -55,7 +55,7 @@ button.link { border: 0; padding: 0; background: none; text-decoration: underlin
 
 /* The filing and its margin */
 .columns { display: grid; grid-template-columns: minmax(0, 680px) minmax(340px, 500px); gap: 44px; justify-content: center; padding: 18px 24px; }
-.text { font: 400 17px/1.62 SourceSerif, Georgia, serif; } .text p { margin-bottom: .95em; } .text .link { font: 400 13px Cabinet; }
+.text { position: relative; font: 400 17px/1.62 SourceSerif, Georgia, serif; } .text p { margin-bottom: .95em; } .text .key-note { font: 400 13px Cabinet; color: var(--soft); } .key-note mark { cursor: inherit; }
 .page { font: 500 12.5px Cabinet; color: var(--soft); border-top: 1px solid var(--rule); margin: 20px 0 12px; padding-top: 5px; min-height: 6px; }
 mark { background: none; color: inherit; cursor: pointer; box-shadow: inset 0 -1px 0 #c9c9c2; } mark.key { background: var(--quote); box-shadow: none; } mark.on { background: var(--picked); }
 .margin { position: relative; }
