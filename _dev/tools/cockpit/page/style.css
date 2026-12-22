@@ -94,7 +94,7 @@ footer { scroll-margin-top: 100px; background: var(--ground); border-top: 1px so
   .margin { height: 0 !important; } .card { display: none; }
   .card.open { display: block; position: fixed; inset: auto 0 0 !important; max-height: 50vh; overflow-y: auto; border-width: 1px 0 0; border-radius: 12px 12px 0 0; box-shadow: 0 -6px 24px #0003; }
   .card.open .head { padding: 11px 14px 6px; } .card.open .body, .card.open > .form { padding: 2px 14px 14px; }
-  .card.open .body > .row:last-child { position: sticky; bottom: -14px; margin: 0 -14px -14px; padding: 9px 14px 14px; background: #fff; }
+  .acts { order: 1; position: sticky; bottom: -14px; margin: 0 -14px -14px; padding: 9px 14px 14px; background: #fff; }
   .float { inset: auto 12px 16px !important; padding: 12px; }
   .map { padding: 16px 12px; } .name { max-width: 88px; padding-right: 6px; } .name small { display: none; } .worth, .last { position: static; } .legend { flex-wrap: wrap; } .bidder { width: calc(100vw - 24px); }
   footer { padding: 24px 16px 60px; } .sheet > div { grid-template-columns: 130px 1fr; }

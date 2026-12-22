@@ -37,6 +37,9 @@ const rowOf = e => (e.type === 'round' ? D.rounds.find(r => r.event === e.id) : 
 const title = e => headline(e, names, rowOf(e), short());
 const matters = e => !SETUP.kinds[e.type].background;
 const keys = () => D.doc.events.filter(matters);
+// What is left to check, down the page. The ledger's own order sometimes goes back up it.
+const spot = e => D.at[e.id] || [Infinity, 0], below = (a, b) => spot(a)[0] - spot(b)[0] || spot(a)[1] - spot(b)[1];
+const unchecked = () => keys().filter(e => !D.checks[e.id]).sort(below);
 const questionsOn = id => D.doc.questions.map((q, i) => ({ ...q, i })).filter(q => q.events?.includes(id) && !D.checks[`q${q.i}`]);
 const shownValue = n => (n.key === 'signed' && n.events.length ? fullDay(n.value) : n.value);
 const troubles = id => [...D.errors, ...D.warnings].filter(p => p.where === id).map(p => p.message);
@@ -73,14 +76,17 @@ async function effect(change) {
 }
 
 // ── The page ────────────────────────────────────────────────────────────────
-function pick(id, scroll = true) {
+function pick(id, scroll = true, hold = null) {
   Object.assign(S, { picked: id, editing: false, adding: null, bidder: null, map: false });
   const at = id && D.at[id];
   if (at && !shown(at[0])) S.whole = true;
   draw();
   const passage = scroll && at && document.querySelector(`[data-p="${at[0]}"]`);
   if (passage) (passage.querySelector('mark.on') || passage).scrollIntoView({ block: 'center' });
+  const moved = hold === null ? 0 : (buttonTop() ?? hold) - hold;
+  if (Math.abs(moved) < 80) scrollBy(0, moved);  // the button stays under the mouse
 }
+const buttonTop = () => document.querySelector('.card.open .primary')?.getBoundingClientRect().top;
 const shown = i => S.whole || (i >= D.background[0] && i <= D.background[1]);
 const checkedCount = () => keys().filter(e => D.checks[e.id]).length;
 
@@ -165,14 +171,15 @@ function card(e) {
   const head = button('head', [el('span', 'date', when(e)), el('b', '', title(e)), D.checks[e.id] && el('span', 'ok', '✓')], () => pick(open ? null : e.id, false));
   const node = el('div', `card${open ? ' open' : ''}${D.checks[e.id] ? ' done' : ''}${asks.length ? ' asks' : ''}`, head);
   if (!open) { if (asks.length) node.append(el('p', 'warn one', asks[0])); return node; }
-  node.append(S.editing ? editEvent(e) : el('div', 'body', about(e), el('div', 'row',
-    button('primary', D.checks[e.id] ? 'Next' : 'Right, next', () => next(e)), button('', 'Fix', () => { S.editing = true; draw(); }))));
+  node.append(S.editing ? editEvent(e) : el('div', 'body', el('div', 'row acts',
+    button('primary', D.checks[e.id] ? 'Next' : 'Right, next', () => next(e)), button('', 'Fix', () => { S.editing = true; draw(); })), about(e)));
   return node;
 }
 async function next(e) {
+  const hold = buttonTop();
   if (!D.checks[e.id] && !await act('check', { item: e.id, on: true })) return;
-  const list = keys(), i = D.doc.events.indexOf(event(e.id)), after = list.find(x => D.doc.events.indexOf(x) > i && !D.checks[x.id]) || list.find(x => !D.checks[x.id]);
-  if (after) return pick(after.id);
+  const left = unchecked(), after = left.find(x => below(x, e) >= 0 && x.id !== e.id) || left[0];
+  if (after) return pick(after.id, true, hold);
   pick(null);
   document.querySelector('footer').scrollIntoView();
 }
@@ -325,7 +332,7 @@ const asBidder = ({ kind, ...rest }) => ({ ...rest, type: kind });
 
 // ── Signing off ─────────────────────────────────────────────────────────────
 function signOff() {
-  const left = keys().filter(e => !D.checks[e.id]), open = D.doc.questions.map((q, i) => ({ ...q, i })).filter(q => !D.checks[`q${q.i}`]);
+  const left = unchecked(), open = D.doc.questions.map((q, i) => ({ ...q, i })).filter(q => !D.checks[`q${q.i}`]);
   const sheet = (rows, cls) => el('dl', cls, rows.map(([k, v, more]) => el('div', '', el('dt', '', k), el('dd', '', el('b', '', v), more && el('small', '', more)))));
   const sign = button('primary', left.length ? `Sign off with ${left.length} events unchecked` : `Sign off ${short()}`, async () => { if (await act('sign', {})) draw(); });
   sign.disabled = open.length > 0 || D.errors.length > 0;
