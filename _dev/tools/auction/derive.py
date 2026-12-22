@@ -111,7 +111,7 @@ class Reading:
         return self.sales[-1]
 
     def _sales(self) -> list[int]:
-        """A sale ends when the seller stops, talks lapse or a signed deal is terminated. What follows is the next one."""
+        """A sale ends when the seller stops, 90 days pass without contact or a signed deal is terminated. What follows is the next one."""
         number, over, found = 1, False, []
         for event in self.doc["events"]:
             if over and event["type"] not in ("announced", "leaves", "other"):

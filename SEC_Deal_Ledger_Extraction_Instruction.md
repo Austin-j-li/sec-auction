@@ -16,7 +16,7 @@ Give each event one exact quotation and its page. Keep the filing's own precisio
 
 ## The sale
 
-A sale lasts as long as the seller is looking for a buyer or someone is in talks to buy the whole company. It ends when the board stops looking, a signed deal is terminated or all talks have lapsed. The next approach, from either side, starts a new sale. Losing a bidder, letting exclusivity expire or going back to earlier bidders does not. Whoever first raised a sale of the whole company started it.
+A sale is one continuous attempt to sell the whole company. It ends when the board stops looking, a signed deal is terminated or 90 days pass without contact with any possible buyer. The next approach, from either side, starts a new sale. Losing a bidder, letting exclusivity expire or going back to earlier bidders does not. Whoever first raised a sale of the whole company started it.
 
 A sale moves in rounds. The first opens when the seller goes out to buyers, or at the first price talk if there is only one. A new round opens when the seller decides who goes on, or first asks for final offers. Settling on one winner opens no new round. Go by what the seller did, not by what the bankers called it.
 

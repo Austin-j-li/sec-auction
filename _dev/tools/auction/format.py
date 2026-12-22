@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[3]
 GUIDE = ROOT / "SEC_Deal_Ledger_Extraction_Instruction.md"
 FORMAT = "ledger-json-v3"
 GUIDE_VERSION = "v2.5"
-GUIDE_SHA256 = "9dc5570a51b88a81998c469ea9539f9b6ca3d66b473376427d32ae15b9c9adf3"
+GUIDE_SHA256 = "97a18b6f1ebc7245322c42f12a731c9793f85b6fdca614cb8c9f52508f4587f7"
 
 
 def guide_matches(text: str) -> bool:
@@ -76,7 +76,7 @@ EVENTS: dict[str, tuple[str, dict, str]] = {
     "activist": ("An activist investor presses the company.",
                  {"name": _text("The activist."), "demands_sale": _flag("It asks for a sale, not only for a review of options.")}, "name"),
     "decision": ("The board decides something about selling the company, or an attempt to sell it ends.",
-                 {"decides": _choice("sell explore stop", "sell: to seek a sale. explore: to review options. stop: the attempt is over, by decision or because all talks have lapsed."),
+                 {"decides": _choice("sell explore stop", "sell: to seek a sale. explore: to review options. stop: the attempt is over, by decision or because 90 days passed without contact with any possible buyer. After such a gap, quote the last contact and mark it inferred."),
                   "public": _flag("The company announced it.")}, "decides"),
     "enters": ("Bidders come inside, other than by making an offer.",
                {"how": _choice("agreement information", "A signed confidentiality agreement, or confidential information without one.")}, "how"),

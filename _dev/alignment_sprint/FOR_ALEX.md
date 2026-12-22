@@ -1,4 +1,4 @@
-# For Alex: what changed, and five questions
+# For Alex: what changed, and one question
 
 We have rewritten the reading guide from scratch. It is now [two pages](../../SEC_Deal_Ledger_Extraction_Instruction.md), and the way each case came out is in the [decisions log](DECISIONS.md). Paragraph numbers refer to your August notes.
 
@@ -8,11 +8,14 @@ An offer is now described by two facts. It is *formal* if the target could have 
 
 ## Where we need your view
 
-1. **Should a price range ever count as formal?** We say no, because there is no price for the target to accept. Your instructions say the same, but in ¶48 you keep Mac-Gray Party A's final USD 18.00–19.00 as formal.
-2. **When a bidder raises its price and says nothing about money it still needed, is the new offer firm?** We say no, until the filing shows that the money was committed or the bidder took the risk. Apollo Education shows why. The buyer needed a credit line in November 2015, did not mention it at USD 10.00 and USD 10.50 in December, and cut to USD 9.00 in January when it took that risk itself. ¶48 leans the other way.
-3. **Does a condition the target or a regulator must meet weaken an offer?** We record it, but say it does not, because the bidder cannot use it to walk away. ¶19 would let anything that affects completion count.
-4. **Was sTec one sale or two?** We no longer use a number of days. A sale ends when the target stops looking or all talks lapse. You see two sales in ¶118, because nothing was reported from November 2012 to February 2013. The filing says the board had decided to keep reviewing its alternatives, which points to one.
-5. **Which deals are auctions?** We count a deal if at least two bidders were in at the same time before signing, whether or not they had signed a confidentiality agreement. Nutraceutical and Premiere each had one bidder before signing, so they drop out of the auction sample.
+**Which deals are auctions?** Your instructions count a deal if several bidders signed confidentiality agreements. Some deals have one bidder before signing, and rivals who signed only in the go-shop. We would leave those out of the main sample and run it both ways as a check. Nutraceutical, Premiere and Young Innovations are such deals.
+
+## How we treat the rest, unless you object
+
+- **Price ranges are informal**, as in your instructions, because there is no price for the target to accept. This includes Mac-Gray Party A's final USD 18.00–19.00 (¶48).
+- **A stated need for money stays open** until the filing shows that the money was committed or the bidder took the risk. Apollo Education shows why. The buyer needed a credit line in November 2015, did not mention it at USD 10.00 and USD 10.50 in December, and cut to USD 9.00 in January when it took that risk itself.
+- **Conditions the target or a regulator must meet** are recorded (¶19), but do not make an offer less firm, because the bidder cannot use them to walk away.
+- **Ninety days without contact with a possible buyer end a sale.** sTec therefore has two, as you say in ¶118.
 
 ## Good to know
 
