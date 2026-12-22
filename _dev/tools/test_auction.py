@@ -93,6 +93,11 @@ def test_entrant_after_signing_is_kept_apart():
     assert (sale["entrants_low"], sale["after_signing_low"], sale["auction"]) == (1, 8, "no")
 
 
+def test_two_bidders_before_signing_make_an_auction_even_if_they_never_overlap():
+    t = read(nda("b1"), ev("leaves", "b1", 2, by="bidder"), offer("b2", 10, 3), sign("b2"))
+    assert t["sales"][0]["auction"] == "yes"
+
+
 # ── Who ended it ─────────────────────────────────────────────────────────────
 
 

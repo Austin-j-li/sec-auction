@@ -76,7 +76,6 @@ class Sale:
     absorbed: int = 0  # bidders that disappeared into a team
     quiet: Count = NONE
     offered: Count = NONE
-    peak: Count = NONE
 
     def live(self) -> Count:
         named = len(self.inside)
@@ -101,8 +100,6 @@ class Reading:
                 self.sales.append(Sale(self.sale_of[position]))
             self._read(position, event)
             self.live_after[event["id"]] = self.sale.live()
-            if not self.sale.signed:
-                self.sale.peak = max(self.sale.peak, self.sale.live(), key=lambda c: (c[0], c[1] is None, c[1] or 0))
         if not self.sale.signed:
             self.problems.append((doc["events"][-1]["id"], "The ledger does not end with a signed sale."))
 
@@ -442,7 +439,7 @@ def tables(doc: dict) -> tuple[dict[str, list[dict]], list[tuple[str, str]]]:
         row = {"deal": reading.deal, "target": doc["deal"]["target"], "sale": sale.number, "outcome": sale.outcome,
                "started": sale.started, "started_by": sale.started_by, "started_who": sale.started_who,
                "entrants_low": entrants[0], "entrants_high": entrants[1],
-               "auction": "yes" if sale.peak[0] >= 2 else "no" if sale.peak[1] is not None and sale.peak[1] < 2 else "unclear"}
+               "auction": "yes" if entrants[0] >= 2 else "no" if entrants[1] is not None and entrants[1] < 2 else "unclear"}
         for name, by in (("left", "bidder"), ("cut", "seller"), ("silent", "silent")):
             count = NONE
             for exit_ in reading.exits:

@@ -10,9 +10,18 @@ He is a financial economist. Report in plain language: what is settled, what nee
 
 ## Method
 
-The [guide](SEC_Deal_Ledger_Extraction_Instruction.md) holds the rules and the [decisions log](_dev/alignment_sprint/DECISIONS.md) holds what they mean in real deals. When a ruling changes, change the rule itself and delete the old wording. If the guide, the log and the code disagree, stop and say so.
+The [guide](SEC_Deal_Ledger_Extraction_Instruction.md) holds the rules and the [decisions log](_dev/alignment_sprint/DECISIONS.md) holds what they mean in real deals. When a ruling changes, change the rule itself and delete the old wording. If the guide, the program or the key departs from the log, the log wins: fix the program or the key, propose the guide edit and report both.
 
 Keep the guide short, general and free of deal names. A guide edit also changes its hash in `_dev/tools/auction/format.py`. Each rule in it has a test in `_dev/tools/test_auction.py`.
+
+## Settled rulings
+
+Every ruling in the log is settled. Apply it. Only Austin or Alex reopens one, by naming it.
+
+- **A review, audit or rewrite takes the log as given.** It checks that the guide, the program and the key follow the log. Put that in the brief of every reviewer and subagent.
+- **An objection is one line at the end of the report,** with the filing passage behind it. Work continues under the ruling.
+- **Before asking him about a rule,** search the log and its history: `git log -p -S'<word>' -- _dev/alignment_sprint/DECISIONS.md`. Ask only if no ruling covers it.
+- **A rewrite carries every ruling across.** List each one it would drop or change on its own line, with the old rule, the new rule and a deal it alters. Approval of the whole does not cover a change that was not listed.
 
 ## Work
 

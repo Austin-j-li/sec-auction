@@ -8,7 +8,7 @@ An offer is now described by two facts. It is *formal* if the target could have 
 
 ## Where we need your view
 
-**Which deals are auctions?** Your instructions count a deal if several bidders signed confidentiality agreements. Some deals have one bidder before signing, and rivals who signed only in the go-shop. We would leave those out of the main sample and run it both ways as a check. Nutraceutical, Premiere and Young Innovations are such deals.
+**Which deals are auctions?** We count a deal if at least two bidders came in before the merger agreement was signed. Your instructions count signed confidentiality agreements and do not mention timing. The difference is deals with one bidder before signing and rivals only in the go-shop, such as Nutraceutical, Premiere and Young Innovations. We leave them out of the main sample, because the signed price was set before the rivals came, and add them back as a check. Do you agree?
 
 ## How we treat the rest, unless you object
 

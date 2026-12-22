@@ -63,7 +63,7 @@ def numbers(doc: dict, tables: dict, reading: derive.Reading) -> list[dict]:
 
     add("entered", "Entered before signing", span(sale["entrants_low"], sale["entrants_high"]), inside)
     add("after", "Entered after signing", span(sale["after_signing_low"], sale["after_signing_high"]), later)
-    add("auction", "Auction", sale["auction"], inside, "Two bidders in at the same time before signing")
+    add("auction", "Auction", sale["auction"], inside, "At least two bidders came in before signing")
     if rounds:
         value, events, who = answered(rounds[0])
         add("first", "First-round bidders", value, events, who)

@@ -1,19 +1,20 @@
-# Current decisions
+# Settled decisions
 
-The SEC filing settles facts. The [guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) states the rules. This log holds what the guide leaves out: what the program concludes, how the rules came out in real deals and what is open with Alex.
+The SEC filing settles facts. The [guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) states the rules. This log holds what the guide leaves out: what the program concludes and how the rules came out in real deals.
 
 For Alex's method, the latest meeting comes first, then his [voice notes](../../ref/alex_voice_notes_2026-08.docx) (¶), then his [collection instructions](../../ref/CollectionInstructions_Alex_2026.pdf). His red edits in the [workbook](../../ref/deal_details_Alex_2026.xlsx) are his view. The rest of it is the original Chicago coding, which he does not trust, and is never evidence.
 
-Austin approved these rules on December 22, 2026. Two reviewers who had seen only filings and Alex’s words had independently reached the main ones.
+**Everything below is settled.** Only Austin or Alex reopens a ruling, by naming it. The dates, all 2026, say when Austin settled each rule.
 
 ## What the program concludes
 
-- **Who is in.** Every count is a range when the filing leaves it open. A sale is an auction if two bidders were in at the same time before signing. Entrants after signing are counted apart.
-- **Who ended it.** A bidder that let the last date pass and is not heard of again fell silent, for reasons unknown, even if the filing says it “did not submit”. So did one that entered and never made an offer. The silence dates from the missed date, or from the end if the bidder was still heard of after it. One that repeats its price in answer to a final call has answered. Any other bidder still in when a rival gets exclusivity or signs was ended by the seller.
-- **How real an offer is.** *Formal* means the seller could have signed it. *Firm* means formal, with nothing left that the bidder could walk away on. A stated need stays open through later silence. Diligence that a bidder makes a condition of its price is such a need, unless the filing calls it confirmatory or shows it is minor. Signing makes any price firm.
-- **What a loser was willing to pay.** At least the last price it stood by, and at most the limit it named or the price it refused. With neither, the top is open. Later words replace earlier ones.
-- **When a sale ends.** Austin and Alex settled the 90 days. They run between contacts with possible buyers. Diligence and negotiation are contact. A board that only reviews its options among itself is not.
-- **Who started the sale.** The side that first raised a sale of the whole company, in the attempt that was signed.
+- **Who is in** (Dec 17). Every count is a range when the filing leaves it open. Entrants after signing are counted apart.
+- **What is an auction** (Dec 17, again Dec 22). At least two bidders came in before the merger agreement was signed. A bidder that named a price without signing a confidentiality agreement counts. One that came in only during a go-shop does not, because the signed price was set without it.
+- **Who ended it** (Dec 18, 21 and 22). A bidder that let the last date pass and is not heard of again fell silent, for reasons unknown, even if the filing says it “did not submit”. So did one that entered and never made an offer. The silence dates from the missed date, or from the end if the bidder was still heard of after it. One that repeats its price in answer to a final call has answered. Any other bidder still in when a rival gets exclusivity or signs was ended by the seller. A board decision passed on by its banker is the seller's. A banker's guess at what the board would say is not.
+- **How real an offer is** (Dec 19, 21 and 22). *Formal* means the seller could have signed it. *Firm* means formal, with nothing left that the bidder could walk away on. Only a stated need counts: unsigned or draft commitment letters alone do not show that money is missing. A stated need stays open through later silence. Diligence that a bidder makes a condition of its price is such a need, unless the filing calls it confirmatory or shows it is minor. Signing makes any price firm.
+- **What a loser was willing to pay** (Dec 22). At least the last price it stood by, and at most the limit it named or the price it refused. With neither, the top is open. Later words replace earlier ones.
+- **When a sale ends** (Austin and Alex together, again Dec 22). Ninety days without contact end it. They run between contacts with possible buyers. Diligence and negotiation are contact. A board that only reviews its options among itself is not.
+- **Who started the sale** (Dec 22). The side that first raised a sale of the whole company, in the attempt that was signed.
 
 ## Cases
 
