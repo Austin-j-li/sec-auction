@@ -58,17 +58,17 @@ def test_a_quotation_is_found_on_its_page_however_the_tags_split_it():
 
 def test_a_change_moves_the_numbers_and_undo_brings_them_back(site):
     before = site.deal("demo")
-    assert (value(before, "exits"), before["worth"][0]["value"]) == ("0 left, 1 cut, 0 silent", "11.00 or more")
+    assert (value(before, "exits"), before["worth"][0]["value"]) == ("0 dropped out, 1 cut", "11.00 or more")
     leaves = {"type": "leaves", "who": ["b2"], "by": "bidder", "limit": 11.5, "date": day(3), "quote": 'Bidder b2 said its "best" offer was $11.00', "page": "2"}
     change = {"do": "event", "event": leaves}
-    assert value(site.preview("demo", change), "exits") == "1 left, 0 cut, 0 silent" and site.deal("demo")["n"] == 0
+    assert value(site.preview("demo", change), "exits") == "1 dropped out, 0 cut" and site.deal("demo")["n"] == 0
     site.save("demo", "austin", 0, change, "It named a limit")
     after = site.deal("demo")
     assert [e["type"] for e in after["doc"]["events"]] == ["enters", "offer", "offer", "leaves", "signed"]  # after the offer quoted in the same passage
     assert after["worth"][0]["value"] == "11.00 to 11.50" and after["checks"] == {"e5": "austin"} and after["trail"][0]["why"] == "It named a limit"
     site.save("demo", "alex", 1, {"do": "delete", "id": "e5"})
     site.undo("demo", "alex", 2)
-    assert value(site.deal("demo"), "exits") == "1 left, 0 cut, 0 silent" and len(site.deal("demo")["trail"]) == 1
+    assert value(site.deal("demo"), "exits") == "1 dropped out, 0 cut" and len(site.deal("demo")["trail"]) == 1
     site.undo("demo", "alex", 3)
     again = site.deal("demo")
     assert again["doc"] == before["doc"] and not again["trail"] and not again["checks"]

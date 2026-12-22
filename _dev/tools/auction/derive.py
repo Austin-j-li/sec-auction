@@ -130,7 +130,7 @@ class Reading:
         return max(counts, key=lambda count: count[0], default=NONE)
 
     def _missed_on(self, position: int, bidder: str = "") -> str:
-        """The due date that a silent bidder, or the silent unnamed ones, let pass. Empty if they were heard of after it:
+        """The due date that a bidder, or the unnamed ones, let pass without a word. Empty if they were heard of after it:
         then only the end is known."""
         due = self.rounds[-1]["due"] if self.sale.round else ""
         heard = [dates(event)[0] for event, sale in zip(self.doc["events"][:position], self.sale_of)
@@ -211,11 +211,11 @@ class Reading:
             return
         for bidder, state in list(sale.inside.items()):
             if bidder not in event.get("who", ()) and not self._heard_later(position, bidder):
-                self._out(bidder, event, "silent" if self._silent(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
+                self._out(bidder, event, "bidder" if self._gave_up(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
         stay = max(unnamed(event), self._unnamed_later(position), key=lambda count: count[0])
         offered = most(sale.offered, stay)
         quiet = most(sale.quiet, self._unnamed_later(position)) if offered == NONE else NONE
-        self._pool_out(minus(sale.quiet, quiet), event, "silent", self._missed_on(position))
+        self._pool_out(minus(sale.quiet, quiet), event, "bidder", self._missed_on(position))
         self._pool_out(minus(sale.offered, offered), event, "seller")
         sale.quiet, sale.offered = plus(offered, quiet), NONE
 
@@ -322,12 +322,12 @@ class Reading:
         sale = self.sale
         for bidder, state in list(sale.inside.items()):
             if bidder not in event["who"]:
-                self._out(bidder, event, "silent" if self._silent(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
-        self._pool_out(sale.quiet, event, "silent", self._missed_on(position))
+                self._out(bidder, event, "bidder" if self._gave_up(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
+        self._pool_out(sale.quiet, event, "bidder", self._missed_on(position))
         self._pool_out(sale.offered, event, "seller")
         sale.quiet = sale.offered = NONE
 
-    def _silent(self, position: int, bidder: str, state: Bidder) -> bool:
+    def _gave_up(self, position: int, bidder: str, state: Bidder) -> bool:
         """It never made an offer, or it let the last due date pass and nothing more was said."""
         last = self.rounds[-1] if self.sale.round else {"due": ""}
         return not state.offer or bool(last["due"] and state.asked == self.sale.round and bidder not in last["answered"]
@@ -346,7 +346,7 @@ class Reading:
         price = (state.offer or {}).get("price_low")
         if price and state.limit and state.limit < price:
             price = None  # its later words replace its earlier price
-        self._exit(event, by, reported, due if by == "silent" else "", {
+        self._exit(event, by, reported, due if by == "bidder" else "", {
             "bidder": bidder, "name": self.names[bidder], "type": self.types[bidder], "count_low": 1, "count_high": 1,
             "value_low": price, "value_high": state.limit, "had_offer": int(state.offer is not None)})
 
@@ -440,7 +440,7 @@ def tables(doc: dict) -> tuple[dict[str, list[dict]], list[tuple[str, str]]]:
                "started": sale.started, "started_by": sale.started_by, "started_who": sale.started_who,
                "entrants_low": entrants[0], "entrants_high": entrants[1],
                "auction": "yes" if entrants[0] >= 2 else "no" if entrants[1] is not None and entrants[1] < 2 else "unclear"}
-        for name, by in (("left", "bidder"), ("cut", "seller"), ("silent", "silent")):
+        for name, by in (("dropped", "bidder"), ("cut", "seller")):
             count = NONE
             for exit_ in reading.exits:
                 if exit_["sale"] == sale.number and exit_["final"] and exit_["ended_by"] == by:

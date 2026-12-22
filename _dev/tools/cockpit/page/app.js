@@ -220,7 +220,7 @@ function about(e) {
   if (said.length) parts.push(el('p', 'said', said.map(([k, v]) => `${NAMES[k] || words(k)}: ${Array.isArray(v) ? v.map(words).join(', ') : words(String(v))}`).join('. ') + '.'));
   for (const x of D.exits.filter(x => x.event === e.id)) {
     const who = x.name || plural(count(x.count_low, x.count_high), 'unnamed bidder'), worth = D.worth.find(w => w.event === e.id && w.bidder === x.bidder);
-    parts.push(el('p', '', el('b', '', `${who} ${{ bidder: 'left', seller: x.count_low === 1 && x.count_high === 1 ? 'was cut' : 'were cut', silent: 'fell silent' }[x.ended_by]}${x.reported ? '.' : ', the program concludes.'}`), worth && ` It would pay ${worth.value}.`));
+    parts.push(el('p', '', el('b', '', `${who} ${{ bidder: 'dropped out', seller: x.count_low === 1 && x.count_high === 1 ? 'was cut' : 'were cut' }[x.ended_by]}${x.reported ? '.' : ', the program concludes.'}`), worth && ` It would pay ${worth.value}.`));
   }
   if (e.note) parts.push(el('p', 'muted', e.note));
   parts.push(...troubles(e.id).map(m => el('p', 'askbox', m)), ...questionsOn(e.id).map(question));
@@ -316,7 +316,7 @@ function map() {
       cls: o.signed ? 'win' : o.firm ? 'firm' : o.formal ? 'formal' : 'offer', tip: standing(o).join(' ') });
   }
   for (const x of of(D.exits)) {
-    const end = { bidder: 'left', seller: 'cut', silent: 'silent' }[x.ended_by];
+    const end = { bidder: 'out', seller: 'cut' }[x.ended_by];
     add(named.has(x.bidder) ? x.bidder : 'others', x.round, x.date_low || x.date_high, { e: x.event, text: named.has(x.bidder) ? end : `${count(x.count_low, x.count_high)} ${end}`, cls: 'exit', tip: x.name });
   }
   const columns = [...new Set(marks.map(m => m.col))].sort(), order = ['winner', ...new Set(offers.map(o => o.bidder).filter(Boolean))];
