@@ -78,7 +78,8 @@ function pick(id, scroll = true) {
   const at = id && D.at[id];
   if (at && !shown(at[0])) S.whole = true;
   draw();
-  if (scroll && at) document.querySelector(`[data-p="${at[0]}"] mark.on, [data-p="${at[0]}"]`)?.scrollIntoView({ block: 'center' });
+  const passage = scroll && at && document.querySelector(`[data-p="${at[0]}"]`);
+  if (passage) (passage.querySelector('mark.on') || passage).scrollIntoView({ block: 'center' });
 }
 const shown = i => S.whole || (i >= D.background[0] && i <= D.background[1]);
 const checkedCount = () => keys().filter(e => D.checks[e.id]).length;
@@ -137,7 +138,7 @@ function paragraph(i, text, marks) {
   cuts.slice(1).forEach((end, n) => {
     const from = cuts[n], over = marks.filter(m => m.from <= from && m.to >= end).map(m => m.e);
     if (!over.length) return node.append(text.slice(from, end));
-    const first = over.find(matters) || over[0], mark = el('mark', `${matters(first) ? 'key' : ''} ${over.some(e => e.id === S.picked) ? 'on' : ''}`, text.slice(from, end));
+    const first = over.find(matters) || over[0], mark = el('mark', `${matters(first) ? 'key' : ''} ${over.every(e => D.checks[e.id] || !matters(e)) ? 'done' : ''} ${over.some(e => e.id === S.picked) ? 'on' : ''}`, text.slice(from, end));
     mark.dataset.e = over.map(e => e.id).join(' ');
     mark.onclick = () => { if (getSelection().isCollapsed) pick(over[(over.findIndex(e => e.id === S.picked) + 1) % over.length].id, false); };
     node.append(mark);
@@ -228,6 +229,9 @@ const offerButton = button('float', '', () => {});
 offerButton.hidden = true;
 document.body.append(offerButton);
 document.addEventListener('mousedown', x => { if (x.target !== offerButton) offerButton.hidden = true; });
+// A finger that selects text releases no mouse button.
+let settled;
+if (matchMedia('(pointer: coarse)').matches) document.addEventListener('selectionchange', () => { clearTimeout(settled); settled = setTimeout(offerSelection, 400); });
 function offerSelection() {
   const s = getSelection();
   const start = s.rangeCount && !s.isCollapsed && (s.getRangeAt(0).startContainer.parentElement?.closest('[data-p]') || s.getRangeAt(0).startContainer.closest?.('[data-p]'));
