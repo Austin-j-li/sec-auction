@@ -119,6 +119,37 @@ def test_later_words_replace_earlier_ones():
     assert (out["value_low"], out["value_high"]) == (11, None)
 
 
+def test_a_limit_below_the_last_price_replaces_it():
+    t = read(nda(["b1", "b2"]), offer("b2", 19), ev("leaves", "b2", 5, by="bidder", limit=18), sign(t=9))
+    assert [(e["value_low"], e["value_high"]) for e in t["exits"]] == [(None, 18)]
+
+
+def test_repeating_a_price_answers_a_final_call_and_silence_does_not():
+    start = [nda(["b1", "b2"]), ev("round", ["b1", "b2"], 2), offer("b1", 10), offer("b2", 8, high=9),
+             ev("round", ["b1", "b2"], 4, final=True, due=day(6)), offer("b1", 11, 6)]
+    assert exits(read(*start, ev("offer", "b2", 6, repeats=True), sign(t=9)))["b2"] == ("seller", day(9))
+    assert exits(read(*start, sign(t=9)))["b2"] == ("silent", day(6))
+    assert exits(read(*start, ev("round", "b1", 7), sign(t=9)))["b2"] == ("silent", day(6))  # also when a round follows
+
+
+def test_nobody_falls_silent_before_it_was_last_heard_of():
+    start = [nda("b1"), ev("round", "b1", 2, due=day(5)), offer("b1", 10, 5)]
+    assert exits(read(*start, nda("b2", 7), sign()))["b2"] == ("silent", day(20))
+    assert exits(read(*start, nda(t=7, total=of(3, 3)), sign()))["unnamed"] == ("silent", day(20))
+
+
+def test_unnamed_bidders_that_leave_later_were_still_in():
+    t = read(nda(["b1"], total=of(6, 6)), ev("round", t=2), offer("b1", 10), ev("offer", t=3, total=of(4, 4), price={"low": 7, "high": 8}),
+             ev("round", "b1", 5, final=True), ev("leaves", t=6, by="bidder", total=of(2, 2)), offer("b1", 11, 7), sign())
+    assert [t["sales"][0][f"{way}_low"] for way in ("left", "cut", "silent")] == [2, 2, 1]
+
+
+def test_new_contract_talks_bring_a_bidder_back():
+    t = read(nda(["b1", "b2"]), offer("b2", 9), ev("exclusivity", "b1", 5, now="granted"), ev("negotiating", "b2", 7),
+             ev("leaves", "b2", 8, by="bidder"), sign())
+    assert exits(t) == {"b2": ("bidder", day(8))}
+
+
 def test_rival_exclusivity_ends_it_and_a_later_report_only_explains():
     t = read(nda(["b1", "b2"]), offer("b2", 9), ev("exclusivity", "b1", 5, now="granted"),
              ev("leaves", "b2", 7, by="bidder", reason="price", limit=9), sign(t=9))
@@ -215,6 +246,14 @@ def test_typographic_and_hidden_characters_do_not_break_a_quotation(tmp_path):
     page = tmp_path / "f.htm"
     page.write_text("<p>The Company&#8217;s <b>bo</b>ard &#8203;met&nbsp;twice.</p>")
     assert any(check.plain("The Company's board met twice.") in text for text in check.filing_texts(page))
+
+
+def test_data_build_accepts_a_sale_that_nobody_lost(tmp_path):
+    page = tmp_path / "f.htm"
+    page.write_text(f"<p>{TEXT}</p>", encoding="utf-8")
+    row = {"file": "f.htm", "sha256": store.hashlib.sha256(page.read_bytes()).hexdigest(), "date_filed": "2021-01-01"}
+    (tmp_path / "demo.json").write_text(json.dumps(ledger(nda("b1"), offer("b1", 12, contract=True), sign())), encoding="utf-8")
+    assert [d["deal"] for d in store.build([tmp_path / "demo.json"], tmp_path / "out", {"demo": (page, row)})["deals"]] == ["demo"]
 
 
 def test_data_build_leaves_out_what_fails_a_check(tmp_path):

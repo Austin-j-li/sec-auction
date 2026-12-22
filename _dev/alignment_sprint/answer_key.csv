@@ -5,7 +5,7 @@ datalink,Datalink,Auction,yes,
 datalink,Datalink,First-round bidders,10,The July 27 review covered Party A's standing March offer and nine new indications (pp. 27-29).
 datalink,Datalink,Advanced,5,
 datalink,Datalink,Final-round bidders,3,"The August 16 final request drew proposals from Insight, B and C. October contacts revisited earlier proposals without a new final call (pp. 29-33)."
-datalink,Datalink,Firm prices,"5: B 12.00 (30 Aug); Insight 11.75 (31 Aug), 12.00 (1 Sept), 11.00 (1 Nov), 11.25 (2 Nov)",Insight delivered a markup on August 31. Employee retention was outside its control. Party C was still seeking financing (pp. 29-31).
+datalink,Datalink,Firm prices,"4: Insight 11.75 (31 Aug), 12.00 (1 Sept), 11.00 (1 Nov), 11.25 (2 Nov)","Insight delivered a markup on August 31 and made no diligence a condition of its price. Employee retention was outside its control. Party B's USD 12.00 was contingent on diligence calls to third parties, which the board found problematic. Party C was still seeking financing (pp. 29-31)."
 datalink,Datalink,Exits before signing,"3 left, 6 cut, 13 silent","Of 23 entrants, 13 submitted nothing. The board cut five of ten at its July review and later passed over Party C (pp. 27-33)."
 datalink,Datalink,Winner and price,"Insight Enterprises, USD 11.25",
 datalink,Datalink,Signing date,2016-11-06,The parties executed the agreement on November 6 (p. 35).
@@ -15,8 +15,8 @@ kraton,Kraton,Auction,yes,
 kraton,Kraton,First-round bidders,5,Party J submitted its first indication in July alongside the four updated proposals (pp. 35-36).
 kraton,Kraton,Advanced,3,"On July 6 the board requested improvements before deciding whom to advance. It selected Parent, A and H on July 20 (pp. 35-36)."
 kraton,Kraton,Final-round bidders,2,
-kraton,Kraton,Firm prices,"5: Parent 46.00, 46.50; A 40.50, 42.00, 44.00","Parent and Party A submitted and revised their offers on September 15, 17, 20, 21 and 24 (pp. 39-40)."
-kraton,Kraton,Exits before signing,"3 left, 3 cut, 4 silent",
+kraton,Kraton,Firm prices,"3: Parent 46.00, 46.50; A 44.00","Party A's USD 40.50 was subject to additional due diligence, and its USD 42.00 did not say that was done. By September 24 only confirmatory work remained (pp. 39-40)."
+kraton,Kraton,Exits before signing,"2 left, 3 cut, 5 silent","One signer and Party H said they were out. The board cut I and J on July 20 and signed over A. The buyer that signed after the July 6 report and four others never made an offer (pp. 34-40)."
 kraton,Kraton,Winner and price,"DL Chemical, USD 46.50",
 kraton,Kraton,Signing date,2021-09-27,
 mac-gray,Mac-Gray,Entered before signing,20,
@@ -26,7 +26,7 @@ mac-gray,Mac-Gray,First-round bidders,4,"The July review considered Party A's Ju
 mac-gray,Mac-Gray,Advanced,4,
 mac-gray,Mac-Gray,Final-round bidders,3,
 mac-gray,Mac-Gray,Firm prices,2: CSC 20.75 (18 Sept); CSC 21.25 (21 Sept),A and B lacked firm financing commitments on September 10. Their September 18 submissions left that need unresolved (pp. 35-37).
-mac-gray,Mac-Gray,Exits before signing,"1 left, 2 cut, 16 silent",
+mac-gray,Mac-Gray,Exits before signing,"0 left, 2 cut, 17 silent","Of 20 entrants, 16 never made an offer and Party C did not answer the final call. Exclusivity on September 24 ended A and B (pp. 32-38)."
 mac-gray,Mac-Gray,Winner and price,"CSC ServiceWorks (Pamplona), USD 21.25",
 mac-gray,Mac-Gray,Signing date,2013-10-14,
 petsmart,PetSmart,Entered before signing,15,
@@ -55,8 +55,8 @@ synacor,Synacor,Auction,yes,
 synacor,Synacor,First-round bidders,2,
 synacor,Synacor,Advanced,1,On September 23 Synacor signed Company E's letter of intent and ended other active discussions (p. 34).
 synacor,Synacor,Final-round bidders,1,
-synacor,Synacor,Firm prices,2: Centre Lane 2.00 (21 Jan); 2.20 (10 Feb),"Centre Lane's counsel delivered the first draft agreement on January 21, confirming USD 2.00. Centre Lane raised its offer to USD 2.20 on February 10 (pp. 37-38)."
-synacor,Synacor,Exits before signing,"2 left, 0 cut, 11 silent",Company E declined a full acquisition and H did not submit. The filing gives no individual reason for the other 11 non-submissions (pp. 32-36).
+synacor,Synacor,Firm prices,1: Centre Lane 2.20 (10 Feb),"In September Centre Lane tied a higher price to further diligence. Its USD 2.00 came with a draft agreement on January 21, but diligence was still under way in February. Its USD 2.20 on February 10 was conditioned on signing that day (pp. 33-38)."
+synacor,Synacor,Exits before signing,"2 left, 0 cut, 11 silent",Company E gave up the whole company and G bid only for the software business. H and ten others never made an offer (pp. 32-36).
 synacor,Synacor,Winner and price,"Centre Lane Partners, USD 2.20",
 synacor,Synacor,Signing date,2021-02-10,
 apollo-education-group,Apollo Education,Entered before signing,18 to 19,Fifteen received confidential memoranda and two additional parties signed. The overlap between later signers and those totals leaves 18 to 19 entrants (pp. 34-37).
@@ -74,7 +74,7 @@ cafepress,CafePress,Entered after signing,0,
 cafepress,CafePress,Auction,yes,
 cafepress,CafePress,First-round bidders,3,
 cafepress,CafePress,Advanced,1,
-cafepress,CafePress,Final-round bidders,1,
+cafepress,CafePress,Final-round bidders,no final call,"The seller asked for a better proposal by August 14 and then gave Snapfish exclusivity (p. 26)."
 cafepress,CafePress,Firm prices,4: 1.50 (14 Sept); 1.30 (24 Sept); 1.45 (25 Sept); 1.48 (26 Sept),"Snapfish revised its price three times after September 14, reaching USD 1.48 on September 26 with contract terms still open (p. 27)."
 cafepress,CafePress,Exits before signing,"2 cut, 4 silent among the six rivals who received bid letters; up to 11 more silent if more than seven entered",Three of seven letter recipients bid and one advanced. Two were cut and four went silent. Up to 11 additional entrants may also have gone silent (pp. 25-26).
 cafepress,CafePress,Winner and price,"Snapfish, USD 1.48",
@@ -155,7 +155,7 @@ union-drilling,Union Drilling,Auction,yes,
 union-drilling,Union Drilling,First-round bidders,3,"Bidder E approached alone in April. The May competition drew proposals from A, B and Avista (pp. 25-27)."
 union-drilling,Union Drilling,Advanced,2,On May 23 the board sought improved terms from Bidder B and Avista before granting exclusivity (p. 27).
 union-drilling,Union Drilling,Final-round bidders,2,B and Avista submitted in June. Later negotiations involved Avista alone (pp. 27-29).
-union-drilling,Union Drilling,Firm prices,2: Bidder B 6.50 (18 June); Avista 6.50 at signing (24 Sept),"B delivered its draft on June 18. Avista was still arranging financing in July. Its USD 6.50 offer became binding at signing on September 24 (pp. 28, 30, 32)."
+union-drilling,Union Drilling,Firm prices,1: Avista 6.50 at signing (24 Sept),"Bidder B's USD 6.50 was contingent on customary due diligence, and its counsel's requests arrived only on June 15. Avista was still arranging financing in July. Its USD 6.50 offer became binding at signing on September 24 (pp. 27-32)."
 union-drilling,Union Drilling,Exits before signing,"4 left, 1 cut, 0 silent",
 union-drilling,Union Drilling,Winner and price,"Sidewinder (Avista), USD 6.50",
 union-drilling,Union Drilling,Signing date,2012-09-24,The parties executed the merger agreement and related documents on September 24 (p. 32).

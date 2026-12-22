@@ -126,6 +126,21 @@ class Reading:
                    for event, sale in zip(self.doc["events"][position + 1:], self.sale_of[position + 1:])
                    if sale == self.sale.number and event["type"] != "other")
 
+    def _unnamed_later(self, position: int) -> Count:
+        """How many unnamed bidders the filing later reports leaving this sale. They were still in until then."""
+        counts = [unnamed(event) for event, sale in zip(self.doc["events"][position + 1:], self.sale_of[position + 1:])
+                  if sale == self.sale.number and event["type"] == "leaves"]
+        return max(counts, key=lambda count: count[0], default=NONE)
+
+    def _missed_on(self, position: int, bidder: str = "") -> str:
+        """The due date that a silent bidder, or the silent unnamed ones, let pass. Empty if they were heard of after it:
+        then only the end is known."""
+        due = self.rounds[-1]["due"] if self.sale.round else ""
+        heard = [dates(event)[0] for event, sale in zip(self.doc["events"][:position], self.sale_of)
+                 if sale == self.sale.number and event["type"] in ("enters", "offer", "limit", "still_in")
+                 and (bidder in event.get("who", ()) if bidder else unnamed(event) != NONE)]
+        return due if max(heard, default="") <= due else ""
+
     # ── Reading one event ────────────────────────────────────────────────────
 
     def _read(self, position: int, event: dict) -> None:
@@ -193,17 +208,19 @@ class Reading:
 
     def _close_round(self, position: int, event: dict) -> None:
         """The seller goes on. Those it did not ask are out, unless the filing says more about them."""
-        sale, last = self.sale, self.rounds[-1]
+        sale = self.sale
         if not event.get("who") and "total" not in event:
             sale.quiet, sale.offered = plus(sale.quiet, sale.offered), NONE
             return
         for bidder, state in list(sale.inside.items()):
             if bidder not in event.get("who", ()) and not self._heard_later(position, bidder):
-                self._out(bidder, event, "seller" if state.offer else "silent", due=last["due"])
-        asked = most(sale.offered, unnamed(event))
-        self._pool_out(sale.quiet, event, "silent", last["due"])
-        self._pool_out(minus(sale.offered, asked), event, "seller")
-        sale.quiet, sale.offered = asked, NONE
+                self._out(bidder, event, "silent" if self._silent(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
+        stay = max(unnamed(event), self._unnamed_later(position), key=lambda count: count[0])
+        offered = most(sale.offered, stay)
+        quiet = most(sale.quiet, self._unnamed_later(position)) if offered == NONE else NONE
+        self._pool_out(minus(sale.quiet, quiet), event, "silent", self._missed_on(position))
+        self._pool_out(minus(sale.offered, offered), event, "seller")
+        sale.quiet, sale.offered = plus(offered, quiet), NONE
 
     def _deadline(self, position: int, event: dict) -> None:
         if self.rounds and self.rounds[-1]["sale"] == self.sale.number:
@@ -243,6 +260,7 @@ class Reading:
                 self.problems.append((event["id"], f"{self.names[bidder]} is not in the sale at this point."))
 
     def _negotiating(self, position: int, event: dict) -> None:
+        self._enter(event)  # the seller can bring back a bidder it had ended
         for bidder in event["who"]:
             if state := self.sale.inside.get(bidder):
                 state.contract = True
@@ -305,15 +323,18 @@ class Reading:
     def _shut_out(self, position: int, event: dict) -> None:
         """Exclusivity or signing closes the door on everyone else."""
         sale = self.sale
-        due = self.rounds[-1]["due"] if sale.round else ""
         for bidder, state in list(sale.inside.items()):
-            if bidder in event["who"]:
-                continue
-            missed = due and state.asked == sale.round and bidder not in self.rounds[-1]["answered"] and not self._spoke_since_asked(position, bidder)
-            self._out(bidder, event, "silent" if missed or not state.offer else "seller", due=due)
-        self._pool_out(sale.quiet, event, "silent", due)
+            if bidder not in event["who"]:
+                self._out(bidder, event, "silent" if self._silent(position, bidder, state) else "seller", due=self._missed_on(position, bidder))
+        self._pool_out(sale.quiet, event, "silent", self._missed_on(position))
         self._pool_out(sale.offered, event, "seller")
         sale.quiet = sale.offered = NONE
+
+    def _silent(self, position: int, bidder: str, state: Bidder) -> bool:
+        """It never made an offer, or it let the last due date pass and nothing more was said."""
+        last = self.rounds[-1] if self.sale.round else {"due": ""}
+        return not state.offer or bool(last["due"] and state.asked == self.sale.round and bidder not in last["answered"]
+                                       and not self._spoke_since_asked(position, bidder))
 
     def _spoke_since_asked(self, position: int, bidder: str) -> bool:
         for event in reversed(self.doc["events"][:position]):
@@ -326,6 +347,8 @@ class Reading:
     def _out(self, bidder: str, event: dict, by: str, *, reported: bool = False, due: str = "") -> None:
         state = self.sale.gone[bidder] = self.sale.inside.pop(bidder)
         price = (state.offer or {}).get("price_low")
+        if price and state.limit and state.limit < price:
+            price = None  # its later words replace its earlier price
         self._exit(event, by, reported, due if by == "silent" else "", {
             "bidder": bidder, "name": self.names[bidder], "type": self.types[bidder], "count_low": 1, "count_high": 1,
             "value_low": price, "value_high": state.limit, "had_offer": int(state.offer is not None)})

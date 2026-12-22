@@ -9,8 +9,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 GUIDE = ROOT / "SEC_Deal_Ledger_Extraction_Instruction.md"
 FORMAT = "ledger-json-v3"
-GUIDE_VERSION = "v2.4"
-GUIDE_SHA256 = "56a73dd69e6dcd0974d66958d63b81841919a79435a45123f730331626c98354"
+GUIDE_VERSION = "v2.5"
+GUIDE_SHA256 = "9dc5570a51b88a81998c469ea9539f9b6ca3d66b473376427d32ae15b9c9adf3"
 
 
 def guide_matches(text: str) -> bool:
@@ -61,7 +61,8 @@ TERMS = MONEY_TERMS | {
     "alternative_to": EVENT | {"description": "The first of several offers the bidder made at the same time as alternatives."},
     "money": _choice("needed found", "needed: the offer has a financing condition, the bidder is still looking for money or the filing says it lacks commitments. "
                      "found: lenders and investors have committed, the bidder needs none or it accepts the risk. Omit it if this offer does not say."),
-    "study": _choice("needed done", "needed: substantial study of the company remains. done: none or only confirmatory work remains. Omit it if this offer does not say."),
+    "study": _choice("needed done", "needed: the bidder makes this offer depend on more study of the company. done: no study remains, or only confirmatory or minor work. "
+                     "Omit it if the bidder does not say, even if someone else mentions open work."),
     "approval": _choice("needed done", "The bidder's own internal approval, such as its investment committee's. Omit it if this offer does not say."),
     "can_reprice": _flag("The bidder expressly keeps the right to change its price or withdraw."),
     "conditions": _list(_choice("exclusivity regulator antitrust seller third_party", "Who or what else must act."),

@@ -49,9 +49,10 @@ def build(ledgers: list[Path], out: Path, filings: dict) -> dict:
             db.execute(f"CREATE TABLE {name} ({', '.join(columns)})")
             db.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})", ([row[c] for c in columns] for row in found))
         if rows:
-            for name, query in VIEWS.items():
+            views = {name: query for name, query in VIEWS.items() if rows["exits" if name == "loser_values" else "offers"]}  # an empty table has no columns
+            for name, query in views.items():
                 db.execute(f"CREATE VIEW {name} AS {query}")
-        for name in [*rows, *(VIEWS if rows else ())]:
+        for name in [*rows, *(views if rows else ())]:
             cursor = db.execute(f"SELECT * FROM {name}")
             with (out / f"{name}.csv").open("w", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle, lineterminator="\n")

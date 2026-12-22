@@ -19,4 +19,4 @@ An offer is now described by two facts. It is *formal* if the target could have 
 - Bidders that join forces are not dropouts. The team counts as one bidder from that day.
 - A bidder still in when the target signs with someone else was ended by the target. This applies to Knology's Bidder C and HMS's Firm C, which both missed the final date while the target kept the door open.
 - Either side can start a new sale, as in your Synacor example (¶108).
-- Every deal needs a fresh reading under the new guide. The guide has not yet been tested on filings.
+- Every deal needs a fresh reading under the new guide. So far it has been tried on three: Mac-Gray, Datalink and Kraton.
