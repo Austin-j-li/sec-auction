@@ -120,11 +120,11 @@ def test_going_straight_to_one_bidder_counts_as_one_advanced():
     assert [value(numbers, "advanced") for numbers in shown] == ["1", "2"]
 
 
-def test_the_ten_numbers_use_the_sale_that_was_signed():
+def test_the_nine_numbers_use_the_sale_that_was_signed():
     doc = ledger(nda("b1"), offer("b1", 9, 2), {"type": "decision", "decides": "stop", "date": day(3), "quote": "x", "page": "1"},
                  nda(["b1", "b2"], 5), offer("b1", 12, 6), sign(t=9))
     shown = answers.view(doc)
-    assert (value(shown, "entered"), value(shown, "winner"), value(shown, "firm")) == ("2", "Bidder b1, 12.00", "1")
+    assert (value(shown, "entered"), value(shown, "winner")) == ("2", "Bidder b1, 12.00")
     assert set(next(n["events"] for n in shown["numbers"] if n["key"] == "entered")) == {"e4"}
     assert derive.tables(doc)[0]["sales"][0]["outcome"] == "ended without a deal"
 

@@ -232,7 +232,7 @@ class Reading:
             self._price(event, bidder, self.sale.inside.get(bidder))
         others = unnamed(event)
         if others != NONE:
-            self.offers.append(self._offer_row(event, "", others) | {"formal": 0, "firm": 0, "why_formal": "", "still_needs": ""})
+            self.offers.append(self._offer_row(event, "", others) | {"formal": 0, "why_formal": "", "still_needs": ""})
             if not sale.signed:
                 # Those not already inside enter by offering. No more can have offered than were in.
                 new = 0 if sale.quiet[1] is None else max(0, others[0] - sale.quiet[1])
@@ -377,10 +377,10 @@ class Reading:
             "stock_pct": event.get("stock_pct"), "mixed": int("mixed" in event), "repeats": int("repeats" in event),
             "contract": int("contract" in event), "asked_for": int("unasked" not in event),
             "conditions": "; ".join(event.get("conditions", ())), "live_low": live[0], "live_high": live[1],
-            "new_price": 0, "first_formal": 0, "first_firm": 0}
+            "new_price": 0, "first_formal": 0}
 
     def _price(self, event: dict, bidder: str, state: Bidder | None) -> None:
-        """Whether the seller could sign this offer, and whether the bidder could still walk away from it."""
+        """Whether the seller could sign this offer, and what the bidder could still walk away on."""
         row, signing = self._offer_row(event, bidder, (1, 1)), event["type"] == "signed"
         before = (state.offer if state else None) or {}
         if "price" not in event and ("repeats" in event or signing):
@@ -408,11 +408,10 @@ class Reading:
         needs = [] if signing or not state else [need for need in OWN_NEEDS if state.needs.get(need) == "needed"]
         if "can_reprice" in event:
             needs.append("can_reprice")
-        row |= {"why_formal": why, "formal": int(bool(why)), "still_needs": "; ".join(needs), "firm": int(bool(why) and not needs)}
+        row |= {"why_formal": why, "formal": int(bool(why)), "still_needs": "; ".join(needs)}
         if not self.sale.signed and row["price_low"] is not None:
             row["new_price"] = int(not same)
-            for level in ("formal", "firm"):
-                row[f"first_{level}"] = int(row[level] and not (same and before[level]))
+            row["first_formal"] = int(row["formal"] and not (same and before["formal"]))
         self.offers.append(row)
         if state and row["price_low"] is not None and not self.sale.signed:
             state.offer = row

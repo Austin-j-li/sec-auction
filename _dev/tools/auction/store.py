@@ -14,9 +14,8 @@ from . import check, derive
 from . import format as fmt
 
 VIEWS = {
-    # Prices the seller could have signed, and among them those the bidder could not walk away from.
+    # Prices the seller could have signed. `still_needs` says what the bidder could still walk away on.
     "formal_prices": "SELECT o.* FROM offers o JOIN sales s USING (deal, sale) WHERE s.last_sale AND s.auction = 'yes' AND o.first_formal",
-    "firm_prices": "SELECT o.* FROM offers o JOIN sales s USING (deal, sale) WHERE s.last_sale AND s.auction = 'yes' AND o.first_firm",
     # What each loser's exit says: its value lies between value_low and value_high, and an empty value_high is open.
     "loser_values": "SELECT e.* FROM exits e JOIN sales s USING (deal, sale) WHERE s.last_sale AND s.auction = 'yes' AND e.final",
 }

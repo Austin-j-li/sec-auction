@@ -40,7 +40,7 @@ The filing sentence should be followed by `First-round bidders 10` and `Advanced
 4. **Build the tables.** The [data build](_dev/tools/auction/store.py) writes one SQLite database and its CSV files.
 5. **Audit.** On the [site](_dev/tools/cockpit/server.py), a person reads the filing with the ledger in its margin, fixes what is wrong and signs off. Every version is kept.
 
-The [answer key](_dev/alignment_sprint/answer_key.csv) has ten questions on each of 16 deals, answered from the filings. Use it only after a reading. The [decisions log](_dev/alignment_sprint/DECISIONS.md) explains how the rules came out in each deal.
+The [answer key](_dev/alignment_sprint/answer_key.csv) has nine questions on each of 16 deals, answered from the filings. Use it only after a reading. The [decisions log](_dev/alignment_sprint/DECISIONS.md) explains how the rules came out in each deal.
 
 ## Use the tools
 

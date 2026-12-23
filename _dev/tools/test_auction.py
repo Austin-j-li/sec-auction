@@ -64,7 +64,7 @@ def exits(tables):
 
 
 def formal(tables):
-    return [(o["bidder"], o["price_low"], o["firm"]) for o in tables["offers"] if o["first_formal"] and not o["signed"]]
+    return [(o["bidder"], o["price_low"], o["still_needs"]) for o in tables["offers"] if o["first_formal"] and not o["signed"]]
 
 
 # ── Who is in ────────────────────────────────────────────────────────────────
@@ -164,7 +164,7 @@ def test_rival_exclusivity_ends_it_and_a_later_report_only_explains():
 
 def test_bidder_that_comes_back_has_one_final_exit_and_keeps_its_contract():
     t = read(nda(["b1", "b2"]), offer("b2", 9, contract=True), ev("exclusivity", "b1", 5, now="granted"), offer("b2", 11, 7), sign(t=9))
-    assert exits(t) == {"b2": ("seller", day(9))} and ("b2", 11, 1) in formal(t)
+    assert exits(t) == {"b2": ("seller", day(9))} and ("b2", 11, "") in formal(t)
 
 
 # ── How real an offer is ─────────────────────────────────────────────────────
@@ -173,33 +173,33 @@ def test_bidder_that_comes_back_has_one_final_exit_and_keeps_its_contract():
 def test_three_routes_to_a_formal_offer_and_no_range():
     start = [nda(["b1", "b2"]), ev("round", ["b1", "b2"], 2)]
     assert formal(read(*start, offer("b1", 10), sign())) == []
-    assert formal(read(*start, offer("b1", 10, contract=True), sign())) == [("b1", 10, 1)]
+    assert formal(read(*start, offer("b1", 10, contract=True), sign())) == [("b1", 10, "")]
     assert formal(read(*start, offer("b1", 10, high=11, contract=True), sign())) == []
-    assert formal(read(*start, ev("negotiating", "b1", 3), offer("b1", 10, 4), sign())) == [("b1", 10, 1)]
-    assert formal(read(*start, ev("round", ["b1", "b2"], 3, final=True), offer("b1", 10, 4), sign())) == [("b1", 10, 1)]
+    assert formal(read(*start, ev("negotiating", "b1", 3), offer("b1", 10, 4), sign())) == [("b1", 10, "")]
+    assert formal(read(*start, ev("round", ["b1", "b2"], 3, final=True), offer("b1", 10, 4), sign())) == [("b1", 10, "")]
 
 
 def test_repeated_price_keeps_its_standing_until_a_contract_joins_it():
     start = [nda(["b1", "b2"]), ev("round", ["b1", "b2"], 2), offer("b2", 10), ev("round", ["b1", "b2"], 4, final=True)]
     again = ev("offer", "b2", 5, repeats=True)
     assert formal(read(*start, again, sign())) == []
-    assert formal(read(*start, again | {"contract": True}, sign())) == [("b2", 10, 1)]
+    assert formal(read(*start, again | {"contract": True}, sign())) == [("b2", 10, "")]
 
 
 def test_open_need_survives_silence_and_ends_with_money():
     start = [nda(["b1", "b2"]), offer("b1", 10, contract=True, money="needed"), offer("b1", 11, 4)]
-    assert formal(read(*start, sign())) == [("b1", 10, 0), ("b1", 11, 0)]
-    assert formal(read(*start, offer("b1", 9, 5, money="found"), sign()))[-1] == ("b1", 9, 1)
+    assert formal(read(*start, sign())) == [("b1", 10, "money"), ("b1", 11, "money")]
+    assert formal(read(*start, offer("b1", 9, 5, money="found"), sign()))[-1] == ("b1", 9, "")
 
 
-def test_signing_makes_the_standing_price_firm_once():
+def test_signing_at_the_standing_price_closes_every_need_and_adds_no_price():
     t = read(nda("b1"), offer("b1", 12, contract=True, money="needed"), sign())
     signed = t["offers"][-1]
-    assert (signed["new_price"], signed["first_formal"], signed["first_firm"]) == (0, 0, 1)
+    assert (signed["new_price"], signed["first_formal"], signed["still_needs"]) == (0, 0, "")
 
 
 def test_conditions_in_other_hands_do_not_soften_a_price():
-    assert formal(read(nda("b1"), offer("b1", 10, contract=True, conditions=["regulator", "seller"]), sign())) == [("b1", 10, 1)]
+    assert formal(read(nda("b1"), offer("b1", 10, contract=True, conditions=["regulator", "seller"]), sign())) == [("b1", 10, "")]
 
 
 # ── The sale ─────────────────────────────────────────────────────────────────
@@ -273,6 +273,6 @@ def test_data_build_leaves_out_what_fails_a_check(tmp_path):
     manifest = store.build(list(folder.glob("*.json")), tmp_path / "out", {"good": (page, row), "bad": (page, row)})
     assert [d["deal"] for d in manifest["deals"]] == ["good"] and [d["deal"] for d in manifest["left_out"]] == ["bad", "lost"]
     db = sqlite3.connect(tmp_path / "out/deals.sqlite")
-    assert db.execute("SELECT price_low FROM firm_prices").fetchall() == [(12,)]
+    assert db.execute("SELECT price_low FROM formal_prices").fetchall() == [(12,)]
     assert db.execute("SELECT value_low, value_high FROM loser_values").fetchall() == [(9, None)]
     assert (tmp_path / "out/loser_values.csv").is_file()

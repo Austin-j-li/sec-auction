@@ -62,7 +62,7 @@ function standing(row) {
     return ['Not formal.', row.price_low == null ? 'It has no price.' : row.price_low !== row.price_high ? 'A range gives the seller no price to accept.'
       : 'No contract came with it, and it answered no final call.'];
   }
-  const why = `${WHY_FORMAL[row.why_formal] || row.why_formal}`;
-  return row.firm ? ['Formal and firm:', `${why}, and nothing is left that the bidder could walk away on.`]
-    : ['Formal, not firm:', `${why}, but the bidder still ${row.still_needs === 'can_reprice' ? 'may change its price' : `needs ${words(row.still_needs).replaceAll(';', ' and').replace('can reprice', 'freedom to reprice')}`}.`];
+  const why = WHY_FORMAL[row.why_formal] || row.why_formal;
+  return ['Formal:', !row.still_needs ? `${why}.`
+    : `${why}. The bidder still ${row.still_needs === 'can_reprice' ? 'may change its price' : `needs ${words(row.still_needs).replaceAll(';', ' and').replace('can reprice', 'freedom to reprice')}`}.`];
 }

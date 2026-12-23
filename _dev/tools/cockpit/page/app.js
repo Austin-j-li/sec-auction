@@ -1,4 +1,4 @@
-// The audit page: the filing with its ledger in the margin and the ten numbers on top. The bidders have a map of their own.
+// The audit page: the filing with its ledger in the margin and the nine numbers on top. The bidders have a map of their own.
 const app = document.getElementById('app');
 let SETUP, D, FILING, S;
 const fresh = () => ({ picked: null, editing: false, adding: null, bidder: null, whole: false, map: false, sale: null });
@@ -60,7 +60,7 @@ async function save(change, why, then = {}) {
   return true;
 }
 
-// What a change does to the ten numbers and to what the losers were willing to pay.
+// What a change does to the nine numbers and to what the losers were willing to pay.
 async function effect(change) {
   let after;
   try { after = await ask(`preview/${D.deal}`, { change }); } catch (error) { return { ok: false, node: el('p', 'effect bad', error.message) }; }
@@ -68,7 +68,7 @@ async function effect(change) {
     const say = m => m.replace(/^\w+(?: \w+)?: /, '').replace(/'(\w+)' is a required property/, (_, f) => `Fill in “${NAMES[f] || words(f)}”.`);
     return { ok: false, node: el('div', 'effect bad', [...new Set(after.errors.map(e => say(e.message)))].slice(0, 3).map(m => el('p', '', m))) };
   }
-  const rows = view => [...view.numbers.map(n => [n.label, n.value + (n.key === 'firm' && n.detail ? ` (${n.detail})` : '')]), ...view.worth.map(w => [`${w.name} would pay`, w.value])];
+  const rows = view => [...view.numbers.map(n => [n.label, n.value]), ...view.worth.map(w => [`${w.name} would pay`, w.value])];
   const old = new Map(rows(D)), lines = rows(after).filter(([k, v]) => old.get(k) !== v).map(([k, v]) => el('p', '', `${k}: `, old.has(k) && el('s', '', old.get(k)), old.has(k) && ' → ', el('b', '', v)));
   const now = new Set(rows(after).map(([k]) => k));
   for (const [k, v] of old) if (!now.has(k)) lines.push(el('p', '', `${k}: `, el('s', '', v), ' → not a loser any more'));
@@ -151,7 +151,7 @@ function filing() {
     if (at) for (let p = at[0]; p <= at[2]; p++) marks.set(p, [...(marks.get(p) || []), { e, from: p === at[0] ? at[1] : 0, to: p === at[2] ? at[3] : Infinity }]);
   }
   const article = el('article', 'text');
-  article.append(el('p', 'key-note', el('mark', 'key', 'Yellow'), ' sentences feed the ten numbers. ', el('mark', '', 'Underlined'), ' ones are context: open one to see it. “Next” passes over them.'));
+  article.append(el('p', 'key-note', el('mark', 'key', 'Yellow'), ' sentences feed the nine numbers. ', el('mark', '', 'Underlined'), ' ones are context: open one to see it. “Next” passes over them.'));
   let page = null;
   for (const { i, page: number, text } of FILING.filter(p => shown(p.i))) {
     if (number !== page) article.append(el('div', 'page', (page = number) ? `Page ${number}` : ''));
@@ -210,7 +210,7 @@ function about(e) {
   const parts = [];
   for (const row of offerRows(e.id)) {
     const [head, why] = standing(row);
-    const need = row.formal === 1 && !row.firm && row.still_needs.split('; ').find(n => n !== 'can_reprice' && !e[n]);
+    const need = row.formal === 1 && row.still_needs.split('; ').find(n => n !== 'can_reprice' && !e[n]);
     const from = need && D.doc.events.slice(0, D.doc.events.indexOf(event(e.id))).reverse().find(x => x.who?.includes(row.bidder) && x[need] === 'needed');
     parts.push(el('p', '', el('b', '', head), ' ', why, from && [' ', button('link', `Carried from its ${when(from)} offer`, () => pick(from.id))]));
   }
@@ -313,7 +313,7 @@ function map() {
     if (o.repeats && spoke.has(key)) continue;  // a repeated price is news once a round
     spoke.add(key);
     add(row, o.round, o.date_low || o.date_high, { e: o.event, text: o.signed ? `signs ${price(o.price_low, o.price_high)}` : o.bidder ? price(o.price_low, o.price_high) || 'no price' : plural(count(o.count_low, o.count_high), 'offer'),
-      cls: o.signed ? 'win' : o.firm ? 'firm' : o.formal ? 'formal' : 'offer', tip: standing(o).join(' ') });
+      cls: o.signed ? 'win' : o.formal ? 'formal' : 'offer', tip: standing(o).join(' ') });
   }
   for (const x of of(D.exits)) {
     const end = { bidder: 'left', seller: 'cut', silent: 'silent' }[x.ended_by];
@@ -340,7 +340,7 @@ function map() {
     const worth = D.worth.find(w => w.bidder === id && w.sale === sale);
     cell(r + 3, columns.length + 2, el('div', 'worth', id === winner ? `paid ${price(info.price, info.price)}` : worth ? worth.value : ''));
   });
-  const legend = el('p', 'legend', ['firm', 'formal', 'offer'].map(k => [el('span', `mark ${k}`, '20.00'), { firm: 'firm', formal: 'formal, not firm', offer: 'not formal' }[k]]),
+  const legend = el('p', 'legend', ['formal', 'offer'].map(k => [el('span', `mark ${k}`, '20.00'), { formal: 'formal', offer: 'not formal' }[k]]),
     el('span', 'grow'), D.sales.length > 1 && D.sales.map(s => button(s.sale === sale ? 'on' : '', `Sale ${s.sale}`, () => { S.sale = s.sale; draw(); })),
     button('link', 'Print or save as PDF', () => print()), button('link', 'Add a bidder', () => { S = { ...S, bidder: 'new', picked: null, adding: null }; draw(); }));
   return el('section', 'map', S.bidder && bidderForm(), el('div', 'scroll', grid), legend);

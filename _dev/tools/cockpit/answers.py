@@ -1,4 +1,4 @@
-"""What a person checks: the ten numbers of a deal, and what each loser was willing to pay, with the events behind them."""
+"""What a person checks: the nine numbers of a deal, and what each loser was willing to pay, with the events behind them."""
 from __future__ import annotations
 
 from auction import derive
@@ -80,9 +80,6 @@ def numbers(doc: dict, tables: dict, reading: derive.Reading) -> list[dict]:
         add("final", "Final-round bidders", value, [final[-1]["event"], *events], who)
     else:
         add("final", "Final-round bidders", "no final call", [])
-    firm = [row for row in offers if row["first_firm"]]
-    add("firm", "Firm prices", str(len(firm)), [row["event"] for row in firm],
-        "; ".join(f"{row['name'] or 'unnamed'} {money(row['price_low'], row['price_high'])}" for row in firm))
     ways = [f"{span(sale[f'{way}_low'], sale[f'{way}_high'])} {way}" for way in ("left", "cut", "silent")]
     add("exits", "Exits before signing", ", ".join(ways + [f"{sale['joined_teams']} joined a team"] * bool(sale["joined_teams"])), [row["event"] for row in exits])
     end = [row["event"] for row in offers if row["signed"]]
