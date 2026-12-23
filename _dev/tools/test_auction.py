@@ -49,9 +49,9 @@ def read(*events):
     report = check.check(doc, texts=(TEXT,), filing_date="2021-01-01")
     assert report.ok, report.errors
     tables = derive.tables(doc)[0]
-    for sale in tables["sales"]:  # every entrant wins, drops out, is cut or joins a team
+    for sale in tables["sales"]:  # every entrant wins, leaves, is cut, falls silent or joins a team
         if sale["outcome"] == "signed":
-            assert sale["entrants_low"] == 1 + sum(sale[f"{k}_low"] for k in ("dropped", "cut")) + sale["joined_teams"]
+            assert sale["entrants_low"] == 1 + sum(sale[f"{k}_low"] for k in ("left", "cut", "silent")) + sale["joined_teams"]
     return tables
 
 
@@ -74,13 +74,13 @@ def test_unnamed_bidders_are_counted_not_tracked():
     t = read(ev("round", t=0, due=day(5)), nda(["b1", "b2"], total=of(20, 20)), offer("b1", 10), offer("b2", 9),
              ev("offer", t=3, total=of(3, 3), price={"low": 7, "high": 8}), ev("round", ["b1", "b2"], 6, final=True), offer("b1", 12, 8), sign())
     sale, first, last = t["sales"][0], *t["rounds"]
-    assert (sale["entrants_low"], sale["dropped_low"], sale["cut_low"]) == (20, 15, 4)
+    assert (sale["entrants_low"], sale["silent_low"], sale["cut_low"], sale["left_low"]) == (20, 15, 4, 0)
     assert (first["offers_low"], last["asked_low"], last["offers_low"], sale["auction"]) == (5, 2, 1, "yes")
 
 
 def test_open_count_stays_open():
     sale = read(nda("b1", total=of(3)), offer("b1", 10), sign())["sales"][0]
-    assert (sale["entrants_low"], sale["entrants_high"]) == (3, None) and (sale["dropped_low"], sale["dropped_high"]) == (2, None)
+    assert (sale["entrants_low"], sale["entrants_high"]) == (3, None) and (sale["silent_low"], sale["silent_high"]) == (2, None)
 
 
 def test_team_is_one_bidder_and_joining_is_not_leaving():
@@ -102,7 +102,7 @@ def test_two_bidders_before_signing_make_an_auction_even_if_they_never_overlap()
 
 
 @pytest.mark.parametrize("extra,expected", [
-    ([], ("bidder", day(6))),  # missed the final date and nothing more was said
+    ([], ("silent", day(6))),  # missed the final date and nothing more was said
     ([ev("still_in", "b2", 7)], ("seller", day(9))),  # the seller kept the door open until it signed
     ([ev("leaves", "b2", 7, by="bidder")], ("bidder", day(7))),
 ])
@@ -133,20 +133,20 @@ def test_repeating_a_price_answers_a_final_call_and_silence_does_not():
     start = [nda(["b1", "b2"]), ev("round", ["b1", "b2"], 2), offer("b1", 10), offer("b2", 8, high=9),
              ev("round", ["b1", "b2"], 4, final=True, due=day(6)), offer("b1", 11, 6)]
     assert exits(read(*start, ev("offer", "b2", 6, repeats=True), sign(t=9)))["b2"] == ("seller", day(9))
-    assert exits(read(*start, sign(t=9)))["b2"] == ("bidder", day(6))
-    assert exits(read(*start, ev("round", "b1", 7), sign(t=9)))["b2"] == ("bidder", day(6))  # also when a round follows
+    assert exits(read(*start, sign(t=9)))["b2"] == ("silent", day(6))
+    assert exits(read(*start, ev("round", "b1", 7), sign(t=9)))["b2"] == ("silent", day(6))  # also when a round follows
 
 
-def test_nobody_drops_out_before_it_was_last_heard_of():
+def test_nobody_falls_silent_before_it_was_last_heard_of():
     start = [nda("b1"), ev("round", "b1", 2, due=day(5)), offer("b1", 10, 5)]
-    assert exits(read(*start, nda("b2", 7), sign()))["b2"] == ("bidder", day(20))
-    assert exits(read(*start, nda(t=7, total=of(3, 3)), sign()))["unnamed"] == ("bidder", day(20))
+    assert exits(read(*start, nda("b2", 7), sign()))["b2"] == ("silent", day(20))
+    assert exits(read(*start, nda(t=7, total=of(3, 3)), sign()))["unnamed"] == ("silent", day(20))
 
 
 def test_unnamed_bidders_that_leave_later_were_still_in():
     t = read(nda(["b1"], total=of(6, 6)), ev("round", t=2), offer("b1", 10), ev("offer", t=3, total=of(4, 4), price={"low": 7, "high": 8}),
              ev("round", "b1", 5, final=True), ev("leaves", t=6, by="bidder", total=of(2, 2)), offer("b1", 11, 7), sign())
-    assert [t["sales"][0][f"{way}_low"] for way in ("dropped", "cut")] == [3, 2]
+    assert [t["sales"][0][f"{way}_low"] for way in ("left", "cut", "silent")] == [2, 2, 1]
 
 
 def test_new_contract_talks_bring_a_bidder_back():

@@ -83,14 +83,8 @@ def numbers(doc: dict, tables: dict, reading: derive.Reading) -> list[dict]:
     firm = [row for row in offers if row["first_firm"]]
     add("firm", "Firm prices", str(len(firm)), [row["event"] for row in firm],
         "; ".join(f"{row['name'] or 'unnamed'} {money(row['price_low'], row['price_high'])}" for row in firm))
-    ways = [f"{span(sale['dropped_low'], sale['dropped_high'])} dropped out", f"{span(sale['cut_low'], sale['cut_high'])} cut"]
-    said = derive.NONE
-    for row in exits:
-        if row["ended_by"] == "bidder" and row["reported"]:
-            said = derive.plus(said, (row["count_low"], row["count_high"]))
-    quiet = derive.minus((sale["dropped_low"], sale["dropped_high"]), said)
-    add("exits", "Exits before signing", ", ".join(ways + [f"{sale['joined_teams']} joined a team"] * bool(sale["joined_teams"])), [row["event"] for row in exits],
-        f"Of those that dropped out, {span(*quiet)} went quiet" if quiet != derive.NONE else "")
+    ways = [f"{span(sale[f'{way}_low'], sale[f'{way}_high'])} {way}" for way in ("left", "cut", "silent")]
+    add("exits", "Exits before signing", ", ".join(ways + [f"{sale['joined_teams']} joined a team"] * bool(sale["joined_teams"])), [row["event"] for row in exits])
     end = [row["event"] for row in offers if row["signed"]]
     add("winner", "Winner and price", f"{sale['winner']}, {money(sale['price'], sale['price'])}" if sale["winner"] else "none", end)
     add("signed", "Signing date", sale["signed"] or "none", end)
