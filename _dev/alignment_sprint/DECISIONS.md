@@ -1,6 +1,6 @@
 # Decisions
 
-The SEC filing settles facts. The [guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) says how to read one, in context. This log holds what the program concludes, what we took from Alex and what stays open to judgement. Austin settled it on December 23 and 24, 2026.
+The SEC filing settles facts. The [guide](../../SEC_Deal_Ledger_Extraction_Instruction.md) says how to read one, in context. This log holds what the program concludes, what we took from Alex and what stays open to judgement. Austin settled it on December 23 to 25, 2026.
 
 ## How we decide
 
@@ -20,6 +20,8 @@ The SEC filing settles facts. The [guide](../../SEC_Deal_Ledger_Extraction_Instr
 | How did a loser go? | Left, cut or silent, counted apart. A runner-up still in when the winner signs was cut. | `second`, chance to raise, reason |
 | What would a loser have paid? | At least its last formal price, if that still stood when it lost. An informal price sets no minimum, because it can be cheap talk. At most the limit it last named, the price it refused, or its earlier offer if it could no longer support that. | Every offer, informal ones too, and what it said. A stated limit caps what a bidder will offer, which need not be all the company is worth to it. |
 | Who started the sale? | The side that first raised a sale of the whole company. A review of options does not raise one, and a contact counts only if the filing says who called. | Every first step, in order |
+| When does round one open? | When the seller goes out to buyers. Talks with a single bidder before that are not a round, but an offer from them that still stands counts in it. | Every offer and its date |
+| Who went on to the next round? | The bidders the seller invited at that step, whether or not they then bid. One that first appears later is counted apart. | Each bidder's entry, offers and exit |
 | Who was still in when an offer came? | Everyone who had come in and had not gone by that day. Turning to one bidder does not end the others' part until the door closes, as when exclusivity is signed. | The bidders asked in each round |
 | Does a repeated price count again? | No. A bidder's price counts once in a sale, as formal from the first time it is formal. | Every offer, in order |
 
