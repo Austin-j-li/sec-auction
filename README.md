@@ -2,45 +2,18 @@
 
 SEC Auction helps researchers reconstruct takeover auctions from SEC merger proxies and tender offer filings. It records who entered, what each bidder offered, and how the seller narrowed the field. Each event in the **deal ledger** carries a quotation and page reference so a reviewer can trace the result back to the filing.
 
-## How many bidders competed for Datalink?
+## Why a careful reading matters
 
-Four strategic buyers and five financial sponsors submitted **nine new proposals**. But when Datalink’s board met on July 27, 2016, it also considered an offer that Party A had made in March. That detail sits in a parenthesis in the [proxy statement](raw_filing/datalink_2016-11-29_DEFM14A.htm#L3305-L3314).
-
-The [decision log](_dev/alignment_sprint/DECISIONS.md#cases) therefore records **ten first-round bidders**. Five advanced. Counting only the new submissions would understate the competition among buyers at that meeting.
-
-### Check the evidence
-
-Run this from the repository root with Python 3. It needs no packages, network access or API key.
-
-```sh
-python3 - <<'PY'
-import csv
-from html import unescape
-from pathlib import Path
-
-proxy = Path("raw_filing/datalink_2016-11-29_DEFM14A.htm")
-text = " ".join(unescape(proxy.read_text(encoding="utf-8")).split())
-start = text.index("Four strategic parties")
-print(text[start:text.index(".", start) + 1])
-
-with open("_dev/alignment_sprint/answer_key.csv", encoding="utf-8", newline="") as f:
-    for row in csv.DictReader(f):
-        if row["deal"] == "datalink" and row["item"] in {"First-round bidders", "Advanced"}:
-            print(row["item"], row["key"])
-PY
-```
-
-The filing sentence should be followed by `First-round bidders 10` and `Advanced 5`. These are the reviewed answers stored in the key.
+When Datalink's board met on July 27, 2016, its banker presented nine initial proposals, from four strategic parties and five financial sponsors. A parenthesis in the [proxy statement](raw_filing/datalink_2016-11-29_DEFM14A.htm) adds that Party A had already made an offer in March. We count ten bidders in that round, not nine.
 
 ## From a filing to research data
 
-1. **Read.** A reader, human or model, gets one filing, the [guide](SEC_Deal_Ledger_Extraction_Instruction.md) and the [ledger format](_dev/tools/auction/format.py), and nothing else. It records what happened as dated events, each with a quotation and page.
-2. **Check.** The [checks](_dev/tools/auction/check.py) find each quotation in the filing and look for contradictions, such as a bidder that leaves without having entered. A matching quotation still needs a person to judge what it shows.
-3. **Work out what follows.** The [calculations](_dev/tools/auction/derive.py) count who was in at each moment, decide which offers the seller could have signed and give a range for each loser's value.
-4. **Build the tables.** The [data build](_dev/tools/auction/store.py) writes one SQLite database and its CSV files.
-5. **Audit.** On the [site](_dev/tools/cockpit/server.py), a person reads the filing with the ledger in its margin, fixes what is wrong and signs off. Every version is kept.
+1. **Read.** A model gets one filing, the [guide](SEC_Deal_Ledger_Extraction_Instruction.md) and the [ledger format](_dev/tools/auction/format.py), and nothing else. It records who came in, what each bidder offered, whom the seller kept and how each bidder went, with a quotation and page for every event. The [checks](_dev/tools/auction/check.py) find each quotation in the filing and see that everyone who came in is accounted for.
+2. **Compare.** A second model reads the same deal on its own. The [batch](_dev/tools/batch.py) marks the deals where it arrives at another headline number.
+3. **Check a sample.** On the [site](_dev/tools/cockpit/server.py), a person checks deals drawn at random, entry by entry. That gives the error rate. If a mistake keeps coming back, the guide changes and every deal is read again.
+4. **Build the data.** The [tables](_dev/tools/auction/tables.py) count bidders by type, rounds, offers and exits. The [data build](_dev/tools/auction/store.py) writes them to one SQLite database and its CSV files.
 
-The [answer key](_dev/alignment_sprint/answer_key.csv) has nine questions on each of 16 deals, answered from the filings. Use it only after a reading. The [decisions log](_dev/alignment_sprint/DECISIONS.md) explains how the rules came out in each deal.
+The [decisions log](_dev/alignment_sprint/DECISIONS.md) says what the program concludes and what it leaves to the estimation.
 
 ## Use the tools
 
@@ -48,23 +21,36 @@ They need Python 3.12. Run them from the repository root.
 
 ```sh
 python3 -m pip install -r _dev/tools/requirements.txt
-python3 _dev/tools/batch.py --out _dev/runs/first --deals datalink --dry-run
+python3 _dev/tools/batch.py --out _dev/runs/first --deals datalink
 ```
 
-The dry run checks the inputs and estimates the cost. Replace `--dry-run` with `--approve-paid --max-cost-usd 10` to read the filing with Claude, which runs in a sandbox on Linux and needs a login. Then build the tables:
+This checks the inputs and estimates the cost. Add `--max-cost-usd 2` to read the filing. The models run in a sandbox on Linux and need a Claude and a ChatGPT login.
+
+To audit the ledgers on your own machine, bring them in and open the address it prints:
 
 ```sh
-PYTHONPATH=_dev/tools python3 -m auction.store _dev/runs/first/ledgers/r1 data
-```
-
-To audit those ledgers on your own machine, bring them in and open the address it prints:
-
-```sh
-PYTHONPATH=_dev/tools python3 -m cockpit.ledgers audit.sqlite import _dev/runs/first/ledgers/r1/*.json
+PYTHONPATH=_dev/tools python3 -m cockpit.ledgers audit.sqlite import _dev/runs/first/ledgers/*.json --spot 1
 python3 _dev/tools/cockpit/server.py --database audit.sqlite --as austin
 ```
 
-`python3 -m cockpit.ledgers audit.sqlite export FOLDER` writes out the ledgers that are signed off.
+`--spot` is the share of deals, chosen at random, that a person checks. `python3 -m cockpit.ledgers audit.sqlite report` shows the error rate. Then write out the ledgers as they now stand and build the tables from them:
+
+```sh
+PYTHONPATH=_dev/tools python3 -m cockpit.ledgers audit.sqlite export ledgers
+PYTHONPATH=_dev/tools python3 -m auction.store ledgers data
+```
+
+## Read the data
+
+There is one CSV file for each table: `sales`, `rounds`, `offers`, `exits`, `bidders`, `advisers` and `events`, which holds every entry in order with its quotation. Two ready-made samples cover the auctions: `formal_prices` and `loser_values`. In all of them:
+
+- Names ending in `_low` and `_high` are bounds. An empty `_high` has no upper limit. `opened`, `started` and `signed` give the earliest possible day.
+- `value_low` and `value_high` bound what a loser would have paid in the main reading. `value_low` is filled only if a formal price still stood when the bidder lost, because an informal price can be cheap talk. `last_low`, `last_high`, `limit_said` and `reason` are what they rest on.
+- `still_open` lists the needs a bidder has stated and not yet met. `conditionality` sums them up as heavy, light or none.
+- `live_low` and `live_high` count the bidders still in on the day an offer was made, including its own. A rival is in until the day it goes, even if the seller had already turned to one bidder. To see whom the seller asked in a round, use `asked_low` in `rounds`.
+- `new_price` marks a price the bidder had not named before in this sale, and `first_formal` the first time it was formal. A bidder that goes back to an earlier price adds none.
+- `started_by` is the side that took the first step the filing attributes to anyone. It is empty if the filing never says.
+- `last_exit` is 1 for the exit that counts, if a bidder left and came back. `last_sale` marks the sale that was signed.
 
 The [manifest](raw_filing/MANIFEST.csv) lists the eight filings included here. `_dev/tools/fetch_filing.py` gets others from the SEC. No finished ledgers are included. Please open pull requests against `extraction-v2`.
 
@@ -72,4 +58,4 @@ The [manifest](raw_filing/MANIFEST.csv) lists the eight filings included here. `
 
 The [MIT License](LICENSE) covers only Austin (Junyu) Li’s original software in this repository and this README.
 
-Research materials fall outside this grant. They include the extraction guide, decision notes, answer key, datasets, workbooks and SEC filings. Third-party code, fonts and other assets, including those bundled with the frontend, retain their own terms.
+Research materials fall outside this grant. They include the extraction guide, decision notes, datasets, workbooks and SEC filings. Third-party code, fonts and other assets, including those bundled with the frontend, retain their own terms.

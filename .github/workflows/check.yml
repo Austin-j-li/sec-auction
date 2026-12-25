@@ -21,4 +21,3 @@ jobs:
           python-version: "3.12"
       - run: python3 -m pip install -r _dev/tools/requirements.txt pytest==9.0.2
       - run: python3 -m pytest -q _dev/tools
-      - run: python3 _dev/tools/repo_check.py

@@ -1,8 +1,9 @@
-"""One blind run, its outcome, its repair and the batch around it. No model is called."""
+"""Blind readings and the batch around them. No model is called."""
 
 import contextlib
 import hashlib
 import json
+import re
 import shutil
 import signal
 import socket
@@ -17,16 +18,19 @@ import fetch_filing
 import models
 from auction import format as fmt
 from sandbox import run_model
-from test_auction import TEXT as QUOTE, ledger, nda, offer, sign
+from test_auction import TEXT as QUOTE, ledger, nda, offer, out, sign
 
-OPUS, CODEX = models.default_model("opus"), models.default_model("sol")
+OPUS, CODEX = (reader["model"] for reader in models.READERS.values())
 GUIDE = fmt.GUIDE
 
 
-def good_ledger():
-    doc = ledger(nda(["b1", "b2"]), offer("b2", 9), offer("b1", 12, 4, contract=True), sign())
-    doc["deal"] |= {"slug": "example", "filing_date": "2020-12-01"}
+def good_ledger(*more, price=9, how="cut"):
+    doc = ledger(nda(["b1", "b2"]), offer("b2", price), *more, offer("b1", 12, 4, formal="contract_talks"), sign(), out("b2", how))
+    doc["deal"]["slug"] = "example"
     return doc
+
+
+NOT_FORMED = good_ledger() | {"events": []}
 
 
 @pytest.fixture
@@ -42,7 +46,7 @@ def filings(tmp_path):
 
 def prepare(folder, filings, **changes):
     filing, row = fetch_filing.filings([filings])["example"]
-    return run_model.prepare(folder, **{**dict(filing=filing, row=row, guide=GUIDE, model=OPUS, effort="high"), **changes})
+    return run_model.prepare(folder, **{**dict(filing=filing, row=row, guide=GUIDE, provider="claude", model=OPUS), **changes})
 
 
 def write_log(folder, *events):
@@ -54,7 +58,7 @@ def write_log(folder, *events):
 
 # ── Outcomes ─────────────────────────────────────────────────────────────────
 
-DONE = dict(type="result", subtype="success", is_error=False, stop_reason="end_turn", session_id="s", modelUsage={OPUS: {}})
+DONE = dict(type="result", subtype="success", is_error=False, stop_reason="end_turn", modelUsage={OPUS: {}})
 
 
 @pytest.mark.parametrize("change, run, expected", [
@@ -71,19 +75,19 @@ DONE = dict(type="result", subtype="success", is_error=False, stop_reason="end_t
     ({}, dict(limited=True, exit_code=1), ("failed", "usage_limit")),
     ({}, dict(stopped="timed_out"), ("timed_out", "timeout")),
     ({}, dict(stopped="cancelled"), ("cancelled", "cancelled")),
-    ({}, dict(problem="json_missing"), ("failed", "json_missing")),
+    ({}, dict(saved=False), ("failed", "json_missing")),
 ])
 def test_only_a_finished_run_by_the_assigned_model_counts(tmp_path, change, run, expected):
     summary = run_model.claude_summary(write_log(tmp_path, DONE | change))
-    facts = dict(stopped=None, exit_code=0, misused=False, limited=False, problem=None) | run
-    assert run_model.outcome(dict(provider="opus", model=OPUS), summary, **facts) == expected
+    facts = dict(stopped=None, exit_code=0, misused=False, limited=False, saved=True) | run
+    assert run_model.outcome(dict(provider="claude", model=OPUS), summary, **facts) == expected
 
 
 def test_codex_outcomes_and_its_own_usage_limit(tmp_path):
     def result(*events, **run):
         log = write_log(tmp_path, *events)
-        facts = dict(stopped=None, exit_code=0, misused=False, problem=None, limited=bool(run_model.codex_usage_limit(tmp_path)))
-        return run_model.outcome(dict(provider="sol", model=CODEX), run_model.codex_summary(log), **facts | run)
+        facts = dict(stopped=None, exit_code=0, misused=False, saved=True, limited=bool(run_model.codex_usage_limit(tmp_path)))
+        return run_model.outcome(dict(provider="codex", model=CODEX), run_model.codex_summary(log), **facts | run)
 
     echo = {"type": "item.completed", "item": {"type": "command_execution", "command": "cat f", "output": "hit your usage limit"}}
     assert result(echo, {"type": "turn.completed"}) == ("completed", None)
@@ -92,25 +96,22 @@ def test_codex_outcomes_and_its_own_usage_limit(tmp_path):
     assert result({"type": "model.rerouted", "to_model": "gpt-other"}, {"type": "turn.completed"}) == ("failed", "model_mismatch")
 
 
-def test_lookups_are_found_and_filing_text_is_not_mistaken_for_one(tmp_path):
-    def found(command):
-        block = {"type": "tool_use", "name": "Bash", "input": {"command": command}}
-        return run_model.audit_events(write_log(tmp_path, {"message": {"content": [block]}}))["network_commands"]
+def test_web_and_delegation_tools_are_found(tmp_path):
+    def uses(name):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name}]}}
 
-    assert found("curl https://www.sec.gov") and found("python3 -c 'import urllib3'") and found("python3 -c 'import requests'")
-    assert not found("grep 'http://www.sec.gov' raw_filing/a.htm") and not found("echo 'answered such requests. Party A'")
-    log = write_log(tmp_path, {"type": "item.completed", "item": {"type": "web_search"}},
-                    {"message": {"content": [{"type": "tool_use", "name": "Agent"}]}})
-    assert run_model.audit_events(log)["web_or_delegation"] == ["web_search", "Agent"]
+    log = write_log(tmp_path, {"type": "error", "message": "Reconnecting... 1/5"}, {"type": "item.completed", "item": {"type": "web_search"}}, uses("Agent"), uses("Bash"))
+    assert run_model.misuse(log) == ["web_search", "Agent"]
 
 
-def test_an_interrupted_run_is_still_charged(tmp_path):
-    messages = [{"type": "assistant", "message": {"id": i, "usage": {"output_tokens": n}}} for i, n in (("a", 50_000), ("b", 200_000))]
-    assert run_model.usage(write_log(tmp_path, *messages), OPUS)["cost_usd"] == 5.0
-    assert run_model.usage(write_log(tmp_path, DONE | {"total_cost_usd": 1.0}, *messages), OPUS)["cost_usd"] == 5.0
-    assert run_model.usage(write_log(tmp_path, DONE | {"total_cost_usd": 6.0}, *messages), OPUS)["cost_usd"] == 6.0
-    assert run_model.usage(write_log(tmp_path, {"type": "turn.completed", "usage": {"input_tokens": 7}}), CODEX) == {
-        "tokens": {"input_tokens": 7}, "cost_usd": None}
+def test_a_stopped_claude_run_counts_as_an_expected_one(tmp_path):
+    def cost(reader, *events):
+        (tmp_path / reader).mkdir(exist_ok=True)
+        return batch.cost(write_log(tmp_path / reader / "1", *events).parent)
+
+    started = {"type": "system", "subtype": "init"}
+    assert (cost("opus56", started), cost("astra63", started), cost("opus56")) == (batch.EXPECTED_USD, 0, 0)
+    assert (cost("opus56", started, DONE | {"total_cost_usd": 1.2}), cost("opus56", started, DONE | {"total_cost_usd": 0})) == (1.2, 0)
 
 
 # ── Blindness ────────────────────────────────────────────────────────────────
@@ -120,36 +121,19 @@ def visible(run_dir):
     return sorted(str(path.relative_to(run_dir / "input")) for path in (run_dir / "input").rglob("*") if path.is_file())
 
 
-def test_a_run_holds_one_filing_and_a_repair_adds_only_its_first_pass_and_errors(tmp_path, filings):
-    first, repair = tmp_path / "first", tmp_path / "repair"
-    request = prepare(first, filings)
-    blind = [run_model.GUIDE_NAME, "raw_filing/example_2020-12-01_DEFM14A.htm", "schema.json"]
-    assert visible(first) == blind and request["instruction_sha256"] == fmt.GUIDE_SHA256
+def test_a_run_holds_the_guide_the_schema_and_one_filing(tmp_path, filings):
+    request = prepare(tmp_path / "run", filings)
+    assert visible(tmp_path / "run") == [run_model.GUIDE_NAME, "raw_filing/example_2020-12-01_DEFM14A.htm", "schema.json"]
     assert request["schema_sha256"] == fmt.schema_sha256() and request["date_filed"] == "2020-12-01"
-    assert run_model.blind_mounts(first) == [
-        "--ro-bind", str(first / "input"), str(run_model.WORK),
-        "--bind", str(first / "extraction"), str(run_model.WORK / "extraction"), "--chdir", str(run_model.WORK)]
-
-    doc = good_ledger()
-    doc["events"][1]["who"] = ["b7"]
-    run_model.write_json(first / "extraction/example.json", doc)
-    assert not run_model.check(first).ok
-    with pytest.raises(FileNotFoundError):
-        run_model.prepare_repair(repair, first)  # the first pass has not finished
-    run_model.write_json(first / "status.json", {"state": "completed"})
-    assert run_model.prepare_repair(repair, first)["repaired_from_sha256"] == run_model.sha256(first / "extraction/example.json")
-    assert visible(repair) == sorted([*blind, "first_pass.json", "mechanical_errors.json"])
-    assert str(tmp_path) not in (repair / "input/mechanical_errors.json").read_text()  # host paths can name the arm
-    run_model.write_json(repair / "status.json", {"state": "completed"})
-    with pytest.raises(ValueError, match="only a finished first pass"):
-        run_model.prepare_repair(tmp_path / "second", repair)
+    names = re.compile(r"claude|anthropic|opus|openai|codex|gpt|astra", re.I)  # a reader is not told of another
+    assert not [path for path in (tmp_path / "run").rglob("*") if path.is_file() and path.name != "metadata.json" and names.search(path.read_text())]
+    assert sorted(path.name for path in (tmp_path / "run/checker/auction").iterdir()) == sorted(run_model.CHECKER)
+    assert run_model.blind_mounts(tmp_path / "run") == [
+        "--ro-bind", str(tmp_path / "run/checker"), "/opt/checker", "--ro-bind", str(tmp_path / "run/input"), str(run_model.WORK),
+        "--bind", str(tmp_path / "run/extraction"), str(run_model.WORK / "extraction"), "--chdir", str(run_model.WORK)]
 
 
-def test_a_wrong_filing_or_guide_is_refused(tmp_path, filings):
-    old = tmp_path / "old.md"
-    old.write_text("**Instruction v1.0**")
-    with pytest.raises(ValueError, match="must declare"):
-        prepare(tmp_path / "b", filings, guide=old)
+def test_a_wrong_filing_is_refused(tmp_path, filings):
     filing = next(filings.glob("*.htm"))
     filing.write_bytes(b"changed")
     with pytest.raises(ValueError, match="differ from the manifest"):
@@ -173,7 +157,7 @@ def bwrap_works():
 
 
 FAKE_CLAUDE = """#!/usr/bin/python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, subprocess, sys, time
 mode = pathlib.Path("/opt/claude").read_text().rsplit("# ", 1)[1].strip()
 seen = sorted(str(p) for root in ("/home", "/mnt", "/root", "/srv") for p in pathlib.Path(root).rglob("*") if p.is_file())
 token = os.read(int(os.environ["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"]), 100).decode()
@@ -185,10 +169,14 @@ except OSError:
 print(json.dumps({"type": "probe", "seen": seen, "token": token, "leaked": leaked, "writable": writable}), flush=True)
 if mode == "hang":
     time.sleep(60)
-if mode == "write" or "--resume" in sys.argv:
-    pathlib.Path("extraction/example.json").write_text("{}")
-print(json.dumps(%r))
-# """ % DONE
+if mode == "broken":
+    pathlib.Path("extraction/example.json").write_text("{")
+if mode == "write":
+    pathlib.Path("extraction/example.json").write_text(json.dumps(%r))
+    command = sys.argv[-1].split("check the ledger with `")[1].split("`")[0]
+    print(json.dumps({"type": "checked", "said": subprocess.run(command, shell=True, capture_output=True, text=True).stdout}), flush=True)
+print(json.dumps(%r | {"modelUsage": {sys.argv[sys.argv.index("--model") + 1]: {}}}))
+# """ % (good_ledger(), DONE)
 
 
 @pytest.fixture
@@ -222,7 +210,8 @@ def finish(run_dir, process):
 def test_the_model_sees_its_inputs_and_nothing_else(sandboxed):
     run_dir, process = sandboxed("write")
     assert finish(run_dir, process)["state"] == "completed"
-    probe = next(run_model.events(run_dir / "events.jsonl"))
+    probe, checked = list(run_model.events(run_dir / "events.jsonl"))[:2]
+    assert checked["said"] == "0 errors\n"  # the reader can check its own ledger
     work = str(run_model.WORK)
     assert probe["seen"] == [f"{work}/{name}" for name in visible(run_dir)]
     assert probe["token"] == "secret-token" and not probe["leaked"] and not probe["writable"]
@@ -231,10 +220,13 @@ def test_the_model_sees_its_inputs_and_nothing_else(sandboxed):
     assert again.returncode and "FileExistsError" in again.stderr  # one folder is one paid run
 
 
-def test_an_unfinished_run_is_continued_until_the_ledger_is_saved(sandboxed):
-    run_dir, process = sandboxed("stop early")
-    status = finish(run_dir, process)
-    assert (status["state"], status["continuations"]) == ("completed", 1)
+def test_a_run_without_a_ledger_fails(sandboxed):
+    assert finish(*sandboxed("stop early"))["failure_reason"] == "json_missing"
+
+
+def test_a_broken_ledger_is_no_reading(sandboxed):
+    run_dir, process = sandboxed("broken")
+    assert finish(run_dir, process)["state"] == "completed" and "not readable JSON" in batch.trouble(run_dir)
 
 
 @pytest.mark.parametrize("how", ["timed_out", "cancelled"])
@@ -251,79 +243,115 @@ def test_a_stopped_run_is_recorded_and_leaves_no_process(sandboxed, how):
 # ── A batch ──────────────────────────────────────────────────────────────────
 
 FAKE_RUNNER = """
-import json, pathlib, sys
-run = pathlib.Path(sys.argv[1]); plan = pathlib.Path(__file__).with_suffix(".json")
-mode = json.loads((run / "metadata.json").read_text())["mode"]
+import json, pathlib, sys, time
+run = pathlib.Path(sys.argv[1]); deal, cell = run.parts[-3:-1]
+plan = pathlib.Path(__file__).parent / "plan" / f"{deal}-{cell}.json"
 steps = json.loads(plan.read_text()); step = steps.pop(0); plan.write_text(json.dumps(steps))
-assert step["mode"] == mode, (step, mode)
+time.sleep(0.2)
 if "doc" in step:
-    (run / "extraction/example.json").write_text(json.dumps(step["doc"]))
-(run / "events.jsonl").write_text(json.dumps({"type": "result", "total_cost_usd": 2.0}) + "\\n")
+    doc = step["doc"]; doc["deal"]["slug"] = deal
+    (run / f"extraction/{deal}.json").write_text(json.dumps(doc))
+(run / "events.jsonl").write_text(json.dumps({"type": "turn.completed"} if cell == "astra63" else {"type": "result", "total_cost_usd": 2.0}) + "\\n")
 (run / "status.json").write_text(json.dumps({"state": step["state"], "failure_reason": step.get("reason")}))
 """
 
 
+def done(doc=None):
+    return dict(state="completed", doc=doc or good_ledger())
+
+
+def failed(reason):
+    return dict(state="failed", reason=reason)
+
+
 @pytest.fixture
 def run_batch(tmp_path, filings, monkeypatch, capsys):
-    runner = tmp_path / "runner.py"
-    runner.write_text(FAKE_RUNNER)
-    monkeypatch.setattr(run_model, "__file__", str(runner))
+    (tmp_path / "runner.py").write_text(FAKE_RUNNER)
+    (tmp_path / "plan").mkdir()
+    monkeypatch.setattr(run_model, "__file__", str(tmp_path / "runner.py"))
     monkeypatch.setattr(run_model, "preflight", lambda provider: None)
     monkeypatch.setattr(signal, "signal", lambda *_: None)
 
-    def go(*steps, cap="100", options=()):
-        runner.with_suffix(".json").write_text(json.dumps(steps))
-        code = batch.main(["--out", str(tmp_path / "out"), "--deals", "example", "--filings", str(filings), "--concurrency", "1",
-                           "--approve-paid", "--max-cost-usd", cap, *options])
-        assert json.loads(runner.with_suffix(".json").read_text()) == [], "a planned pass did not start"
+    def go(cap="100", options=(), deals=("example",), unused=False, **plan):
+        """`plan` says how each run ends, by reader, for every deal alike."""
+        for deal in deals:
+            for reader in models.READERS:
+                (tmp_path / f"plan/{deal}-{reader}.json").write_text(json.dumps(plan.get(reader, [])))
+        code = batch.main(["--out", str(tmp_path / "out"), "--deals", *deals, "--filings", str(filings), "--max-cost-usd", cap, *options])
+        left = [path.name for path in (tmp_path / "plan").iterdir() if json.loads(path.read_text())]
+        assert unused or not left, f"planned runs did not start: {left}"
         return code, capsys.readouterr().out
     return go
 
 
-def passes(tmp_path):
-    return sorted(path.parent.name for path in (tmp_path / "out").glob("example-r1/*/status.json"))
+@pytest.fixture
+def three_deals(filings):
+    rows = (filings / "MANIFEST.csv").read_text().splitlines()
+    (filings / "MANIFEST.csv").write_text("\n".join([*rows, *(rows[1].replace(",example,", f",{deal},", 1) for deal in ("second", "third"))]) + "\n")
+    return "example", "second", "third"
 
 
-def test_a_batch_repairs_once_and_continues_where_it_stopped(tmp_path, run_batch):
-    bad = good_ledger()
-    bad["events"][1]["who"] = ["b7"]
-    final = tmp_path / "out/ledgers/r1/example.json"
-    code, out = run_batch(dict(mode="extract", state="failed", reason="usage_limit"))
-    assert code == 1 and "usage limit was reached" in out and passes(tmp_path) == ["extract-1"]
-    code, out = run_batch(dict(mode="extract", state="completed", doc=bad), dict(mode="repair", state="failed", reason="provider_exit"))
-    assert code == 1 and not final.exists() and passes(tmp_path) == ["extract-1", "extract-2", "repair-1"]
-    code, out = run_batch(dict(mode="repair", state="completed", doc=good_ledger()))  # the first pass is not paid for again
-    assert code == 0 and json.loads(final.read_text()) == good_ledger() and "USD 8.00 spent" in out
-    assert run_batch()[0] == 0  # nothing is left to run
+def runs(tmp_path):
+    return sorted(str(path.parent.relative_to(tmp_path / "out")) for path in (tmp_path / "out").glob("*/*/*/status.json"))
 
 
-def test_a_repair_that_leaves_errors_is_final_and_never_delivered(tmp_path, run_batch):
-    bad = good_ledger()
-    bad["events"][1]["who"] = ["b7"]
-    code, out = run_batch(dict(mode="extract", state="completed", doc=bad), dict(mode="repair", state="completed", doc=bad))
-    assert code == 1 and "errors remain" in out and not (tmp_path / "out/ledgers").exists()
-    assert run_batch()[0] == 1
+def summary(tmp_path):
+    return {row["deal"]: row for row in fetch_filing.read_csv(tmp_path / "out/summary.csv")}
 
 
-def test_the_cap_counts_failures_and_stops_before_it_is_passed(tmp_path, run_batch):
-    reserve = batch.HIGH_EFFORT_USD * batch.DEAREST
-    assert "exceed the cap" in run_batch(cap=str(reserve - 0.01))[1] and "exceed the cap" in run_batch(cap="nan")[1]
-    assert not passes(tmp_path)
-    run_batch(dict(mode="extract", state="failed", reason="provider_exit"), cap=str(reserve))
-    assert "exceed the cap" in run_batch(cap=str(reserve + 1.99))[1]
-    assert passes(tmp_path) == ["extract-1"]
+def test_opus_makes_the_ledger_and_astra_marks_where_it_differs(tmp_path, run_batch):
+    code, out = run_batch(opus56=[done()], astra63=[done(good_ledger(how="left"))])
+    assert code == 0 and "1 of 1 deals read, USD 2.00 spent" in out
+    assert json.loads((tmp_path / "out/ledgers/example.json").read_text()) == good_ledger()
+    assert summary(tmp_path)["example"] == {"deal": "example", "result": "read", "errors": "0", "questions": "0", "usd": "2.0",
+                                            "readers_differ": "How the losers went: 0 left, 1 cut, 0 silent or 1 left, 0 cut, 0 silent"}
+    assert run_batch()[0] == 0 and len(runs(tmp_path)) == 2  # nothing is left to read
 
 
-def test_paid_runs_need_approval_and_a_cap_and_cannot_mix_guides(tmp_path, filings, run_batch):
-    base = ["--out", str(tmp_path / "out"), "--deals", "example", "--filings", str(filings)]
-    for options in ([], ["--approve-paid"], ["--approve-paid", "--engine", "astra63", "--max-cost-usd", "5"]):
-        with pytest.raises(SystemExit):
-            batch.main([*base, *options])
-    assert batch.main([*base, "--dry-run"]) == 0 and not (tmp_path / "out").exists()
-    run_batch(dict(mode="extract", state="completed", doc=good_ledger()))
+def test_another_spelling_of_the_winner_is_no_difference(tmp_path, run_batch):
+    other = good_ledger()
+    other["bidders"][0]["name"] = "Bidder One, Inc."
+    run_batch(opus56=[done()], astra63=[done(other)])
+    assert summary(tmp_path)["example"]["readers_differ"] == ""
+
+
+def test_a_deal_needs_only_the_reading_by_opus(tmp_path, run_batch, three_deals):
+    code, out = run_batch("100", ["--concurrency", "1"], three_deals, unused=True, opus56=[done()], astra63=[failed("usage_limit")])
+    assert code == 0 and "astra63 stopped: its plan's usage limit was reached" in out and summary(tmp_path)["third"]["readers_differ"] == "astra63: not read"
+    assert run_batch("100", (), three_deals, astra63=[done()])[0] == 0 and summary(tmp_path)["third"]["readers_differ"] == ""
+
+
+@pytest.mark.parametrize("first, why", [(failed("timeout"), "timeout"), (done(NOT_FORMED), "the ledger does not fit the format")])
+def test_a_failed_reading_is_made_again(tmp_path, run_batch, first, why):
+    code, out = run_batch(opus56=[first], astra63=[done()])
+    assert code == 1 and why in out and why in summary(tmp_path)["example"]["result"] and not (tmp_path / "out/ledgers/example.json").exists()
+    code, out = run_batch(opus56=[done()])
+    assert code == 0 and "USD 4.00 spent" in out and runs(tmp_path) == ["example/astra63/1", "example/opus56/1", "example/opus56/2"]
+
+
+def test_a_ledger_with_errors_is_kept_and_counted(tmp_path, run_batch):
+    doc = good_ledger()
+    run_batch(opus56=[done(doc | {"events": doc["events"][:-1]})], astra63=[done()])
+    assert summary(tmp_path)["example"]["errors"] == "1" and (tmp_path / "out/ledgers/example.json").is_file()
+
+
+def test_the_cap_stops_opus_and_not_astra(tmp_path, run_batch, three_deals):
+    code, out = run_batch("4", ["--concurrency", "1"], three_deals, unused=True, opus56=[done()], astra63=[done()])  # each costs 2, and 4 + 1.25 is too much
+    assert code == 1 and "2 of 3 deals read, USD 4.00 spent" in out and "opus56 stopped: another reading could pass the cap" in out and len(runs(tmp_path)) == 5
+
+
+def test_a_provider_that_keeps_failing_is_stopped(tmp_path, run_batch, three_deals):
+    code, out = run_batch(deals=three_deals, opus56=[failed("provider_exit")], astra63=[done()])
+    assert code == 1 and "opus56 stopped: it failed 3 times in a row" in out
+
+
+def test_nothing_runs_without_a_cap_and_guides_are_not_mixed(tmp_path, filings, run_batch, capsys):
+    assert batch.main(["--out", str(tmp_path / "out"), "--deals", "example", "--filings", str(filings)]) == 0 and not (tmp_path / "out").exists()
+    assert "Still to read: 1 by opus56, for about USD 1.25, and 1 by astra63" in capsys.readouterr().out
+    run_batch(opus56=[done()], astra63=[done()])
     other = tmp_path / "guide.md"
     other.write_bytes(GUIDE.read_bytes() + b"\nOne more sentence.\n")
-    with pytest.raises(SystemExit, match="another instruction"):
+    with pytest.raises(SystemExit, match="another guide"):
         run_batch(options=["--guide", str(other)])
 
 
@@ -339,9 +367,13 @@ def test_a_tender_offer_yields_its_offer_to_purchase():
     data = (b"<SEC-HEADER>\nCONFORMED SUBMISSION TYPE:\tSC TO-T\nFILED AS OF DATE:\t20210303\nSUBJECT COMPANY:\t\n"
             b"\tCOMPANY CONFORMED NAME:\tEXAMPLE INC\n" + block("SC TO-T", "cover.htm", story) + offer
             + block("EX-99.(A)(1)(B)", "letter.htm", "See " + story) + block("EX-99.(D)(1)", "merger.htm", story * 99))
-    found = fetch_filing.parse_submission(data)
-    assert (found["form_type"], found["date_filed"], found["subject_company"]) == ("SC TO-T", "2021-03-03", "EXAMPLE INC")
-    assert fetch_filing.default_document(found["documents"], "SC TO-T") == "offer.htm"
-    assert fetch_filing.document_bytes(data, "offer.htm") == offer
-    assert fetch_filing.submission_link("https://www.sec.gov/Archives/edgar/data/1/000119312521066447/offer.htm") == (
-        "https://www.sec.gov/Archives/edgar/data/1/0001193125-21-066447.txt", "offer.htm")
+    assert fetch_filing.story(data, "SC TO-T") == ("offer.htm", offer)
+
+
+def test_no_private_file_is_in_git():
+    root = fmt.ROOT
+    if not (root / ".git").exists():
+        pytest.skip("not a Git checkout")
+    tracked = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+    private = re.compile(r"^_dev/runs/|(^|/)(state/|(\.env|auth\.json|\.credentials\.json|.*oauth-token|30-access\.conf)$)")
+    assert not [path for path in tracked if private.search(path)]

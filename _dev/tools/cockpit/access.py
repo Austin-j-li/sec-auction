@@ -27,10 +27,7 @@ import urllib.request
 from time import time as wall_clock  # token times are wall-clock times, kept apart from the monotonic clock
 from typing import Any
 
-try:
-    from jwcrypto import jwk, jwt
-except ImportError:  # the VM's python3-jwcrypto package provides it; without it nobody is signed in
-    jwk = jwt = None
+from jwcrypto import jwk, jwt
 
 TEAM_ENV = "COCKPIT_ACCESS_TEAM_DOMAIN"
 AUD_ENV = "COCKPIT_ACCESS_AUD"
@@ -59,7 +56,6 @@ class Verifier:
 
     def __init__(self):
         self.settings = settings()
-        self.configured = self.settings is not None and jwt is not None
         self.lock = threading.Lock()
         self.keyset: Any = None
         self.attempted: float | None = None  # time.monotonic() of the last fetch, successful or not
@@ -82,7 +78,7 @@ class Verifier:
 
     def email(self, assertion: str | None) -> str | None:
         """The lower-case email of a verified token, or None for a missing, invalid or unverifiable one."""
-        if not assertion or not self.configured:
+        if not assertion or not self.settings:
             return None
         issuer, audience = self.settings
         try:

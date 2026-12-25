@@ -5,12 +5,14 @@ from array import array
 from functools import lru_cache
 from pathlib import Path
 import re
+import unicodedata
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 from bs4.element import CData
 
-from auction.check import SAME, plain
-
+# Filings mix typographic and plain punctuation and hide characters inside words.
+SAME = str.maketrans({"\u00a0": " ", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-"}
+                     | dict.fromkeys("\u00ad\u200b\u200c\u200d\u200e\u200f\u2060\ufeff", ""))
 BLOCKS = set("address article blockquote body center dd div dl dt footer form h1 h2 h3 h4 h5 h6 header hr li main ol p pre section "
              "table tbody td tfoot th thead title tr ul".split())
 LABEL = re.compile(r"[-–— ]*(?:([A-Z]{1,2})[-– ]?)?(\d{1,4}|[ivxl]{1,6})[-–— ]*")
@@ -87,7 +89,7 @@ class Filing:
 
     def find(self, quote: str, page: str = "") -> list[int] | None:
         """[paragraph, offset, paragraph, offset] of a quotation, on its own page if it occurs more than once."""
-        sought, found = "".join(plain(quote).split()), None
+        sought, found = "".join(unicodedata.normalize("NFC", quote).translate(SAME).split()), None
         at = self._letters.find(sought) if sought else -1
         while at >= 0:
             end = at + len(sought) - 1
@@ -102,11 +104,9 @@ class Filing:
         """The first and last paragraph of the Background section, from the pages the ledger gives. All of it if they are not found."""
         first, _, last = (part.strip() for part in pages.replace("–", "-").partition("-"))
         on_first = [i for i, page in enumerate(self.pages) if page == first]
-        on_last = [i for i, page in enumerate(self.pages) if page == (last or first)]
-        if not on_first or not on_last or on_last[-1] < on_first[0]:
-            return [0, len(self.texts) - 1]
-        heading = next((i for i in on_first if len(self.texts[i]) < 150 and BACKGROUND.match(self.texts[i].strip())), on_first[0])
-        return [heading, on_last[-1]]
+        heading = next((i for i in on_first if len(self.texts[i]) < 150 and BACKGROUND.match(self.texts[i].strip())), on_first[0] if on_first else 0)
+        end = next((i for i, page in enumerate(self.pages) if i >= heading and page == (last or first) != "".join(self.pages[i + 1:i + 2])), None)  # an annex can have the same page numbers again
+        return [heading, end] if on_first and end is not None else [0, len(self.texts) - 1]
 
     def paragraphs(self) -> list[dict]:
         """What to show: no blank lines, no page numbers and no link back to the contents."""
