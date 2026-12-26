@@ -24,7 +24,7 @@ if str(TOOLS) not in sys.path:
 
 from auction import format as fmt  # noqa: E402
 from cockpit import access  # noqa: E402
-from cockpit.ledgers import BACKGROUND, Ledgers, Refused  # noqa: E402
+from cockpit.ledgers import Ledgers, Refused  # noqa: E402
 import fetch_filing  # noqa: E402
 
 PAGE = Path(__file__).with_name("page")
@@ -32,15 +32,14 @@ TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
 PEOPLE = {"junyu.li.24@ucl.ac.uk": "austin", "a.gorbenko@ucl.ac.uk": "alex"}
 MAX_BODY = 1 << 20
 # Which part of the guide governs each kind of event.
-GOVERNS = {"The bidders": "enters teams_up", "The offers": "offer negotiating", "Leaving": "leaves limit still_in exclusivity", "The end": "signed amended announced terminated"}
+GOVERNS = {"The bidders": "enters", "The rounds": "round deadline", "The offers": "offer", "Leaving": "out exclusivity", "The end": "signed announced"}
 
 
 def setup() -> dict:
-    """The ledger's fields with their meaning, and the guide by section, so that the page repeats neither."""
+    """The ledger's fields and the guide by section, so that the page repeats neither."""
     guide = dict(re.findall(r"^## ([^\n]+)\n+(.+?)(?=\n## |\Z)", fmt.GUIDE.read_text(encoding="utf-8"), re.M | re.S))
     section = {kind: name for name, kinds in GOVERNS.items() for kind in kinds.split()}
-    return {"kinds": {kind: {"meaning": meaning, "fields": fields, "required": required.split(), "section": section.get(kind, "The sale"), "background": kind in BACKGROUND}
-                      for kind, (meaning, fields, required) in fmt.EVENTS.items()},
+    return {"kinds": {kind: {"fields": fields, "section": section.get(kind, "The sale")} for kind, (_, fields, _) in fmt.EVENTS.items()},
             "common": fmt.COMMON, "bidder": fmt.build_schema()["properties"]["bidders"]["items"], "guide": guide}
 
 
@@ -49,9 +48,6 @@ class Handler(BaseHTTPRequestHandler):
     local_user = ""
     origin = ""
     verifier: access.Verifier | None = None
-
-    def log_message(self, form: str, *args) -> None:
-        sys.stderr.write(f"{form % args}\n")
 
     def _send(self, body: bytes, kind: str = "application/json", status: int = 200) -> None:
         self.send_response(status)
@@ -114,7 +110,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ledgers.preview(deal, asked["change"])
             do = {"save": lambda: self.ledgers.save(deal, who, asked["n"], asked["change"], asked.get("why", "")),
                   "undo": lambda: self.ledgers.undo(deal, who, asked["n"]), "sign": lambda: self.ledgers.sign(deal, who, asked["n"]),
-                  "check": lambda: self.ledgers.tick(deal, who, asked["n"], asked["item"], asked["on"])}[name]
+                  "check": lambda: self.ledgers.tick(deal, who, asked["n"], asked["item"], asked["on"]),
+                  "comment": lambda: self.ledgers.comment(deal, who, asked["item"], asked["text"]), "uncomment": lambda: self.ledgers.uncomment(deal, who, asked["id"])}[name]
             do()
             return self.ledgers.deal(deal)
         self._answer(work)

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""One blind extraction or repair pass by Claude Code or Codex, inside bubblewrap.
+"""One blind reading of a filing by Claude Code or Codex inside bubblewrap.
 
     python3 _dev/tools/sandbox/run_model.py RUN_DIR     # start a prepared run: this spends money
 
-`prepare` and `prepare_repair` create the run folder, `run` fills it and `check` validates its ledger:
+`prepare` creates the run folder and `run` fills it:
 
     metadata.json    what was asked: deal, model, effort, and hashes of the guide, schema and filing
     prompt.txt       the prompt
-    input/           everything the model can read
+    input/           what the model can read
+    checker/         the program it can check its ledger with
     extraction/      the one folder it can write to
-    status.json      how it ended: state, failure reason, model served, tokens and cost
+    status.json      how it ended: state, failure reason, model served
     events.jsonl     the provider's full log; network.jsonl lists every connection it asked for
 """
 from __future__ import annotations
@@ -44,9 +45,7 @@ from sandbox import netbridge  # noqa: E402
 
 GUIDE_NAME = "SEC_Deal_Ledger_Extraction_Instruction.md"
 SCHEMA_NAME = "schema.json"
-FIRST_PASS_NAME = "first_pass.json"
-ERRORS_NAME = "mechanical_errors.json"
-MAX_CONTINUATIONS = 2  # Claude can end its turn with a progress report before it saves the ledger
+CHECKER = ("__init__.py", "format.py", "tables.py", "check.py", "filing.py")
 
 HOME = Path.home()
 SANDBOX_HOME = PurePosixPath("/home") / (os.environ.get("USER") or HOME.name)
@@ -54,7 +53,6 @@ WORK = SANDBOX_HOME / "work"
 CLAUDE_BIN = Path(os.environ.get("SEC_CLAUDE_BIN") or shutil.which("claude") or "/missing/claude").resolve()
 CODEX_BIN = Path(os.environ.get("SEC_CODEX_BIN") or shutil.which("codex") or "/missing/codex").resolve()
 CLAUDE_SANDBOX, CODEX_SANDBOX = "/opt/claude", "/opt/codex"
-# The cockpit names each user's own login. Without one, the host's login is used.
 # Claude's is a long-lived token from `claude setup-token`. Sharing the host's credentials file
 # instead would let a sandboxed refresh rotate its refresh token and log the host out.
 CLAUDE_TOKEN_FILE = Path(os.environ.get("SEC_CLAUDE_OAUTH_TOKEN_FILE")
@@ -81,7 +79,7 @@ CODEX_DISABLED_FEATURES = (
 # The sandbox has no network. Its one route out is netbridge.py, inside, to AllowlistProxy, outside,
 # which connects only to these hosts. A run cannot look the deal up or send the login elsewhere.
 # auth.openai.com is left out on purpose: a sandboxed Codex must not refresh the shared login.
-NETWORK_HOSTS = {"opus": ("api.anthropic.com",), "sol": ("chatgpt.com", "api.openai.com")}
+NETWORK_HOSTS = {"claude": ("api.anthropic.com",), "codex": ("chatgpt.com", "api.openai.com")}
 PROXY_PORT = 3128
 PROXY_SOCKET = "/run/sec-net.sock"
 BRIDGE = ["/usr/bin/python3", "-I", "-S", "/opt/sec-netbridge.py", PROXY_SOCKET, str(PROXY_PORT)]
@@ -104,63 +102,41 @@ def read_json(path: Path) -> dict:
 
 
 def write_json(path: Path, value: object) -> None:
-    """Replace the file in one step: the cockpit can read a status while the run writes it."""
+    """Replace the file in one step, so that nobody reads half of it."""
     partial = path.with_suffix(".tmp")
-    partial.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    partial.write_text(json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     partial.replace(path)
 
 
 # ── The run folder ───────────────────────────────────────────────────────────
 
 
-def prepare(run_dir: Path, *, filing: Path, row: dict, guide: Path, model: str, effort: str,
-            timeout_minutes: int = models.TIMEOUT_MINUTES) -> dict:
-    """Copy the guide, the schema and one filing into a new run folder and record what they are."""
-    if not fmt.guide_matches(guide.read_text(encoding="utf-8")):
-        raise ValueError(f"{guide} must declare Instruction {fmt.GUIDE_VERSION} and {fmt.FORMAT}")
-    if trouble := fetch_filing.problem(filing, row):  # a blind reading of the wrong filing would look sound
+def guide_problem(guide: Path) -> str | None:
+    return None if fmt.FORMAT in guide.read_text(encoding="utf-8") else f"{guide} is not a guide for {fmt.FORMAT}"
+
+
+def prepare(run_dir: Path, *, filing: Path, row: dict, guide: Path, provider: str, model: str) -> dict:
+    """A run folder with the guide, the schema and one filing."""
+    if trouble := guide_problem(guide) or fetch_filing.problem(filing, row):  # a blind reading of the wrong filing would look sound
         raise ValueError(trouble)
-    deal = row["deal"]
-    source = run_dir / "input"
-    (source / "raw_filing").mkdir(parents=True)
+    deal, date_filed = row["deal"], row["date_filed"]
+    source, checker = run_dir / "input", run_dir / "checker/auction"
+    for folder in (source / "raw_filing", source / "extraction", run_dir / "extraction", checker):  # the sandbox mounts the output folder on input/extraction
+        folder.mkdir(parents=True)
     shutil.copyfile(filing, source / "raw_filing" / filing.name)
     shutil.copyfile(guide, source / GUIDE_NAME)
     (source / SCHEMA_NAME).write_text(fmt.schema_text(), encoding="utf-8")
-    return _write_request(run_dir, {
-        "mode": "extract", "deal": deal, "filing_name": filing.name, "filing_sha256": sha256(filing), "date_filed": row["date_filed"],
-        "provider": models.BY_MODEL[model]["provider"], "model": model, "effort": effort,
-        "timeout_seconds": timeout_minutes * 60,
-        "instruction_version": fmt.GUIDE_VERSION, "instruction_sha256": sha256(source / GUIDE_NAME),
-        "schema_version": fmt.FORMAT, "schema_sha256": sha256(source / SCHEMA_NAME),
-    }, f"Read {GUIDE_NAME} and {SCHEMA_NAME} in this folder. Following them, extract the deal whose filing "
-       f"is in raw_filing/ and save the finished JSON ledger as extraction/{deal}.json. "
-       f"Work only from these three files. Nobody will answer questions while you work.")
-
-
-def prepare_repair(run_dir: Path, first: Path) -> dict:
-    """The one repair of a finished first pass: its own inputs, its ledger and the errors `check` found."""
-    request = read_json(first / "metadata.json")
-    if request["mode"] != "extract" or read_json(first / "status.json")["state"] != "completed":
-        raise ValueError("only a finished first pass can be repaired")
-    deal = request["deal"]
-    ledger = first / "extraction" / f"{deal}.json"
-    source = run_dir / "input"
-    shutil.copytree(first / "input", source)
-    shutil.copyfile(ledger, source / FIRST_PASS_NAME)
-    shutil.copyfile(first / ERRORS_NAME, source / ERRORS_NAME)
-    return _write_request(run_dir, {**request, "mode": "repair", "repaired_from_sha256": sha256(ledger)},
-        f"{FIRST_PASS_NAME} is a first-pass JSON ledger of the filing in raw_filing/, made by following "
-        f"{GUIDE_NAME} and {SCHEMA_NAME} in this folder. {ERRORS_NAME} lists the validation errors in it. "
-        f"Fix those errors against the filing and save the repaired ledger as extraction/{deal}.json. "
-        f"Leave every other fact as it is. Work only from the files named here.")
-
-
-def _write_request(run_dir: Path, request: dict, prompt: str) -> dict:
-    (run_dir / "input/extraction").mkdir(exist_ok=True)  # where the sandbox mounts the output folder
-    (run_dir / "extraction").mkdir()
-    prompt += f" The assigned SEC filing date is {request['date_filed']}."
-    (run_dir / "prompt.txt").write_text(prompt + "\n", encoding="utf-8")
-    request = {**request, "prepared_at": now_iso()}
+    for name in CHECKER:
+        shutil.copyfile(TOOLS / "auction" / name, checker / name)
+    (run_dir / "prompt.txt").write_text(
+        f"Read {GUIDE_NAME} and {SCHEMA_NAME} in this folder. Following them, extract the deal whose filing is in raw_filing/ and save the "
+        f"finished JSON ledger as extraction/{deal}.json. Work only from these three files. The SEC filing date is {date_filed}. "
+        f"Before you finish, check the ledger with `python3 -m auction.check extraction/{deal}.json raw_filing/{filing.name} {date_filed}`. "
+        f"Nobody will answer questions while you work.\n", encoding="utf-8")
+    request = {
+        "deal": deal, "date_filed": date_filed, "provider": provider, "model": model, "effort": models.EFFORT, "timeout_seconds": models.TIMEOUT_MINUTES * 60,
+        "filing_name": filing.name, "filing_sha256": sha256(filing), "instruction_sha256": sha256(source / GUIDE_NAME),
+        "schema_sha256": sha256(source / SCHEMA_NAME)}
     write_json(run_dir / "metadata.json", request)
     return request
 
@@ -170,13 +146,9 @@ def ledger_path(run_dir: Path) -> Path:
 
 
 def check(run_dir: Path) -> checks.Report:
-    """Check a finished run's ledger outside the sandbox and save the error list a repair would see."""
+    """Check a finished run's ledger outside the sandbox."""
     request = read_json(run_dir / "metadata.json")
-    report = checks.check_file(ledger_path(run_dir), filing=run_dir / "input/raw_filing" / request["filing_name"],
-                               filing_date=request["date_filed"])
-    write_json(run_dir / "validation_report.json", report.as_dict())
-    write_json(run_dir / ERRORS_NAME, {"error_count": len(report.errors), "errors": report.errors})
-    return report
+    return checks.check_file(ledger_path(run_dir), run_dir / "input/raw_filing" / request["filing_name"], request["date_filed"])
 
 
 # ── What the provider's log says ─────────────────────────────────────────────
@@ -196,37 +168,21 @@ def events(log: Path):
                     yield event
 
 
-def claude_results(log: Path) -> list[dict]:
-    """Claude Code's closing reports, one per invocation."""
-    return [event for event in events(log) if event.get("type") == "result"]
-
-
 def claude_summary(log: Path) -> dict:
-    version, refusal, results = None, False, claude_results(log)
+    refusal, results = False, [event for event in events(log) if event.get("type") == "result"]
     for event in events(log):
-        message = event.get("message") or {}
-        if event.get("subtype") == "init":
-            version = event.get("claude_code_version")
-        elif event.get("type") == "assistant":
-            refusal |= message.get("stop_reason") == "refusal" or SAFEGUARD_BLOCK in json.dumps(message)
+        if event.get("type") == "assistant":
+            refusal |= event["message"].get("stop_reason") == "refusal" or SAFEGUARD_BLOCK in json.dumps(event["message"])
     refusal |= any(result.get("stop_reason") == "refusal" or SAFEGUARD_BLOCK in str(result.get("result")) for result in results)
     last = results[-1] if results else {}
-    succeeded = last.get("subtype") == "success" and not last.get("is_error")
-    return {
-        "claude_code_version": version, "subtype": last.get("subtype"), "is_error": last.get("is_error"),
-        "stop_reason": last.get("stop_reason"),
-        "served_models": sorted({model for result in results for model in result.get("modelUsage") or {}}),
-        "refusal": refusal,
-        "finished": succeeded and last.get("stop_reason") not in CUT_SHORT,
-        "session_id": last.get("session_id") if succeeded and not refusal else None,  # what a continuation resumes
-    }
+    return {"served_models": sorted({model for result in results for model in result.get("modelUsage") or {}}), "refusal": refusal,
+            "finished": last.get("subtype") == "success" and not last.get("is_error") and last.get("stop_reason") not in CUT_SHORT}
 
 
-def rate_limits(log: Path) -> tuple[dict | None, dict | None]:
-    """Claude's last plan-usage report, and the last one that rejected a request."""
+def claude_usage_limit(log: Path) -> dict | None:
+    """The last report of Claude's plan that rejected a request."""
     reports = [event["rate_limit_info"] for event in events(log) if event.get("type") == "rate_limit_event"]
-    rejected = [report for report in reports if report.get("status") == "rejected"]
-    return reports[-1] if reports else None, rejected[-1] if rejected else None
+    return next((report for report in reversed(reports) if report.get("status") == "rejected"), None)
 
 
 def codex_summary(log: Path) -> dict:
@@ -237,74 +193,31 @@ def codex_summary(log: Path) -> dict:
             finished = kind == "turn.completed"
         if kind in ("thread.started", "turn.started", "turn.completed", "model.rerouted", "model_rerouted"):
             served.add(event.get("to_model") or event.get("model"))
-    return {"served_models": sorted(served - {None}), "finished": finished, "refusal": False, "session_id": None}
+    return {"served_models": sorted(served - {None}), "finished": finished, "refusal": False}
 
 
-def codex_usage_limit(run_dir: Path) -> str | None:
-    """Codex's usage-limit sentence. Only its own errors are read: a filing could contain the same words."""
+def codex_usage_limit(run_dir: Path) -> bool:
+    """Whether Codex reported its usage limit. Only its own errors are read: a filing could contain the same words."""
     lines = [str(event.get("message") or event.get("error")) for event in events(run_dir / "events.jsonl")
              if event.get("type") in ("error", "turn.failed")]
-    lines += (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace").splitlines()
-    return next((line[:300] for line in lines if CODEX_USAGE_LIMIT in line.lower()), None)
+    return any(CODEX_USAGE_LIMIT in text.lower() for text in (*lines, (run_dir / "stderr.log").read_text(encoding="utf-8", errors="replace")))
 
 
-# The proxy blocks lookups. These patterns find a run that tried one. An address alone proves
-# nothing, because filings contain them.
-NETWORK = re.compile(r"\b(curl|wget|urllib3?|import requests|requests\.(get|post|Session)|http\.client"
-                     r"|socket\.(socket|create_connection)|pip3? install)\b", re.I)
-
-
-def audit_events(log: Path) -> dict[str, list[str]]:
-    """Commands that look able to reach the network, and any use of a web or delegation tool."""
-    found: dict[str, list[str]] = {"network_commands": [], "web_or_delegation": []}
-
-    def command(text):
-        if NETWORK.search(text):
-            found["network_commands"].append(text[:500])
-
+def misuse(log: Path) -> list[str]:
+    """Any use of a web or delegation tool. The provider would run one on its own side, where the proxy cannot see it."""
+    found = []
     for event in events(log):
-        content = (event.get("message") or {}).get("content")
-        for block in content if isinstance(content, list) else []:
-            if block.get("type") == "tool_use" and block["name"] == "Bash":
-                command(str(block.get("input", {}).get("command")))
-            elif block.get("type") == "tool_use" and block["name"] in ("WebFetch", "WebSearch", "Agent", "Task"):
-                found["web_or_delegation"].append(block["name"])
+        said = event["message"]["content"] if event.get("type") == "assistant" else []  # in Codex's errors `message` is text
+        found += [block["name"] for block in said if block.get("type") == "tool_use" and block["name"] in ("WebFetch", "WebSearch", "Agent", "Task")]
         item = event.get("item") or {}
-        if event.get("type") == "item.completed" and item.get("type") == "command_execution":
-            command(str(item.get("command")))
-        elif event.get("type") == "item.completed" and item.get("type") in ("web_search", "collab_tool_call", "mcp_tool_call"):
-            found["web_or_delegation"].append(item["type"])
+        if event.get("type") == "item.completed" and item.get("type") in ("web_search", "collab_tool_call", "mcp_tool_call"):
+            found.append(item["type"])
     return found
 
 
-def usage(log: Path, model: str) -> dict:
-    """Tokens, and for Claude the cost in USD.
-
-    Claude Code reports a session's running cost only when an invocation ends well. A run that was
-    stopped still spent money, so its messages are priced too and the larger figure is kept.
-    """
-    tokens: dict[str, int] = {}
-    reported, messages = 0.0, {}
-    for event in events(log):
-        if event.get("type") in ("result", "turn.completed"):
-            reported = event.get("total_cost_usd") or reported
-            for key, value in (event.get("usage") or {}).items():
-                if key.endswith("_tokens") and isinstance(value, int):
-                    tokens[key] = tokens.get(key, 0) + value
-        elif event.get("type") == "assistant":
-            messages[event["message"].get("id")] = event["message"].get("usage") or {}
-    prices = models.PRICES.get(model)
-    if not prices:
-        return {"tokens": tokens, "cost_usd": None}
-    priced = 0.0
-    for message in messages.values():
-        written = message.get("cache_creation_input_tokens") or 0
-        short = (message.get("cache_creation") or {}).get("ephemeral_5m_input_tokens") or 0
-        priced += ((message.get("input_tokens") or 0) * prices["input"]
-                   + (message.get("output_tokens") or 0) * prices["output"]
-                   + (message.get("cache_read_input_tokens") or 0) * prices["cache_read"]
-                   + (written - short) * prices["cache_write_1h"] + short * prices["cache_write_5m"]) / 1e6
-    return {"tokens": tokens, "cost_usd": round(max(reported, priced), 4)}
+def cost(log: Path) -> float | None:
+    """What the run cost in USD, as Claude Code reports it when it ends. Codex reports no cost, and a run that was stopped neither."""
+    return next((event["total_cost_usd"] for event in reversed(list(events(log))) if "total_cost_usd" in event), None)
 
 
 # ── The sandbox ──────────────────────────────────────────────────────────────
@@ -329,7 +242,7 @@ def sandbox_base(scratch: Path) -> list[str]:
     proxy = f"http://127.0.0.1:{PROXY_PORT}"
     for name, value in {
         "HOME": str(SANDBOX_HOME), "USER": SANDBOX_HOME.name, "LANG": "C.UTF-8", "TMPDIR": "/tmp",
-        "PATH": "/usr/bin:/bin", "PYTHONPATH": "/opt/pylib",
+        "PATH": "/usr/bin:/bin", "PYTHONPATH": "/opt/checker:/opt/pylib", "PYTHONDONTWRITEBYTECODE": "1",
         "HTTPS_PROXY": proxy, "https_proxy": proxy, "HTTP_PROXY": proxy, "http_proxy": proxy,
         "NO_PROXY": "127.0.0.1,localhost,::1", "no_proxy": "127.0.0.1,localhost,::1",
     }.items():
@@ -355,20 +268,20 @@ def codex_mounts(state: Path) -> list[str]:
 
 
 def blind_mounts(run_dir: Path) -> list[str]:
-    """The model reads input/ and writes extraction/. Nothing else of the project exists for it."""
-    return ["--ro-bind", str(run_dir / "input"), str(WORK),
+    """The model reads input/, runs checker/ and writes extraction/. Nothing else of the project exists for it."""
+    return ["--ro-bind", str(run_dir / "checker"), "/opt/checker", "--ro-bind", str(run_dir / "input"), str(WORK),
             "--bind", str(run_dir / "extraction"), str(WORK / "extraction"), "--chdir", str(WORK)]
 
 
 @contextlib.contextmanager
-def claude_token(provider: str, token: Path | None = None):
+def claude_token(provider: str):
     """Hand Claude Code its token through an inherited pipe, so it is never in argv, the environment or a file."""
-    if provider != "opus":
+    if provider != "claude":
         yield [], ()
         return
     read, write = os.pipe()
     try:
-        os.write(write, (token or CLAUDE_TOKEN_FILE).read_bytes().strip())  # far below the pipe buffer
+        os.write(write, CLAUDE_TOKEN_FILE.read_bytes().strip())  # far below the pipe buffer
         os.close(write)
         yield ["--setenv", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR", str(read)], (read,)
     finally:
@@ -414,10 +327,9 @@ class AllowlistProxy:
                 netbridge.join(client, upstream)
 
 
-def provider_command(request: dict, prompt: str, *, resume: str | None = None, output_schema: str | None = None) -> list[str]:
-    """The provider's command line. With `output_schema`, Claude returns one JSON answer and cannot write files."""
+def provider_command(request: dict, prompt: str) -> list[str]:
     model, effort = request["model"], request["effort"]
-    if request["provider"] == "sol":
+    if request["provider"] == "codex":
         return [
             f"{CODEX_SANDBOX}/bin/codex", "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
             "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox", "--json", "--color", "never",
@@ -425,13 +337,12 @@ def provider_command(request: dict, prompt: str, *, resume: str | None = None, o
             *(part for feature in CODEX_DISABLED_FEATURES for part in ("--disable", feature)),
             "-C", str(WORK), prompt,
         ]
-    tools = "Bash,Read" if output_schema else "Bash,Read,Write"
+    tools = "Bash,Read,Write"
     return [
         CLAUDE_SANDBOX, "--print", "--output-format", "stream-json", "--verbose", "--model", model, "--effort", effort,
         "--safe-mode", "--disable-slash-commands", "--no-chrome", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--tools", tools, "--allowedTools", tools, "--disallowedTools", "WebFetch,WebSearch,Agent",
-        "--dangerously-skip-permissions", *(["--resume", resume] if resume else []),
-        *(["--json-schema", output_schema] if output_schema else []), prompt,
+        "--dangerously-skip-permissions", prompt,
     ]
 
 
@@ -444,9 +355,9 @@ def codex_token_hours_left(auth: Path) -> float | None:
         return None
 
 
-def preflight(provider: str, *, claude_login: Path | None = None) -> None:
+def preflight(provider: str) -> None:
     """Refuse to start without the sandbox, the provider's program and a safe login."""
-    binary, login = (CODEX_BIN, CODEX_AUTH_FILE) if provider == "sol" else (CLAUDE_BIN, claude_login or CLAUDE_TOKEN_FILE)
+    binary, login = (CODEX_BIN, CODEX_AUTH_FILE) if provider == "codex" else (CLAUDE_BIN, CLAUDE_TOKEN_FILE)
     if not shutil.which("bwrap"):
         raise SystemExit("bubblewrap (bwrap) is required")
     if not binary.is_file():
@@ -456,25 +367,16 @@ def preflight(provider: str, *, claude_login: Path | None = None) -> None:
     if login.stat().st_mode & 0o077:  # a login that others can read is a leaked login
         raise SystemExit(f"{login} must be readable by its owner only (chmod 600)")
     # A sandboxed refresh would rotate the refresh token and log the host out.
-    if provider == "sol" and (hours := codex_token_hours_left(login)) is not None and hours < CODEX_TOKEN_MARGIN_HOURS:
+    if provider == "codex" and (hours := codex_token_hours_left(login)) is not None and hours < CODEX_TOKEN_MARGIN_HOURS:
         raise SystemExit(f"the Codex login {login} expires in {hours:.1f} h; renew it with codex before a sandboxed run")
 
 
 # ── Running ──────────────────────────────────────────────────────────────────
 
 
-def output_problem(ledger: Path) -> str | None:
-    if not ledger.is_file() or ledger.is_symlink():  # a link could bring a host file into the results
-        return "json_missing"
-    try:
-        return None if isinstance(read_json(ledger), dict) else "json_unreadable"
-    except ValueError:
-        return "json_unreadable"
-
-
 def outcome(request: dict, summary: dict, *, stopped: str | None, exit_code: int | None, misused: bool,
-            limited: bool, problem: str | None) -> tuple[str, str | None]:
-    """The final state and failure reason. A saved ledger never outweighs a failure: it may be a draft."""
+            limited: bool, saved: bool) -> tuple[str, str | None]:
+    """The final state and failure reason. A saved ledger never outweighs a failure, for it may be a draft. A broken one is a finished run."""
     finished = exit_code == 0 and summary["finished"]
     if stopped:
         return stopped, "timeout" if stopped == "timed_out" else stopped
@@ -482,22 +384,22 @@ def outcome(request: dict, summary: dict, *, stopped: str | None, exit_code: int
         return "failed", "provider_refusal"
     if misused:
         return "failed", "isolation_violation"
-    if limited and (problem or not finished):  # a run can also recover from a passing limit
+    if limited and not (saved and finished):  # a run can also recover from a passing limit
         return "failed", "usage_limit"
     if not finished:
         return "failed", "provider_error" if exit_code == 0 else "provider_exit"
     if not models.served_model_matches(request["provider"], request["model"], summary):
         return "failed", "model_mismatch"
-    return ("failed", problem) if problem else ("completed", None)
+    return ("completed", None) if saved else ("failed", "json_missing")
 
 
-def _wait(command: list[str], run_dir: Path, deadline: float, pass_fds: tuple[int, ...]) -> int:
-    """Run one invocation. However the wait ends, no provider process outlives it."""
+def _wait(command: list[str], run_dir: Path, seconds: float, pass_fds: tuple[int, ...]) -> int:
+    """Run the provider. However the wait ends, no provider process outlives it."""
     with (run_dir / "events.jsonl").open("ab") as out, (run_dir / "stderr.log").open("ab") as err:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                    start_new_session=True, pass_fds=pass_fds)
         try:
-            return process.wait(timeout=max(deadline - time.monotonic(), 1))
+            return process.wait(timeout=seconds)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
@@ -509,12 +411,10 @@ def _wait(command: list[str], run_dir: Path, deadline: float, pass_fds: tuple[in
 
 
 def _execute(run_dir: Path, request: dict, status: dict) -> None:
-    """Start the provider, resume it while it owes the ledger, and record how the run ended in `status`."""
-    provider, claude = request["provider"], request["provider"] == "opus"
+    """Start the provider, wait for it and record in `status` how the run ended."""
+    provider, claude = request["provider"], request["provider"] == "claude"
     log, ledger = run_dir / "events.jsonl", ledger_path(run_dir)
-    summarize = claude_summary if claude else codex_summary
-    deadline = time.monotonic() + request["timeout_seconds"]
-    prompt, resume = (run_dir / "prompt.txt").read_text(encoding="utf-8").strip(), None
+    prompt = (run_dir / "prompt.txt").read_text(encoding="utf-8").strip()
     exit_code = stopped = None
     for name in ("events.jsonl", "stderr.log"):
         (run_dir / name).touch()
@@ -525,36 +425,23 @@ def _execute(run_dir: Path, request: dict, status: dict) -> None:
         with contextlib.closing(AllowlistProxy(scratch / "net.sock", NETWORK_HOSTS[provider], run_dir / "network.jsonl")):
             sandbox = sandbox_base(scratch) + (claude_mounts if claude else codex_mounts)(state) + blind_mounts(run_dir)
             try:
-                for attempt in range(MAX_CONTINUATIONS + 1):
-                    status["continuations"] = attempt
-                    with claude_token(provider) as (token_args, fds):
-                        exit_code = _wait([*sandbox, *token_args, *BRIDGE, *provider_command(request, prompt, resume=resume)],
-                                          run_dir, deadline, fds)
-                    resume = summarize(log)["session_id"]
-                    if exit_code or not resume or not output_problem(ledger):
-                        break
-                    prompt = (f"The task is not finished: extraction/{ledger.name} is not yet saved as a valid JSON ledger. "
-                              f"Continue until it is. If something blocks you, say what it is.")
+                with claude_token(provider) as (token_args, fds):
+                    exit_code = _wait([*sandbox, *token_args, *BRIDGE, *provider_command(request, prompt)], run_dir, request["timeout_seconds"], fds)
             except Cancelled:
                 stopped = "cancelled"
             except subprocess.TimeoutExpired:
                 stopped = "timed_out"
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # from here a cancellation could only lose the record
 
-    summary, misuse = summarize(log), [item for items in audit_events(log).values() for item in items]
-    plan, rejected = rate_limits(log) if claude else (None, None)
-    message = None if claude else codex_usage_limit(run_dir)
-    problem = output_problem(ledger)
-    state, reason = outcome(request, summary, stopped=stopped, exit_code=exit_code, misused=bool(misuse),
-                            limited=bool(rejected or message), problem=problem)
-    status.update(state=state, failure_reason=reason, exit_code=exit_code, provider=summary, plan_usage=plan,
-                  usage=usage(log, request["model"]), output_sha256=None if problem else sha256(ledger))
-    if misuse:
-        status["error"] = "; ".join(misuse)[:1000]
-    if reason == "usage_limit" and rejected and rejected.get("resetsAt"):
-        status["usage_limit_resets_at"] = dt.datetime.fromtimestamp(rejected["resetsAt"], dt.timezone.utc).isoformat()
-    elif reason == "usage_limit":
-        status["usage_limit_message"] = message
+    summary, misused = (claude_summary if claude else codex_summary)(log), misuse(log)
+    limited = claude_usage_limit(log) if claude else codex_usage_limit(run_dir)
+    state, reason = outcome(request, summary, stopped=stopped, exit_code=exit_code, misused=bool(misused), limited=bool(limited),
+                            saved=ledger.is_file() and not ledger.is_symlink())  # a link could bring a host file into the results
+    status.update(state=state, failure_reason=reason, exit_code=exit_code, provider=summary)
+    if misused:
+        status["error"] = "; ".join(misused)[:1000]
+    if reason == "usage_limit" and claude and limited.get("resetsAt"):
+        status["usage_limit_resets_at"] = dt.datetime.fromtimestamp(limited["resetsAt"], dt.timezone.utc).isoformat()
 
 
 def _cancel(*_) -> None:

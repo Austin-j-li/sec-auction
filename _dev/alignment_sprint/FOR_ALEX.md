@@ -1,25 +1,26 @@
-# For Alex: what changed, and one question
+# For Alex: what changed, and four questions
 
-We have rewritten the reading guide from scratch. It is now [two pages](../../SEC_Deal_Ledger_Extraction_Instruction.md), and the way each case came out is in the [decisions log](DECISIONS.md). Paragraph numbers refer to your August notes.
+*Draft for Austin to edit and send.*
 
-The main change is in what we learn from a loser. We no longer choose between “dropped out” and “censored”. Every loser now gives a range for its value: at least the last price it stood by, and at most the limit it named or the price it refused. If it gave neither, the top is open. At Esterline, Party A stood by USD 120.00 and refused to go higher, so its value is about USD 120.00. At PetSmart, Bidder 3 said the company was worth no more than about USD 78.00 to it, so we know only a top.
+Alex,
 
-An offer is now described by two facts. It is *formal* if the target could have signed it. It is *firm* if, in addition, nothing was left that the bidder could walk away on.
+**What changed**
 
-## Where we need your view
+- We went back to your approach. The reader now fills in a sheet close to yours: who came in, the rounds, each offer and how each bidder went, with a quotation and page for every entry. The older, longer rules are gone. What remains is two pages of guidance to be read in context.
+- Back in the data because you asked for them: strategic and financial counts also for unnamed bidders, contacts apart from signed agreements, conditions as none, light or heavy, and whether a bidder went below or stayed at its earlier offer.
+- One model reads every filing. A second reads each one separately, to mark the deals where the two disagree. We check a random sample by hand, which gives the error rate.
+- Where you had spoken, we followed you: Mac-Gray Party A's final USD 18 to 19 is formal, with the range noted beside it. Penford's USD 19.00 becomes formal when it is confirmed on October 14. Kraton's second round starts on July 6. PetSmart's nine signers that never bid count as silent, reason unknown.
 
-**Which deals are auctions?** We count a deal if at least two bidders came in before the merger agreement was signed. Your instructions count signed confidentiality agreements and do not mention timing. The difference is deals with one bidder before signing and rivals only in the go-shop, such as Nutraceutical, Premiere and Young Innovations. We leave them out of the main sample, because the signed price was set before the rivals came, and add them back as a check. Do you agree?
+**Two places where the filing reads differently**
 
-## How we treat the rest, unless you object
+- sTec, Company F: your sheet says the target dropped it, but the sentence quoted there is about Company E. Company F itself declined the management presentation because it only wanted some assets (p. 28).
+- Mac-Gray: your note says Parties B and C were dropped on September 24. The filing and your sheet have A and B. Party C had already not answered the final call.
 
-- **Price ranges are informal**, as in your instructions, because there is no price for the target to accept. This includes Mac-Gray Party A's final USD 18.00–19.00 (¶48).
-- **A stated need for money stays open** until the filing shows that the money was committed or the bidder took the risk. Apollo Education shows why. The buyer needed a credit line in November 2015, did not mention it at USD 10.00 and USD 10.50 in December, and cut to USD 9.00 in January when it took that risk itself.
-- **Conditions the target or a regulator must meet** are recorded (¶19), but do not make an offer less firm, because the bidder cannot use them to walk away.
-- **Ninety days without contact with a possible buyer end a sale.** sTec therefore has two, as you say in ¶118.
+**Questions**
 
-## Good to know
+1. A runner-up whose offer still stood when the target signed with someone else: we call it cut by the target, and note whether it had a chance to raise. Do you agree?
+2. Is a deal an auction if there was one bidder before signing and rivals came only in the go-shop? We leave such deals out of the main sample and can add them back.
+3. When a filing says "several" bidders, which number should we record? Your Medivation note asks whether it is at least 3.
+4. Do you need the dates on which exclusivity was granted?
 
-- Bidders that join forces are not dropouts. The team counts as one bidder from that day.
-- A bidder still in when the target signs with someone else was ended by the target. This applies to Knology's Bidder C and HMS's Firm C, which both missed the final date while the target kept the door open.
-- Either side can start a new sale, as in your Synacor example (¶108).
-- Every deal needs a fresh reading under the new guide. So far it has been tried on three: Mac-Gray, Datalink and Kraton.
+Austin

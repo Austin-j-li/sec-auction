@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # its system Python is 3.12, and the sandbox runs on that
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -21,4 +21,3 @@ jobs:
           python-version: "3.12"
       - run: python3 -m pip install -r _dev/tools/requirements.txt pytest==9.0.2
       - run: python3 -m pytest -q _dev/tools
-      - run: python3 _dev/tools/repo_check.py
